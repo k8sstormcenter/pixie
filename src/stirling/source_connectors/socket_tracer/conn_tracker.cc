@@ -82,6 +82,9 @@ constexpr double kStitchFailureRateThreshold = 0.5;
 
 ConnTracker::~ConnTracker() {
   CONN_TRACE(2) << "Being destroyed";
+  if (breaker_.open && breaker_.announced) {
+    EmitBreakerRow(false, CurrentTimeNS());
+  }
   if (conn_info_map_mgr_ != nullptr) {
     conn_info_map_mgr_->ReleaseResources(conn_id_);
   }
@@ -929,6 +932,8 @@ bool ConnTracker::MaybeUpgradeToWebSocket() {
 }
 
 void ConnTracker::IterationPostTick() {
+  ReEmitBreakerIfDue(CurrentTimeNS());
+
   if (death_countdown_ > 0) {
     --death_countdown_;
     CONN_TRACE(2) << absl::Substitute("Death countdown=$0", death_countdown_);
@@ -979,6 +984,55 @@ void ConnTracker::DisableAndReport(std::string_view reason) {
                        conn_id_.upid.pid, conn_id_.upid.start_time_ticks, conn_id_.fd,
                        magic_enum::enum_name(protocol()), magic_enum::enum_name(role()),
                        open_info_.remote_addr.AddrStr(), open_info_.remote_addr.port()));
+}
+
+void ConnTracker::CheckBreaker() {
+  std::string reason = send_data_.TakeBreakerReason();
+  std::string recv_reason = recv_data_.TakeBreakerReason();
+  if (reason.empty()) {
+    reason = std::move(recv_reason);
+  }
+  if (reason.empty() || breaker_.open) {
+    return;
+  }
+  breaker_.open = true;
+  breaker_.reason = reason;
+  breaker_.start_ns = CurrentTimeNS();
+  Disable(reason);
+}
+
+void ConnTracker::AnnounceBreaker(std::string pod, std::string container, std::string node) {
+  if (!BreakerPending()) {
+    return;
+  }
+  breaker_.pod = std::move(pod);
+  breaker_.container = std::move(container);
+  breaker_.node = std::move(node);
+  breaker_.announced = true;
+  EmitBreakerRow(true, CurrentTimeNS());
+}
+
+void ConnTracker::ReEmitBreakerIfDue(int64_t now_ns) {
+  constexpr int64_t kRepeatNs = 60'000'000'000LL;
+  if (breaker_.open && breaker_.announced && now_ns - breaker_.last_emit_ns >= kRepeatNs) {
+    EmitBreakerRow(true, now_ns);
+  }
+}
+
+void ConnTracker::EmitBreakerRow(bool open, int64_t now_ns) {
+  breaker_.last_emit_ns = now_ns;
+  std::string info = absl::StrCat(
+      R"({"state":")", open ? "open" : "close", R"(","reason":")", breaker_.reason,
+      R"(","start_ns":)", breaker_.start_ns, R"(,"end_ns":)", open ? 0 : now_ns,
+      R"(,"value":0,"limit":0,"dropped":0,"pod":")", breaker_.pod, R"(","container":")",
+      breaker_.container, R"(","node":")", breaker_.node, R"(","pid":)", conn_id_.upid.pid,
+      R"(,"start_time_ticks":)", conn_id_.upid.start_time_ticks, R"(,"fd":)", conn_id_.fd,
+      R"(,"protocol":")", magic_enum::enum_name(protocol()), R"(","role":")",
+      magic_enum::enum_name(role()), R"(","remote_addr":")", open_info_.remote_addr.AddrStr(),
+      R"(","remote_port":)", open_info_.remote_addr.port(), "}");
+  Status status = open ? error::ResourceUnavailable(breaker_.reason) : Status::OK();
+  StirlingMonitor::GetInstance()->AppendProbeStatusRecord("socket_tracer", "breaker", status,
+                                                          info);
 }
 
 void ConnTracker::CheckProcForConnClose() {

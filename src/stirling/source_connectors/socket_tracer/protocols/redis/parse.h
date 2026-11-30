@@ -18,7 +18,6 @@
 
 #pragma once
 
-#include <string>
 #include <string_view>
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/interface.h"
@@ -31,8 +30,6 @@ namespace redis {
 
 constexpr int kMaxNestingDepth = 32;
 constexpr size_t kMaxElementPayloadBytes = 16 * 1024;
-
-std::string TakeBreakerReason();
 
 }  // namespace redis
 

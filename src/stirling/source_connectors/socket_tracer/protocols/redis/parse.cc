@@ -28,6 +28,7 @@
 #include <absl/container/flat_hash_map.h>
 
 #include "src/common/base/base.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/common/breaker.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/redis/formatting.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/redis/types.h"
 #include "src/stirling/utils/binary_decoder.h"
@@ -129,8 +130,6 @@ bool IsPubMsg(const std::vector<std::string>& payloads) {
 Status ParseArray(message_type_t type, BinaryDecoder* decoder, Message* msg,
                   int elements_per_entry, int depth);
 
-thread_local std::string breaker_reason;
-
 Status ParseMessage(message_type_t type, BinaryDecoder* decoder, Message* msg, int depth) {
   PX_ASSIGN_OR_RETURN(const char type_marker, decoder->ExtractChar());
 
@@ -214,7 +213,7 @@ Status ParseMessage(message_type_t type, BinaryDecoder* decoder, Message* msg, i
 Status ParseArray(message_type_t type, BinaryDecoder* decoder, Message* msg,
                   int elements_per_entry, int depth) {
   if (depth > kMaxNestingDepth) {
-    breaker_reason = "breaker:message:nesting";
+    SetParserBreakerReason("breaker:message:nesting");
     return error::InvalidArgument("Array nesting deeper than $0", kMaxNestingDepth);
   }
 
@@ -246,8 +245,6 @@ Status ParseArray(message_type_t type, BinaryDecoder* decoder, Message* msg,
 }
 
 }  // namespace
-
-std::string TakeBreakerReason() { return std::exchange(breaker_reason, ""); }
 
 size_t FindMessageBoundary(std::string_view buf, size_t start_pos) {
   return buf.find_first_of(kTypeMarkers, start_pos);

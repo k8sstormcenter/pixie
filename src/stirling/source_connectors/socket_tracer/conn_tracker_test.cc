@@ -33,6 +33,8 @@
 #include "src/stirling/source_connectors/socket_tracer/conn_stats.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/types.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/mysql/test_utils.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/redis/parse.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/redis/types.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/event_generator.h"
 #include "src/stirling/testing/common.h"
 #include "src/stirling/utils/monitor.h"
@@ -46,9 +48,11 @@ using ::px::operator<<;
 namespace http = protocols::http;
 namespace mysql = protocols::mysql;
 namespace websocket = protocols::websocket;
+namespace redis = protocols::redis;
 
 using ::testing::Field;
 using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::IsEmpty;
 using ::testing::SizeIs;
 using std::string_view_literals::operator""sv;
@@ -936,6 +940,81 @@ TEST_F(ConnTrackerTest, DisabledDueToParsingFailureRate) {
   EXPECT_EQ(status[0].status, px::statuspb::FAILED_PRECONDITION);
   EXPECT_EQ(status[0].error, "Connection does not appear parseable as protocol kProtocolMySQL");
   EXPECT_THAT(status[0].info, HasSubstr(R"("protocol":"kProtocolMySQL")"));
+}
+
+std::string RedisReplyNestedBeyondTheLimit() {
+  std::string reply;
+  for (int i = 0; i <= redis::kMaxNestingDepth; ++i) {
+    absl::StrAppend(&reply, "*1\r\n");
+  }
+  absl::StrAppend(&reply, "+x\r\n");
+  return reply;
+}
+
+TEST_F(ConnTrackerTest, AnOversizedMessageTripsTheBreaker) {
+  StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+  auto req = event_gen_.InitRecvEvent(kProtocolRedis, kRoleServer, "*1\r\n$4\r\nPING\r\n");
+  auto resp =
+      event_gen_.InitSendEvent(kProtocolRedis, kRoleServer, RedisReplyNestedBeyondTheLimit());
+
+  ConnTracker tracker;
+  tracker.AddDataEvent(std::move(req));
+  tracker.AddDataEvent(std::move(resp));
+  tracker.ProcessToRecords<redis::ProtocolTraits>();
+
+  EXPECT_EQ(tracker.state(), ConnTracker::State::kDisabled);
+  EXPECT_EQ(std::string(tracker.disable_reason()), "breaker:message:nesting");
+  ASSERT_TRUE(tracker.BreakerPending());
+
+  tracker.AnnounceBreaker("ns1/pod1", "c1", "node1");
+  EXPECT_FALSE(tracker.BreakerPending());
+
+  std::vector<ProbeStatusRecord> status =
+      StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+  ASSERT_THAT(status, SizeIs(1));
+  EXPECT_EQ(status[0].source_connector, "socket_tracer");
+  EXPECT_EQ(status[0].tracepoint, "breaker");
+  EXPECT_EQ(status[0].status, px::statuspb::RESOURCE_UNAVAILABLE);
+  EXPECT_EQ(status[0].error, "breaker:message:nesting");
+  EXPECT_THAT(status[0].info, HasSubstr(R"("state":"open")"));
+  EXPECT_THAT(status[0].info, HasSubstr(R"("reason":"breaker:message:nesting")"));
+  EXPECT_THAT(status[0].info, HasSubstr(R"("end_ns":0,)"));
+  EXPECT_THAT(status[0].info, HasSubstr(R"("pod":"ns1/pod1")"));
+  EXPECT_THAT(status[0].info, HasSubstr(R"("container":"c1")"));
+  EXPECT_THAT(status[0].info, HasSubstr(R"("node":"node1")"));
+  EXPECT_THAT(status[0].info, HasSubstr(R"("protocol":"kProtocolRedis")"));
+}
+
+TEST_F(ConnTrackerTest, AnOpenTripIsRepeatedAndClosedWithTheConnection) {
+  StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+  {
+    auto req = event_gen_.InitRecvEvent(kProtocolRedis, kRoleServer, "*1\r\n$4\r\nPING\r\n");
+    auto resp =
+        event_gen_.InitSendEvent(kProtocolRedis, kRoleServer, RedisReplyNestedBeyondTheLimit());
+    ConnTracker tracker;
+    tracker.AddDataEvent(std::move(req));
+    tracker.AddDataEvent(std::move(resp));
+    tracker.ProcessToRecords<redis::ProtocolTraits>();
+    tracker.AnnounceBreaker("ns1/pod1", "c1", "node1");
+    const int64_t opened = CurrentTimeNS();
+
+    tracker.ReEmitBreakerIfDue(opened + 30'000'000'000LL);
+    EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords(), SizeIs(1));
+
+    tracker.ReEmitBreakerIfDue(opened + 61'000'000'000LL);
+    std::vector<ProbeStatusRecord> again =
+        StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+    ASSERT_THAT(again, SizeIs(1));
+    EXPECT_THAT(again[0].info, HasSubstr(R"("state":"open")"));
+  }
+  std::vector<ProbeStatusRecord> closed =
+      StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+  ASSERT_THAT(closed, SizeIs(1));
+  EXPECT_EQ(closed[0].tracepoint, "breaker");
+  EXPECT_EQ(closed[0].status, px::statuspb::OK);
+  EXPECT_THAT(closed[0].info, HasSubstr(R"("state":"close")"));
+  EXPECT_THAT(closed[0].info, HasSubstr(R"("reason":"breaker:message:nesting")"));
+  EXPECT_THAT(closed[0].info, Not(HasSubstr(R"("end_ns":0,)")));
 }
 
 TEST_F(ConnTrackerTest, DisabledDueToStitchingFailureRate) {

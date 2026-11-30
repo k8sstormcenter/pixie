@@ -21,6 +21,7 @@
 
 #include "src/stirling/source_connectors/socket_tracer/data_stream.h"
 #include "src/stirling/source_connectors/socket_tracer/metrics.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/common/breaker.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/types.h"
 
 DEFINE_uint32(datastream_buffer_spike_size,
@@ -115,6 +116,9 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     // Now parse the raw data.
     parse_result =
         protocols::ParseFrames(type, &data_buffer_, &typed_messages, IsSyncRequired(), state);
+    if (std::string reason = protocols::TakeParserBreakerReason(); !reason.empty()) {
+      breaker_reason_ = std::move(reason);
+    }
     if (contiguous_bytes != data_buffer_.size()) {
       // We weren't able to submit all bytes, which means we ran into a missing event.
       // We don't expect missing events to arrive in the future, so just cut our losses.

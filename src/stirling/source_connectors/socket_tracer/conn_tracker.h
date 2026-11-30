@@ -304,6 +304,7 @@ class ConnTracker : NotCopyMoveable {
     InitProtocolState<TStateType>();
 
     DataStreamsToFrames<TKey, TFrameType, TStateType>();
+    CheckBreaker();
 
     auto& req_frames = req_data()->Frames<TKey, TFrameType>();
     auto& resp_frames = resp_data()->Frames<TKey, TFrameType>();
@@ -450,6 +451,10 @@ class ConnTracker : NotCopyMoveable {
    * If disabled, returns the reason the tracker was disabled.
    */
   std::string_view disable_reason() const { return disable_reason_; }
+
+  bool BreakerPending() const { return breaker_.open && !breaker_.announced; }
+  void AnnounceBreaker(std::string pod, std::string container, std::string node);
+  void ReEmitBreakerIfDue(int64_t now_ns);
 
   /**
    * Returns a state that determine the operations performed on the traffic traced on the
@@ -687,6 +692,8 @@ class ConnTracker : NotCopyMoveable {
 
  private:
   void DisableAndReport(std::string_view reason);
+  void CheckBreaker();
+  void EmitBreakerRow(bool open, int64_t now_ns);
 
   /**
    * The iterations given for protocol detection by uprobes. The value is given to the worst
@@ -815,6 +822,18 @@ class ConnTracker : NotCopyMoveable {
   State state_ = State::kCollecting;
 
   std::string disable_reason_;
+
+  struct BreakerState {
+    bool open = false;
+    bool announced = false;
+    std::string reason;
+    int64_t start_ns = 0;
+    int64_t last_emit_ns = 0;
+    std::string pod;
+    std::string container;
+    std::string node;
+  };
+  BreakerState breaker_;
 
   // Iterations before the tracker can be killed.
   int32_t death_countdown_ = -1;

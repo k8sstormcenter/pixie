@@ -24,6 +24,7 @@
 #include <absl/strings/str_cat.h>
 
 #include "src/common/testing/testing.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/common/breaker.h"
 
 namespace px {
 namespace stirling {
@@ -206,8 +207,8 @@ TEST(ParseNestedArrayTest, NestingBeyondTheLimitIsInvalid) {
   Message msg;
 
   EXPECT_EQ(ParseFrame(message_type_t::kResponse, &resp, &msg), ParseState::kInvalid);
-  EXPECT_THAT(TakeBreakerReason(), StrEq("breaker:message:nesting"));
-  EXPECT_THAT(TakeBreakerReason(), IsEmpty());
+  EXPECT_THAT(TakeParserBreakerReason(), StrEq("breaker:message:nesting"));
+  EXPECT_THAT(TakeParserBreakerReason(), IsEmpty());
 }
 
 TEST(ParseNestedArrayTest, NestingAtTheLimitIsParsed) {
@@ -216,7 +217,7 @@ TEST(ParseNestedArrayTest, NestingAtTheLimitIsParsed) {
   Message msg;
 
   EXPECT_EQ(ParseFrame(message_type_t::kResponse, &resp, &msg), ParseState::kSuccess);
-  EXPECT_THAT(TakeBreakerReason(), IsEmpty());
+  EXPECT_THAT(TakeParserBreakerReason(), IsEmpty());
 }
 
 TEST(ParseNestedArrayTest, TheStoredPrefixOfALongElementIsUnchanged) {

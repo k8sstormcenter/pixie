@@ -181,6 +181,57 @@ TEST(FindFrameBoundaryTest, FindsResp3Markers) {
   }
 }
 
+std::string NestedArrays(int depth, std::string_view leaf) {
+  std::string msg;
+  for (int i = 0; i < depth; ++i) {
+    absl::StrAppend(&msg, "*1\r\n");
+  }
+  absl::StrAppend(&msg, leaf);
+  return msg;
+}
+
+TEST(ParseNestedArrayTest, FormattedSizeStaysBounded) {
+  const std::string buf = NestedArrays(20, "+x\r\n");
+  std::string_view resp = buf;
+  Message msg;
+
+  EXPECT_EQ(ParseFrame(message_type_t::kResponse, &resp, &msg), ParseState::kSuccess);
+  EXPECT_THAT(resp, IsEmpty());
+  EXPECT_LE(msg.payload.size(), 64U * 1024U);
+}
+
+TEST(ParseNestedArrayTest, NestingBeyondTheLimitIsInvalid) {
+  const std::string buf = NestedArrays(kMaxNestingDepth + 1, "+x\r\n");
+  std::string_view resp = buf;
+  Message msg;
+
+  EXPECT_EQ(ParseFrame(message_type_t::kResponse, &resp, &msg), ParseState::kInvalid);
+  EXPECT_THAT(TakeBreakerReason(), StrEq("breaker:message:nesting"));
+  EXPECT_THAT(TakeBreakerReason(), IsEmpty());
+}
+
+TEST(ParseNestedArrayTest, NestingAtTheLimitIsParsed) {
+  const std::string buf = NestedArrays(kMaxNestingDepth, "+x\r\n");
+  std::string_view resp = buf;
+  Message msg;
+
+  EXPECT_EQ(ParseFrame(message_type_t::kResponse, &resp, &msg), ParseState::kSuccess);
+  EXPECT_THAT(TakeBreakerReason(), IsEmpty());
+}
+
+TEST(ParseNestedArrayTest, TheStoredPrefixOfALongElementIsUnchanged) {
+  const std::string element(3 * kMaxElementPayloadBytes, 'a');
+  const std::string buf =
+      absl::StrCat("*2\r\n$", element.size(), "\r\n", element, "\r\n+tail\r\n");
+  std::string_view resp = buf;
+  Message msg;
+
+  EXPECT_EQ(ParseFrame(message_type_t::kResponse, &resp, &msg), ParseState::kSuccess);
+  const std::string full = absl::StrCat(R"([")", element, R"(","tail"])");
+  ASSERT_GE(msg.payload.size(), 4096U);
+  EXPECT_EQ(msg.payload.substr(0, 4096), full.substr(0, 4096));
+}
+
 class ParseIncompleteInputTest : public ::testing::TestWithParam<std::string> {};
 
 TEST_P(ParseIncompleteInputTest, IncompleteInput) {

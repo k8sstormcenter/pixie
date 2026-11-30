@@ -127,9 +127,11 @@ bool IsPubMsg(const std::vector<std::string>& payloads) {
 // This calls ParseMessage(), which eventually calls ParseArray() and are both recursive
 // functions. This is because Array message can include nested array messages.
 Status ParseArray(message_type_t type, BinaryDecoder* decoder, Message* msg,
-                  int elements_per_entry);
+                  int elements_per_entry, int depth);
 
-Status ParseMessage(message_type_t type, BinaryDecoder* decoder, Message* msg) {
+thread_local std::string breaker_reason;
+
+Status ParseMessage(message_type_t type, BinaryDecoder* decoder, Message* msg, int depth) {
   PX_ASSIGN_OR_RETURN(const char type_marker, decoder->ExtractChar());
 
   switch (type_marker) {
@@ -187,17 +189,17 @@ Status ParseMessage(message_type_t type, BinaryDecoder* decoder, Message* msg) {
     case kArrayMarker:
     case kSetMarker:
     case kPushMarker: {
-      PX_RETURN_IF_ERROR(ParseArray(type, decoder, msg, 1));
+      PX_RETURN_IF_ERROR(ParseArray(type, decoder, msg, 1, depth + 1));
       break;
     }
     case kMapMarker: {
-      PX_RETURN_IF_ERROR(ParseArray(type, decoder, msg, 2));
+      PX_RETURN_IF_ERROR(ParseArray(type, decoder, msg, 2, depth + 1));
       break;
     }
     case kAttributeMarker: {
       Message attributes;
-      PX_RETURN_IF_ERROR(ParseArray(type, decoder, &attributes, 2));
-      PX_RETURN_IF_ERROR(ParseMessage(type, decoder, msg));
+      PX_RETURN_IF_ERROR(ParseArray(type, decoder, &attributes, 2, depth + 1));
+      PX_RETURN_IF_ERROR(ParseMessage(type, decoder, msg, depth));
       break;
     }
     default:
@@ -210,7 +212,12 @@ Status ParseMessage(message_type_t type, BinaryDecoder* decoder, Message* msg) {
 
 // Array is formatted as *<size_str>\r\n[one of simple string, error, bulk string, etc.]
 Status ParseArray(message_type_t type, BinaryDecoder* decoder, Message* msg,
-                  int elements_per_entry) {
+                  int elements_per_entry, int depth) {
+  if (depth > kMaxNestingDepth) {
+    breaker_reason = "breaker:message:nesting";
+    return error::InvalidArgument("Array nesting deeper than $0", kMaxNestingDepth);
+  }
+
   PX_ASSIGN_OR_RETURN(int len, ParseSize(decoder));
 
   if (len == kNullSize) {
@@ -222,7 +229,10 @@ Status ParseArray(message_type_t type, BinaryDecoder* decoder, Message* msg,
   std::vector<std::string> payloads;
   for (int i = 0; i < len * elements_per_entry; ++i) {
     Message tmp;
-    PX_RETURN_IF_ERROR(ParseMessage(type, decoder, &tmp));
+    PX_RETURN_IF_ERROR(ParseMessage(type, decoder, &tmp, depth));
+    if (tmp.payload.size() > kMaxElementPayloadBytes) {
+      tmp.payload.resize(kMaxElementPayloadBytes);
+    }
     payloads.push_back(std::move(tmp.payload));
   }
 
@@ -237,6 +247,8 @@ Status ParseArray(message_type_t type, BinaryDecoder* decoder, Message* msg,
 
 }  // namespace
 
+std::string TakeBreakerReason() { return std::exchange(breaker_reason, ""); }
+
 size_t FindMessageBoundary(std::string_view buf, size_t start_pos) {
   return buf.find_first_of(kTypeMarkers, start_pos);
 }
@@ -246,7 +258,7 @@ size_t FindMessageBoundary(std::string_view buf, size_t start_pos) {
 ParseState ParseMessage(message_type_t type, std::string_view* buf, Message* msg) {
   BinaryDecoder decoder(*buf);
 
-  auto status = ParseMessage(type, &decoder, msg);
+  auto status = ParseMessage(type, &decoder, msg, 0);
 
   if (!status.ok()) {
     return TranslateStatus(status);

@@ -1025,9 +1025,7 @@ static __inline void process_data(const bool vecs, struct pt_regs* ctx, uint64_t
     }
   }
 
-  if (!ssl && vecs && BPF_LOOP_LIMIT <= 41) {
-    conn_info->wire_unexamined_bytes += bytes_count;
-  } else if (!ssl) {
+  if (!ssl) {
     int kZero = 0;
     struct tls_record_scan_t* scan = tls_record_scan_heap.lookup(&kZero);
     if (scan != NULL) {
@@ -1040,7 +1038,9 @@ static __inline void process_data(const bool vecs, struct pt_regs* ctx, uint64_t
         scan->buf_size = 0;
         bpf_probe_read(&scan->buf, 2 * sizeof(uint64_t), &args->iov[0]);
         scan->buf_size = min_size_t(scan->buf_size, bytes_count);
-        scan->bytes_count = scan->buf_size;
+        if (BPF_LOOP_LIMIT > 41) {
+          scan->bytes_count = scan->buf_size;
+        }
       }
       sync_on_pgsql_tls_request(conn_info, direction, scan);
       update_wire_tls_bytes(conn_info, direction, scan);
@@ -1049,7 +1049,7 @@ static __inline void process_data(const bool vecs, struct pt_regs* ctx, uint64_t
         submit_tls_handshake(ctx, direction, args->source_fn, force_trace_tgid, conn_info, scan,
                              bytes_count);
       }
-      if (vecs) {
+      if (vecs && BPF_LOOP_LIMIT > 41) {
         size_t left = bytes_count - scan->bytes_count;
 #pragma unroll
         for (int i = 1; i < TLS_IOVEC_LIMIT && i < args->iovlen && left > 0; ++i) {

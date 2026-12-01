@@ -28,7 +28,7 @@ jobs:
       - name: sensor with loop limit default, new connections while it runs
         run: |
           sudo docker pull -q ${{ matrix.image }}
-          (sleep 90; for i in $(seq 1 120); do PGPASSWORD=pw psql "host=127.0.0.1 port=5432 user=postgres sslmode=disable" -c "select repeat('x', 2000)" -tA >/dev/null; PGPASSWORD=pw psql "host=127.0.0.1 port=5433 user=postgres sslmode=require" -c "select repeat('y', 2000)" -tA >/dev/null; sleep 0.5; done) &
+          (sleep 90; for i in $(seq 1 25); do PGPASSWORD=pw psql "host=127.0.0.1 port=5432 user=postgres sslmode=disable" -c "select repeat('x', 2000)" -c "select pg_sleep(3)" -c "select repeat('x', 2000)" -tA >/dev/null & PGPASSWORD=pw psql "host=127.0.0.1 port=5433 user=postgres sslmode=require" -c "select repeat('y', 2000)" -c "select pg_sleep(3)" -c "select repeat('y', 2000)" -tA >/dev/null; wait; sleep 4; done) &
           sudo docker run --rm --privileged --pid=host --net=host -v /sys:/sys -v /lib/modules:/lib/modules:ro -v /usr/src:/usr/src:ro ${{ matrix.image }} --timeout_secs=300 --print_record_batches=connections --color_output=false > s.log 2>&1 || true
           wait
           grep -c . s.log; grep -i -E 'E2BIG|error' s.log | head -5

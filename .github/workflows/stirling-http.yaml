@@ -1,0 +1,36 @@
+name: stirling-http
+on:
+  push:
+    branches: [ci/http-methods]
+permissions:
+  contents: read
+jobs:
+  http:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ttl.sh/sw-anc9-e5f61b1:24h, ttl.sh/sw-anc10-42f4630:24h]
+    steps:
+      - run: uname -r
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq linux-headers-$(uname -r)
+      - name: server
+        run: |
+          mkdir -p /tmp/www && cd /tmp/www
+          printf '%s\n' 'import http.server' 'class H(http.server.BaseHTTPRequestHandler):' '    def reply(self):' '        n = int(self.headers.get("content-length") or 0)' '        self.rfile.read(n)' '        b = ("ok " + self.command + "\n").encode()' '        self.send_response(200); self.send_header("content-length", str(len(b))); self.end_headers(); self.wfile.write(b)' '    do_GET = do_POST = do_PATCH = do_OPTIONS = do_PUT = do_DELETE = reply' 'http.server.ThreadingHTTPServer(("127.0.0.1", 8088), H).serve_forever()' > s.py
+          nohup python3 s.py > s.out 2>&1 &
+          sleep 2
+          curl -s -X PATCH -d x http://127.0.0.1:8088/warm
+      - name: sensor, new connections per method after it is up
+        run: |
+          sudo docker pull -q ${{ matrix.image }}
+          (sleep 90; for i in $(seq 1 10); do for m in GET POST PATCH OPTIONS PUT DELETE; do curl -s -X $m -d x http://127.0.0.1:8088/m-$m-$i >/dev/null; done; sleep 1; done) &
+          sudo docker run --rm --privileged --pid=host --net=host -v /sys:/sys -v /lib/modules:/lib/modules:ro -v /usr/src:/usr/src:ro ${{ matrix.image }} --timeout_secs=180 --print_record_batches=http_events --color_output=false > s.log 2>&1 || true
+          wait
+          grep -c . s.log
+          grep '^\[http_events\]' s.log | grep -o 'req_method:\[[A-Z]*\]' | sort | uniq -c
+      - uses: actions/upload-artifact@v4
+        with:
+          name: http-${{ strategy.job-index }}
+          path: s.log

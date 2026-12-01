@@ -106,6 +106,50 @@ TEST_F(DataStreamTest, LostEvent) {
                    .data_loss_bytes.Value());
 }
 
+TEST_F(DataStreamTest, LostBytesAreKeptForTheConnection) {
+  std::unique_ptr<SocketDataEvent> req0 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPReq0);
+  std::unique_ptr<SocketDataEvent> req1 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPReq0);
+  std::unique_ptr<SocketDataEvent> req2 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPReq0);
+  const size_t lost = req1->msg.size();
+  protocols::http::StateWrapper state{};
+
+  DataStream stream;
+  stream.set_protocol(kProtocolHTTP);
+  stream.AddData(std::move(req0));
+  stream.ProcessBytesToFrames<http::stream_id_t, http::Message>(message_type_t::kRequest, &state);
+  DataStream::Loss none = stream.TakeLoss();
+  EXPECT_EQ(none.gap_bytes, 0);
+  EXPECT_EQ(none.unparsed_bytes, 0);
+  EXPECT_EQ(none.gaps, 0);
+
+  PX_UNUSED(req1);
+  stream.AddData(std::move(req2));
+  stream.ProcessBytesToFrames<http::stream_id_t, http::Message>(message_type_t::kRequest, &state);
+  DataStream::Loss gap = stream.TakeLoss();
+  EXPECT_EQ(gap.gap_bytes, lost);
+  EXPECT_EQ(gap.unparsed_bytes, 0);
+  EXPECT_EQ(gap.gaps, 1);
+
+  DataStream::Loss taken = stream.TakeLoss();
+  EXPECT_EQ(taken.gap_bytes, 0);
+  EXPECT_EQ(taken.gaps, 0);
+}
+
+TEST_F(DataStreamTest, UnparsableBytesAreKeptAsUnparsedLoss) {
+  constexpr std::string_view kGarbage = "\x01\x02 not a request at all, and long enough\r\n\r\n";
+  std::unique_ptr<SocketDataEvent> junk = event_gen_.InitSendEvent<kProtocolHTTP>(kGarbage);
+  protocols::http::StateWrapper state{};
+
+  DataStream stream;
+  stream.set_protocol(kProtocolHTTP);
+  stream.AddData(std::move(junk));
+  stream.ProcessBytesToFrames<http::stream_id_t, http::Message>(message_type_t::kRequest, &state);
+  DataStream::Loss loss = stream.TakeLoss();
+  EXPECT_EQ(loss.gap_bytes, 0);
+  EXPECT_EQ(loss.unparsed_bytes, kGarbage.size());
+  EXPECT_EQ(loss.gaps, 0);
+}
+
 TEST_F(DataStreamTest, StuckTemporarily) {
   std::unique_ptr<SocketDataEvent> req0a =
       event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPReq0.substr(0, kHTTPReq0.length() - 10));

@@ -1984,24 +1984,38 @@ std::string BreakerHostName() {
   return name;
 }
 
-void AnnounceBreaker(ConnectorContext* ctx, ConnTracker* tracker) {
-  std::string pod;
-  std::string container;
+void ResolveIdentity(ConnectorContext* ctx, ConnTracker* tracker, std::string* pod,
+                     std::string* container) {
   const md::UPID upid(ctx->GetASID(), tracker->conn_id().upid.pid,
                       tracker->conn_id().upid.start_time_ticks);
   const auto& pids = ctx->GetPIDInfoMap();
   auto it = pids.find(upid);
-  if (it != pids.end() && it->second != nullptr) {
-    const md::K8sMetadataState& k8s = ctx->GetK8SMetadata();
-    const md::ContainerInfo* c = k8s.ContainerInfoByID(it->second->cid());
-    if (c != nullptr) {
-      container = c->name();
-      const md::PodInfo* p = k8s.PodInfoByID(c->pod_id());
-      if (p != nullptr) {
-        pod = absl::StrCat(p->ns(), "/", p->name());
-      }
-    }
+  if (it == pids.end() || it->second == nullptr) {
+    return;
   }
+  const md::K8sMetadataState& k8s = ctx->GetK8SMetadata();
+  const md::ContainerInfo* c = k8s.ContainerInfoByID(it->second->cid());
+  if (c == nullptr) {
+    return;
+  }
+  *container = c->name();
+  const md::PodInfo* p = k8s.PodInfoByID(c->pod_id());
+  if (p != nullptr) {
+    *pod = absl::StrCat(p->ns(), "/", p->name());
+  }
+}
+
+void AnnounceLoss(ConnectorContext* ctx, ConnTracker* tracker) {
+  std::string pod;
+  std::string container;
+  ResolveIdentity(ctx, tracker, &pod, &container);
+  tracker->AnnounceLoss(std::move(pod), std::move(container), BreakerHostName(), CurrentTimeNS());
+}
+
+void AnnounceBreaker(ConnectorContext* ctx, ConnTracker* tracker) {
+  std::string pod;
+  std::string container;
+  ResolveIdentity(ctx, tracker, &pod, &container);
   tracker->AnnounceBreaker(std::move(pod), std::move(container), BreakerHostName());
 }
 
@@ -2032,6 +2046,9 @@ size_t SocketTraceConnector::TransferStream(ConnectorContext* ctx, ConnTracker* 
 
   if (tracker->BreakerPending()) {
     AnnounceBreaker(ctx, tracker);
+  }
+  if (tracker->LossPending()) {
+    AnnounceLoss(ctx, tracker);
   }
 
   auto buffer_expiry_timestamp =

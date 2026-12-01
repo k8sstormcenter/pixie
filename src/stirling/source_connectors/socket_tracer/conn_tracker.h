@@ -305,6 +305,7 @@ class ConnTracker : NotCopyMoveable {
 
     DataStreamsToFrames<TKey, TFrameType, TStateType>();
     CheckBreaker();
+    CheckLoss();
 
     auto& req_frames = req_data()->Frames<TKey, TFrameType>();
     auto& resp_frames = resp_data()->Frames<TKey, TFrameType>();
@@ -453,6 +454,8 @@ class ConnTracker : NotCopyMoveable {
   std::string_view disable_reason() const { return disable_reason_; }
 
   bool BreakerPending() const { return breaker_.open && !breaker_.announced; }
+  bool LossPending() const;
+  void AnnounceLoss(std::string pod, std::string container, std::string node, int64_t now_ns);
   void AnnounceBreaker(std::string pod, std::string container, std::string node);
   void ReEmitBreakerIfDue(int64_t now_ns);
 
@@ -693,6 +696,9 @@ class ConnTracker : NotCopyMoveable {
  private:
   void DisableAndReport(std::string_view reason);
   void CheckBreaker();
+  void CheckLoss();
+  void AddLoss(int direction, const DataStream::Loss& loss, int64_t now_ns);
+  void EmitLossRows(int64_t now_ns);
   void EmitBreakerRow(bool open, int64_t now_ns);
 
   /**
@@ -834,6 +840,20 @@ class ConnTracker : NotCopyMoveable {
     std::string node;
   };
   BreakerState breaker_;
+
+  struct LossState {
+    size_t gap_bytes[2] = {0, 0};
+    size_t unparsed_bytes[2] = {0, 0};
+    int gaps[2] = {0, 0};
+    int64_t start_ns = 0;
+    int64_t end_ns = 0;
+    int64_t last_emit_ns = 0;
+    bool known = false;
+    std::string pod;
+    std::string container;
+    std::string node;
+  };
+  LossState loss_;
 
   // Iterations before the tracker can be killed.
   int32_t death_countdown_ = -1;

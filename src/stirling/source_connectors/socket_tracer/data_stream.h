@@ -174,6 +174,13 @@ class DataStream : NotCopyMoveable {
 
   int stat_invalid_frames() const { return stat_invalid_frames_; }
   std::string TakeBreakerReason() { return std::exchange(breaker_reason_, ""); }
+
+  struct Loss {
+    size_t gap_bytes = 0;
+    size_t unparsed_bytes = 0;
+    int gaps = 0;
+  };
+  Loss TakeLoss() { return std::exchange(loss_, Loss{}); }
   int stat_valid_frames() const { return stat_valid_frames_; }
   int stat_raw_data_gaps() const { return stat_raw_data_gaps_; }
 
@@ -342,6 +349,7 @@ class DataStream : NotCopyMoveable {
   int stat_raw_data_gaps_ = 0;
 
   std::string breaker_reason_;
+  Loss loss_;
 
   // A copy of the parse state from the last call to ProcessToRecords().
   ParseState last_parse_state_ = ParseState::kInvalid;

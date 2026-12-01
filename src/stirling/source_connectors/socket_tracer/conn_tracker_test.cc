@@ -1017,6 +1017,59 @@ TEST_F(ConnTrackerTest, AnOpenTripIsRepeatedAndClosedWithTheConnection) {
   EXPECT_THAT(closed[0].info, Not(HasSubstr(R"("end_ns":0,)")));
 }
 
+TEST_F(ConnTrackerTest, LostBytesAreAnnouncedAtMostOncePerMinuteAndAtClose) {
+  StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+  {
+    auto req0 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPReq0);
+    auto req1 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPReq0);
+    auto req2 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPReq0);
+    auto req3 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPReq0);
+    auto req4 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPReq0);
+    const size_t lost = req1->msg.size();
+
+    ConnTracker tracker;
+    tracker.AddDataEvent(std::move(req0));
+    tracker.ProcessToRecords<http::ProtocolTraits>();
+    EXPECT_FALSE(tracker.LossPending());
+
+    PX_UNUSED(req1);
+    tracker.AddDataEvent(std::move(req2));
+    tracker.ProcessToRecords<http::ProtocolTraits>();
+    ASSERT_TRUE(tracker.LossPending());
+
+    const int64_t t0 = CurrentTimeNS();
+    tracker.AnnounceLoss("ns1/pod1", "c1", "node1", t0);
+    EXPECT_FALSE(tracker.LossPending());
+    std::vector<ProbeStatusRecord> first =
+        StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+    ASSERT_THAT(first, SizeIs(1));
+    EXPECT_EQ(first[0].source_connector, "socket_tracer");
+    EXPECT_EQ(first[0].tracepoint, "loss");
+    EXPECT_EQ(first[0].status, px::statuspb::RESOURCE_UNAVAILABLE);
+    EXPECT_EQ(first[0].error, "loss:gap");
+    EXPECT_THAT(first[0].info, HasSubstr(R"("state":"lost")"));
+    EXPECT_THAT(first[0].info, HasSubstr(R"("reason":"loss:gap")"));
+    EXPECT_THAT(first[0].info, HasSubstr(absl::StrCat(R"("value":)", lost, ",")));
+    EXPECT_THAT(first[0].info, HasSubstr(R"("dropped":1,)"));
+    EXPECT_THAT(first[0].info, HasSubstr(R"("direction":"egress")"));
+    EXPECT_THAT(first[0].info, HasSubstr(R"("pod":"ns1/pod1")"));
+    EXPECT_THAT(first[0].info, HasSubstr(R"("node":"node1")"));
+
+    PX_UNUSED(req3);
+    tracker.AddDataEvent(std::move(req4));
+    tracker.ProcessToRecords<http::ProtocolTraits>();
+    ASSERT_TRUE(tracker.LossPending());
+    tracker.AnnounceLoss("ns1/pod1", "c1", "node1", t0 + 30'000'000'000LL);
+    EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords(), SizeIs(0));
+  }
+  std::vector<ProbeStatusRecord> closed =
+      StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+  ASSERT_THAT(closed, SizeIs(1));
+  EXPECT_EQ(closed[0].tracepoint, "loss");
+  EXPECT_THAT(closed[0].info, HasSubstr(R"("dropped":1,)"));
+  EXPECT_THAT(closed[0].info, HasSubstr(R"("pod":"ns1/pod1")"));
+}
+
 TEST_F(ConnTrackerTest, DisabledDueToStitchingFailureRate) {
   StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
   using mysql::testutils::GenErr;

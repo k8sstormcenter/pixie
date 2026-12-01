@@ -109,9 +109,11 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
   parse_result.end_position = 0;
 
   size_t frame_bytes = 0;
+  size_t gap_bytes = 0;
 
   while (keep_processing && !data_buffer_.empty()) {
     size_t contiguous_bytes = data_buffer_.Head().size();
+    const size_t head_pos = data_buffer_.position();
 
     // Now parse the raw data.
     parse_result =
@@ -125,6 +127,10 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
       // Drop all events up to this point, and then try to resume.
       data_buffer_.RemovePrefix(contiguous_bytes);
       data_buffer_.Trim();
+      if (data_buffer_.position() > head_pos + contiguous_bytes) {
+        gap_bytes += data_buffer_.position() - (head_pos + contiguous_bytes);
+        ++loss_.gaps;
+      }
 
       keep_processing = (parse_result.state != ParseState::kEOS);
     } else {
@@ -176,6 +182,9 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     size_t bytes_lost = num_bytes_advanced - frame_bytes;
     SocketTracerMetrics::GetProtocolMetrics(protocol_, ssl_source_)
         .data_loss_bytes.Increment(bytes_lost);
+    const size_t gap = std::min(gap_bytes, bytes_lost);
+    loss_.gap_bytes += gap;
+    loss_.unparsed_bytes += bytes_lost - gap;
   }
   last_processed_pos_ = data_buffer_.position();
 

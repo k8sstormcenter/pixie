@@ -85,6 +85,9 @@ ConnTracker::~ConnTracker() {
   if (breaker_.open && breaker_.announced) {
     EmitBreakerRow(false, CurrentTimeNS());
   }
+  if (loss_.known && LossPending()) {
+    EmitLossRows(CurrentTimeNS());
+  }
   if (conn_info_map_mgr_ != nullptr) {
     conn_info_map_mgr_->ReleaseResources(conn_id_);
   }
@@ -999,6 +1002,75 @@ void ConnTracker::CheckBreaker() {
   breaker_.reason = reason;
   breaker_.start_ns = CurrentTimeNS();
   Disable(reason);
+}
+
+void ConnTracker::CheckLoss() {
+  const int64_t now_ns = CurrentTimeNS();
+  AddLoss(0, send_data_.TakeLoss(), now_ns);
+  AddLoss(1, recv_data_.TakeLoss(), now_ns);
+}
+
+void ConnTracker::AddLoss(int direction, const DataStream::Loss& loss, int64_t now_ns) {
+  if (loss.gap_bytes + loss.unparsed_bytes == 0) {
+    return;
+  }
+  if (!LossPending()) {
+    loss_.start_ns = now_ns;
+  }
+  loss_.end_ns = now_ns;
+  loss_.gap_bytes[direction] += loss.gap_bytes;
+  loss_.unparsed_bytes[direction] += loss.unparsed_bytes;
+  loss_.gaps[direction] += loss.gaps;
+}
+
+bool ConnTracker::LossPending() const {
+  return loss_.gap_bytes[0] + loss_.gap_bytes[1] + loss_.unparsed_bytes[0] +
+             loss_.unparsed_bytes[1] >
+         0;
+}
+
+void ConnTracker::AnnounceLoss(std::string pod, std::string container, std::string node,
+                               int64_t now_ns) {
+  loss_.pod = std::move(pod);
+  loss_.container = std::move(container);
+  loss_.node = std::move(node);
+  loss_.known = true;
+  constexpr int64_t kRepeatNs = 60'000'000'000LL;
+  if (!LossPending() || (loss_.last_emit_ns != 0 && now_ns - loss_.last_emit_ns < kRepeatNs)) {
+    return;
+  }
+  EmitLossRows(now_ns);
+}
+
+void ConnTracker::EmitLossRows(int64_t now_ns) {
+  loss_.last_emit_ns = now_ns;
+  constexpr std::string_view kDirection[2] = {"egress", "ingress"};
+  for (int d = 0; d < 2; ++d) {
+    const std::pair<std::string_view, size_t> parts[2] = {{"loss:gap", loss_.gap_bytes[d]},
+                                                          {"loss:unparsed", loss_.unparsed_bytes[d]}};
+    for (const auto& [reason, bytes] : parts) {
+      if (bytes == 0) {
+        continue;
+      }
+      const int dropped = reason == "loss:gap" ? loss_.gaps[d] : 0;
+      std::string info = absl::StrCat(
+          R"({"state":"lost","reason":")", reason, R"(","start_ns":)", loss_.start_ns,
+          R"(,"end_ns":)", loss_.end_ns, R"(,"value":)", bytes, R"(,"limit":0,"dropped":)", dropped,
+          R"(,"direction":")", kDirection[d], R"(","pod":")", loss_.pod, R"(","container":")",
+          loss_.container, R"(","node":")", loss_.node, R"(","pid":)", conn_id_.upid.pid,
+          R"(,"start_time_ticks":)", conn_id_.upid.start_time_ticks, R"(,"fd":)", conn_id_.fd,
+          R"(,"protocol":")", magic_enum::enum_name(protocol()), R"(","role":")",
+          magic_enum::enum_name(role()), R"(","remote_addr":")", open_info_.remote_addr.AddrStr(),
+          R"(","remote_port":)", open_info_.remote_addr.port(), "}");
+      StirlingMonitor::GetInstance()->AppendProbeStatusRecord(
+          "socket_tracer", "loss", error::ResourceUnavailable(std::string(reason)), info);
+    }
+    loss_.gap_bytes[d] = 0;
+    loss_.unparsed_bytes[d] = 0;
+    loss_.gaps[d] = 0;
+  }
+  loss_.start_ns = 0;
+  loss_.end_ns = 0;
 }
 
 void ConnTracker::AnnounceBreaker(std::string pod, std::string container, std::string node) {

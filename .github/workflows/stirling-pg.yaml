@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [ttl.sh/sw-base-cd3ba49:24h, ttl.sh/sw-ss-f725165:24h]
+        image: [ttl.sh/sw-base-cd3ba49:24h, ttl.sh/sw-anc9-e5f61b1:24h]
     steps:
       - run: uname -r
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq linux-headers-$(uname -r) postgresql-client
@@ -31,7 +31,7 @@ jobs:
         run: |
           sudo docker pull -q ${{ matrix.image }}
           (sleep 90; docker exec -e PGPASSWORD=pw -e PGSSLMODE=disable pgplain pgbench -n -S -c 4 -T 60 -h 127.0.0.1 -p 5432 -U postgres postgres | grep -E 'tps|transactions actually' & docker exec -e PGPASSWORD=pw -e PGSSLMODE=require pgtls pgbench -n -S -c 4 -T 60 -h 127.0.0.1 -p 5433 -U postgres postgres | grep -E 'tps|transactions actually'; wait) &
-          sudo docker run --rm --privileged --pid=host --net=host -v /sys:/sys -v /lib/modules:/lib/modules:ro -v /usr/src:/usr/src:ro ${{ matrix.image }} --timeout_secs=300 --print_record_batches=connections --color_output=false > s.log 2>&1 || true
+          sudo docker run --rm --privileged --pid=host --net=host -v /sys:/sys -v /lib/modules:/lib/modules:ro -v /usr/src:/usr/src:ro ${{ matrix.image }} --timeout_secs=300 --print_record_batches=connections,conn_stats --color_output=false > s.log 2>&1 || true
           wait
           grep -c . s.log; grep -i -E 'E2BIG|error' s.log | head -5
           grep -E 'local_port:\[543[23]\]|remote_port:\[543[23]\]' s.log > pg.log || true
@@ -39,4 +39,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: pg-${{ strategy.job-index }}
-          path: pg.log
+          path: |
+            pg.log
+            s.log

@@ -1,0 +1,35 @@
+name: stirling-pg
+on:
+  push:
+    branches: [ci/stream-start]
+permissions:
+  contents: read
+jobs:
+  pg:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ttl.sh/sw-base-cd3ba49:24h, ttl.sh/sw-ss-f725165:24h]
+    steps:
+      - run: uname -r
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq linux-headers-$(uname -r) postgresql-client
+      - name: postgres, cleartext on 5432 and TLS on 5433
+        run: |
+          mkdir -p /tmp/pg && cd /tmp/pg
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 1 -subj /CN=localhost 2>/dev/null
+          sudo chown 999:999 k.pem c.pem && sudo chmod 600 k.pem
+          docker run -d --name pgplain -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:16
+          docker run -d --name pgtls -e POSTGRES_PASSWORD=pw -p 5433:5432 -v /tmp/pg:/certs postgres:16 -c ssl=on -c ssl_cert_file=/certs/c.pem -c ssl_key_file=/certs/k.pem
+          sleep 8
+          PGPASSWORD=pw psql "host=127.0.0.1 port=5432 user=postgres sslmode=disable" -c 'select 1' -tA
+          PGPASSWORD=pw psql "host=127.0.0.1 port=5433 user=postgres sslmode=require" -c 'select 1' -tA
+      - name: sensor with loop limit default, new connections while it runs
+        run: |
+          (sleep 20; for i in $(seq 1 30); do PGPASSWORD=pw psql "host=127.0.0.1 port=5432 user=postgres sslmode=disable" -c "select repeat('x', 2000)" -tA >/dev/null; PGPASSWORD=pw psql "host=127.0.0.1 port=5433 user=postgres sslmode=require" -c "select repeat('y', 2000)" -tA >/dev/null; sleep 0.5; done) &
+          sudo docker run --rm --privileged --pid=host --net=host -v /sys:/sys -v /lib/modules:/lib/modules:ro -v /usr/src:/usr/src:ro ${{ matrix.image }} --timeout_secs=60 --print_record_batches=connections --color_output=false > s.log 2>&1 || true
+          wait
+          grep -c . s.log; grep -i -E 'E2BIG|error' s.log | head -5
+          grep -m3 -i 'connections' s.log | cut -c1-600
+          grep -E '5432|5433' s.log | grep -i -E 'wire|connections' | cut -c1-600 | tail -25

@@ -25,10 +25,12 @@ jobs:
           sleep 8
           PGPASSWORD=pw psql "host=127.0.0.1 port=5432 user=postgres sslmode=disable" -c 'select 1' -tA
           PGPASSWORD=pw psql "host=127.0.0.1 port=5433 user=postgres sslmode=require" -c 'select 1' -tA
+          docker exec -e PGPASSWORD=pw pgplain pgbench -q -i -h 127.0.0.1 -p 5432 -U postgres postgres
+          docker exec -e PGPASSWORD=pw pgtls pgbench -q -i -h 127.0.0.1 -p 5433 -U postgres postgres
       - name: sensor with loop limit default, new connections while it runs
         run: |
           sudo docker pull -q ${{ matrix.image }}
-          (sleep 90; for r in 1 2 3; do for i in 1 2 3 4; do PGPASSWORD=pw psql "host=127.0.0.1 port=5432 user=postgres sslmode=disable" -c "select repeat('x', 2000)" -c "select pg_sleep(25)" -c "select repeat('x', 2000)" -tA >/dev/null & PGPASSWORD=pw psql "host=127.0.0.1 port=5433 user=postgres sslmode=require" -c "select repeat('y', 2000)" -c "select pg_sleep(25)" -c "select repeat('y', 2000)" -tA >/dev/null & done; wait; done) &
+          (sleep 90; docker exec -e PGPASSWORD=pw -e PGSSLMODE=disable pgplain pgbench -n -S -c 4 -T 60 -h 127.0.0.1 -p 5432 -U postgres postgres | grep -E 'tps|transactions actually' & docker exec -e PGPASSWORD=pw -e PGSSLMODE=require pgtls pgbench -n -S -c 4 -T 60 -h 127.0.0.1 -p 5433 -U postgres postgres | grep -E 'tps|transactions actually'; wait) &
           sudo docker run --rm --privileged --pid=host --net=host -v /sys:/sys -v /lib/modules:/lib/modules:ro -v /usr/src:/usr/src:ro ${{ matrix.image }} --timeout_secs=300 --print_record_batches=connections --color_output=false > s.log 2>&1 || true
           wait
           grep -c . s.log; grep -i -E 'E2BIG|error' s.log | head -5

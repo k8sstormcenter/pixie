@@ -55,7 +55,14 @@ static __inline enum message_type_t infer_http_message(const char* buf, size_t c
       buf[5] == 'E') {
     return kRequest;
   }
-  // TODO(oazizi): Should we add CONNECT, OPTIONS, TRACE, PATCH?
+  if (buf[0] == 'P' && buf[1] == 'A' && buf[2] == 'T' && buf[3] == 'C' && buf[4] == 'H' &&
+      buf[5] == ' ') {
+    return kRequest;
+  }
+  if (buf[0] == 'O' && buf[1] == 'P' && buf[2] == 'T' && buf[3] == 'I' && buf[4] == 'O' &&
+      buf[5] == 'N' && buf[6] == 'S' && buf[7] == ' ') {
+    return kRequest;
+  }
 
   return kUnknown;
 }

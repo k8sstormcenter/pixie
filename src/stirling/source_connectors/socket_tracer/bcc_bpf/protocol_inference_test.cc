@@ -64,6 +64,28 @@ TEST(ProtocolInferenceTest, HTTP) {
   EXPECT_EQ(kResponse, infer_http_message(kResp, sizeof(kResp)));
 }
 
+TEST(ProtocolInferenceTest, HTTPPatchAndOptions) {
+  constexpr char kPatch[] =
+      "PATCH /items/7 HTTP/1.1\r\n"
+      "content-type: application/json\r\n"
+      "content-length: 2\r\n"
+      "\r\n"
+      "{}";
+
+  constexpr char kOptions[] =
+      "OPTIONS /items HTTP/1.1\r\n"
+      "Origin: http://a.example\r\n"
+      "\r\n";
+
+  constexpr char kPatchLike[] =
+      "PATCHX /items/7 HTTP/1.1\r\n"
+      "\r\n";
+
+  EXPECT_EQ(kRequest, infer_http_message(kPatch, sizeof(kPatch)));
+  EXPECT_EQ(kRequest, infer_http_message(kOptions, sizeof(kOptions)));
+  EXPECT_EQ(kUnknown, infer_http_message(kPatchLike, sizeof(kPatchLike)));
+}
+
 TEST(ProtocolInferenceTest, Postgres) {
   constexpr char kStartupMessage[] =
       "\x00\x00\x00\x54\x00\x03\x00\x00\x75\x73\x65\x72\x00\x70\x6f\x73"

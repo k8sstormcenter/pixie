@@ -25,6 +25,8 @@
 #include <linux/net.h>
 #include <linux/socket.h>
 #include <net/inet_sock.h>
+#include <linux/fdtable.h>
+#include <linux/tcp.h>
 
 #define socklen_t size_t
 
@@ -897,6 +899,68 @@ static __inline void update_wire_tls_bytes(struct conn_info_t* conn_info,
   skip_wire_tls_bytes(conn_info, state, scan->bytes_count - scan->pos);
 }
 
+static __inline bool tcp_stream_totals(int32_t fd, uint64_t* sent, uint64_t* received) {
+  struct task_struct* task = (struct task_struct*)bpf_get_current_task();
+  struct files_struct* files = NULL;
+  struct fdtable* fdt = NULL;
+  struct file** fds = NULL;
+  struct file* file = NULL;
+  struct inode* inode = NULL;
+  struct socket* sock = NULL;
+  struct sock* sk = NULL;
+  umode_t mode = 0;
+  uint16_t type = 0;
+  if (fd < 0 || bpf_probe_read(&files, sizeof(files), &task->files) != 0 || files == NULL ||
+      bpf_probe_read(&fdt, sizeof(fdt), &files->fdt) != 0 || fdt == NULL ||
+      bpf_probe_read(&fds, sizeof(fds), &fdt->fd) != 0 || fds == NULL ||
+      bpf_probe_read(&file, sizeof(file), &fds[fd]) != 0 || file == NULL ||
+      bpf_probe_read(&inode, sizeof(inode), &file->f_inode) != 0 || inode == NULL ||
+      bpf_probe_read(&mode, sizeof(mode), &inode->i_mode) != 0 || (mode & S_IFMT) != S_IFSOCK ||
+      bpf_probe_read(&sock, sizeof(sock), &file->private_data) != 0 || sock == NULL ||
+      bpf_probe_read(&sk, sizeof(sk), &sock->sk) != 0 || sk == NULL ||
+      bpf_probe_read(&type, sizeof(type), &sk->sk_type) != 0 || type != SOCK_STREAM) {
+    return false;
+  }
+  struct tcp_sock* tp = (struct tcp_sock*)sk;
+  uint64_t acked = 0;
+  uint64_t got = 0;
+  uint32_t write_seq = 0;
+  uint32_t snd_una = 0;
+  uint32_t rcv_nxt = 0;
+  uint32_t copied_seq = 0;
+  if (bpf_probe_read(&acked, sizeof(acked), &tp->bytes_acked) != 0 ||
+      bpf_probe_read(&write_seq, sizeof(write_seq), &tp->write_seq) != 0 ||
+      bpf_probe_read(&snd_una, sizeof(snd_una), &tp->snd_una) != 0 ||
+      bpf_probe_read(&got, sizeof(got), &tp->bytes_received) != 0 ||
+      bpf_probe_read(&rcv_nxt, sizeof(rcv_nxt), &tp->rcv_nxt) != 0 ||
+      bpf_probe_read(&copied_seq, sizeof(copied_seq), &tp->copied_seq) != 0) {
+    return false;
+  }
+  *sent = acked + (uint32_t)(write_seq - snd_una);
+  *received = got - (uint32_t)(rcv_nxt - copied_seq);
+  return true;
+}
+
+static __inline void sync_on_stream_start(struct conn_info_t* conn_info, int32_t fd,
+                                          enum traffic_direction_t direction,
+                                          size_t bytes_count) {
+  if (conn_info->tls_record_state[kEgress].synced || conn_info->tls_record_state[kIngress].synced ||
+      conn_info->rd_bytes + conn_info->wr_bytes != 0) {
+    return;
+  }
+  uint64_t sent = 0;
+  uint64_t received = 0;
+  if (!tcp_stream_totals(fd, &sent, &received)) {
+    return;
+  }
+  if (sent == (direction == kEgress ? bytes_count : 0)) {
+    conn_info->tls_record_state[kEgress].synced = true;
+  }
+  if (received == (direction == kIngress ? bytes_count : 0)) {
+    conn_info->tls_record_state[kIngress].synced = true;
+  }
+}
+
 static __inline void sync_on_pgsql_tls_request(struct conn_info_t* conn_info,
                                                enum traffic_direction_t direction,
                                                struct tls_record_scan_t* scan) {
@@ -1042,6 +1106,7 @@ static __inline void process_data(const bool vecs, struct pt_regs* ctx, uint64_t
         scan->buf_size = min_size_t(scan->buf_size, bytes_count);
         scan->bytes_count = scan->buf_size;
       }
+      sync_on_stream_start(conn_info, args->fd, direction, bytes_count);
       sync_on_pgsql_tls_request(conn_info, direction, scan);
       update_wire_tls_bytes(conn_info, direction, scan);
       if (ENABLE_TLS_TRACING && !is_stirling_tgid(tgid) &&

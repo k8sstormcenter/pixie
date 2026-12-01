@@ -27,8 +27,8 @@ jobs:
           PGPASSWORD=pw psql "host=127.0.0.1 port=5433 user=postgres sslmode=require" -c 'select 1' -tA
       - name: sensor with loop limit default, new connections while it runs
         run: |
-          (sleep 20; for i in $(seq 1 30); do PGPASSWORD=pw psql "host=127.0.0.1 port=5432 user=postgres sslmode=disable" -c "select repeat('x', 2000)" -tA >/dev/null; PGPASSWORD=pw psql "host=127.0.0.1 port=5433 user=postgres sslmode=require" -c "select repeat('y', 2000)" -tA >/dev/null; sleep 0.5; done) &
-          sudo docker run --rm --privileged --pid=host --net=host -v /sys:/sys -v /lib/modules:/lib/modules:ro -v /usr/src:/usr/src:ro ${{ matrix.image }} --timeout_secs=60 --print_record_batches=connections --color_output=false > s.log 2>&1 || true
+          (sleep 70; for i in $(seq 1 40); do PGPASSWORD=pw psql "host=127.0.0.1 port=5432 user=postgres sslmode=disable" -c "select repeat('x', 2000)" -tA >/dev/null; PGPASSWORD=pw psql "host=127.0.0.1 port=5433 user=postgres sslmode=require" -c "select repeat('y', 2000)" -tA >/dev/null; sleep 0.5; done) &
+          sudo docker run --rm --privileged --pid=host --net=host -v /sys:/sys -v /lib/modules:/lib/modules:ro -v /usr/src:/usr/src:ro ${{ matrix.image }} --timeout_secs=150 --print_record_batches=connections --color_output=false > s.log 2>&1 || true
           wait
           grep -c . s.log; grep -i -E 'E2BIG|error' s.log | head -5
           grep -m3 -i 'connections' s.log | cut -c1-600

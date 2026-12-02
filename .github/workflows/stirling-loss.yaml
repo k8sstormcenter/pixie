@@ -1,0 +1,39 @@
+name: stirling-loss
+on:
+  push:
+    branches: [ci/loss]
+permissions:
+  contents: read
+  packages: read
+jobs:
+  loss:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ghcr.io/k8sstormcenter/stirling-wrapper-ci:anc10-42f4630, ghcr.io/k8sstormcenter/stirling-wrapper-ci:anc11-0e53e33]
+    steps:
+      - run: uname -r
+      - run: echo "${{ secrets.GITHUB_TOKEN }}" | sudo docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq linux-headers-$(uname -r)
+      - name: keep-alive server
+        run: |
+          mkdir -p /tmp/www && cd /tmp/www
+          printf '%s\n' 'import http.server' 'class H(http.server.BaseHTTPRequestHandler):' '    protocol_version = "HTTP/1.1"' '    def reply(self):' '        n = int(self.headers.get("content-length") or 0)' '        self.rfile.read(n)' '        b = b"ok\n"' '        self.send_response(200); self.send_header("content-length", str(len(b))); self.end_headers(); self.wfile.write(b)' '    do_GET = do_POST = reply' '    def log_message(self, *a): pass' 'http.server.ThreadingHTTPServer(("127.0.0.1", 8089), H).serve_forever()' > s.py
+          nohup python3 s.py > s.out 2>&1 &
+          printf '%s\n' 'import socket, time' 'def conn(): return socket.create_connection(("127.0.0.1", 8089))' 'def resp(s):' '    d = b""' '    while b"\r\n\r\n" not in d:' '        c = s.recv(65536)' '        if not c: return' '        d += c' 'for i in range(5):' '    s = conn(); s.sendall(b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n"); resp(s); time.sleep(0.2)' '    s.sendall(b"\x01\x02 junk junk junk junk junk junk junk\r\n\r\n" * 4); time.sleep(0.5)' '    s.settimeout(2)' '    try: s.recv(65536)' '    except Exception: pass' '    time.sleep(3); s.close(); time.sleep(1)' 'body = b"x" * 30000' 'for i in range(3):' '    s = conn()' '    for j in range(300):' '        s.sendall(b"POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: 30000\r\n\r\n" + body); resp(s)' '    time.sleep(3); s.close()' 'print("client done")' > c.py
+          sleep 2
+      - name: sensor with a small data buffer, junk and bursts on keep-alive connections after it is up
+        run: |
+          sudo docker pull -q ${{ matrix.image }}
+          (sleep 90; python3 /tmp/www/c.py) &
+          sudo docker run --rm --privileged --pid=host --net=host -v /sys:/sys -v /lib/modules:/lib/modules:ro -v /usr/src:/usr/src:ro ${{ matrix.image }} --timeout_secs=200 --stirling_socket_tracer_target_data_bw_percpu=65536 --print_record_batches=probe_status --color_output=false > s.log 2>&1 || true
+          wait
+          grep -c . s.log
+          grep '^\[probe_status\]' s.log | grep -o 'tracepoint:\[[a-z_]*\] status:\[[0-9]*\] error:\[[a-z:]*' | sort | uniq -c
+          grep '^\[probe_status\]' s.log | grep 'tracepoint:\[loss\]' | head -4 | cut -c1-700
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loss-${{ strategy.job-index }}
+          path: s.log

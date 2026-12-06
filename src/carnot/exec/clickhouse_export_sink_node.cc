@@ -71,8 +71,13 @@ Status ClickHouseExportSinkNode::OpenImpl(ExecState* /*exec_state*/) {
   options.SetUser(config.username());
   options.SetPassword(config.password());
   options.SetDefaultDatabase(config.database());
+  PX_RETURN_IF_ERROR(clickhouse_tls::Configure(config.insecure(), &options, &ssl_ctx_));
 
-  clickhouse_client_ = std::make_unique<clickhouse::Client>(options);
+  try {
+    clickhouse_client_ = std::make_unique<clickhouse::Client>(options);
+  } catch (const std::exception& e) {
+    return error::Internal("Failed to create ClickHouse client: $0", e.what());
+  }
 
   return Status::OK();
 }

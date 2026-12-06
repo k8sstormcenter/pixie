@@ -247,6 +247,7 @@ class EndpointConfig : public QLObject {
   Status ToProto(planpb::OTelEndpointConfig* endpoint_config);
 
   const std::string& url() const { return url_; }
+  bool insecure() const { return insecure_; }
 
  protected:
   EndpointConfig(ASTVisitor* ast_visitor, std::string url,

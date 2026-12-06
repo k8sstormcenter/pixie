@@ -187,6 +187,7 @@ StatusOr<QLObjectPtr> DataFrameConstructor(CompilerState* compiler_state, IR* gr
   bool is_clickhouse = false;
   ClickHouseDSN dsn;
   std::string timestamp_column = "event_time";
+  bool insecure = false;
   if (!NoneObject::IsNoneObject(args.GetArg("clickhouse_dsn"))) {
     is_clickhouse = true;
     PX_ASSIGN_OR_RETURN(StringIR * dsn_ir, GetArgAs<StringIR>(ast, args, "clickhouse_dsn"));
@@ -197,6 +198,8 @@ StatusOr<QLObjectPtr> DataFrameConstructor(CompilerState* compiler_state, IR* gr
       PX_ASSIGN_OR_RETURN(StringIR * ts_col_ir, GetArgAs<StringIR>(ast, args, "clickhouse_ts_col"));
       timestamp_column = ts_col_ir->str();
     }
+    PX_ASSIGN_OR_RETURN(BoolIR * insecure_ir, GetArgAs<BoolIR>(ast, args, "clickhouse_insecure"));
+    insecure = insecure_ir->val();
   }
 
   if (is_clickhouse) {
@@ -222,6 +225,7 @@ StatusOr<QLObjectPtr> DataFrameConstructor(CompilerState* compiler_state, IR* gr
                                                               dsn.host, dsn.port, dsn.username,
                                                               dsn.password, dsn.database,
                                                               timestamp_column));
+    clickhouse_source_op->SetInsecure(insecure);
 
     if (!NoneObject::IsNoneObject(args.GetArg("start_time"))) {
       PX_ASSIGN_OR_RETURN(ExpressionIR * start_time,
@@ -555,8 +559,15 @@ Status Dataframe::Init() {
   PX_ASSIGN_OR_RETURN(
       std::shared_ptr<FuncObject> constructor_fn,
       FuncObject::Create(
-          name(), {"table", "select", "start_time", "end_time", "clickhouse_dsn", "clickhouse_ts_col"},
-          {{"select", "[]"}, {"start_time", "None"}, {"end_time", "None"}, {"clickhouse_dsn", "None"}, {"clickhouse_ts_col", "None"}},
+          name(),
+          {"table", "select", "start_time", "end_time", "clickhouse_dsn", "clickhouse_ts_col",
+           "clickhouse_insecure"},
+          {{"select", "[]"},
+           {"start_time", "None"},
+           {"end_time", "None"},
+           {"clickhouse_dsn", "None"},
+           {"clickhouse_ts_col", "None"},
+           {"clickhouse_insecure", "False"}},
           /* has_variable_len_args */ false,
           /* has_variable_len_kwargs */ false,
           std::bind(&DataFrameConstructor, compiler_state_, graph(), std::placeholders::_1,

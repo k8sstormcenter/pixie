@@ -73,9 +73,11 @@ Status ExportToOTel(const OTelData& data, const pypa::AstPtr& ast, Dataframe* df
 }
 
 Status ExportToClickHouse(const std::string& table_name, const std::string& clickhouse_dsn,
-                          const pypa::AstPtr& ast, Dataframe* df) {
+                          bool insecure, const pypa::AstPtr& ast, Dataframe* df) {
   auto op = df->op();
-  return op->graph()->CreateNode<ClickHouseExportSinkIR>(ast, op, table_name, clickhouse_dsn).status();
+  return op->graph()
+      ->CreateNode<ClickHouseExportSinkIR>(ast, op, table_name, clickhouse_dsn, insecure)
+      .status();
 }
 
 StatusOr<std::string> GetArgAsString(const pypa::AstPtr& ast, const ParsedArgs& args,
@@ -121,12 +123,14 @@ StatusOr<QLObjectPtr> ClickHouseRowsDefinition(CompilerState* compiler_state,
 
   // Parse endpoint config to get the ClickHouse DSN from the URL field
   std::string clickhouse_dsn;
+  bool insecure = false;
   QLObjectPtr endpoint = args.GetArg("endpoint");
   if (NoneObject::IsNoneObject(endpoint)) {
     if (!compiler_state->endpoint_config()) {
       return endpoint->CreateError("no default config found for endpoint, please specify one");
     }
     clickhouse_dsn = compiler_state->endpoint_config()->url();
+    insecure = compiler_state->endpoint_config()->insecure();
   } else {
     if (endpoint->type() != EndpointConfig::EndpointType.type()) {
       return endpoint->CreateError("expected Endpoint type for 'endpoint' arg, received $0",
@@ -134,12 +138,15 @@ StatusOr<QLObjectPtr> ClickHouseRowsDefinition(CompilerState* compiler_state,
     }
     auto endpoint_config = static_cast<EndpointConfig*>(endpoint.get());
     clickhouse_dsn = endpoint_config->url();
+    insecure = endpoint_config->insecure();
   }
 
-  return Exporter::Create(visitor, [table_name, clickhouse_dsn](auto&& ast_arg, auto&& df) -> Status {
-    return ExportToClickHouse(table_name, clickhouse_dsn, std::forward<decltype(ast_arg)>(ast_arg),
-                             std::forward<decltype(df)>(df));
-  });
+  return Exporter::Create(
+      visitor, [table_name, clickhouse_dsn, insecure](auto&& ast_arg, auto&& df) -> Status {
+        return ExportToClickHouse(table_name, clickhouse_dsn, insecure,
+                                  std::forward<decltype(ast_arg)>(ast_arg),
+                                  std::forward<decltype(df)>(df));
+      });
 }
 
 StatusOr<std::vector<OTelAttribute>> ParseAttributes(DictObject* attributes) {

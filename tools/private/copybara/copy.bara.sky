@@ -41,6 +41,7 @@ ignored_dirs = [
     "k8s/cloud/dev/plugin_db_updater_job.yaml",      # fork PL_PLUGIN_REPO override
     "k8s/cloud/overlays/plugin_job/plugin_job.yaml", # fork PL_PLUGIN_REPO override
     "k8s/vizier/BUILD.bazel",                        # fork adaptive_export image entry
+    "k8s/vizier/bootstrap/kustomization.yaml",       # fork adaptive_export resources
     "k8s/cloud/overlays/exposed_services_traefik/**", # To be upstreamed
     "scripts/create_cloud_secrets.sh", # cert-manager support (upstream)
     "skaffold/**",
@@ -55,7 +56,7 @@ ignored_dirs = [
     "src/carnot/exec/clickhouse_*",  # To be upstreamed
     "src/carnot/exec/exec_graph.cc", # To be upstreamed
     "src/carnot/funcs/builtins/BUILD.bazel", # To be upstreamed
-    "src/carnot/udf/BUILD.bazel", # fork grant: pem direct_query_server_test visibility (dx#29)
+    "src/carnot/udf/BUILD.bazel", # fork grant: pem test visibility
     "src/carnot/plan/operators.cc", # To be upstreamed
     "src/carnot/plan/operators.h",  # To be upstreamed
     "src/carnot/plan/plan_fragment.cc", # To be upstreamed
@@ -98,15 +99,7 @@ ignored_dirs = [
     "src/utils/shared/certs/**", # cert-manager support (upstream)
     "src/vizier/funcs/md_udtfs/**", # Clickhouse UDTF changes
     "src/vizier/services/agent/shared/manager/BUILD.bazel", # ASAN build changes. Likely to be upstreamed
-    # Fork direct-query endpoint (entlein/dx#29) — these upstream PEM files
-    # carry fork-only direct_query hunks (gflags, MaybeStartDirectQueryServer,
-    # member decls, BUILD wiring). The #2391 import stripped them once; freeze
-    # so the mirror leaves the hunks intact. direct_query_server.* +
-    # DIRECT_QUERY_* are fork-only and protected via fork_only_files.
-    "src/vizier/services/agent/pem/BUILD.bazel",
-    "src/vizier/services/agent/pem/pem_main.cc",
-    "src/vizier/services/agent/pem/pem_manager.cc",
-    "src/vizier/services/agent/pem/pem_manager.h",
+    "src/vizier/services/agent/pem/pem_manager.cc", # direct query on by default
     "src/vizier/services/cloud_connector/bridge/**", # should be made generic and upstreamed
     "src/vizier/services/metadata/metadatapb/BUILD.bazel",
     "src/vizier/services/metadata/local/**", # clickhouse testing changes, likely can be removed
@@ -129,6 +122,29 @@ ignored_dirs = [
     "go_deps.bzl",
     # Must be upstreamed. This change fixes the gen files checker github workflow
     "src/stirling/source_connectors/socket_tracer/testing/container_images/BUILD.bazel",
+    ".bazelignore",
+    ".github/workflows/cli_release.yaml",
+    ".github/workflows/cloud_release.yaml",
+    ".github/workflows/filename_linter.yaml",
+    ".github/workflows/mirror_demos.yaml",
+    ".github/workflows/mirror_deps.yaml",
+    ".github/workflows/mirror_releases.yaml",
+    ".github/workflows/operator_release.yaml",
+    ".github/workflows/perf_common.yaml",
+    ".github/workflows/vizier_release.yaml",
+    ".gitignore",
+    "bazel/ui.bzl",
+    "mypy.ini",
+    "src/api/go/pxapi/opts.go",
+    "src/api/proto/vispb/vis.pb.go",
+    "src/api/proto/vispb/vis.proto",
+    "src/pxl_scripts/BUILD.bazel",
+    "src/pxl_scripts/README.md",
+    "src/ui/src/containers/live-widgets/graph/graph-utils.ts",
+    "src/ui/src/containers/live-widgets/graph/graph.tsx",
+    "src/ui/src/types/generated/vis_pb.d.ts",
+    "src/ui/src/types/generated/vis_pb.js",
+    "tools/licenses/BUILD.bazel",
 ]
 
 # Files/dirs that exist only in the fork and must not be deleted by copybara.
@@ -145,15 +161,16 @@ fork_only_files = [
     "PLATFORM.md",
     "ci/private/**",
     "k8s/vizier/bootstrap/adaptive_export_*",
-    "k8s/vizier/bootstrap/kustomization.yaml",
     "private/**",                     # fork cloud deploy config (cockpit/, skaffold_cloud.yaml)
     "src/carnot/planner/ir/clickhouse_*",
     "src/e2e_test/adaptive_export_loadtest/**",        # fork AE load-test harness
     "src/vizier/services/adaptive_export/**",
-    "src/vizier/services/agent/pem/direct_query_*",    # fork PEM direct-query server
-    "src/vizier/services/agent/pem/DIRECT_QUERY_*",    # fork PEM direct-query contracts/docs
     "src/vizier/services/metadata/local/**",
     "terraform/**",                   # fork IaC (auth0, cloud_deps, cockpit creds)
+    ".github/workflows/e2e_calibrate_soc.yaml",
+    "k8s/cloud_deps/base/opensearch/operator/opensearch_operator.yaml",
+    "k8s/devinfra/arc-controller/**",
+    "src/pxl_scripts/px/dx_evidence_graph/**",
     "tools/private/**",
 ]
 

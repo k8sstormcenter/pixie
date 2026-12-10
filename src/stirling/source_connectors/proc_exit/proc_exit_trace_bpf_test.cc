@@ -49,6 +49,9 @@ using ::testing::ElementsAre;
 using ::testing::Pair;
 using ::testing::SizeIs;
 
+// The cgroup of a process is reported since Linux 5.5.
+constexpr uint32_t kLinux5p5VersionCode = 328960;
+
 class ProcessParentContext : public StandaloneContext {
  public:
   using StandaloneContext::StandaloneContext;
@@ -160,8 +163,6 @@ TEST(ProcExitConnectorTest, ReportsCgroupOfExitedProcess) {
       cgroups.push_back(cgroup_id);
     }
   }
-  // The cgroup of a process is reported since Linux 5.5.
-  constexpr uint32_t kLinux5p5VersionCode = 328960;
   const bool reported = system::GetCachedKernelVersion().code() >= kLinux5p5VersionCode;
   EXPECT_THAT(cgroups, ElementsAre(reported ? st.st_ino : 0));
 }
@@ -204,6 +205,9 @@ TEST(ProcExitConnectorTest, ReportsParentsOfProcessesCreatedBeforeTheFirstTransf
 }
 
 TEST(ProcExitConnectorTest, ReportsPathOfCgroupCreatedWhileTracing) {
+  if (system::GetCachedKernelVersion().code() < kLinux5p5VersionCode) {
+    GTEST_SKIP() << "The cgroup of a process is not reported before Linux 5.5";
+  }
   auto connector = ProcExitConnector::Create("test_proc_exit_connector");
   ASSERT_TRUE(connector != nullptr);
   EXPECT_OK(connector->Init());

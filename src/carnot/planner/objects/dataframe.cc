@@ -20,6 +20,9 @@
 
 #include <algorithm>
 
+#include <absl/strings/numbers.h>
+#include <absl/strings/str_split.h>
+
 #include "src/carnot/planner/ast/ast_visitor.h"
 #include "src/carnot/planner/ir/ast_utils.h"
 #include "src/carnot/planner/ir/clickhouse_source_ir.h"
@@ -31,9 +34,6 @@
 #include "src/carnot/planner/objects/pixie_module.h"
 #include "src/carnot/planner/objects/time.h"
 #include "src/common/base/statusor.h"
-
-#include <absl/strings/numbers.h>
-#include <absl/strings/str_split.h>
 
 namespace px {
 namespace carnot {

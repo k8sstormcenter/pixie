@@ -19,7 +19,6 @@ dest_repo = "git@github.com:k8sstormcenter/pixie.git"
 
 # Directories with fork-specific customizations that will be upstreamed separately.
 ignored_dirs = [
-    ".arclint",      # fork lint exclusions (e.g. adaptive_export_loadtest nested go module)
     ".bazelrc",      # upstream + fork only changes
     # Release jobs (cli/cloud/operator/vizier _release.yaml) and their
     # supporting ci/ scripts are now converged with upstream and flow
@@ -40,8 +39,7 @@ ignored_dirs = [
     # stay pinned; fork-only k8s additions are protected via fork_only_files below.
     "k8s/cloud/dev/plugin_db_updater_job.yaml",      # fork PL_PLUGIN_REPO override
     "k8s/cloud/overlays/plugin_job/plugin_job.yaml", # fork PL_PLUGIN_REPO override
-    "k8s/vizier/BUILD.bazel",                        # fork adaptive_export image entry
-    "k8s/vizier/bootstrap/kustomization.yaml",       # fork adaptive_export resources
+    "k8s/vizier/bootstrap/kustomization.yaml",       # fork adaptive_export role
     "k8s/cloud/overlays/exposed_services_traefik/**", # To be upstreamed
     "scripts/create_cloud_secrets.sh", # cert-manager support (upstream)
     "skaffold/**",
@@ -122,7 +120,6 @@ ignored_dirs = [
     "go_deps.bzl",
     # Must be upstreamed. This change fixes the gen files checker github workflow
     "src/stirling/source_connectors/socket_tracer/testing/container_images/BUILD.bazel",
-    ".bazelignore",
     ".github/workflows/cli_release.yaml",
     ".github/workflows/cloud_release.yaml",
     ".github/workflows/filename_linter.yaml",
@@ -132,7 +129,6 @@ ignored_dirs = [
     ".github/workflows/operator_release.yaml",
     ".github/workflows/perf_common.yaml",
     ".github/workflows/vizier_release.yaml",
-    ".gitignore",
     "bazel/ui.bzl",
     "mypy.ini",
     "src/api/go/pxapi/opts.go",
@@ -160,14 +156,11 @@ fork_only_files = [
     ".sops.yaml",                     # fork SOPS encryption config
     "PLATFORM.md",
     "ci/private/**",
-    "k8s/vizier/bootstrap/adaptive_export_*",
+    "k8s/vizier/bootstrap/adaptive_export_role.yaml",
     "private/**",                     # fork cloud deploy config (cockpit/, skaffold_cloud.yaml)
     "src/carnot/planner/ir/clickhouse_*",
-    "src/e2e_test/adaptive_export_loadtest/**",        # fork AE load-test harness
-    "src/vizier/services/adaptive_export/**",
     "src/vizier/services/metadata/local/**",
     "terraform/**",                   # fork IaC (auth0, cloud_deps, cockpit creds)
-    ".github/workflows/e2e_calibrate_soc.yaml",
     "k8s/cloud_deps/base/opensearch/operator/opensearch_operator.yaml",
     "k8s/devinfra/arc-controller/**",
     "src/pxl_scripts/px/dx_evidence_graph/**",

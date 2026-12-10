@@ -8,6 +8,7 @@
     {
       "name": "clickhouse_dsn",
       "type": "PX_STRING",
+      "description": "ClickHouse DSN. user@host:9440/db logs in over TLS with the client certificate of the vizier.",
       "defaultValue": "forensic_analyst:changeme-analyst@clickhouse-forensic-soc-db.clickhouse.svc.cluster.local:9000/forensic_db"
     },
     {

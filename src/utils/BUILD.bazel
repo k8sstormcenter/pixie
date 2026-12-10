@@ -22,8 +22,8 @@ go_library(
     srcs = [
         "erroraccumulator.go",
         "org_name_validator.go",
-        "workspace.go",
         "uuid.go",
+        "workspace.go",
     ],
     importpath = "px.dev/pixie/src/utils",
     visibility = ["//src:__subpackages__"],

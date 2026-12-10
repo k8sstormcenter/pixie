@@ -297,8 +297,8 @@ class ClickHouseRows : public QLObject {
       /* type */ QLObjectType::kClickHouseRows,
   };
 
-  static StatusOr<std::shared_ptr<ClickHouseRows>> Create(
-      ASTVisitor* ast_visitor, const std::string& table_name);
+  static StatusOr<std::shared_ptr<ClickHouseRows>> Create(ASTVisitor* ast_visitor,
+                                                          const std::string& table_name);
 
   static bool IsClickHouseRows(const QLObjectPtr& obj) {
     return obj->type() == ClickHouseRowsType.type();

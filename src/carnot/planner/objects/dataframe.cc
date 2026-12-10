@@ -32,8 +32,8 @@
 #include "src/carnot/planner/objects/time.h"
 #include "src/common/base/statusor.h"
 
-#include <absl/strings/str_split.h>
 #include <absl/strings/numbers.h>
+#include <absl/strings/str_split.h>
 
 namespace px {
 namespace carnot {
@@ -210,21 +210,22 @@ StatusOr<QLObjectPtr> DataFrameConstructor(CompilerState* compiler_state, IR* gr
 
     if (!columns.empty()) {
       // User selected specific columns - add hostname and event_time if not already present
-      if (std::find(clickhouse_columns.begin(), clickhouse_columns.end(), "hostname") == clickhouse_columns.end()) {
+      if (std::find(clickhouse_columns.begin(), clickhouse_columns.end(), "hostname") ==
+          clickhouse_columns.end()) {
         clickhouse_columns.push_back("hostname");
       }
 
-      if (std::find(clickhouse_columns.begin(), clickhouse_columns.end(), "event_time") == clickhouse_columns.end()) {
+      if (std::find(clickhouse_columns.begin(), clickhouse_columns.end(), "event_time") ==
+          clickhouse_columns.end()) {
         clickhouse_columns.push_back("event_time");
       }
     }
     // If columns is empty, select_all() will be true and ResolveType will handle adding all columns
 
     PX_ASSIGN_OR_RETURN(ClickHouseSourceIR * clickhouse_source_op,
-                        graph->CreateNode<ClickHouseSourceIR>(ast, table_name, clickhouse_columns,
-                                                              dsn.host, dsn.port, dsn.username,
-                                                              dsn.password, dsn.database,
-                                                              timestamp_column));
+                        graph->CreateNode<ClickHouseSourceIR>(
+                            ast, table_name, clickhouse_columns, dsn.host, dsn.port, dsn.username,
+                            dsn.password, dsn.database, timestamp_column));
     clickhouse_source_op->SetInsecure(insecure);
 
     if (!NoneObject::IsNoneObject(args.GetArg("start_time"))) {

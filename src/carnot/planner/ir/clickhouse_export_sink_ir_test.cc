@@ -52,8 +52,8 @@ TEST_F(ClickHouseExportSinkTest, basic_export) {
   EXPECT_OK(src->ResolveType(compiler_state_.get()));
 
   std::string clickhouse_dsn = "default:test_password@localhost:9000/default";
-  ASSERT_OK_AND_ASSIGN(auto clickhouse_sink,
-                       graph->CreateNode<ClickHouseExportSinkIR>(src->ast(), src, "http_events", clickhouse_dsn));
+  ASSERT_OK_AND_ASSIGN(auto clickhouse_sink, graph->CreateNode<ClickHouseExportSinkIR>(
+                                                 src->ast(), src, "http_events", clickhouse_dsn));
 
   clickhouse_sink->PullParentTypes();
   EXPECT_OK(clickhouse_sink->UpdateOpAfterParentTypesResolved());
@@ -70,19 +70,16 @@ TEST_F(ClickHouseExportSinkTest, basic_export) {
   clickhouse_config->set_password("test_password");
   clickhouse_config->set_database("default");
 
-  auto new_compiler_state = std::make_unique<CompilerState>(
-      std::move(new_relation_map),
-      SensitiveColumnMap{},
-      compiler_state_->registry_info(),
-      compiler_state_->time_now(),
-      0,  // max_output_rows_per_table
-      "",  // result_address
-      "",  // result_ssl_targetname
-      RedactionOptions{},
-      nullptr,  // endpoint_config
-      nullptr,  // plugin_config
-      DebugInfo{},
-      std::move(clickhouse_config));
+  auto new_compiler_state =
+      std::make_unique<CompilerState>(std::move(new_relation_map), SensitiveColumnMap{},
+                                      compiler_state_->registry_info(), compiler_state_->time_now(),
+                                      0,   // max_output_rows_per_table
+                                      "",  // result_address
+                                      "",  // result_ssl_targetname
+                                      RedactionOptions{},
+                                      nullptr,  // endpoint_config
+                                      nullptr,  // plugin_config
+                                      DebugInfo{}, std::move(clickhouse_config));
 
   // ResolveType will copy the config from compiler state
   EXPECT_OK(clickhouse_sink->ResolveType(new_compiler_state.get()));
@@ -105,10 +102,9 @@ TEST_F(ClickHouseExportSinkTest, basic_export) {
 }
 
 TEST_F(ClickHouseExportSinkTest, required_input_columns) {
-  table_store::schema::Relation relation{
-      {types::TIME64NS, types::STRING, types::INT64},
-      {"time_", "hostname", "count"},
-      {types::ST_NONE, types::ST_NONE, types::ST_NONE}};
+  table_store::schema::Relation relation{{types::TIME64NS, types::STRING, types::INT64},
+                                         {"time_", "hostname", "count"},
+                                         {types::ST_NONE, types::ST_NONE, types::ST_NONE}};
 
   (*compiler_state_->relation_map())["table"] = relation;
 
@@ -116,8 +112,8 @@ TEST_F(ClickHouseExportSinkTest, required_input_columns) {
   EXPECT_OK(src->ResolveType(compiler_state_.get()));
 
   std::string clickhouse_dsn = "default:test_password@localhost:9000/default";
-  ASSERT_OK_AND_ASSIGN(auto clickhouse_sink,
-                       graph->CreateNode<ClickHouseExportSinkIR>(src->ast(), src, "http_events", clickhouse_dsn));
+  ASSERT_OK_AND_ASSIGN(auto clickhouse_sink, graph->CreateNode<ClickHouseExportSinkIR>(
+                                                 src->ast(), src, "http_events", clickhouse_dsn));
 
   clickhouse_sink->PullParentTypes();
   EXPECT_OK(clickhouse_sink->UpdateOpAfterParentTypesResolved());
@@ -134,17 +130,8 @@ TEST_F(ClickHouseExportSinkTest, required_input_columns) {
   (*new_relation_map)["table"] = relation;
 
   auto new_compiler_state = std::make_unique<CompilerState>(
-      std::move(new_relation_map),
-      SensitiveColumnMap{},
-      compiler_state_->registry_info(),
-      compiler_state_->time_now(),
-      0,
-      "",
-      "",
-      RedactionOptions{},
-      nullptr,
-      nullptr,
-      DebugInfo{},
+      std::move(new_relation_map), SensitiveColumnMap{}, compiler_state_->registry_info(),
+      compiler_state_->time_now(), 0, "", "", RedactionOptions{}, nullptr, nullptr, DebugInfo{},
       std::move(clickhouse_config));
 
   EXPECT_OK(clickhouse_sink->ResolveType(new_compiler_state.get()));

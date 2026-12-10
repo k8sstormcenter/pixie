@@ -1207,7 +1207,8 @@ TEST_F(LogicalPlannerTest, ClickHouseExportWithExplicitEndpoint) {
   auto* endpoint_config = state.mutable_otel_endpoint_config();
   endpoint_config->set_url("default_user:default_pass@default-host:9000/default_db");
 
-  auto plan_or_s = planner->Plan(MakeQueryRequest(state, kClickHouseExportWithExplicitEndpointQuery));
+  auto plan_or_s =
+      planner->Plan(MakeQueryRequest(state, kClickHouseExportWithExplicitEndpointQuery));
   EXPECT_OK(plan_or_s);
   auto plan = plan_or_s.ConsumeValueOrDie();
   EXPECT_OK(plan->ToProto());

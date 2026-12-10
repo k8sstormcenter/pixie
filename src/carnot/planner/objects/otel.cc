@@ -110,15 +110,15 @@ StatusOr<std::shared_ptr<OTelDataContainer>> OTelDataContainer::Create(
   return std::shared_ptr<OTelDataContainer>(new OTelDataContainer(ast_visitor, std::move(data)));
 }
 
-StatusOr<std::shared_ptr<ClickHouseRows>> ClickHouseRows::Create(
-    ASTVisitor* ast_visitor, const std::string& table_name) {
+StatusOr<std::shared_ptr<ClickHouseRows>> ClickHouseRows::Create(ASTVisitor* ast_visitor,
+                                                                 const std::string& table_name) {
   return std::shared_ptr<ClickHouseRows>(new ClickHouseRows(ast_visitor, table_name));
 }
 
 StatusOr<QLObjectPtr> ClickHouseRowsDefinition(CompilerState* compiler_state,
-                                                const pypa::AstPtr& ast, const ParsedArgs& args,
-                                                ASTVisitor* visitor) {
-  PX_ASSIGN_OR_RETURN(StringIR* table_name_ir, GetArgAs<StringIR>(ast, args, "table"));
+                                               const pypa::AstPtr& ast, const ParsedArgs& args,
+                                               ASTVisitor* visitor) {
+  PX_ASSIGN_OR_RETURN(StringIR * table_name_ir, GetArgAs<StringIR>(ast, args, "table"));
   std::string table_name = table_name_ir->str();
 
   // Parse endpoint config to get the ClickHouse DSN from the URL field

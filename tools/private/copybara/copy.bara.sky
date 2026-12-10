@@ -168,6 +168,9 @@ fork_only_files = [
     "src/vizier/services/metadata/local/**",
     "terraform/**",                   # fork IaC (auth0, cloud_deps, cockpit creds)
     ".github/workflows/e2e_calibrate_soc.yaml",
+    ".github/workflows/go_protos.yaml",
+    ".github/workflows/stirling_kernel_matrix.yaml",
+    ".github/workflows/stirling_test.yaml",
     "k8s/cloud_deps/base/opensearch/operator/opensearch_operator.yaml",
     "k8s/devinfra/arc-controller/**",
     "src/pxl_scripts/px/dx_evidence_graph/**",

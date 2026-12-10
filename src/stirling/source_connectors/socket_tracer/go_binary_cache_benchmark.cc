@@ -50,6 +50,7 @@ GoUProbeSymAddrs Analyze(const std::string& binary) {
   return AnalyzeGoUProbeBinary(binary, elf_reader.get(), /*tls*/ true, /*http2*/ true);
 }
 
+// NOLINTNEXTLINE : runtime/references.
 static void BM_AnalyzePerProcess(benchmark::State& state, std::string_view rel_path) {
   LoadOffsets();
   const std::string binary = ::px::testing::BazelRunfilePath(rel_path).string();
@@ -63,6 +64,7 @@ static void BM_AnalyzePerProcess(benchmark::State& state, std::string_view rel_p
   state.SetItemsProcessed(state.iterations() * state.range(0));
 }
 
+// NOLINTNEXTLINE : runtime/references.
 static void BM_AnalyzePerFileVersion(benchmark::State& state, std::string_view rel_path) {
   LoadOffsets();
   const std::string binary = ::px::testing::BazelRunfilePath(rel_path).string();

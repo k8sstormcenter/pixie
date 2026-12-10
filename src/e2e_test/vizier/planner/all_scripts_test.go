@@ -333,6 +333,10 @@ func TestAllScriptsCompile(t *testing.T) {
 				fmt.Println("skipping ", s.name, " because it contains a mutation")
 				t.Skip(s.name)
 			}
+			if strings.Contains(req.QueryStr, "clickhouse_dsn") {
+				fmt.Println("skipping ", s.name, " because it needs the schema of a ClickHouse server")
+				t.Skip(s.name)
+			}
 			planner, ps, err := setupPlanner(req, udfInfo, distributedState)
 			require.NoError(t, err)
 			defer planner.Free()
@@ -382,7 +386,7 @@ func BenchmarkAllScripts(b *testing.B) {
 		b.Run(s.name, func(b *testing.B) {
 			b.StopTimer()
 			req := queryReqs[i]
-			if strings.Contains(req.QueryStr, "pxtrace") {
+			if strings.Contains(req.QueryStr, "pxtrace") || strings.Contains(req.QueryStr, "clickhouse_dsn") {
 				b.Skip(s.name)
 			}
 			var result *distributedpb.LogicalPlannerResult

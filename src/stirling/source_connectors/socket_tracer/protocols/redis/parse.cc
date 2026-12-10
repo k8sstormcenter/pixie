@@ -220,7 +220,8 @@ Status ParseArray(message_type_t type, BinaryDecoder* decoder, Message* msg,
   }
 
   std::vector<std::string> payloads;
-  for (int i = 0; i < len * elements_per_entry; ++i) {
+  const int64_t num_elements = static_cast<int64_t>(len) * elements_per_entry;
+  for (int64_t i = 0; i < num_elements; ++i) {
     Message tmp;
     PX_RETURN_IF_ERROR(ParseMessage(type, decoder, &tmp));
     payloads.push_back(std::move(tmp.payload));

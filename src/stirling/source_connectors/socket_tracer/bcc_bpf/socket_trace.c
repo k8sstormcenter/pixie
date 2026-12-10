@@ -917,8 +917,8 @@ static __inline bool tcp_stream_totals(int32_t fd, uint64_t* sent, uint64_t* rec
       bpf_probe_read(&inode, sizeof(inode), &file->f_inode) != 0 || inode == NULL ||
       bpf_probe_read(&mode, sizeof(mode), &inode->i_mode) != 0 || (mode & S_IFMT) != S_IFSOCK ||
       bpf_probe_read(&sock, sizeof(sock), &file->private_data) != 0 || sock == NULL ||
-      bpf_probe_read(&sk, sizeof(sk), &sock->sk) != 0 || sk == NULL ||
-      bpf_probe_read(&type, sizeof(type), &sk->sk_type) != 0 || type != SOCK_STREAM) {
+      bpf_probe_read(&type, sizeof(type), &sock->type) != 0 || type != SOCK_STREAM ||
+      bpf_probe_read(&sk, sizeof(sk), &sock->sk) != 0 || sk == NULL) {
     return false;
   }
   struct tcp_sock* tp = (struct tcp_sock*)sk;

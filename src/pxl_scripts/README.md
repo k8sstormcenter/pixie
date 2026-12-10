@@ -31,7 +31,6 @@ To update this README, run `make update_readme` in this directory.
 - dx/[shadow_trace](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/shadow_trace): SOC Shadow Trace
 - dx/[signatures](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/signatures): Signatures
 - dx/[tls_handshakes](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/tls_handshakes): Shows the TLS version, cipher suite and key-exchange group negotiated on each connection.
-- dx/[websocket_data](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/websocket_data): Shows most recent WebSocket frames in the cluster, including exec, attach and port-forward sessions.
 - px/[agent_status](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/agent_status): This script gets the status of all the pixie agents (PEMs/Collectors) running.
 - px/[agent_status_diagnostics](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/agent_status_diagnostics): This script performs diagnostics on the agents' (PEMs/Collectors) status
 - px/[amqp_data](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/amqp_data): Shows a sample of amqp messages in the cluster.

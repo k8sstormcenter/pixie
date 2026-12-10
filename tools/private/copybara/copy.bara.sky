@@ -138,8 +138,11 @@ ignored_dirs = [
     "src/api/go/pxapi/opts.go",
     "src/api/proto/vispb/vis.pb.go",
     "src/api/proto/vispb/vis.proto",
+    "src/e2e_test/vizier/planner/all_scripts_test.go",
     "src/pxl_scripts/BUILD.bazel",
+    "src/pxl_scripts/Makefile",
     "src/pxl_scripts/README.md",
+    "src/pxl_scripts/px/http_data/data.pxl",
     "src/ui/src/containers/live-widgets/graph/graph-utils.ts",
     "src/ui/src/containers/live-widgets/graph/graph.tsx",
     "src/ui/src/types/generated/vis_pb.d.ts",
@@ -170,7 +173,7 @@ fork_only_files = [
     ".github/workflows/e2e_calibrate_soc.yaml",
     "k8s/cloud_deps/base/opensearch/operator/opensearch_operator.yaml",
     "k8s/devinfra/arc-controller/**",
-    "src/pxl_scripts/px/dx_evidence_graph/**",
+    "src/pxl_scripts/dx/**",
     "tools/private/**",
 ]
 

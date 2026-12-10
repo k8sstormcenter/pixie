@@ -1,3 +1,0 @@
----
-short: WebSocket Data
-long: Shows most recent WebSocket frames in the cluster, including exec, attach and port-forward sessions.

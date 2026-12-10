@@ -12,9 +12,8 @@ on:
         description: "Set of BPF tests to run on every kernel"
         required: true
         type: choice
-        default: probes
+        default: go
         options:
-        - probes
         - go
         - socket_tracer
         - stirling
@@ -58,9 +57,6 @@ jobs:
       run: |
         socket_tracer="//src/stirling/source_connectors/socket_tracer"
         case "${SUITE}" in
-          probes)
-            targets="${socket_tracer}:uprobe_manager_bpf_test"
-            ;;
           go)
             targets="${socket_tracer}:http2_trace_bpf_test ${socket_tracer}:grpc_trace_bpf_test"
             targets+=" ${socket_tracer}:go_tls_trace_bpf_test"

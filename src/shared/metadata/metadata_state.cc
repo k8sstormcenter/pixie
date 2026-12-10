@@ -582,6 +582,7 @@ std::shared_ptr<AgentMetadataState> AgentMetadataState::CloneToShared() const {
   state->parent_upids_ = parent_upids_;
   state->parent_upid_order_ = parent_upid_order_;
   state->cids_by_cgroup_id_ = cids_by_cgroup_id_;
+  state->cgroup_id_order_ = cgroup_id_order_;
   state->process_cgroup_ids_ = process_cgroup_ids_;
   state->process_cgroup_id_order_ = process_cgroup_id_order_;
   return state;
@@ -589,13 +590,13 @@ std::shared_ptr<AgentMetadataState> AgentMetadataState::CloneToShared() const {
 
 namespace {
 
-template <typename TValue>
-void EmplaceBounded(absl::flat_hash_map<UPID, TValue>* values, std::deque<UPID>* order, UPID upid,
-                    const TValue& value) {
-  if (!values->try_emplace(upid, value).second) {
+template <typename TKey, typename TValue>
+void EmplaceBounded(absl::flat_hash_map<TKey, TValue>* values, std::deque<TKey>* order,
+                    const TKey& key, const TValue& value) {
+  if (!values->try_emplace(key, value).second) {
     return;
   }
-  order->push_back(upid);
+  order->push_back(key);
   if (order->size() > AgentMetadataState::kMaxProcessParents) {
     values->erase(order->front());
     order->pop_front();
@@ -631,7 +632,7 @@ std::vector<std::pair<UPID, UPID>> AgentMetadataState::ProcessParents() const {
 }
 
 void AgentMetadataState::SetContainerCgroupID(const CID& cid, uint64_t cgroup_id) {
-  cids_by_cgroup_id_[cgroup_id] = cid;
+  EmplaceBounded(&cids_by_cgroup_id_, &cgroup_id_order_, cgroup_id, cid);
 }
 
 void AgentMetadataState::AddProcessCgroup(UPID upid, uint64_t cgroup_id) {
@@ -648,7 +649,8 @@ CID AgentMetadataState::ContainerIDByUPID(UPID upid) const {
     }
     auto cgroup_it = process_cgroup_ids_.find(upid);
     if (cgroup_it != process_cgroup_ids_.end()) {
-      return cids_by_cgroup_id_.at(cgroup_it->second);
+      auto cid_it = cids_by_cgroup_id_.find(cgroup_it->second);
+      return cid_it == cids_by_cgroup_id_.end() ? "" : cid_it->second;
     }
     auto it = parent_upids_.find(upid);
     if (it == parent_upids_.end()) {

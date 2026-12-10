@@ -455,6 +455,19 @@ TEST_F(AgentMetadataStateTest, process_cgroups_are_bounded) {
             "container_id1");
 }
 
+TEST_F(AgentMetadataStateTest, container_cgroup_ids_are_bounded) {
+  UPID process(kASID, 300 /*pid*/, 3000 /*ts*/);
+  UPID other(kASID, 301 /*pid*/, 3001 /*ts*/);
+  for (uint64_t i = 0; i <= AgentMetadataState::kMaxProcessParents; ++i) {
+    metadata_state_.SetContainerCgroupID(absl::StrCat("container_id", i), i);
+  }
+  metadata_state_.AddProcessCgroup(process, 0);
+  metadata_state_.AddProcessCgroup(other, 1);
+
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(process), "");
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(other), "container_id1");
+}
+
 TEST_F(AgentMetadataStateTest, process_cgroups_are_applied_after_the_scan) {
   moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>> updates;
   GenerateTestUpdateEvents(&updates);

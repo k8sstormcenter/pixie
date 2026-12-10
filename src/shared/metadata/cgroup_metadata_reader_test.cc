@@ -50,11 +50,11 @@ TEST_F(CGroupMetadataReaderTest, cgroup_id_is_the_inode_of_the_container_directo
   ASSERT_EQ(0, stat("src/shared/metadata/testdata/sysfs1/cgroup/cpu,cpuacct/kubepods/besteffort/"
                     "podabcd/c123",
                     &st));
-  ASSERT_OK_AND_EQ(md_reader_->CgroupID(PodQOSClass::kBestEffort, "abcd", "c123",
-                                        ContainerType::kDocker),
-                   st.st_ino);
-  EXPECT_NOT_OK(md_reader_->CgroupID(PodQOSClass::kBestEffort, "abcd", "missing",
-                                     ContainerType::kDocker));
+  ASSERT_OK_AND_EQ(
+      md_reader_->CgroupID(PodQOSClass::kBestEffort, "abcd", "c123", ContainerType::kDocker),
+      st.st_ino);
+  EXPECT_NOT_OK(
+      md_reader_->CgroupID(PodQOSClass::kBestEffort, "abcd", "missing", ContainerType::kDocker));
 }
 
 }  // namespace md

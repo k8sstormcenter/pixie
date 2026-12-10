@@ -15,6 +15,23 @@ To update this README, run `make update_readme` in this directory.
 - bpftrace/[sync_snoop](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/sync_snoop): Tracing file system sync events.
 - bpftrace/[tcp_drops](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/tcp_drops): Shows TCP drop counts in the cluster.
 - bpftrace/[tcp_retransmits](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/tcp_retransmits): Shows TCP retransmission counts in the cluster.
+- dx/[dns_resolve](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/dns_resolve): SOC DNS Resolution
+- dx/[evidence_graph](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/evidence_graph): SOC Evidence Graph
+- dx/[external_contacts](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/external_contacts): External contacts
+- dx/[fullchain](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/fullchain): SOC Full-Chain
+- dx/[kpi_case](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kpi_case): SOC KPI Cases
+- dx/[kpi_proof](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kpi_proof): SOC KPI Proof
+- dx/[kube_api](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kube_api): Shows the requests served by the Kubernetes API server and the kubelets.
+- dx/[process_forest](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/process_forest): SOC Process Forest
+- dx/[profile_compare](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/profile_compare): Authored profiles beside learned ones, and the difference between them
+- dx/[profile_coverage](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/profile_coverage): Profile coverage
+- dx/[proof_coverage](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/proof_coverage): SOC Proof Coverage
+- dx/[rogue_state](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/rogue_state): Rogue state
+- dx/[shadow_profiles](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/shadow_profiles): Shadow profiles
+- dx/[shadow_trace](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/shadow_trace): SOC Shadow Trace
+- dx/[signatures](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/signatures): Signatures
+- dx/[tls_handshakes](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/tls_handshakes): Shows the TLS version, cipher suite and key-exchange group negotiated on each connection.
+- dx/[websocket_data](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/websocket_data): Shows most recent WebSocket frames in the cluster, including exec, attach and port-forward sessions.
 - px/[agent_status](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/agent_status): This script gets the status of all the pixie agents (PEMs/Collectors) running.
 - px/[agent_status_diagnostics](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/agent_status_diagnostics): This script performs diagnostics on the agents' (PEMs/Collectors) status
 - px/[amqp_data](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/amqp_data): Shows a sample of amqp messages in the cluster.
@@ -27,7 +44,6 @@ To update this README, run `make update_readme` in this directory.
 - px/[dns_data](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/dns_data): Show a sample of DNS traffic in the cluster.
 - px/[dns_flow_graph](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/dns_flow_graph): Overview of DNS requests in the cluster, with latency stats.
 - px/[dns_query_summary](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/dns_query_summary): Overview of DNS queries from pods in a namespace, grouped by the name being resolved and the rates of success.
-- px/[dx_evidence_graph](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/dx_evidence_graph): Severity-weighted, all-protocol pod-to-pod graph for one investigation. Edge records emitted by dx with weight (sum of CRS evidence severity) on the edges and max_severity colouring the heat.
 - px/[funcs](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/funcs): Gets a list all of the funcs available in Pixie.
 - px/[http_data](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/http_data): Shows most recent HTTP messages in the cluster.
 - px/[http_data_filtered](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/http_data_filtered): Show a sample of HTTP requests in the Cluster filtered by service, pod, request path & response status code.

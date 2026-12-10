@@ -31,6 +31,7 @@
 
 #include "src/common/exec/subprocess.h"
 #include "src/common/metrics/metrics.h"
+#include "src/common/system/kernel_version.h"
 #include "src/common/system/proc_parser.h"
 #include "src/common/testing/testing.h"
 #include "src/stirling/core/connector_context.h"
@@ -159,7 +160,10 @@ TEST(ProcExitConnectorTest, ReportsCgroupOfExitedProcess) {
       cgroups.push_back(cgroup_id);
     }
   }
-  EXPECT_THAT(cgroups, ElementsAre(st.st_ino));
+  // The cgroup of a process is reported since Linux 5.5.
+  constexpr uint32_t kLinux5p5VersionCode = 328960;
+  const bool reported = system::GetCachedKernelVersion().code() >= kLinux5p5VersionCode;
+  EXPECT_THAT(cgroups, ElementsAre(reported ? st.st_ino : 0));
 }
 
 TEST(ProcExitConnectorTest, ReportsParentsOfProcessesCreatedBeforeTheFirstTransfer) {

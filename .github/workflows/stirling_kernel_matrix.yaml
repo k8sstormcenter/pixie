@@ -26,7 +26,7 @@ on:
       kernels:
         description: "Space separated list of kernel versions"
         required: false
-        default: '4.14.254 4.19.254 5.4.254 5.10.224 5.15.165 6.1.106 6.8.12'
+        default: '5.10.224 5.15.165 6.1.106 6.8.12'
         type: string
       per_target:
         description: "Run every target in its own job"

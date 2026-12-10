@@ -204,7 +204,8 @@ INSTANTIATE_TEST_SUITE_P(
                       "*3\r\n+OK\r\n-Error message\r\n", "*3\r\n+OK\r\n-Error message\r",
                       "*3\r\n+OK\r\n-Error message", "*3\r\n+OK\r\n", "*3\r\n+OK\r", "*3\r\n+OK",
                       "*3\r\n", "*3\r", "*3", "_", "_\r", "#t", ",3.1", "=15\r\ntxt:Some",
-                      "%2\r\n+first\r\n:1\r\n", "~2\r\n+a\r\n", "|1\r\n+k\r\n:1\r\n"));
+                      "%2\r\n+first\r\n:1\r\n", "~2\r\n+a\r\n", "|1\r\n+k\r\n:1\r\n",
+                      "%1073741824\r\n"));
 
 class ParseInvalidInputTest : public ::testing::TestWithParam<std::string> {};
 

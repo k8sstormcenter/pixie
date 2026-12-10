@@ -20,7 +20,6 @@ on:
         options:
         - clang
         - qemu-bpf
-        - bpf
       kernel:
         description: "Kernel version for the qemu-bpf config"
         required: false

@@ -64,7 +64,11 @@ TRACEPOINT_PROBE(sched, sched_process_exit) {
     event.upid.tgid = tgid;
     event.upid.start_time_ticks = read_start_boottime(task);
     event.exit_code = read_exit_code(task);
-    event.cgroup_id = bpf_get_current_cgroup_id();
+    // Before Linux 5.5 the ID of a cgroup is not the inode number of its directory. The condition
+    // is constant when the probe is compiled on the host, which leaves no call for older kernels.
+    if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 5, 0)) {
+      event.cgroup_id = bpf_get_current_cgroup_id();
+    }
     bpf_get_current_comm(&event.comm, sizeof(event.comm));
 
     proc_exit_events.perf_submit(args, &event, sizeof(event));

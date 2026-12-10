@@ -582,8 +582,8 @@ std::shared_ptr<AgentMetadataState> AgentMetadataState::CloneToShared() const {
   state->parent_upids_ = parent_upids_;
   state->parent_upid_order_ = parent_upid_order_;
   state->cids_by_cgroup_id_ = cids_by_cgroup_id_;
-  state->process_cids_ = process_cids_;
-  state->process_cid_order_ = process_cid_order_;
+  state->process_cgroup_ids_ = process_cgroup_ids_;
+  state->process_cgroup_id_order_ = process_cgroup_id_order_;
   return state;
 }
 
@@ -635,9 +635,8 @@ void AgentMetadataState::SetContainerCgroupID(const CID& cid, uint64_t cgroup_id
 }
 
 void AgentMetadataState::AddProcessCgroup(UPID upid, uint64_t cgroup_id) {
-  auto it = cids_by_cgroup_id_.find(cgroup_id);
-  if (it != cids_by_cgroup_id_.end()) {
-    EmplaceBounded(&process_cids_, &process_cid_order_, upid, it->second);
+  if (cids_by_cgroup_id_.contains(cgroup_id)) {
+    EmplaceBounded(&process_cgroup_ids_, &process_cgroup_id_order_, upid, cgroup_id);
   }
 }
 
@@ -647,9 +646,9 @@ CID AgentMetadataState::ContainerIDByUPID(UPID upid) const {
     if (pid_info != nullptr) {
       return pid_info->cid();
     }
-    auto cid_it = process_cids_.find(upid);
-    if (cid_it != process_cids_.end()) {
-      return cid_it->second;
+    auto cgroup_it = process_cgroup_ids_.find(upid);
+    if (cgroup_it != process_cgroup_ids_.end()) {
+      return cids_by_cgroup_id_.at(cgroup_it->second);
     }
     auto it = parent_upids_.find(upid);
     if (it == parent_upids_.end()) {

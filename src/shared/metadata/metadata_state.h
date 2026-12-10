@@ -474,8 +474,8 @@ class AgentMetadataState : NotCopyable {
   absl::flat_hash_map<UPID, UPID> parent_upids_;
   std::deque<UPID> parent_upid_order_;
   absl::flat_hash_map<uint64_t, CID> cids_by_cgroup_id_;
-  absl::flat_hash_map<UPID, CID> process_cids_;
-  std::deque<UPID> process_cid_order_;
+  absl::flat_hash_map<UPID, uint64_t> process_cgroup_ids_;
+  std::deque<UPID> process_cgroup_id_order_;
 };
 
 }  // namespace md

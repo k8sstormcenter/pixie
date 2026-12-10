@@ -83,7 +83,8 @@ def graph(start_time: str, clickhouse_dsn: str, shadow_id: str, leave_out: str):
     t = _latest(px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time))
     t = t[['shadow_id', 'pod', 'container']]
     a = a.merge(t, how='inner', left_on=['shadow_id'], right_on=['shadow_id'], suffixes=['', '_t'])
-    keys = a.groupby(['pod', 'surface', 'key']).agg(n=('n', px.sum), first_ts=('first_ts', px.min), last_ts=('last_ts', px.max))
+    keys = a.groupby(['pod', 'surface', 'key']).agg(
+        n=('n', px.sum), first_ts=('first_ts', px.min), last_ts=('last_ts', px.max))
     keys = _busiest(keys, shadow_id)
     keys.from_entity = keys.surface
     keys.to_entity = keys.key
@@ -180,7 +181,8 @@ def dc_snoop(start_time: str, clickhouse_dsn: str, shadow_id: str):
 
 
 def http(start_time: str, clickhouse_dsn: str, shadow_id: str):
-    return _rows(start_time, clickhouse_dsn, 'dx_shadow__http_events', shadow_id).drop(['req_headers', 'resp_headers', 'resp_body'])
+    df = _rows(start_time, clickhouse_dsn, 'dx_shadow__http_events', shadow_id)
+    return df.drop(['req_headers', 'resp_headers', 'resp_body'])
 
 
 def dns(start_time: str, clickhouse_dsn: str, shadow_id: str):
@@ -343,4 +345,3 @@ def websocket_of_pod(start_time: str, clickhouse_dsn: str, shadow_id: str, live_
     df.sent_by = px.select(df.direction == 1, 'client', 'server')
     return df[['time_', 'pod', 'local_port', 'remote_addr', 'role', 'subprotocol', 'kind', 'sent_by',
                'payload_size', 'payload']]
-

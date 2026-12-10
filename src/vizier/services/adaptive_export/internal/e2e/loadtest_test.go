@@ -108,7 +108,7 @@ type counts struct {
 // measure parses the stub-CH insert bodies into per-table row/byte counts.
 func measure(sqls []string, bodies [][]byte) counts {
 	c := counts{rowsByTable: map[string]int{}, bytesByTable: map[string]int{}}
-	insertRe := regexp.MustCompile(`INSERT INTO forensic_db\.(\w+) FORMAT JSONEachRow`)
+	insertRe := regexp.MustCompile(`INSERT INTO forensic_db\.(\w+)(?:\s+SETTINGS\s+.+?)?\s+FORMAT JSONEachRow`)
 	for i, q := range sqls {
 		m := insertRe.FindStringSubmatch(q)
 		if m == nil {

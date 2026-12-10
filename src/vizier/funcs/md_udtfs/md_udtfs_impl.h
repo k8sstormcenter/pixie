@@ -726,6 +726,39 @@ class GetDebugMDState final : public carnot::udf::UDTF<GetDebugMDState> {
   }
 };
 
+class GetProcessParents final : public carnot::udf::UDTF<GetProcessParents> {
+ public:
+  static constexpr auto Executor() { return carnot::udfspb::UDTFSourceExecutor::UDTF_ALL_PEM; }
+
+  static constexpr auto OutputRelation() {
+    return MakeArray(ColInfo("upid", types::DataType::UINT128, types::PatternType::GENERAL,
+                             "The unique ID of the process"),
+                     ColInfo("parent_upid", types::DataType::UINT128, types::PatternType::GENERAL,
+                             "The unique ID of the parent process"));
+  }
+
+  bool NextRecord(FunctionContext* ctx, RecordWriter* rw) {
+    if (!loaded_) {
+      parents_ = ctx->metadata_state()->ProcessParents();
+      loaded_ = true;
+    }
+    if (idx_ >= parents_.size()) {
+      return false;
+    }
+
+    rw->Append<IndexOf("upid")>(parents_[idx_].first.value());
+    rw->Append<IndexOf("parent_upid")>(parents_[idx_].second.value());
+    ++idx_;
+
+    return idx_ < parents_.size();
+  }
+
+ private:
+  bool loaded_ = false;
+  size_t idx_ = 0;
+  std::vector<std::pair<px::md::UPID, px::md::UPID>> parents_;
+};
+
 /**
  * This UDTF fetches all MDS kvs with the given prefix.
  */
@@ -1286,8 +1319,7 @@ class CreateClickHouseSchemas final : public carnot::udf::UDTF<CreateClickHouseS
    */
   std::string GenerateCreateTableSQL(const std::string& table_name,
                                      const px::table_store::schemapb::Relation& schema,
-                                     bool use_if_not_exists,
-                                     const std::string& cluster_name) {
+                                     bool use_if_not_exists, const std::string& cluster_name) {
     std::vector<std::string> column_defs;
 
     // Add columns from schema
@@ -1318,15 +1350,15 @@ class CreateClickHouseSchemas final : public carnot::udf::UDTF<CreateClickHouseS
     // replicated across nodes. ClickHouse auto-generates the ZooKeeper paths
     // when no explicit arguments are provided (requires ClickHouse >= 22.x).
     std::string engine = cluster_name.empty() ? "MergeTree()" : "ReplicatedMergeTree()";
-    std::string create_sql = absl::Substitute(R"(
+    std::string create_sql =
+        absl::Substitute(R"(
       CREATE TABLE $0$1$2 (
         $3
       ) ENGINE = $4
       PARTITION BY toYYYYMM(event_time)
       ORDER BY (hostname, event_time)
     )",
-                                              if_not_exists_clause, table_name, on_cluster_clause,
-                                              columns_str, engine);
+                         if_not_exists_clause, table_name, on_cluster_clause, columns_str, engine);
 
     return create_sql;
   }

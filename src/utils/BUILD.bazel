@@ -23,6 +23,7 @@ go_library(
         "erroraccumulator.go",
         "org_name_validator.go",
         "uuid.go",
+        "workspace.go",
     ],
     importpath = "px.dev/pixie/src/utils",
     visibility = ["//src:__subpackages__"],
@@ -34,7 +35,10 @@ go_library(
 
 pl_go_test(
     name = "utils_test",
-    srcs = ["uuid_test.go"],
+    srcs = [
+        "uuid_test.go",
+        "workspace_test.go",
+    ],
     deps = [
         ":utils",
         "//src/api/proto/uuidpb:uuid_pl_go_proto",

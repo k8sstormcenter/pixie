@@ -87,6 +87,7 @@ Status ClickHouseSourceNode::OpenImpl(ExecState*) {
   options.SetUser(username_);
   options.SetPassword(password_);
   options.SetDefaultDatabase(database_);
+  PX_RETURN_IF_ERROR(clickhouse_tls::Configure(plan_node_->insecure(), &options, &ssl_ctx_));
 
   try {
     client_ = std::make_unique<clickhouse::Client>(options);
@@ -180,7 +181,8 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
     // Special case: String in ClickHouse that should be UINT128 in Pixie
     if (type_name == "String" && expected_type == types::DataType::UINT128) {
       auto typed_col = ch_column->As<clickhouse::ColumnString>();
-      auto builder = types::MakeArrowBuilder(types::DataType::UINT128, arrow::default_memory_pool());
+      auto builder =
+          types::MakeArrowBuilder(types::DataType::UINT128, arrow::default_memory_pool());
       PX_RETURN_IF_ERROR(builder->Reserve(num_rows));
 
       for (size_t i = 0; i < num_rows; ++i) {
@@ -189,14 +191,16 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
         // Parse "high:low" format
         size_t colon_pos = value.find(':');
         if (colon_pos == std::string::npos) {
-          return error::InvalidArgument("Invalid UINT128 string format: $0 (expected high:low)", value);
+          return error::InvalidArgument("Invalid UINT128 string format: $0 (expected high:low)",
+                                        value);
         }
 
         uint64_t high = std::stoull(value.substr(0, colon_pos));
         uint64_t low = std::stoull(value.substr(colon_pos + 1));
         absl::uint128 uint128_val = absl::MakeUint128(high, low);
 
-        PX_RETURN_IF_ERROR(table_store::schema::CopyValue<types::DataType::UINT128>(builder.get(), uint128_val));
+        PX_RETURN_IF_ERROR(
+            table_store::schema::CopyValue<types::DataType::UINT128>(builder.get(), uint128_val));
       }
 
       std::shared_ptr<arrow::Array> array;
@@ -628,7 +632,8 @@ Status ClickHouseSourceNode::GenerateNextImpl(ExecState* exec_state) {
               PX_RETURN_IF_ERROR(builder->AppendNull());
             } else {
               auto val = types::GetValueFromArrowArray<types::DataType::UINT128>(array.get(), i);
-              PX_RETURN_IF_ERROR(table_store::schema::CopyValue<types::DataType::UINT128>(builder.get(), val));
+              PX_RETURN_IF_ERROR(
+                  table_store::schema::CopyValue<types::DataType::UINT128>(builder.get(), val));
             }
           }
           break;

@@ -247,6 +247,7 @@ class EndpointConfig : public QLObject {
   Status ToProto(planpb::OTelEndpointConfig* endpoint_config);
 
   const std::string& url() const { return url_; }
+  bool insecure() const { return insecure_; }
 
  protected:
   EndpointConfig(ASTVisitor* ast_visitor, std::string url,
@@ -296,8 +297,8 @@ class ClickHouseRows : public QLObject {
       /* type */ QLObjectType::kClickHouseRows,
   };
 
-  static StatusOr<std::shared_ptr<ClickHouseRows>> Create(
-      ASTVisitor* ast_visitor, const std::string& table_name);
+  static StatusOr<std::shared_ptr<ClickHouseRows>> Create(ASTVisitor* ast_visitor,
+                                                          const std::string& table_name);
 
   static bool IsClickHouseRows(const QLObjectPtr& obj) {
     return obj->type() == ClickHouseRowsType.type();

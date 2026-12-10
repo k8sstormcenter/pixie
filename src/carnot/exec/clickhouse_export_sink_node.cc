@@ -22,8 +22,8 @@
 #include <string>
 #include <vector>
 
-#include <absl/strings/substitute.h>
 #include <absl/numeric/int128.h>
+#include <absl/strings/substitute.h>
 #include <sole.hpp>
 #include "glog/logging.h"
 #include "src/carnot/planpb/plan.pb.h"
@@ -71,8 +71,13 @@ Status ClickHouseExportSinkNode::OpenImpl(ExecState* /*exec_state*/) {
   options.SetUser(config.username());
   options.SetPassword(config.password());
   options.SetDefaultDatabase(config.database());
+  PX_RETURN_IF_ERROR(clickhouse_tls::Configure(config.insecure(), &options, &ssl_ctx_));
 
-  clickhouse_client_ = std::make_unique<clickhouse::Client>(options);
+  try {
+    clickhouse_client_ = std::make_unique<clickhouse::Client>(options);
+  } catch (const std::exception& e) {
+    return error::Internal("Failed to create ClickHouse client: $0", e.what());
+  }
 
   return Status::OK();
 }
@@ -90,7 +95,7 @@ Status ClickHouseExportSinkNode::CloseImpl(ExecState* exec_state) {
 }
 
 Status ClickHouseExportSinkNode::ConsumeNextImpl(ExecState* /*exec_state*/, const RowBatch& rb,
-                                                   size_t /*parent_index*/) {
+                                                 size_t /*parent_index*/) {
   // Skip insertion if the batch is empty
   if (rb.num_rows() == 0) {
     if (rb.eos()) {

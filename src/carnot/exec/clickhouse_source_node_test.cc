@@ -56,7 +56,8 @@ using ::testing::_;
 class ClickHouseSourceNodeTest : public ::testing::Test {
  protected:
   static constexpr char kClickHouseImage[] =
-      "src/stirling/source_connectors/socket_tracer/testing/container_images/clickhouse/clickhouse.tar";
+      "src/stirling/source_connectors/socket_tracer/testing/container_images/clickhouse/"
+      "clickhouse.tar";
   static constexpr char kClickHouseReadyMessage[] = "Ready for connections";
   static constexpr int kClickHousePort = 9000;
 
@@ -253,6 +254,7 @@ TEST_F(ClickHouseSourceNodeTest, EmptyResultSet) {
   ch_op->set_username("default");
   ch_op->set_password("test_password");
   ch_op->set_database("default");
+  ch_op->set_insecure(true);
   ch_op->set_query("SELECT id, name, value FROM empty_table");
   ch_op->set_batch_size(1024);
   ch_op->set_streaming(false);
@@ -300,6 +302,7 @@ TEST_F(ClickHouseSourceNodeTest, FilteredQuery) {
   ch_op->set_username("default");
   ch_op->set_password("test_password");
   ch_op->set_database("default");
+  ch_op->set_insecure(true);
   ch_op->set_query("SELECT id, name, value FROM test_table WHERE value > 15.0 ORDER BY id");
   ch_op->set_batch_size(1024);
   ch_op->set_streaming(false);

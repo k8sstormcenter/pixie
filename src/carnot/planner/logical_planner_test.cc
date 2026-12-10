@@ -1072,6 +1072,7 @@ TEST_F(LogicalPlannerTest, ClickHouseSourceNode) {
           EXPECT_THAT(planNode.op().clickhouse_source_op().database(), "pixie");
           EXPECT_THAT(planNode.op().clickhouse_source_op().username(), "user");
           EXPECT_THAT(planNode.op().clickhouse_source_op().password(), "test");
+          EXPECT_FALSE(planNode.op().clickhouse_source_op().insecure());
           has_clickhouse_source = true;
           break;
         }
@@ -1085,6 +1086,36 @@ TEST_F(LogicalPlannerTest, ClickHouseSourceNode) {
   // The actual presence of ClickHouse operators depends on the table configuration
   EXPECT_OK(plan->ToProto());
   EXPECT_TRUE(has_clickhouse_source);
+}
+
+constexpr char kClickHouseSourceInsecureQuery[] = R"pxl(
+import px
+
+df = px.DataFrame('http_events', start_time='-10m', end_time='-5m', clickhouse_dsn='user:test@clickhouse-server:9000/pixie', clickhouse_insecure=True)
+df = df['time_', 'req_headers']
+px.display(df, 'clickhouse_data')
+)pxl";
+
+TEST_F(LogicalPlannerTest, ClickHouseSourceNodeInsecure) {
+  auto planner = LogicalPlanner::Create(info_).ConsumeValueOrDie();
+  auto state = testutils::CreateTwoPEMsOneKelvinPlannerState(testutils::kHttpEventsSchema);
+  auto plan_or_s = planner->Plan(MakeQueryRequest(state, kClickHouseSourceInsecureQuery));
+  ASSERT_OK(plan_or_s);
+  auto plan_pb_or_s = plan_or_s.ConsumeValueOrDie()->ToProto();
+  ASSERT_OK(plan_pb_or_s);
+  auto plan_pb = plan_pb_or_s.ConsumeValueOrDie();
+  int sources = 0;
+  for (const auto& [address, agent_plan] : plan_pb.qb_address_to_plan()) {
+    for (const auto& planFragment : agent_plan.nodes()) {
+      for (const auto& planNode : planFragment.nodes()) {
+        if (planNode.op().op_type() == planpb::OperatorType::CLICKHOUSE_SOURCE_OPERATOR) {
+          EXPECT_TRUE(planNode.op().clickhouse_source_op().insecure());
+          ++sources;
+        }
+      }
+    }
+  }
+  EXPECT_GT(sources, 0);
 }
 
 constexpr char kClickHouseExportQuery[] = R"pxl(
@@ -1133,6 +1164,7 @@ TEST_F(LogicalPlannerTest, ClickHouseExportWithEndpointConfig) {
           EXPECT_EQ(config.host(), "clickhouse.example.com");
           EXPECT_EQ(config.port(), 9000);
           EXPECT_EQ(config.database(), "pixie_db");
+          EXPECT_TRUE(config.insecure());
 
           // Verify column mappings were created
           EXPECT_GT(clickhouse_sink_op.column_mappings_size(), 0);
@@ -1175,7 +1207,8 @@ TEST_F(LogicalPlannerTest, ClickHouseExportWithExplicitEndpoint) {
   auto* endpoint_config = state.mutable_otel_endpoint_config();
   endpoint_config->set_url("default_user:default_pass@default-host:9000/default_db");
 
-  auto plan_or_s = planner->Plan(MakeQueryRequest(state, kClickHouseExportWithExplicitEndpointQuery));
+  auto plan_or_s =
+      planner->Plan(MakeQueryRequest(state, kClickHouseExportWithExplicitEndpointQuery));
   EXPECT_OK(plan_or_s);
   auto plan = plan_or_s.ConsumeValueOrDie();
   EXPECT_OK(plan->ToProto());
@@ -1200,6 +1233,7 @@ TEST_F(LogicalPlannerTest, ClickHouseExportWithExplicitEndpoint) {
           EXPECT_EQ(config.host(), "explicit-host");
           EXPECT_EQ(config.port(), 9001);
           EXPECT_EQ(config.database(), "explicit_db");
+          EXPECT_FALSE(config.insecure());
 
           has_clickhouse_export = true;
           break;

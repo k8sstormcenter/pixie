@@ -23,13 +23,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 
 	log "github.com/sirupsen/logrus"
 )
 
 type alert struct {
-	Rule string
-	Row  []byte
+	Rule      string
+	Namespace string
+	Pod       string
+	Row       []byte
 }
 
 type export struct {
@@ -44,21 +47,29 @@ type engine interface {
 const (
 	sampleAlertsTable = "sample_alerts"
 	sampleQueryRule   = "R0001"
-	sampleQueryTable  = "sample_connections"
+	sampleQueryTable  = "http_events"
 	sampleQuery       = `import px
-df = px.DataFrame(table='conn_stats', start_time='-30s')
+df = px.DataFrame(table='http_events', start_time='-5m')
+df.namespace = df.ctx['namespace']
 df.pod = df.ctx['pod']
-df = df[['time_', 'upid', 'pod', 'remote_addr', 'remote_port', 'bytes_sent', 'bytes_recv']]
+df.hostname = px._exec_hostname()
+df = df[df.pod == '%s/%s']
+df = df[['time_', 'upid', 'namespace', 'pod', 'remote_addr', 'remote_port', 'local_addr', 'local_port',
+         'trace_role', 'encrypted', 'major_version', 'minor_version', 'content_type', 'req_headers',
+         'req_method', 'req_path', 'req_body', 'req_body_size', 'resp_headers', 'resp_status',
+         'resp_message', 'resp_body', 'resp_body_size', 'latency', 'hostname']]
 px.display(df)
 `
 )
+
+var objectName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
 
 type sampleRule struct{}
 
 func (sampleRule) decide(a alert) []export {
 	exports := []export{{Table: sampleAlertsTable}}
-	if a.Rule == sampleQueryRule {
-		exports = append(exports, export{Table: sampleQueryTable, PxL: sampleQuery})
+	if a.Rule == sampleQueryRule && objectName.MatchString(a.Namespace) && objectName.MatchString(a.Pod) {
+		exports = append(exports, export{Table: sampleQueryTable, PxL: fmt.Sprintf(sampleQuery, a.Namespace, a.Pod)})
 	}
 	return exports
 }

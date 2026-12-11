@@ -35,29 +35,45 @@ func (f fakeEngine) decide(a alert) []export {
 }
 
 func TestSampleRuleExportsEveryAlert(t *testing.T) {
-	assert.Equal(t, []export{{Table: "sample_alerts"}}, sampleRule{}.decide(alert{Rule: "R0002"}))
+	assert.Equal(t, []export{{Table: "sample_alerts"}}, sampleRule{}.decide(alert{Rule: "R0002", Namespace: "demo", Pod: "web-1"}))
 	assert.Equal(t, []export{{Table: "sample_alerts"}}, sampleRule{}.decide(alert{}))
 }
 
-func TestSampleRuleQueriesThePEMForAnUnexpectedProcess(t *testing.T) {
-	assert.Equal(t,
-		[]export{{Table: "sample_alerts"}, {Table: "sample_connections", PxL: sampleQuery}},
-		sampleRule{}.decide(alert{Rule: "R0001"}))
-	assert.Contains(t, sampleQuery, "conn_stats")
+func TestSampleRuleAsksThePEMForTheHTTPTrafficOfThePodWithAnUnexpectedProcess(t *testing.T) {
+	got := sampleRule{}.decide(alert{Rule: "R0001", Namespace: "demo", Pod: "web-1"})
+	require.Len(t, got, 2)
+	assert.Equal(t, export{Table: "sample_alerts"}, got[0])
+	assert.Equal(t, "http_events", got[1].Table)
+	assert.Contains(t, got[1].PxL, "px.DataFrame(table='http_events', start_time='-5m')")
+	assert.Contains(t, got[1].PxL, "df = df[df.pod == 'demo/web-1']")
+	assert.NotContains(t, got[1].PxL, "%")
+}
+
+func TestSampleRuleAsksNothingForAPodItCannotName(t *testing.T) {
+	for _, a := range []alert{
+		{Rule: "R0001"},
+		{Rule: "R0001", Namespace: "demo"},
+		{Rule: "R0001", Namespace: "demo", Pod: "web'\nimport os"},
+		{Rule: "R0001", Namespace: "de mo", Pod: "web-1"},
+	} {
+		assert.Equal(t, []export{{Table: "sample_alerts"}}, sampleRule{}.decide(a))
+	}
 }
 
 func TestSampleRuleWritesTheAlertAndTheQueriedRows(t *testing.T) {
-	conns := "{\"remote_port\":80}\n"
-	p := &fakePEM{rows: map[string][]byte{sampleQuery: []byte(conns)}}
+	requests := "{\"req_path\":\"/\"}\n"
+	a := alert{Rule: "R0001", Namespace: "demo", Pod: "web-1", Row: []byte(`{"seq":2}`)}
+	query := sampleRule{}.decide(a)[1].PxL
+	p := &fakePEM{rows: map[string][]byte{query: []byte(requests)}}
 	w := &fakeWriter{}
 	require.NoError(t, handle(context.Background(), sampleRule{}, p, w, alert{Rule: "R0002", Row: []byte(`{"seq":1}`)}))
 	assert.Empty(t, p.queries)
-	require.NoError(t, handle(context.Background(), sampleRule{}, p, w, alert{Rule: "R0001", Row: []byte(`{"seq":2}`)}))
-	assert.Equal(t, []string{sampleQuery}, p.queries)
+	require.NoError(t, handle(context.Background(), sampleRule{}, p, w, a))
+	assert.Equal(t, []string{query}, p.queries)
 	assert.Equal(t, []written{
 		{table: "sample_alerts", rows: "{\"seq\":1}\n"},
 		{table: "sample_alerts", rows: "{\"seq\":2}\n"},
-		{table: "sample_connections", rows: conns},
+		{table: "http_events", rows: requests},
 	}, w.written)
 }
 

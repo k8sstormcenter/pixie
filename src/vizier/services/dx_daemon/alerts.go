@@ -130,7 +130,8 @@ func (s *alertStream) run(ctx context.Context, deliver func(context.Context, ale
 			if err != nil {
 				return err
 			}
-			if err := deliver(ctx, alert{Rule: a.RuleId, Row: row}); err != nil {
+			namespace, pod := workload(a.RuntimeK8SDetails)
+			if err := deliver(ctx, alert{Rule: a.RuleId, Namespace: namespace, Pod: pod, Row: row}); err != nil {
 				return err
 			}
 			s.seq = a.Seq
@@ -140,6 +141,17 @@ func (s *alertStream) run(ctx context.Context, deliver func(context.Context, ale
 		}
 		s.epoch = batch.ProducerEpoch
 	}
+}
+
+func workload(details []byte) (string, string) {
+	var w struct {
+		Namespace string `json:"namespace"`
+		Pod       string `json:"podName"`
+	}
+	if json.Unmarshal(details, &w) != nil {
+		return "", ""
+	}
+	return w.Namespace, w.Pod
 }
 
 func alertRow(a *directpb.Alert) ([]byte, error) {

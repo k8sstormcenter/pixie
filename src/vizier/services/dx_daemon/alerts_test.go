@@ -154,7 +154,11 @@ func TestRunDeliversAlertsAndResumesAfterTheLastOne(t *testing.T) {
 	f := &fakeNodeAgent{batches: [][]*directpb.AlertBatch{
 		{
 			{ProducerEpoch: "e1", Alerts: []*directpb.Alert{
-				{Seq: 7, Hostname: "node-1", EventTimeNs: 1765440000000000001, RuleId: "R0001", Message: "exec", BaseRuntimeMetadata: []byte(`{"a":1}`), MitreTactic: "TA0002"},
+				{
+					Seq: 7, Hostname: "node-1", EventTimeNs: 1765440000000000001, RuleId: "R0001", Message: "exec",
+					BaseRuntimeMetadata: []byte(`{"a":1}`), MitreTactic: "TA0002",
+					RuntimeK8SDetails: []byte(`{"namespace":"demo","podName":"web-1"}`),
+				},
 				{Seq: 8, RuleId: "R0002"},
 			}},
 			{ProducerEpoch: "e1", Alerts: []*directpb.Alert{{Seq: 9, RuleId: "R0001"}}},
@@ -168,9 +172,13 @@ func TestRunDeliversAlertsAndResumesAfterTheLastOne(t *testing.T) {
 	require.Len(t, got, 3)
 	assert.Equal(t, "R0001", got[0].Rule)
 	assert.JSONEq(t, `{"seq":7,"hostname":"node-1","event_time_ns":1765440000000000001,"rule_id":"R0001","message":"exec",
-		"base_runtime_metadata":"{\"a\":1}","runtime_k8s_details":"","runtime_process_details":"","cloud_metadata":"",
+		"base_runtime_metadata":"{\"a\":1}","runtime_k8s_details":"{\"namespace\":\"demo\",\"podName\":\"web-1\"}",
+		"runtime_process_details":"","cloud_metadata":"",
 		"mitre_tactic":"TA0002","mitre_technique":""}`, string(got[0].Row))
+	assert.Equal(t, "demo", got[0].Namespace)
+	assert.Equal(t, "web-1", got[0].Pod)
 	assert.Equal(t, "R0002", got[1].Rule)
+	assert.Equal(t, "", got[1].Pod)
 
 	_, err = collect(s)
 	require.Error(t, err)

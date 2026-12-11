@@ -46,7 +46,7 @@ func setting(name string, fallback string) string {
 }
 
 func main() {
-	var rules engine = noRules{}
+	var rules engine = sampleRule{}
 	p, err := newDirectPEM(setting("DX_PEM_ADDR", ""), setting("PL_JWT_SIGNING_KEY", ""))
 	if err != nil {
 		log.WithError(err).Fatal("PEM not set up")

@@ -33,12 +33,19 @@ func (f fakeEngine) decide(a alert) []export {
 	return f[a.Rule]
 }
 
-func TestNoRulesExportsNothing(t *testing.T) {
+func TestSampleRuleExportsItsOwnAlertsOnly(t *testing.T) {
+	assert.Equal(t, []export{{Table: "sample_alerts"}}, sampleRule{}.decide(alert{Rule: "R0001"}))
+	assert.Empty(t, sampleRule{}.decide(alert{Rule: "R0002"}))
+	assert.Empty(t, sampleRule{}.decide(alert{}))
+}
+
+func TestSampleRuleWritesTheAlertRow(t *testing.T) {
 	p := &fakePEM{}
 	w := &fakeWriter{}
-	require.NoError(t, handle(context.Background(), noRules{}, p, w, alert{Rule: "R0001", Row: []byte(`{}`)}))
+	require.NoError(t, handle(context.Background(), sampleRule{}, p, w, alert{Rule: "R0001", Row: []byte(`{"seq":1}`)}))
+	require.NoError(t, handle(context.Background(), sampleRule{}, p, w, alert{Rule: "R0002", Row: []byte(`{"seq":2}`)}))
 	assert.Empty(t, p.queries)
-	assert.Empty(t, w.written)
+	assert.Equal(t, []written{{table: "sample_alerts", rows: "{\"seq\":1}\n"}}, w.written)
 }
 
 type fakePEM struct {

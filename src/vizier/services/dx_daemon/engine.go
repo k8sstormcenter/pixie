@@ -39,10 +39,18 @@ type engine interface {
 	decide(a alert) []export
 }
 
-type noRules struct{}
+const (
+	sampleRuleID = "R0001"
+	sampleTable  = "sample_alerts"
+)
 
-func (noRules) decide(alert) []export {
-	return nil
+type sampleRule struct{}
+
+func (sampleRule) decide(a alert) []export {
+	if a.Rule != sampleRuleID {
+		return nil
+	}
+	return []export{{Table: sampleTable}}
 }
 
 type querier interface {

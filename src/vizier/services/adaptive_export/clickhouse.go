@@ -29,14 +29,16 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"time"
 )
 
 const (
-	defaultCertFile = "/etc/ch-client/tls.crt"
-	defaultKeyFile  = "/etc/ch-client/tls.key"
-	defaultCAFile   = "/etc/ch-client/ca.crt"
+	defaultCertFile  = "/etc/ch-client/tls.crt"
+	defaultKeyFile   = "/etc/ch-client/tls.key"
+	defaultCAFile    = "/etc/ch-client/ca.crt"
+	defaultSchemaDir = "/etc/adaptive-export/schema"
 )
 
 var (
@@ -105,8 +107,29 @@ func (c *clickHouse) insert(ctx context.Context, table string, rows []byte) erro
 	if !identifier.MatchString(table) {
 		return fmt.Errorf("table %q: %w", table, errNotAnIdentifier)
 	}
-	query := url.Values{"query": {fmt.Sprintf("INSERT INTO %s.%s SETTINGS async_insert=0 FORMAT JSONEachRow", c.database, table)}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+"/?"+query.Encode(), bytes.NewReader(rows))
+	query := fmt.Sprintf("INSERT INTO %s.%s SETTINGS async_insert=0 FORMAT JSONEachRow", c.database, table)
+	return c.post(ctx, url.Values{"query": {query}}, rows)
+}
+
+func (c *clickHouse) prepare(ctx context.Context, dir string) error {
+	files, err := filepath.Glob(filepath.Join(dir, "*.sql"))
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		statement, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		if err := c.post(ctx, url.Values{"database": {c.database}}, statement); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Base(file), err)
+		}
+	}
+	return nil
+}
+
+func (c *clickHouse) post(ctx context.Context, params url.Values, body []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+"/?"+params.Encode(), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

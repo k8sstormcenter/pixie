@@ -89,6 +89,7 @@ func (a *authority) issue(t *testing.T, commonName string) ([]byte, []byte) {
 type request struct {
 	commonName string
 	query      string
+	database   string
 	user       string
 	certAuth   string
 	password   bool
@@ -111,6 +112,7 @@ func newFakeClickHouse(t *testing.T, ca *authority) *fakeClickHouse {
 		f.requests = append(f.requests, request{
 			commonName: r.TLS.PeerCertificates[0].Subject.CommonName,
 			query:      r.URL.Query().Get("query"),
+			database:   r.URL.Query().Get("database"),
 			user:       r.Header.Get("X-ClickHouse-User"),
 			certAuth:   r.Header.Get("X-ClickHouse-SSL-Certificate-Auth"),
 			password:   password || r.Header.Get("X-ClickHouse-Key") != "",
@@ -233,6 +235,57 @@ func TestInsertReportsWhatClickHouseRefuses(t *testing.T) {
 			assert.Contains(t, err.Error(), "does not exist")
 		})
 	}
+}
+
+func TestPrepareAppliesEverySchemaFileInNameOrder(t *testing.T) {
+	ca := newAuthority(t)
+	f := newFakeClickHouse(t, ca)
+	ch, err := newClickHouse(newSettings(t, ca, f.server.URL).get)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "20_second.sql"), []byte("CREATE TABLE IF NOT EXISTS second (a UInt8) ENGINE = Memory"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "10_first.sql"), []byte("CREATE TABLE IF NOT EXISTS first (a UInt8) ENGINE = Memory"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("not a statement"), 0o600))
+
+	require.NoError(t, ch.prepare(context.Background(), dir))
+
+	require.Len(t, f.requests, 2)
+	assert.Equal(t, "CREATE TABLE IF NOT EXISTS first (a UInt8) ENGINE = Memory", f.requests[0].body)
+	assert.Equal(t, "CREATE TABLE IF NOT EXISTS second (a UInt8) ENGINE = Memory", f.requests[1].body)
+	for _, got := range f.requests {
+		assert.Equal(t, "default", got.database)
+		assert.Equal(t, "", got.query)
+		assert.Equal(t, "writer", got.commonName)
+		assert.Equal(t, "adaptive_export", got.user)
+		assert.Equal(t, "on", got.certAuth)
+		assert.False(t, got.password)
+	}
+}
+
+func TestPrepareNamesTheFileClickHouseRefuses(t *testing.T) {
+	ca := newAuthority(t)
+	f := newFakeClickHouse(t, ca)
+	f.status = http.StatusInternalServerError
+	ch, err := newClickHouse(newSettings(t, ca, f.server.URL).get)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "10_first.sql"), []byte("CREATE"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "20_second.sql"), []byte("CREATE"), 0o600))
+
+	err = ch.prepare(context.Background(), dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "10_first.sql")
+	assert.Len(t, f.requests, 1)
+}
+
+func TestPrepareWithoutASchemaAsksNothing(t *testing.T) {
+	ca := newAuthority(t)
+	f := newFakeClickHouse(t, ca)
+	ch, err := newClickHouse(newSettings(t, ca, f.server.URL).get)
+	require.NoError(t, err)
+
+	require.NoError(t, ch.prepare(context.Background(), filepath.Join(t.TempDir(), "absent")))
+	assert.Empty(t, f.requests)
 }
 
 func TestNewClickHouseRefusesAnInsecureSetup(t *testing.T) {

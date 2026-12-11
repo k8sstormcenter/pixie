@@ -30,8 +30,9 @@ import (
 )
 
 const (
-	listenAddr   = ":8080"
-	maxRowsBytes = 8 << 20
+	listenAddr     = ":8080"
+	maxRowsBytes   = 8 << 20
+	prepareTimeout = time.Minute
 )
 
 type store interface {
@@ -82,6 +83,12 @@ func main() {
 	ch, err := newClickHouse(os.Getenv)
 	if err != nil {
 		log.WithError(err).Fatal("ClickHouse is not set up")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), prepareTimeout)
+	err = ch.prepare(ctx, orDefault(os.Getenv("CLICKHOUSE_SCHEMA_DIR"), defaultSchemaDir))
+	cancel()
+	if err != nil {
+		log.WithError(err).Fatal("Schema not applied")
 	}
 	s := &http.Server{
 		Addr:              listenAddr,

@@ -427,6 +427,40 @@ func TestExportResults_EmptyChannel(t *testing.T) {
 	assert.False(t, uploadCalled, "no files should be uploaded for empty channel")
 }
 
+func TestParquetLocalExporter_WritesBelowDir(t *testing.T) {
+	dir := t.TempDir()
+	expID := uuid.Must(uuid.NewV4())
+	e := NewParquetLocalExporter(dir, 100)
+
+	resultCh := make(chan *metrics.ResultRow, 1)
+	resultCh <- &metrics.ResultRow{
+		Timestamp: time.Date(2026, 4, 15, 14, 0, 0, 0, time.UTC),
+		Name:      "rss",
+		Value:     2097152,
+		Tags:      map[string]string{"pod": "server-abc"},
+	}
+	close(resultCh)
+
+	require.NoError(t, e.ExportResults(context.Background(), expID, resultCh))
+	require.NoError(t, e.ExportSpec(context.Background(), expID, "{}", 7))
+	require.NoError(t, e.Close())
+
+	for name, rows := range map[string]int64{"results_0000.parquet": 1, "spec.parquet": 1} {
+		matches, err := filepath.Glob(filepath.Join(dir, "*", "*", "*", expID.String(), name))
+		require.NoError(t, err)
+		require.Len(t, matches, 1, name)
+
+		f, err := os.Open(matches[0])
+		require.NoError(t, err)
+		defer f.Close()
+		stat, err := f.Stat()
+		require.NoError(t, err)
+		pf, err := parquet.OpenFile(f, stat.Size())
+		require.NoError(t, err)
+		assert.Equal(t, rows, pf.NumRows(), name)
+	}
+}
+
 // --- Benchmarks ---
 
 // makeBenchRows generates n buffered rows with the specified number of tag keys.

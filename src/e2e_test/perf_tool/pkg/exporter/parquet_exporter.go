@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 
@@ -68,6 +69,16 @@ func NewParquetGCSExporter(ctx context.Context, bucket, prefix string, batchSize
 	}
 	e.upload = e.uploadToGCS
 	return e, nil
+}
+
+// NewParquetLocalExporter creates an exporter that writes the parquet files below dir.
+func NewParquetLocalExporter(dir string, batchSize int) *ParquetGCSExporter {
+	return &ParquetGCSExporter{
+		batchSize: batchSize,
+		upload: func(_ context.Context, objectPath string, localPath string) error {
+			return copyFile(localPath, filepath.Join(dir, objectPath))
+		},
+	}
 }
 
 // ExportResults consumes metrics from resultCh and writes them as batched parquet files to GCS.
@@ -140,6 +151,9 @@ func (e *ParquetGCSExporter) ExportSpec(ctx context.Context, expID uuid.UUID, en
 
 // Close releases resources held by the exporter.
 func (e *ParquetGCSExporter) Close() error {
+	if e.gcsClient == nil {
+		return nil
+	}
 	return e.gcsClient.Close()
 }
 
@@ -200,6 +214,26 @@ func (e *ParquetGCSExporter) uploadToGCS(ctx context.Context, objectPath string,
 		return fmt.Errorf("failed to finalize GCS upload: %w", err)
 	}
 	return nil
+}
+
+func copyFile(src string, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 // collectTagKeys returns a sorted list of unique tag keys across all rows.

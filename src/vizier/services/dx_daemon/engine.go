@@ -40,17 +40,25 @@ type engine interface {
 }
 
 const (
-	sampleRuleID = "R0001"
-	sampleTable  = "sample_alerts"
+	sampleAlertsTable = "sample_alerts"
+	sampleQueryRule   = "R0001"
+	sampleQueryTable  = "sample_connections"
+	sampleQuery       = `import px
+df = px.DataFrame(table='conn_stats', start_time='-30s')
+df.pod = df.ctx['pod']
+df = df[['time_', 'upid', 'pod', 'remote_addr', 'remote_port', 'bytes_sent', 'bytes_recv']]
+px.display(df)
+`
 )
 
 type sampleRule struct{}
 
 func (sampleRule) decide(a alert) []export {
-	if a.Rule != sampleRuleID {
-		return nil
+	exports := []export{{Table: sampleAlertsTable}}
+	if a.Rule == sampleQueryRule {
+		exports = append(exports, export{Table: sampleQueryTable, PxL: sampleQuery})
 	}
-	return []export{{Table: sampleTable}}
+	return exports
 }
 
 type querier interface {

@@ -33,19 +33,31 @@ func (f fakeEngine) decide(a alert) []export {
 	return f[a.Rule]
 }
 
-func TestSampleRuleExportsItsOwnAlertsOnly(t *testing.T) {
-	assert.Equal(t, []export{{Table: "sample_alerts"}}, sampleRule{}.decide(alert{Rule: "R0001"}))
-	assert.Empty(t, sampleRule{}.decide(alert{Rule: "R0002"}))
-	assert.Empty(t, sampleRule{}.decide(alert{}))
+func TestSampleRuleExportsEveryAlert(t *testing.T) {
+	assert.Equal(t, []export{{Table: "sample_alerts"}}, sampleRule{}.decide(alert{Rule: "R0002"}))
+	assert.Equal(t, []export{{Table: "sample_alerts"}}, sampleRule{}.decide(alert{}))
 }
 
-func TestSampleRuleWritesTheAlertRow(t *testing.T) {
-	p := &fakePEM{}
+func TestSampleRuleQueriesThePEMForAnUnexpectedProcess(t *testing.T) {
+	assert.Equal(t,
+		[]export{{Table: "sample_alerts"}, {Table: "sample_connections", PxL: sampleQuery}},
+		sampleRule{}.decide(alert{Rule: "R0001"}))
+	assert.Contains(t, sampleQuery, "conn_stats")
+}
+
+func TestSampleRuleWritesTheAlertAndTheQueriedRows(t *testing.T) {
+	conns := "{\"remote_port\":80}\n"
+	p := &fakePEM{rows: map[string][]byte{sampleQuery: []byte(conns)}}
 	w := &fakeWriter{}
-	require.NoError(t, handle(context.Background(), sampleRule{}, p, w, alert{Rule: "R0001", Row: []byte(`{"seq":1}`)}))
-	require.NoError(t, handle(context.Background(), sampleRule{}, p, w, alert{Rule: "R0002", Row: []byte(`{"seq":2}`)}))
+	require.NoError(t, handle(context.Background(), sampleRule{}, p, w, alert{Rule: "R0002", Row: []byte(`{"seq":1}`)}))
 	assert.Empty(t, p.queries)
-	assert.Equal(t, []written{{table: "sample_alerts", rows: "{\"seq\":1}\n"}}, w.written)
+	require.NoError(t, handle(context.Background(), sampleRule{}, p, w, alert{Rule: "R0001", Row: []byte(`{"seq":2}`)}))
+	assert.Equal(t, []string{sampleQuery}, p.queries)
+	assert.Equal(t, []written{
+		{table: "sample_alerts", rows: "{\"seq\":1}\n"},
+		{table: "sample_alerts", rows: "{\"seq\":2}\n"},
+		{table: "sample_connections", rows: conns},
+	}, w.written)
 }
 
 type fakePEM struct {

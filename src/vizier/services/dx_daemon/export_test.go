@@ -53,7 +53,9 @@ func TestWriteReportsARefusal(t *testing.T) {
 	defer s.Close()
 
 	e := &adaptiveExport{client: s.Client(), url: s.URL + "/rows"}
-	assert.Error(t, e.write(context.Background(), "alerts", []byte("{}\n")))
+	err := e.write(context.Background(), "alerts", []byte("{}\n"))
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, errUnreachable)
 }
 
 func TestWriteReportsAnUnreachableExport(t *testing.T) {
@@ -61,5 +63,5 @@ func TestWriteReportsAnUnreachableExport(t *testing.T) {
 	s.Close()
 
 	e := &adaptiveExport{client: s.Client(), url: s.URL + "/rows"}
-	assert.Error(t, e.write(context.Background(), "alerts", []byte("{}\n")))
+	assert.ErrorIs(t, e.write(context.Background(), "alerts", []byte("{}\n")), errUnreachable)
 }

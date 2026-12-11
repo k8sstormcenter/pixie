@@ -21,10 +21,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 )
+
+var errUnreachable = errors.New("adaptive export is unreachable")
 
 type adaptiveExport struct {
 	client *http.Client
@@ -39,7 +42,7 @@ func (e *adaptiveExport) write(ctx context.Context, table string, rows []byte) e
 	}
 	resp, err := e.client.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", errUnreachable, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {

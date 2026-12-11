@@ -108,7 +108,7 @@ func (s *alertStream) token() (string, error) {
 	return string(signed), err
 }
 
-func (s *alertStream) run(ctx context.Context, deliver func(context.Context, alert)) error {
+func (s *alertStream) run(ctx context.Context, deliver func(context.Context, alert) error) error {
 	token, err := s.token()
 	if err != nil {
 		return err
@@ -130,7 +130,9 @@ func (s *alertStream) run(ctx context.Context, deliver func(context.Context, ale
 			if err != nil {
 				return err
 			}
-			deliver(ctx, alert{Rule: a.RuleId, Row: row})
+			if err := deliver(ctx, alert{Rule: a.RuleId, Row: row}); err != nil {
+				return err
+			}
 			s.seq = a.Seq
 		}
 		if len(batch.Alerts) == 0 && batch.Gap && batch.OldestSeq > 0 {

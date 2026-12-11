@@ -23,6 +23,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	log "github.com/sirupsen/logrus"
 )
 
 type alert struct {
@@ -89,4 +91,19 @@ func handle(ctx context.Context, e engine, p querier, w writer, a alert) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func deliverTo(e engine, p querier, w writer) func(context.Context, alert) error {
+	return func(ctx context.Context, a alert) error {
+		ctx, cancel := context.WithTimeout(ctx, exportTimeout)
+		defer cancel()
+		err := handle(ctx, e, p, w, a)
+		if errors.Is(err, errUnreachable) {
+			return err
+		}
+		if err != nil {
+			log.WithError(err).WithField("rule", a.Rule).Warn("Alert not exported in full")
+		}
+		return nil
+	}
 }

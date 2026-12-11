@@ -26,6 +26,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -116,8 +117,37 @@ func collect(s *alertStream) ([]alert, error) {
 	var got []alert
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := s.run(ctx, func(_ context.Context, a alert) { got = append(got, a) })
+	err := s.run(ctx, func(_ context.Context, a alert) error {
+		got = append(got, a)
+		return nil
+	})
 	return got, err
+}
+
+func TestRunHoldsAtAnAlertThatWasNotDelivered(t *testing.T) {
+	f := &fakeNodeAgent{batches: [][]*directpb.AlertBatch{
+		{{ProducerEpoch: "e1", Alerts: []*directpb.Alert{{Seq: 7, RuleId: "R0001"}, {Seq: 8, RuleId: "R0002"}, {Seq: 9, RuleId: "R0001"}}}},
+		{},
+	}}
+	s := newTestStream(t, f)
+	refused := errors.New("not delivered")
+	var got []string
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := s.run(ctx, func(_ context.Context, a alert) error {
+		got = append(got, a.Rule)
+		if a.Rule == "R0002" {
+			return refused
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, refused)
+	assert.Equal(t, []string{"R0001", "R0002"}, got)
+
+	_, err = collect(s)
+	require.Error(t, err)
+	require.Len(t, f.requests, 2)
+	assert.Equal(t, uint64(7), f.requests[1].SinceSeq)
 }
 
 func TestRunDeliversAlertsAndResumesAfterTheLastOne(t *testing.T) {

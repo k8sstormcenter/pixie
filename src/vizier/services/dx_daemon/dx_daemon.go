@@ -61,13 +61,7 @@ func main() {
 	}
 	log.WithField("export", e.url).Info("Starting dx daemon")
 	for {
-		err := s.run(context.Background(), func(ctx context.Context, a alert) {
-			ctx, cancel := context.WithTimeout(ctx, exportTimeout)
-			defer cancel()
-			if err := handle(ctx, rules, p, e, a); err != nil {
-				log.WithError(err).WithField("rule", a.Rule).Warn("Alert not exported in full")
-			}
-		})
+		err := s.run(context.Background(), deliverTo(rules, p, e))
 		log.WithError(err).Warn("Alert stream ended")
 		time.Sleep(retryInterval)
 	}

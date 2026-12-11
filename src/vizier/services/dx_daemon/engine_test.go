@@ -21,6 +21,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -125,4 +126,17 @@ func TestHandle(t *testing.T) {
 		assert.Error(t, handle(context.Background(), k, p, w, a))
 		assert.Equal(t, []written{{table: "alerts", rows: "{\"rule_id\":\"R0001\"}\n"}}, w.written)
 	})
+}
+
+func TestDeliverHoldsTheAlertOnlyWhileTheExportIsUnreachable(t *testing.T) {
+	a := alert{Rule: "R0001", Row: []byte(`{}`)}
+	k := fakeEngine{"R0001": {{Table: "alerts"}, {Table: "http_events", PxL: "http"}}}
+
+	unreachable := &fakeWriter{err: map[string]error{"alerts": fmt.Errorf("%w: refused", errUnreachable)}}
+	assert.ErrorIs(t, deliverTo(k, &fakePEM{}, unreachable)(context.Background(), a), errUnreachable)
+
+	refusing := &fakeWriter{err: map[string]error{"alerts": errors.New("answered 502")}}
+	assert.NoError(t, deliverTo(k, &fakePEM{}, refusing)(context.Background(), a))
+
+	assert.NoError(t, deliverTo(k, &fakePEM{err: errors.New("no PEM")}, &fakeWriter{})(context.Background(), a))
 }

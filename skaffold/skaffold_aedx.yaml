@@ -1,0 +1,27 @@
+---
+apiVersion: skaffold/v4beta1
+kind: Config
+build:
+  artifacts:
+  - image: vizier-adaptive_export_server_image
+    context: .
+    bazel:
+      target: //src/vizier/services/adaptive_export:adaptive_export_server_image.tar
+      args:
+      - --config=x86_64_sysroot
+      - --compilation_mode=opt
+  - image: vizier-dx_daemon_image
+    context: .
+    bazel:
+      target: //src/vizier/services/dx_daemon:dx_daemon_image.tar
+      args:
+      - --config=x86_64_sysroot
+      - --compilation_mode=opt
+  tagPolicy:
+    dateTime: {}
+  local:
+    push: true
+manifests:
+  kustomize:
+    paths:
+    - k8s/aedx

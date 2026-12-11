@@ -39,6 +39,10 @@ import (
 	"px.dev/pixie/src/e2e_test/perf_tool/pkg/pixie"
 )
 
+type scriptExecutor interface {
+	ExecuteScript(ctx context.Context, pxl string, mux pxapi.TableMuxer) (*pxapi.ScriptResults, error)
+}
+
 type pxlScriptRecorderImpl struct {
 	pxCtx    *pixie.Context
 	spec     *experimentpb.PxLScriptSpec
@@ -47,7 +51,7 @@ type pxlScriptRecorderImpl struct {
 
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
-	vz     *pxapi.VizierClient
+	vz     scriptExecutor
 	script string
 }
 
@@ -151,6 +155,9 @@ func (r *pxlScriptRecorderImpl) runPeriodicScript(ctx context.Context) error {
 
 func (r *pxlScriptRecorderImpl) executeScript(ctx context.Context) error {
 	rs, err := r.vz.ExecuteScript(ctx, r.script, r)
+	if errIsCanceled(err) {
+		return nil
+	}
 	if err != nil {
 		log.WithError(err).Error("failed to ExecuteScript for pxl script recorder")
 		return err

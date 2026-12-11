@@ -15,6 +15,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//bazel:pl_build_system.bzl", "pl_go_test")
 
 go_library(
     name = "metrics",
@@ -47,5 +48,17 @@ go_library(
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//status",
         "@org_golang_x_sync//errgroup",
+    ],
+)
+
+pl_go_test(
+    name = "metrics_test",
+    srcs = ["pxl_script_recorder_test.go"],
+    embed = [":metrics"],
+    deps = [
+        "//src/api/go/pxapi",
+        "@com_github_stretchr_testify//assert",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
     ],
 )

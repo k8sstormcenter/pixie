@@ -16,10 +16,19 @@ spec:
       - name: app
         image: vizier-dx_daemon_image:latest
         env:
-        - name: NODE_NAME
+        - name: HOST_IP
           valueFrom:
             fieldRef:
-              fieldPath: spec.nodeName
+              fieldPath: status.hostIP
+        - name: DX_PEM_ADDR
+          value: $(HOST_IP):50305
+        - name: DX_ALERTS_ADDR
+          value: $(HOST_IP):50405
+        - name: PL_JWT_SIGNING_KEY
+          valueFrom:
+            secretKeyRef:
+              name: pl-cluster-secrets
+              key: jwt-signing-key
         resources:
           requests:
             cpu: 10m
@@ -33,6 +42,14 @@ spec:
             - ALL
           seccompProfile:
             type: RuntimeDefault
+        volumeMounts:
+        - name: alerts-key
+          mountPath: /etc/dx-alerts
+          readOnly: true
+      volumes:
+      - name: alerts-key
+        secret:
+          secretName: node-agent-direct-jwt
       securityContext:
         runAsUser: 10100
         runAsGroup: 10100

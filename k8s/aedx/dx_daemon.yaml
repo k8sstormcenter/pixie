@@ -27,7 +27,7 @@ spec:
         - name: PL_JWT_SIGNING_KEY
           valueFrom:
             secretKeyRef:
-              name: pl-cluster-secrets
+              name: dx-pem-direct
               key: jwt-signing-key
         resources:
           requests:

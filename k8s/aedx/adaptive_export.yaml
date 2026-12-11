@@ -18,11 +18,20 @@ spec:
         image: vizier-adaptive_export_server_image:latest
         env:
         - name: CLICKHOUSE_ENDPOINT
-          value: https://clickhouse:8443
+          valueFrom:
+            configMapKeyRef:
+              name: adaptive-export-clickhouse
+              key: endpoint
         - name: CLICKHOUSE_DATABASE
-          value: default
+          valueFrom:
+            configMapKeyRef:
+              name: adaptive-export-clickhouse
+              key: database
         - name: CLICKHOUSE_USER
-          value: adaptive_export
+          valueFrom:
+            configMapKeyRef:
+              name: adaptive-export-clickhouse
+              key: user
         ports:
         - containerPort: 8080
         readinessProbe:
@@ -50,10 +59,16 @@ spec:
         - name: clickhouse-client
           mountPath: /etc/ch-client
           readOnly: true
+        - name: schema
+          mountPath: /etc/adaptive-export/schema
+          readOnly: true
       volumes:
       - name: clickhouse-client
         secret:
           secretName: adaptive-export-clickhouse-tls
+      - name: schema
+        configMap:
+          name: adaptive-export-schema
       securityContext:
         runAsUser: 10100
         runAsGroup: 10100

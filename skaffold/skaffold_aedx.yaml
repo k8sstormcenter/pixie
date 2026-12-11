@@ -59,7 +59,8 @@ deploy:
               exit 1
             fi
             if ! have secret aedx-rows-token; then
-              apply secret generic aedx-rows-token --from-literal=token="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
+              token=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
+              apply secret generic aedx-rows-token --from-literal=token="$token"
             fi
             signing=$(value "$vizier" pl-cluster-secrets jwt-signing-key)
             key=$(value "$agent" node-agent-direct-jwt key.pem)

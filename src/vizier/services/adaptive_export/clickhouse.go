@@ -23,23 +23,27 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"embed"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"time"
 )
 
 const (
-	defaultCertFile  = "/etc/ch-client/tls.crt"
-	defaultKeyFile   = "/etc/ch-client/tls.key"
-	defaultCAFile    = "/etc/ch-client/ca.crt"
-	defaultSchemaDir = "/etc/adaptive-export/schema"
+	defaultCertFile = "/etc/ch-client/tls.crt"
+	defaultKeyFile  = "/etc/ch-client/tls.key"
+	defaultCAFile   = "/etc/ch-client/ca.crt"
+	schemaDir       = "schema"
 )
+
+//go:embed schema/*.sql
+var shipped embed.FS
 
 var (
 	identifier         = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -111,18 +115,18 @@ func (c *clickHouse) insert(ctx context.Context, table string, rows []byte) erro
 	return c.post(ctx, url.Values{"query": {query}}, rows)
 }
 
-func (c *clickHouse) prepare(ctx context.Context, dir string) error {
-	files, err := filepath.Glob(filepath.Join(dir, "*.sql"))
+func (c *clickHouse) prepare(ctx context.Context, schema fs.FS) error {
+	files, err := fs.Glob(schema, "*.sql")
 	if err != nil {
 		return err
 	}
 	for _, file := range files {
-		statement, err := os.ReadFile(file)
+		statement, err := fs.ReadFile(schema, file)
 		if err != nil {
 			return err
 		}
 		if err := c.post(ctx, url.Values{"database": {c.database}}, statement); err != nil {
-			return fmt.Errorf("%s: %w", filepath.Base(file), err)
+			return fmt.Errorf("%s: %w", file, err)
 		}
 	}
 	return nil

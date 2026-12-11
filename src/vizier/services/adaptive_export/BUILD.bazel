@@ -23,6 +23,12 @@ go_library(
         "adaptive_export_server.go",
         "clickhouse.go",
     ],
+    embedsrcs = [
+        "schema/conn_stats.sql",
+        "schema/dns_events.sql",
+        "schema/http_events.sql",
+        "schema/sample_alerts.sql",
+    ],
     importpath = "px.dev/pixie/src/vizier/services/adaptive_export",
     visibility = ["//visibility:private"],
     deps = ["@com_github_sirupsen_logrus//:logrus"],

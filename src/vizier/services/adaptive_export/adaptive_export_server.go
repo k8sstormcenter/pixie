@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"time"
@@ -84,8 +85,12 @@ func main() {
 	if err != nil {
 		log.WithError(err).Fatal("ClickHouse is not set up")
 	}
+	schema, err := fs.Sub(shipped, schemaDir)
+	if err != nil {
+		log.WithError(err).Fatal("Schema not readable")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), prepareTimeout)
-	err = ch.prepare(ctx, orDefault(os.Getenv("CLICKHOUSE_SCHEMA_DIR"), defaultSchemaDir))
+	err = ch.prepare(ctx, schema)
 	cancel()
 	if err != nil {
 		log.WithError(err).Fatal("Schema not applied")

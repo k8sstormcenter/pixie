@@ -59,16 +59,10 @@ spec:
         - name: clickhouse-client
           mountPath: /etc/ch-client
           readOnly: true
-        - name: schema
-          mountPath: /etc/adaptive-export/schema
-          readOnly: true
       volumes:
       - name: clickhouse-client
         secret:
           secretName: adaptive-export-clickhouse-tls
-      - name: schema
-        configMap:
-          name: adaptive-export-schema
       securityContext:
         runAsUser: 10100
         runAsGroup: 10100

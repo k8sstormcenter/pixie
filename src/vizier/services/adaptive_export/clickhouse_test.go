@@ -28,13 +28,16 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"io"
+	"io/fs"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -242,12 +245,13 @@ func TestPrepareAppliesEverySchemaFileInNameOrder(t *testing.T) {
 	f := newFakeClickHouse(t, ca)
 	ch, err := newClickHouse(newSettings(t, ca, f.server.URL).get)
 	require.NoError(t, err)
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "20_second.sql"), []byte("CREATE TABLE IF NOT EXISTS second (a UInt8) ENGINE = Memory"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "10_first.sql"), []byte("CREATE TABLE IF NOT EXISTS first (a UInt8) ENGINE = Memory"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("not a statement"), 0o600))
+	schema := fstest.MapFS{
+		"20_second.sql": {Data: []byte("CREATE TABLE IF NOT EXISTS second (a UInt8) ENGINE = Memory")},
+		"10_first.sql":  {Data: []byte("CREATE TABLE IF NOT EXISTS first (a UInt8) ENGINE = Memory")},
+		"notes.txt":     {Data: []byte("not a statement")},
+	}
 
-	require.NoError(t, ch.prepare(context.Background(), dir))
+	require.NoError(t, ch.prepare(context.Background(), schema))
 
 	require.Len(t, f.requests, 2)
 	assert.Equal(t, "CREATE TABLE IF NOT EXISTS first (a UInt8) ENGINE = Memory", f.requests[0].body)
@@ -268,24 +272,37 @@ func TestPrepareNamesTheFileClickHouseRefuses(t *testing.T) {
 	f.status = http.StatusInternalServerError
 	ch, err := newClickHouse(newSettings(t, ca, f.server.URL).get)
 	require.NoError(t, err)
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "10_first.sql"), []byte("CREATE"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "20_second.sql"), []byte("CREATE"), 0o600))
+	schema := fstest.MapFS{
+		"10_first.sql":  {Data: []byte("CREATE")},
+		"20_second.sql": {Data: []byte("CREATE")},
+	}
 
-	err = ch.prepare(context.Background(), dir)
+	err = ch.prepare(context.Background(), schema)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "10_first.sql")
 	assert.Len(t, f.requests, 1)
 }
 
-func TestPrepareWithoutASchemaAsksNothing(t *testing.T) {
+func TestShippedSchemaCreatesTheAlertTableAndTheBasicPixieTables(t *testing.T) {
 	ca := newAuthority(t)
 	f := newFakeClickHouse(t, ca)
 	ch, err := newClickHouse(newSettings(t, ca, f.server.URL).get)
 	require.NoError(t, err)
 
-	require.NoError(t, ch.prepare(context.Background(), filepath.Join(t.TempDir(), "absent")))
-	assert.Empty(t, f.requests)
+	schema, err := fs.Sub(shipped, schemaDir)
+	require.NoError(t, err)
+	require.NoError(t, ch.prepare(context.Background(), schema))
+
+	var tables []string
+	for _, got := range f.requests {
+		statement := strings.Fields(got.body)
+		require.Greater(t, len(statement), 6)
+		assert.Equal(t, []string{"CREATE", "TABLE", "IF", "NOT", "EXISTS"}, statement[:5])
+		assert.NotContains(t, statement[5], ".")
+		assert.NotContains(t, got.body, ";")
+		tables = append(tables, statement[5])
+	}
+	assert.Equal(t, []string{"conn_stats", "dns_events", "http_events", "sample_alerts"}, tables)
 }
 
 func TestNewClickHouseRefusesAnInsecureSetup(t *testing.T) {

@@ -5,8 +5,3 @@ namespace: aedx
 resources:
 - adaptive_export.yaml
 - dx_daemon.yaml
-configMapGenerator:
-- name: adaptive-export-schema
-  files:
-  - sample_alerts.sql
-  - sample_connections.sql

@@ -1,0 +1,109 @@
+/*
+ * Copyright 2018- The Pixie Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package main
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type fakeEngine map[string][]export
+
+func (f fakeEngine) decide(a alert) []export {
+	return f[a.Rule]
+}
+
+func TestNoRulesExportsNothing(t *testing.T) {
+	p := &fakePEM{}
+	w := &fakeWriter{}
+	require.NoError(t, handle(context.Background(), noRules{}, p, w, alert{Rule: "R0001", Row: []byte(`{}`)}))
+	assert.Empty(t, p.queries)
+	assert.Empty(t, w.written)
+}
+
+type fakePEM struct {
+	rows    map[string][]byte
+	err     error
+	queries []string
+}
+
+func (f *fakePEM) query(_ context.Context, pxl string) ([]byte, error) {
+	f.queries = append(f.queries, pxl)
+	return f.rows[pxl], f.err
+}
+
+type written struct {
+	table string
+	rows  string
+}
+
+type fakeWriter struct {
+	err     map[string]error
+	written []written
+}
+
+func (f *fakeWriter) write(_ context.Context, table string, rows []byte) error {
+	if err := f.err[table]; err != nil {
+		return err
+	}
+	f.written = append(f.written, written{table: table, rows: string(rows)})
+	return nil
+}
+
+func TestHandle(t *testing.T) {
+	a := alert{Rule: "R0001", Row: []byte(`{"rule_id":"R0001"}`)}
+	k := fakeEngine{
+		"R0001": {{Table: "alerts"}, {Table: "http_events", PxL: "http"}, {Table: "dns_events", PxL: "dns"}},
+	}
+	httpRows := "{\"latency\":1}\n{\"latency\":2}\n"
+
+	t.Run("the alert and the rows its rule asks for are written", func(t *testing.T) {
+		p := &fakePEM{rows: map[string][]byte{"http": []byte(httpRows)}}
+		w := &fakeWriter{}
+		require.NoError(t, handle(context.Background(), k, p, w, a))
+		assert.Equal(t, []string{"http", "dns"}, p.queries)
+		assert.Equal(t, []written{{table: "alerts", rows: "{\"rule_id\":\"R0001\"}\n"}, {table: "http_events", rows: httpRows}}, w.written)
+	})
+
+	t.Run("an alert no rule names is dropped", func(t *testing.T) {
+		p := &fakePEM{}
+		w := &fakeWriter{}
+		require.NoError(t, handle(context.Background(), k, p, w, alert{Rule: "R0002", Row: []byte(`{}`)}))
+		assert.Empty(t, p.queries)
+		assert.Empty(t, w.written)
+	})
+
+	t.Run("one failing export does not stop the others", func(t *testing.T) {
+		p := &fakePEM{rows: map[string][]byte{"http": []byte(httpRows)}}
+		w := &fakeWriter{err: map[string]error{"alerts": errors.New("refused")}}
+		assert.Error(t, handle(context.Background(), k, p, w, a))
+		assert.Equal(t, []written{{table: "http_events", rows: httpRows}}, w.written)
+	})
+
+	t.Run("a failing query is reported and nothing is written for it", func(t *testing.T) {
+		p := &fakePEM{err: errors.New("unreachable")}
+		w := &fakeWriter{}
+		assert.Error(t, handle(context.Background(), k, p, w, a))
+		assert.Equal(t, []written{{table: "alerts", rows: "{\"rule_id\":\"R0001\"}\n"}}, w.written)
+	})
+}

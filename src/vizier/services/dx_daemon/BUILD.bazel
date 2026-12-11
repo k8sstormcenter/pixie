@@ -17,12 +17,30 @@
 load("@io_bazel_rules_go//go:def.bzl", "go_library")
 load("//bazel:pl_build_system.bzl", "pl_go_binary", "pl_go_image", "pl_go_test")
 
+# gazelle:resolve go px.dev/pixie/src/vizier/services/dx_daemon/directpb //src/vizier/services/dx_daemon/directpb:direct_pl_go_proto
+
 go_library(
     name = "dx_daemon_lib",
-    srcs = ["dx_daemon.go"],
+    srcs = [
+        "alerts.go",
+        "dx_daemon.go",
+        "engine.go",
+        "export.go",
+        "pem.go",
+    ],
     importpath = "px.dev/pixie/src/vizier/services/dx_daemon",
     visibility = ["//visibility:private"],
-    deps = ["@com_github_sirupsen_logrus//:logrus"],
+    deps = [
+        "//src/api/proto/vizierpb:vizier_pl_go_proto",
+        "//src/shared/services/utils",
+        "//src/vizier/services/dx_daemon/directpb:direct_pl_go_proto",
+        "@com_github_lestrrat_go_jwx//jwa",
+        "@com_github_lestrrat_go_jwx//jwt",
+        "@com_github_sirupsen_logrus//:logrus",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//credentials",
+        "@org_golang_google_grpc//metadata",
+    ],
 )
 
 pl_go_binary(
@@ -33,11 +51,26 @@ pl_go_binary(
 
 pl_go_test(
     name = "dx_daemon_test",
-    srcs = ["dx_daemon_test.go"],
+    srcs = [
+        "alerts_test.go",
+        "engine_test.go",
+        "export_test.go",
+        "pem_test.go",
+    ],
     embed = [":dx_daemon_lib"],
     deps = [
+        "//src/api/proto/vizierpb:vizier_pl_go_proto",
+        "//src/shared/services/utils",
+        "//src/vizier/services/dx_daemon/directpb:direct_pl_go_proto",
+        "@com_github_lestrrat_go_jwx//jwa",
+        "@com_github_lestrrat_go_jwx//jwt",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//credentials",
+        "@org_golang_google_grpc//metadata",
+        "@org_golang_google_grpc//status",
     ],
 )
 

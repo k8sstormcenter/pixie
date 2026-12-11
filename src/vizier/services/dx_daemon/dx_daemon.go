@@ -19,9 +19,7 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
-	"fmt"
+	"context"
 	"net/http"
 	"os"
 	"time"
@@ -30,38 +28,47 @@ import (
 )
 
 const (
-	defaultExportURL = "http://adaptive-export:8080/rows"
-	beatInterval     = 30 * time.Second
+	defaultExportURL     = "http://adaptive-export:8080/rows"
+	defaultAlertsKeyFile = "/etc/dx-alerts/key.pem"
+	exportTimeout        = 30 * time.Second
+	retryInterval        = 5 * time.Second
 )
 
-func beat(client *http.Client, url string, node string) error {
-	body, err := json.Marshal([]map[string]string{{"node": node}})
-	if err != nil {
-		return err
+func setting(name string, fallback string) string {
+	value := os.Getenv(name)
+	if value == "" {
+		value = fallback
 	}
-	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
-	if err != nil {
-		return err
+	if value == "" {
+		log.WithField("name", name).Fatal("Setting is missing")
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("adaptive export answered %s", resp.Status)
-	}
-	return nil
+	return value
 }
 
 func main() {
-	url := os.Getenv("DX_EXPORT_URL")
-	if url == "" {
-		url = defaultExportURL
+	var rules engine = noRules{}
+	p, err := newDirectPEM(setting("DX_PEM_ADDR", ""), setting("PL_JWT_SIGNING_KEY", ""))
+	if err != nil {
+		log.WithError(err).Fatal("PEM not set up")
 	}
-	node := os.Getenv("NODE_NAME")
-	client := &http.Client{Timeout: 10 * time.Second}
-	log.WithField("url", url).WithField("node", node).Info("Starting dx daemon")
+	s, err := newAlertStream(setting("DX_ALERTS_ADDR", ""), setting("DX_ALERTS_KEY_FILE", defaultAlertsKeyFile))
+	if err != nil {
+		log.WithError(err).Fatal("Alert stream not set up")
+	}
+	e := &adaptiveExport{
+		client: &http.Client{Timeout: exportTimeout},
+		url:    setting("DX_EXPORT_URL", defaultExportURL),
+	}
+	log.WithField("export", e.url).Info("Starting dx daemon")
 	for {
-		if err := beat(client, url, node); err != nil {
-			log.WithError(err).Warn("Row not sent")
-		}
-		time.Sleep(beatInterval)
+		err := s.run(context.Background(), func(ctx context.Context, a alert) {
+			ctx, cancel := context.WithTimeout(ctx, exportTimeout)
+			defer cancel()
+			if err := handle(ctx, rules, p, e, a); err != nil {
+				log.WithError(err).WithField("rule", a.Rule).Warn("Alert not exported in full")
+			}
+		})
+		log.WithError(err).Warn("Alert stream ended")
+		time.Sleep(retryInterval)
 	}
 }

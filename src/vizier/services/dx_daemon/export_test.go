@@ -19,6 +19,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,33 +29,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestBeat(t *testing.T) {
-	var method, body string
+func TestWrite(t *testing.T) {
+	var method, table, body string
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, err := io.ReadAll(r.Body)
 		assert.NoError(t, err)
-		method, body = r.Method, string(b)
+		method, table, body = r.Method, r.URL.Query().Get("table"), string(b)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer s.Close()
 
-	require.NoError(t, beat(s.Client(), s.URL, "node-1"))
+	e := &adaptiveExport{client: s.Client(), url: s.URL + "/rows"}
+	require.NoError(t, e.write(context.Background(), "http events", []byte("{\"latency\":1}\n")))
 	assert.Equal(t, http.MethodPost, method)
-	assert.JSONEq(t, `[{"node":"node-1"}]`, body)
+	assert.Equal(t, "http events", table)
+	assert.Equal(t, "{\"latency\":1}\n", body)
 }
 
-func TestBeatReportsARefusal(t *testing.T) {
+func TestWriteReportsARefusal(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusBadGateway)
 	}))
 	defer s.Close()
 
-	assert.Error(t, beat(s.Client(), s.URL, "node-1"))
+	e := &adaptiveExport{client: s.Client(), url: s.URL + "/rows"}
+	assert.Error(t, e.write(context.Background(), "alerts", []byte("{}\n")))
 }
 
-func TestBeatReportsAnUnreachableExport(t *testing.T) {
+func TestWriteReportsAnUnreachableExport(t *testing.T) {
 	s := httptest.NewServer(http.NotFoundHandler())
 	s.Close()
 
-	assert.Error(t, beat(s.Client(), s.URL, "node-1"))
+	e := &adaptiveExport{client: s.Client(), url: s.URL + "/rows"}
+	assert.Error(t, e.write(context.Background(), "alerts", []byte("{}\n")))
 }

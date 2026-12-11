@@ -19,7 +19,10 @@ load("//bazel:pl_build_system.bzl", "pl_go_binary", "pl_go_image", "pl_go_test")
 
 go_library(
     name = "adaptive_export_lib",
-    srcs = ["adaptive_export_server.go"],
+    srcs = [
+        "adaptive_export_server.go",
+        "clickhouse.go",
+    ],
     importpath = "px.dev/pixie/src/vizier/services/adaptive_export",
     visibility = ["//visibility:private"],
     deps = ["@com_github_sirupsen_logrus//:logrus"],
@@ -33,7 +36,10 @@ pl_go_binary(
 
 pl_go_test(
     name = "adaptive_export_test",
-    srcs = ["adaptive_export_server_test.go"],
+    srcs = [
+        "adaptive_export_server_test.go",
+        "clickhouse_test.go",
+    ],
     embed = [":adaptive_export_lib"],
     deps = [
         "@com_github_stretchr_testify//assert",

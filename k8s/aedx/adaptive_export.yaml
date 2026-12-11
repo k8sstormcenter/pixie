@@ -16,6 +16,13 @@ spec:
       containers:
       - name: app
         image: vizier-adaptive_export_server_image:latest
+        env:
+        - name: CLICKHOUSE_ENDPOINT
+          value: https://clickhouse:8443
+        - name: CLICKHOUSE_DATABASE
+          value: default
+        - name: CLICKHOUSE_USER
+          value: adaptive_export
         ports:
         - containerPort: 8080
         readinessProbe:
@@ -39,6 +46,14 @@ spec:
             - ALL
           seccompProfile:
             type: RuntimeDefault
+        volumeMounts:
+        - name: clickhouse-client
+          mountPath: /etc/ch-client
+          readOnly: true
+      volumes:
+      - name: clickhouse-client
+        secret:
+          secretName: adaptive-export-clickhouse-tls
       securityContext:
         runAsUser: 10100
         runAsGroup: 10100

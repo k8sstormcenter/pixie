@@ -25,13 +25,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 )
 
 var errUnreachable = errors.New("adaptive export is unreachable")
 
 type adaptiveExport struct {
-	client *http.Client
-	url    string
+	client    *http.Client
+	url       string
+	tokenFile string
 }
 
 func (e *adaptiveExport) write(ctx context.Context, table string, rows []byte) error {
@@ -40,6 +42,11 @@ func (e *adaptiveExport) write(ctx context.Context, table string, rows []byte) e
 	if err != nil {
 		return err
 	}
+	token, err := os.ReadFile(e.tokenFile)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+string(bytes.TrimSpace(token)))
 	resp, err := e.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errUnreachable, err)

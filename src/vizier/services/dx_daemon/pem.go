@@ -37,6 +37,8 @@ import (
 	"px.dev/pixie/src/shared/services/utils"
 )
 
+const chunkBytes = 1 << 20
+
 type serviceToken struct {
 	signingKey string
 }
@@ -75,25 +77,28 @@ func newDirectPEM(addr string, signingKey string) (*directPEM, error) {
 	return &directPEM{conn: conn, client: vizierpb.NewVizierServiceClient(conn)}, nil
 }
 
-func (p *directPEM) query(ctx context.Context, pxl string) ([]byte, error) {
+func (p *directPEM) query(ctx context.Context, pxl string, emit func(rows []byte) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, err := p.client.ExecuteScript(ctx, &vizierpb.ExecuteScriptRequest{QueryStr: pxl})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	columns := map[string][]string{}
 	rows := &bytes.Buffer{}
 	for {
 		resp, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			return rows.Bytes(), nil
+			if rows.Len() == 0 {
+				return nil
+			}
+			return emit(rows.Bytes())
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if resp.Status != nil && resp.Status.Code != 0 {
-			return nil, fmt.Errorf("the PEM refused the script: %s", resp.Status.Message)
+			return fmt.Errorf("the PEM refused the script: %s", resp.Status.Message)
 		}
 		if md := resp.GetMetaData(); md != nil {
 			var names []string
@@ -103,14 +108,14 @@ func (p *directPEM) query(ctx context.Context, pxl string) ([]byte, error) {
 			columns[md.ID] = names
 		}
 		if b := resp.GetData().GetBatch(); b != nil {
-			if err := appendRows(rows, columns[b.TableID], b); err != nil {
-				return nil, err
+			if err := appendRows(rows, columns[b.TableID], b, emit); err != nil {
+				return err
 			}
 		}
 	}
 }
 
-func appendRows(rows *bytes.Buffer, names []string, b *vizierpb.RowBatchData) error {
+func appendRows(rows *bytes.Buffer, names []string, b *vizierpb.RowBatchData, emit func(rows []byte) error) error {
 	if len(names) != len(b.Cols) {
 		return fmt.Errorf("table %s: %d columns announced, %d sent", b.TableID, len(names), len(b.Cols))
 	}
@@ -134,6 +139,12 @@ func appendRows(rows *bytes.Buffer, names []string, b *vizierpb.RowBatchData) er
 			rows.Write(value)
 		}
 		rows.WriteString("}\n")
+		if rows.Len() >= chunkBytes {
+			if err := emit(rows.Bytes()); err != nil {
+				return err
+			}
+			rows.Reset()
+		}
 	}
 	return nil
 }

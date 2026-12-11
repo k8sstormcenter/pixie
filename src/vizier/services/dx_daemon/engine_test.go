@@ -34,48 +34,7 @@ func (f fakeEngine) decide(a alert) []export {
 	return f[a.Rule]
 }
 
-func TestSampleRuleExportsEveryAlert(t *testing.T) {
-	assert.Equal(t, []export{{Table: "sample_alerts"}}, sampleRule{}.decide(alert{Rule: "R0002", Namespace: "demo", Pod: "web-1"}))
-	assert.Equal(t, []export{{Table: "sample_alerts"}}, sampleRule{}.decide(alert{}))
-}
-
-func TestSampleRuleAsksThePEMForTheHTTPTrafficOfThePodWithAnUnexpectedProcess(t *testing.T) {
-	got := sampleRule{}.decide(alert{Rule: "R0001", Namespace: "demo", Pod: "web-1"})
-	require.Len(t, got, 2)
-	assert.Equal(t, export{Table: "sample_alerts"}, got[0])
-	assert.Equal(t, "http_events", got[1].Table)
-	assert.Contains(t, got[1].PxL, "px.DataFrame(table='http_events', start_time='-5m')")
-	assert.Contains(t, got[1].PxL, "df = df[df.pod == 'demo/web-1']")
-	assert.NotContains(t, got[1].PxL, "%")
-}
-
-func TestSampleRuleAsksNothingForAPodItCannotName(t *testing.T) {
-	for _, a := range []alert{
-		{Rule: "R0001"},
-		{Rule: "R0001", Namespace: "demo"},
-		{Rule: "R0001", Namespace: "demo", Pod: "web'\nimport os"},
-		{Rule: "R0001", Namespace: "de mo", Pod: "web-1"},
-	} {
-		assert.Equal(t, []export{{Table: "sample_alerts"}}, sampleRule{}.decide(a))
-	}
-}
-
-func TestSampleRuleWritesTheAlertAndTheQueriedRows(t *testing.T) {
-	requests := "{\"req_path\":\"/\"}\n"
-	a := alert{Rule: "R0001", Namespace: "demo", Pod: "web-1", Row: []byte(`{"seq":2}`)}
-	query := sampleRule{}.decide(a)[1].PxL
-	p := &fakePEM{rows: map[string][]byte{query: []byte(requests)}}
-	w := &fakeWriter{}
-	require.NoError(t, handle(context.Background(), sampleRule{}, p, w, alert{Rule: "R0002", Row: []byte(`{"seq":1}`)}))
-	assert.Empty(t, p.queries)
-	require.NoError(t, handle(context.Background(), sampleRule{}, p, w, a))
-	assert.Equal(t, []string{query}, p.queries)
-	assert.Equal(t, []written{
-		{table: "sample_alerts", rows: "{\"seq\":1}\n"},
-		{table: "sample_alerts", rows: "{\"seq\":2}\n"},
-		{table: "http_events", rows: requests},
-	}, w.written)
-}
+func (fakeEngine) settle(export) {}
 
 type fakePEM struct {
 	rows    map[string][]byte
@@ -83,9 +42,12 @@ type fakePEM struct {
 	queries []string
 }
 
-func (f *fakePEM) query(_ context.Context, pxl string) ([]byte, error) {
+func (f *fakePEM) query(_ context.Context, pxl string, emit func([]byte) error) error {
 	f.queries = append(f.queries, pxl)
-	return f.rows[pxl], f.err
+	if f.err != nil || len(f.rows[pxl]) == 0 {
+		return f.err
+	}
+	return emit(f.rows[pxl])
 }
 
 type written struct {
@@ -136,6 +98,12 @@ func TestHandle(t *testing.T) {
 		assert.Equal(t, []written{{table: "http_events", rows: httpRows}}, w.written)
 	})
 
+	t.Run("rows that cannot be written are reported as a failed write", func(t *testing.T) {
+		p := &fakePEM{rows: map[string][]byte{"http": []byte(httpRows)}}
+		w := &fakeWriter{err: map[string]error{"http_events": errors.New("refused")}}
+		assert.ErrorContains(t, handle(context.Background(), k, p, w, a), "write to http_events")
+	})
+
 	t.Run("a failing query is reported and nothing is written for it", func(t *testing.T) {
 		p := &fakePEM{err: errors.New("unreachable")}
 		w := &fakeWriter{}
@@ -155,4 +123,8 @@ func TestDeliverHoldsTheAlertOnlyWhileTheExportIsUnreachable(t *testing.T) {
 	assert.NoError(t, deliverTo(k, &fakePEM{}, refusing)(context.Background(), a))
 
 	assert.NoError(t, deliverTo(k, &fakePEM{err: errors.New("no PEM")}, &fakeWriter{})(context.Background(), a))
+
+	rows := &fakePEM{rows: map[string][]byte{"http": []byte("{}\n")}}
+	late := &fakeWriter{err: map[string]error{"http_events": fmt.Errorf("%w: refused", errUnreachable)}}
+	assert.ErrorIs(t, deliverTo(k, rows, late)(context.Background(), a), errUnreachable)
 }

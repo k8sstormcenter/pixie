@@ -59,10 +59,16 @@ spec:
         - name: clickhouse-client
           mountPath: /etc/ch-client
           readOnly: true
+        - name: rows-token
+          mountPath: /etc/aedx-rows
+          readOnly: true
       volumes:
       - name: clickhouse-client
         secret:
           secretName: adaptive-export-clickhouse-tls
+      - name: rows-token
+        secret:
+          secretName: aedx-rows-token
       securityContext:
         runAsUser: 10100
         runAsGroup: 10100
@@ -84,3 +90,22 @@ spec:
     targetPort: 8080
   selector:
     name: adaptive-export
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: adaptive-export
+spec:
+  podSelector:
+    matchLabels:
+      name: adaptive-export
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          name: dx-daemon
+    ports:
+    - protocol: TCP
+      port: 8080

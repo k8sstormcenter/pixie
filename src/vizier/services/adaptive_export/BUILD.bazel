@@ -34,6 +34,12 @@ go_library(
     deps = ["@com_github_sirupsen_logrus//:logrus"],
 )
 
+filegroup(
+    name = "schema",
+    srcs = glob(["schema/*.sql"]),
+    visibility = ["//src/vizier/services/dx_daemon:__pkg__"],
+)
+
 pl_go_binary(
     name = "adaptive_export_server",
     embed = [":adaptive_export_lib"],

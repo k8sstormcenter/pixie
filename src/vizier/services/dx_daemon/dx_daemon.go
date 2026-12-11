@@ -30,6 +30,8 @@ import (
 const (
 	defaultExportURL     = "http://adaptive-export:8080/rows"
 	defaultAlertsKeyFile = "/etc/dx-alerts/key.pem"
+	defaultRulesFile     = "/etc/dx-rules/rules.json"
+	defaultTokenFile     = "/etc/aedx-rows/token"
 	exportTimeout        = 30 * time.Second
 	retryInterval        = 5 * time.Second
 )
@@ -46,7 +48,10 @@ func setting(name string, fallback string) string {
 }
 
 func main() {
-	var rules engine = sampleRule{}
+	rules, err := loadRules(setting("DX_RULES_FILE", defaultRulesFile))
+	if err != nil {
+		log.WithError(err).Fatal("Rules not readable")
+	}
 	p, err := newDirectPEM(setting("DX_PEM_ADDR", ""), setting("PL_JWT_SIGNING_KEY", ""))
 	if err != nil {
 		log.WithError(err).Fatal("PEM not set up")
@@ -56,8 +61,9 @@ func main() {
 		log.WithError(err).Fatal("Alert stream not set up")
 	}
 	e := &adaptiveExport{
-		client: &http.Client{Timeout: exportTimeout},
-		url:    setting("DX_EXPORT_URL", defaultExportURL),
+		client:    &http.Client{Timeout: exportTimeout},
+		url:       setting("DX_EXPORT_URL", defaultExportURL),
+		tokenFile: setting("DX_EXPORT_TOKEN_FILE", defaultTokenFile),
 	}
 	log.WithField("export", e.url).Info("Starting dx daemon")
 	for {

@@ -131,7 +131,7 @@ func (s *alertStream) run(ctx context.Context, deliver func(context.Context, ale
 				return err
 			}
 			namespace, pod := workload(a.RuntimeK8SDetails)
-			if err := deliver(ctx, alert{Rule: a.RuleId, Namespace: namespace, Pod: pod, Row: row}); err != nil {
+			if err := deliver(ctx, alert{Rule: a.RuleId, Namespace: namespace, Pod: pod, Time: a.EventTimeNs, Row: row}); err != nil {
 				return err
 			}
 			s.seq = a.Seq

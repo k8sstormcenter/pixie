@@ -19,6 +19,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -26,6 +27,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"math"
 	"math/big"
 	"net"
@@ -139,13 +141,46 @@ func TestQueryReturnsTheRowsAsJSON(t *testing.T) {
 	}}
 	p := newTestPEM(t, f, testSigningKey)
 
-	rows, err := p.query(context.Background(), "import px")
-	require.NoError(t, err)
+	var rows []byte
+	require.NoError(t, p.query(context.Background(), "import px", func(chunk []byte) error {
+		rows = append(rows, chunk...)
+		return nil
+	}))
 
 	assert.Equal(t, []string{"import px"}, f.queries)
 	assert.Equal(t, []string{"dx"}, f.subjects)
 	assert.Equal(t, `{"time_":"2026-12-11 08:00:00.000000001","upid":"00000001-0000-0002-0000-000000000003","latency":9223372036854775807,"ratio":0.5,"ok":true,"body":"a\"b\n"}`+"\n"+
 		`{"time_":"2026-12-11 08:00:00.000000002","upid":"00000000-0000-0000-0000-000000000000","latency":-1,"ratio":null,"ok":false,"body":""}`+"\n", string(rows))
+}
+
+func TestQueryHandsOverLargeResultsInChunks(t *testing.T) {
+	body := bytes.Repeat([]byte("a"), chunkBytes/4)
+	var responses []*vizierpb.ExecuteScriptResponse
+	responses = append(responses, metaData("t1", "body"))
+	for i := 0; i < 10; i++ {
+		responses = append(responses, batch("t1", 1,
+			&vizierpb.Column{ColData: &vizierpb.Column_StringData{StringData: &vizierpb.StringColumn{Data: [][]byte{body}}}}))
+	}
+	p := newTestPEM(t, &fakeVizier{responses: responses}, testSigningKey)
+
+	var chunks, rows int
+	require.NoError(t, p.query(context.Background(), "import px", func(chunk []byte) error {
+		chunks++
+		rows += bytes.Count(chunk, []byte("\n"))
+		assert.Less(t, len(chunk), 2*chunkBytes)
+		return nil
+	}))
+	assert.Equal(t, 10, rows)
+	assert.Equal(t, 3, chunks)
+}
+
+func TestQueryStopsWhenAChunkIsRefused(t *testing.T) {
+	refused := errors.New("refused")
+	p := newTestPEM(t, &fakeVizier{responses: []*vizierpb.ExecuteScriptResponse{
+		metaData("t1", "n"),
+		batch("t1", 1, &vizierpb.Column{ColData: &vizierpb.Column_Int64Data{Int64Data: &vizierpb.Int64Column{Data: []int64{1}}}}),
+	}}, testSigningKey)
+	assert.ErrorIs(t, p.query(context.Background(), "import px", func([]byte) error { return refused }), refused)
 }
 
 func TestQueryReportsWhatThePEMRefuses(t *testing.T) {
@@ -169,8 +204,7 @@ func TestQueryReportsWhatThePEMRefuses(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newTestPEM(t, &fakeVizier{responses: tc.responses}, tc.signingKey)
-			_, err := p.query(context.Background(), "import px")
-			assert.Error(t, err)
+			assert.Error(t, p.query(context.Background(), "import px", func([]byte) error { return nil }))
 		})
 	}
 }

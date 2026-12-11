@@ -27,6 +27,7 @@ go_library(
         "engine.go",
         "export.go",
         "pem.go",
+        "rules.go",
     ],
     importpath = "px.dev/pixie/src/vizier/services/dx_daemon",
     visibility = ["//visibility:private"],
@@ -56,6 +57,11 @@ pl_go_test(
         "engine_test.go",
         "export_test.go",
         "pem_test.go",
+        "rules_test.go",
+    ],
+    data = [
+        "//k8s/aedx:rules.json",
+        "//src/vizier/services/adaptive_export:schema",
     ],
     embed = [":dx_daemon_lib"],
     deps = [

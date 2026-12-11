@@ -46,10 +46,22 @@ spec:
         - name: alerts-key
           mountPath: /etc/dx-alerts
           readOnly: true
+        - name: rules
+          mountPath: /etc/dx-rules
+          readOnly: true
+        - name: rows-token
+          mountPath: /etc/aedx-rows
+          readOnly: true
       volumes:
       - name: alerts-key
         secret:
           secretName: node-agent-direct-jwt
+      - name: rules
+        configMap:
+          name: dx-rules
+      - name: rows-token
+        secret:
+          secretName: aedx-rows-token
       securityContext:
         runAsUser: 10100
         runAsGroup: 10100

@@ -25,6 +25,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -44,6 +46,20 @@ func (f *fakeStore) insert(_ context.Context, table string, rows []byte) error {
 	return f.err
 }
 
+func TestHandlerRefusesEveryTokenWhenItsOwnIsMissing(t *testing.T) {
+	store := &fakeStore{}
+	s := httptest.NewServer(newHandler(store, filepath.Join(t.TempDir(), "absent")))
+	defer s.Close()
+	req, err := http.NewRequest(http.MethodPost, s.URL+"/rows?table=events", bytes.NewReader([]byte("{}\n")))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer ")
+	resp, err := s.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	assert.Zero(t, store.calls)
+}
+
 func TestHandler(t *testing.T) {
 	rows := []byte("{\"node\":\"node-1\"}\n")
 	tests := []struct {
@@ -51,11 +67,14 @@ func TestHandler(t *testing.T) {
 		method    string
 		path      string
 		body      []byte
+		token     string
 		storeErr  error
 		want      int
 		wantCalls int
 	}{
 		{name: "rows are written", method: http.MethodPost, path: "/rows?table=events", body: rows, want: http.StatusNoContent, wantCalls: 1},
+		{name: "no token", method: http.MethodPost, path: "/rows?table=events", body: rows, token: "none", want: http.StatusUnauthorized},
+		{name: "another token", method: http.MethodPost, path: "/rows?table=events", body: rows, token: "Bearer other", want: http.StatusUnauthorized},
 		{name: "rows cannot be read", method: http.MethodGet, path: "/rows?table=events", want: http.StatusMethodNotAllowed},
 		{name: "table is not an identifier", method: http.MethodPost, path: "/rows?table=a.b", body: rows, storeErr: fmt.Errorf("table: %w", errNotAnIdentifier), want: http.StatusBadRequest, wantCalls: 1},
 		{name: "store refuses", method: http.MethodPost, path: "/rows?table=events", body: rows, storeErr: errors.New("clickhouse answered 500"), want: http.StatusBadGateway, wantCalls: 1},
@@ -66,10 +85,19 @@ func TestHandler(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &fakeStore{err: tc.storeErr}
-			s := httptest.NewServer(newHandler(store))
+			tokenFile := filepath.Join(t.TempDir(), "token")
+			require.NoError(t, os.WriteFile(tokenFile, []byte("secret\n"), 0o600))
+			s := httptest.NewServer(newHandler(store, tokenFile))
 			defer s.Close()
 			req, err := http.NewRequest(tc.method, s.URL+tc.path, bytes.NewReader(tc.body))
 			require.NoError(t, err)
+			switch tc.token {
+			case "":
+				req.Header.Set("Authorization", "Bearer secret")
+			case "none":
+			default:
+				req.Header.Set("Authorization", tc.token)
+			}
 			resp, err := s.Client().Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()

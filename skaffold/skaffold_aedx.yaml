@@ -58,6 +58,9 @@ deploy:
               echo "set AEDX_CLICKHOUSE_TLS_DIR to a directory with tls.crt, tls.key and ca.crt" >&2
               exit 1
             fi
+            if ! have secret aedx-rows-token; then
+              apply secret generic aedx-rows-token --from-literal=token="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
+            fi
             signing=$(value "$vizier" pl-cluster-secrets jwt-signing-key)
             key=$(value "$agent" node-agent-direct-jwt key.pem)
             apply secret generic dx-pem-direct --from-literal=jwt-signing-key="$signing"

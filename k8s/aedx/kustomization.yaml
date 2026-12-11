@@ -5,3 +5,7 @@ namespace: aedx
 resources:
 - adaptive_export.yaml
 - dx_daemon.yaml
+configMapGenerator:
+- name: dx-rules
+  files:
+  - rules.json

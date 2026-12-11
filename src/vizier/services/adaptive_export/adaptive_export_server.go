@@ -19,31 +19,60 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
 	"errors"
 	"io"
 	"io/fs"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 )
 
 const (
-	listenAddr     = ":8080"
-	maxRowsBytes   = 8 << 20
-	prepareTimeout = time.Minute
+	listenAddr       = ":8080"
+	defaultTokenFile = "/etc/aedx-rows/token"
+	maxRowsBytes     = 8 << 20
+	prepareTimeout   = time.Minute
 )
 
 type store interface {
 	insert(ctx context.Context, table string, rows []byte) error
 }
 
-func rowsHandler(s store) http.HandlerFunc {
+func readToken(path string) ([]byte, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	token := bytes.TrimSpace(content)
+	if len(token) == 0 {
+		return nil, errors.New("the token file is empty")
+	}
+	return token, nil
+}
+
+func authorized(r *http.Request, tokenFile string) bool {
+	token, err := readToken(tokenFile)
+	if err != nil {
+		return false
+	}
+	sent, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return ok && subtle.ConstantTimeCompare([]byte(sent), token) == 1
+}
+
+func rowsHandler(s store, tokenFile string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !authorized(r, tokenFile) {
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		rows, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRowsBytes))
@@ -71,9 +100,9 @@ func rowsHandler(s store) http.HandlerFunc {
 	}
 }
 
-func newHandler(s store) http.Handler {
+func newHandler(s store, tokenFile string) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/rows", rowsHandler(s))
+	mux.HandleFunc("/rows", rowsHandler(s, tokenFile))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
@@ -84,6 +113,10 @@ func main() {
 	ch, err := newClickHouse(os.Getenv)
 	if err != nil {
 		log.WithError(err).Fatal("ClickHouse is not set up")
+	}
+	tokenFile := orDefault(os.Getenv("ROWS_TOKEN_FILE"), defaultTokenFile)
+	if _, err := readToken(tokenFile); err != nil {
+		log.WithError(err).Fatal("Token for the rows endpoint not readable")
 	}
 	schema, err := fs.Sub(shipped, schemaDir)
 	if err != nil {
@@ -97,7 +130,7 @@ func main() {
 	}
 	s := &http.Server{
 		Addr:              listenAddr,
-		Handler:           newHandler(ch),
+		Handler:           newHandler(ch, tokenFile),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	log.WithField("addr", listenAddr).WithField("clickhouse", ch.endpoint).WithField("database", ch.database).Info("Starting adaptive export")

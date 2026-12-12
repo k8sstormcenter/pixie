@@ -150,7 +150,6 @@ ignored_dirs = [
 # (GitOrigin-RevId 7622689973) silently removed these fork-only trees for
 # exactly that reason.
 fork_only_files = [
-    ".github/workflows/aedx_release.yaml",
     ".github/workflows/copybara_pixie_oss.yaml",
     ".github/workflows/perf_clickhouse.yaml",
     ".github/workflows/perf_soc_attack.yaml",

@@ -22,6 +22,7 @@
 #include <arrow/builder.h>
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 
 #include <absl/strings/str_join.h>
 #include <absl/strings/substitute.h>
@@ -412,6 +413,28 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
   return row_batch;
 }
 
+namespace {
+
+// The rows of a node carry its Kubernetes node name. PL_NODE_NAME holds that name on an agent
+// whose manifest sets it from spec.nodeName. Without it the machine's hostname is used.
+std::string PartitionValue() {
+  const char* node_name = std::getenv("PL_NODE_NAME");
+  if (node_name != nullptr && node_name[0] != '\0') {
+    const std::string name(node_name);
+    const bool plain = std::all_of(name.begin(), name.end(), [](unsigned char c) {
+      return std::isalnum(c) || c == '-' || c == '.' || c == '_';
+    });
+    if (plain) {
+      return name;
+    }
+  }
+  char hostname[256] = {};
+  gethostname(hostname, sizeof(hostname) - 1);
+  return hostname;
+}
+
+}  // namespace
+
 std::string ClickHouseSourceNode::BuildQuery() {
   std::string query = base_query_;
   std::vector<std::string> conditions;
@@ -428,10 +451,7 @@ std::string ClickHouseSourceNode::BuildQuery() {
 
   // Add partition column filtering if specified
   if (!partition_column_.empty()) {
-    // Get the current hostname for partition filtering
-    char hostname[256];
-    gethostname(hostname, sizeof(hostname));
-    conditions.push_back(absl::Substitute("$0 = '$1'", partition_column_, hostname));
+    conditions.push_back(absl::Substitute("$0 = '$1'", partition_column_, PartitionValue()));
   }
 
   // Parse the base query to find WHERE and ORDER BY positions

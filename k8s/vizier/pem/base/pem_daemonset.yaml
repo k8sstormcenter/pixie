@@ -95,6 +95,10 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: status.hostIP
+        - name: PL_NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
         - name: PL_JWT_SIGNING_KEY
           valueFrom:
             secretKeyRef:

@@ -252,8 +252,8 @@ static __inline struct conn_stats_event_t* fill_conn_stats_event(
   event->laddr = conn_info->laddr;
   event->raddr = conn_info->raddr;
   event->role = conn_info->role;
-  event->wr_bytes = conn_info->wr_bytes;
-  event->rd_bytes = conn_info->rd_bytes;
+  event->wr_bytes = conn_info->wire_wr_bytes;
+  event->rd_bytes = conn_info->wire_rd_bytes;
   event->wire_tls_bytes = conn_info->wire_tls_bytes;
   event->wire_non_tls_bytes = conn_info->wire_non_tls_bytes;
   event->wire_unexamined_bytes = conn_info->wire_unexamined_bytes;
@@ -788,21 +788,26 @@ static __inline bool should_send_data(uint32_t tgid, uint64_t conn_disabled_tsid
   return (force_trace_tgid || should_trace_protocol_data(conn_info));
 }
 
+// in_stream: the bytes advance the position in the traced data stream.
+// on_wire: a socket syscall moved the bytes.
 static __inline void update_conn_stats(struct pt_regs* ctx, struct conn_info_t* conn_info,
-                                       enum traffic_direction_t direction, ssize_t bytes_count) {
+                                       enum traffic_direction_t direction, ssize_t bytes_count,
+                                       bool in_stream, bool on_wire) {
   // Update state of the connection.
   switch (direction) {
     case kEgress:
-      conn_info->wr_bytes += bytes_count;
+      conn_info->wr_bytes += in_stream ? bytes_count : 0;
+      conn_info->wire_wr_bytes += on_wire ? bytes_count : 0;
       break;
     case kIngress:
-      conn_info->rd_bytes += bytes_count;
+      conn_info->rd_bytes += in_stream ? bytes_count : 0;
+      conn_info->wire_rd_bytes += on_wire ? bytes_count : 0;
       break;
   }
 
   // Only send event if there's been enough of a change.
   // TODO(oazizi): Add elapsed time since last send as a triggering condition too.
-  uint64_t total_bytes = conn_info->wr_bytes + conn_info->rd_bytes;
+  uint64_t total_bytes = conn_info->wire_wr_bytes + conn_info->wire_rd_bytes;
   uint64_t now = bpf_ktime_get_ns();
   bool meets_activity_threshold =
       total_bytes >= conn_info->last_reported_bytes + kConnStatsDataThreshold ||
@@ -813,7 +818,7 @@ static __inline void update_conn_stats(struct pt_regs* ctx, struct conn_info_t* 
       conn_stats_events.perf_submit(ctx, event, sizeof(struct conn_stats_event_t));
     }
 
-    conn_info->last_reported_bytes = conn_info->rd_bytes + conn_info->wr_bytes;
+    conn_info->last_reported_bytes = total_bytes;
     conn_info->last_reported_ns = now;
   }
 }
@@ -1133,13 +1138,10 @@ static __inline void process_data(const bool vecs, struct pt_regs* ctx, uint64_t
     }
   }
 
-  // TODO(oazizi): For conn stats, we should be using the encrypted traffic to do the accounting,
-  //               but that will break things with how we track data positions.
-  //               For now, keep using plaintext data. In the future, this if statement should be:
-  //                     if (!ssl) { ... }
-  if (conn_info->ssl == ssl) {
-    update_conn_stats(ctx, conn_info, direction, bytes_count);
-  }
+  // conn_stats counts what socket syscalls moved, whatever library carries the connection.
+  // The position in the data stream follows the bytes that are traced.
+  update_conn_stats(ctx, conn_info, direction, bytes_count, /* in_stream */ conn_info->ssl == ssl,
+                    /* on_wire */ !ssl);
 
   return;
 }
@@ -1215,7 +1217,7 @@ static __inline void process_syscall_sendfile(struct pt_regs* ctx, uint64_t id,
   }
 
   conn_info->wire_non_tls_bytes += bytes_count;
-  update_conn_stats(ctx, conn_info, kEgress, bytes_count);
+  update_conn_stats(ctx, conn_info, kEgress, bytes_count, /* in_stream */ true, /* on_wire */ true);
 
   return;
 }

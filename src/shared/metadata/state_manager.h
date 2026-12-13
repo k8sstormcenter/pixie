@@ -57,6 +57,12 @@ using NodeUpdate = px::shared::k8s::metadatapb::NodeUpdate;
 using ReplicaSetUpdate = px::shared::k8s::metadatapb::ReplicaSetUpdate;
 using DeploymentUpdate = px::shared::k8s::metadatapb::DeploymentUpdate;
 
+struct ProcessCgroup {
+  UPID upid;
+  uint64_t cgroup_id;
+  std::string cgroup_path;
+};
+
 /**
  * AgentMetadataStateManager has all the metadata that is tracked on a per agent basis.
  */
@@ -92,6 +98,10 @@ class AgentMetadataStateManager {
    * @return The status of enqueuing the event.
    */
   virtual Status AddK8sUpdate(std::unique_ptr<ResourceUpdate> update) = 0;
+
+  virtual void AddProcessParent(UPID upid, UPID parent_upid) = 0;
+
+  virtual void AddProcessCgroup(UPID upid, uint64_t cgroup_id, std::string cgroup_path) = 0;
 
   /**
    * Sets the service CIDR.
@@ -140,6 +150,10 @@ class AgentMetadataStateManagerImpl : public AgentMetadataStateManager {
 
   Status AddK8sUpdate(std::unique_ptr<ResourceUpdate> update) override;
 
+  void AddProcessParent(UPID upid, UPID parent_upid) override;
+
+  void AddProcessCgroup(UPID upid, uint64_t cgroup_id, std::string cgroup_path) override;
+
   void SetServiceCIDR(CIDRBlock cidr) override {
     absl::base_internal::SpinLockHolder lock(&cidr_lock_);
     service_cidr_ = std::move(cidr);
@@ -175,6 +189,8 @@ class AgentMetadataStateManagerImpl : public AgentMetadataStateManager {
 
   moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>> incoming_k8s_updates_;
   moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>> pid_updates_;
+  moodycamel::BlockingConcurrentQueue<std::pair<UPID, UPID>> process_parents_;
+  moodycamel::BlockingConcurrentQueue<ProcessCgroup> process_cgroups_;
 
   absl::base_internal::SpinLock cidr_lock_;
   std::optional<CIDRBlock> service_cidr_;
@@ -201,6 +217,13 @@ void RemoveDeadPods(int64_t ts, AgentMetadataState* md, CGroupMetadataReader* md
 Status ProcessPIDUpdates(
     int64_t ts, const system::ProcParser& proc_parser, AgentMetadataState*, CGroupMetadataReader*,
     moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>>* pid_updates);
+
+void ApplyProcessParents(
+    AgentMetadataState* state,
+    moodycamel::BlockingConcurrentQueue<std::pair<UPID, UPID>>* process_parents);
+
+void ApplyProcessCgroups(AgentMetadataState* state,
+                         moodycamel::BlockingConcurrentQueue<ProcessCgroup>* process_cgroups);
 
 /**
  * Deletes metadata for dead objects.

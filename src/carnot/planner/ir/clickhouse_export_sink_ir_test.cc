@@ -17,7 +17,9 @@
  */
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <google/protobuf/text_format.h>
@@ -153,6 +155,55 @@ TEST_F(ClickHouseExportSinkTest, required_input_columns) {
               ::testing::UnorderedElementsAre("time_", "hostname", "count"));
 }
 
+class ClickHouseExportSinkTLSTest : public ASTVisitorTest {
+ protected:
+  planpb::ClickHouseConfig ConfigFor(const std::string& dsn, std::optional<bool> insecure) {
+    (*compiler_state_->relation_map())["table"] =
+        table_store::schema::Relation({types::TIME64NS, types::STRING}, {"time_", "hostname"});
+    auto src = MakeMemSource("table");
+    EXPECT_OK(src->ResolveType(compiler_state_.get()));
+    auto sink_or_s =
+        insecure.has_value()
+            ? graph->CreateNode<ClickHouseExportSinkIR>(src->ast(), src, "t", dsn, *insecure)
+            : graph->CreateNode<ClickHouseExportSinkIR>(src->ast(), src, "t", dsn);
+    EXPECT_OK(sink_or_s);
+    auto sink = sink_or_s.ConsumeValueOrDie();
+    sink->PullParentTypes();
+    EXPECT_OK(sink->UpdateOpAfterParentTypesResolved());
+    EXPECT_OK(sink->ResolveType(compiler_state_.get()));
+    planpb::Operator pb;
+    EXPECT_OK(sink->ToProto(&pb));
+    return pb.clickhouse_sink_op().clickhouse_config();
+  }
+};
+
+TEST_F(ClickHouseExportSinkTLSTest, tls_by_default) {
+  EXPECT_FALSE(ConfigFor("user:pass@ch:9440/db", std::nullopt).insecure());
+}
+
+TEST_F(ClickHouseExportSinkTLSTest, insecure_carried) {
+  EXPECT_TRUE(ConfigFor("user:pass@ch:9000/db", true).insecure());
+}
+
+TEST_F(ClickHouseExportSinkTLSTest, dsn_without_password) {
+  auto cert_login = ConfigFor("clickhouse://pem_writer@ch:9440/db", std::nullopt);
+  EXPECT_EQ(cert_login.username(), "pem_writer");
+  EXPECT_EQ(cert_login.password(), "");
+  auto src = MakeMemSource("table");
+  ASSERT_OK_AND_ASSIGN(
+      auto sink, graph->CreateNode<ClickHouseExportSinkIR>(src->ast(), src, "t", "u:p@ch:9440/db"));
+  ASSERT_OK_AND_ASSIGN(auto config, sink->ParseClickHouseDSN("pem_writer:@ch:9440/db"));
+  EXPECT_EQ(config.username(), "pem_writer");
+  EXPECT_EQ(config.password(), "");
+  ASSERT_OK_AND_ASSIGN(config, sink->ParseClickHouseDSN("clickhouse://pem_writer@ch:9440/db"));
+  EXPECT_EQ(config.username(), "pem_writer");
+  EXPECT_EQ(config.password(), "");
+  EXPECT_EQ(config.host(), "ch");
+  EXPECT_EQ(config.port(), 9440);
+  EXPECT_EQ(config.database(), "db");
+  ASSERT_OK_AND_ASSIGN(config, sink->ParseClickHouseDSN("u:p:w@ch:9440/db"));
+  EXPECT_EQ(config.password(), "p:w");
+}
 
 }  // namespace planner
 }  // namespace carnot

@@ -19,20 +19,25 @@
 #include "src/stirling/source_connectors/socket_tracer/conn_tracker.h"
 
 #include <chrono>
+#include <string_view>
 #include <tuple>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <sys/socket.h>
 
+#include <absl/strings/str_cat.h>
 #include <magic_enum/magic_enum.hpp>
 
-#include "protocols/http/types.h"
 #include "src/common/testing/testing.h"
 #include "src/stirling/source_connectors/socket_tracer/conn_stats.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/http/types.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/mysql/test_utils.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/redis/parse.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/redis/types.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/event_generator.h"
 #include "src/stirling/testing/common.h"
+#include "src/stirling/utils/monitor.h"
 
 namespace px {
 namespace stirling {
@@ -42,10 +47,15 @@ using ::px::operator<<;
 
 namespace http = protocols::http;
 namespace mysql = protocols::mysql;
+namespace websocket = protocols::websocket;
+namespace redis = protocols::redis;
 
 using ::testing::Field;
+using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::IsEmpty;
 using ::testing::SizeIs;
+using std::string_view_literals::operator""sv;
 
 using testing::kHTTPReq0;
 using testing::kHTTPReq1;
@@ -351,6 +361,178 @@ TEST_F(ConnTrackerTest, TrackerHTTP101Disable) {
   ASSERT_TRUE(tracker.IsZombie());
 }
 
+TEST_F(ConnTrackerTest, TrackerHTTP101UpgradesToWebSocket) {
+  constexpr std::string_view kServerText = "\x81\x02hi"sv;
+  constexpr std::string_view kClientMaskedText = "\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58"sv;
+  constexpr std::string_view kClientPing = "\x89\x00"sv;
+
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  std::unique_ptr<SocketDataEvent> req0 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPUpgradeReq);
+  std::unique_ptr<SocketDataEvent> resp0 =
+      event_gen_.InitRecvEvent<kProtocolHTTP>(absl::StrCat(kHTTPUpgradeResp, kServerText));
+  std::unique_ptr<SocketDataEvent> req1 =
+      event_gen_.InitSendEvent<kProtocolHTTP>(kClientMaskedText);
+  std::unique_ptr<SocketDataEvent> req2 = event_gen_.InitSendEvent<kProtocolHTTP>(kClientPing);
+
+  ConnTracker tracker;
+  tracker.InitProtocolState<http::StateWrapper>();
+  tracker.AddControlEvent(conn);
+  tracker.AddDataEvent(std::move(req0));
+  tracker.AddDataEvent(std::move(resp0));
+  tracker.AddDataEvent(std::move(req1));
+
+  std::vector<http::Record> http_records = tracker.ProcessToRecords<http::ProtocolTraits>();
+  ASSERT_THAT(http_records, SizeIs(1));
+  EXPECT_EQ(http_records[0].resp.resp_status, 101);
+
+  EXPECT_TRUE(tracker.MaybeUpgradeToWebSocket());
+  tracker.IterationPostTick();
+  EXPECT_EQ(tracker.protocol(), kProtocolWebSocket);
+  EXPECT_NE(tracker.state(), ConnTracker::State::kDisabled);
+
+  std::vector<websocket::Record> ws_records = tracker.ProcessToRecords<websocket::ProtocolTraits>();
+  tracker.IterationPostTick();
+  ASSERT_THAT(ws_records, SizeIs(2));
+  EXPECT_EQ(ws_records[0].msg.type, message_type_t::kRequest);
+  EXPECT_EQ(ws_records[0].msg.payload, "Hello");
+  EXPECT_EQ(ws_records[1].msg.type, message_type_t::kResponse);
+  EXPECT_EQ(ws_records[1].msg.payload, "hi");
+
+  tracker.AddDataEvent(std::move(req2));
+  ws_records = tracker.ProcessToRecords<websocket::ProtocolTraits>();
+  tracker.IterationPostTick();
+  ASSERT_THAT(ws_records, SizeIs(1));
+  EXPECT_EQ(ws_records[0].msg.opcode, websocket::Opcode::kPing);
+  EXPECT_NE(tracker.state(), ConnTracker::State::kDisabled);
+}
+
+TEST_F(ConnTrackerTest, TrackerWebSocketUpgradeKeepsSubprotocol) {
+  constexpr std::string_view kExecReq =
+      "GET /exec/ns/pod/ctr?command=hostname&output=1 HTTP/1.1\r\n"
+      "Connection: Upgrade\r\n"
+      "Upgrade: websocket\r\n"
+      "Sec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+      "\r\n";
+  constexpr std::string_view kExecResp =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+      "\r\n";
+  constexpr std::string_view kStdout = "\x82\x05\x01pod\n"sv;
+
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  std::unique_ptr<SocketDataEvent> req0 = event_gen_.InitSendEvent<kProtocolHTTP>(kExecReq);
+  std::unique_ptr<SocketDataEvent> resp0 =
+      event_gen_.InitRecvEvent<kProtocolHTTP>(absl::StrCat(kExecResp, kStdout));
+
+  ConnTracker tracker;
+  tracker.InitProtocolState<http::StateWrapper>();
+  tracker.AddControlEvent(conn);
+  tracker.AddDataEvent(std::move(req0));
+  tracker.AddDataEvent(std::move(resp0));
+  tracker.ProcessToRecords<http::ProtocolTraits>();
+  ASSERT_TRUE(tracker.MaybeUpgradeToWebSocket());
+  tracker.IterationPostTick();
+
+  auto* state = tracker.protocol_state<websocket::StateWrapper>();
+  ASSERT_NE(state, nullptr);
+  EXPECT_EQ(state->global.subprotocol, "v5.channel.k8s.io");
+  EXPECT_EQ(state->global.path, "/exec/ns/pod/ctr?command=hostname&output=1");
+
+  std::vector<websocket::Record> ws_records = tracker.ProcessToRecords<websocket::ProtocolTraits>();
+  ASSERT_THAT(ws_records, SizeIs(1));
+  EXPECT_EQ(ws_records[0].kind, websocket::RecordKind::kExec);
+  EXPECT_EQ(ws_records[0].msg.payload, "hostname");
+}
+
+TEST_F(ConnTrackerTest, TrackerWebSocketSessionClosedWithoutStatusIsFlushed) {
+  constexpr std::string_view kExecReq =
+      "GET /exec/ns/pod/ctr?command=hostname&output=1 HTTP/1.1\r\n"
+      "Connection: Upgrade\r\n"
+      "Upgrade: websocket\r\n"
+      "Sec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+      "\r\n";
+  constexpr std::string_view kExecResp =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+      "\r\n";
+  constexpr std::string_view kStdout = "\x82\x05\x01pod\n"sv;
+
+  ConnTracker tracker;
+  tracker.InitProtocolState<http::StateWrapper>();
+  tracker.AddControlEvent(event_gen_.InitConn());
+  tracker.AddDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kExecReq));
+  tracker.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(absl::StrCat(kExecResp, kStdout)));
+  tracker.AddControlEvent(event_gen_.InitClose());
+  tracker.ProcessToRecords<http::ProtocolTraits>();
+  ASSERT_TRUE(tracker.MaybeUpgradeToWebSocket());
+  tracker.IterationPostTick();
+
+  std::vector<websocket::Record> first = tracker.ProcessToRecords<websocket::ProtocolTraits>();
+  ASSERT_THAT(first, SizeIs(1));
+  EXPECT_EQ(first[0].kind, websocket::RecordKind::kExec);
+
+  std::vector<websocket::Record> second = tracker.ProcessToRecords<websocket::ProtocolTraits>();
+  ASSERT_THAT(second, SizeIs(1));
+  EXPECT_EQ(second[0].kind, websocket::RecordKind::kExit);
+  EXPECT_EQ(second[0].msg.payload, "");
+  EXPECT_EQ(second[0].output, "pod\n");
+
+  EXPECT_THAT(tracker.ProcessToRecords<websocket::ProtocolTraits>(), IsEmpty());
+}
+
+TEST_F(ConnTrackerTest, TrackerWebSocketCloseAfterUpgradeIsRecorded) {
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  ConnTracker tracker;
+  tracker.InitProtocolState<http::StateWrapper>();
+  tracker.AddControlEvent(conn);
+  tracker.AddDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPUpgradeReq));
+  tracker.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kHTTPUpgradeResp));
+  tracker.ProcessToRecords<http::ProtocolTraits>();
+  ASSERT_TRUE(tracker.MaybeUpgradeToWebSocket());
+  EXPECT_FALSE(tracker.protocol_state<websocket::StateWrapper>()->global.conn_closed);
+
+  tracker.AddControlEvent(event_gen_.InitClose());
+
+  EXPECT_TRUE(tracker.protocol_state<websocket::StateWrapper>()->global.conn_closed);
+}
+
+TEST_F(ConnTrackerTest, TrackerHTTPUpgradeRejectedStaysHTTP) {
+  constexpr std::string_view kRejectResp =
+      "HTTP/1.1 403 Forbidden\r\n"
+      "Content-Length: 0\r\n"
+      "\r\n";
+
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  std::unique_ptr<SocketDataEvent> req0 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPUpgradeReq);
+  std::unique_ptr<SocketDataEvent> resp0 = event_gen_.InitRecvEvent<kProtocolHTTP>(kRejectResp);
+  std::unique_ptr<SocketDataEvent> req1 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPReq1);
+  std::unique_ptr<SocketDataEvent> resp1 = event_gen_.InitRecvEvent<kProtocolHTTP>(kHTTPResp1);
+
+  ConnTracker tracker;
+  tracker.InitProtocolState<http::StateWrapper>();
+  tracker.AddControlEvent(conn);
+  tracker.AddDataEvent(std::move(req0));
+  tracker.AddDataEvent(std::move(resp0));
+
+  std::vector<http::Record> records = tracker.ProcessToRecords<http::ProtocolTraits>();
+  EXPECT_FALSE(tracker.MaybeUpgradeToWebSocket());
+  tracker.IterationPostTick();
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].resp.resp_status, 403);
+
+  tracker.AddDataEvent(std::move(req1));
+  tracker.AddDataEvent(std::move(resp1));
+  records = tracker.ProcessToRecords<http::ProtocolTraits>();
+  tracker.IterationPostTick();
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(tracker.protocol(), kProtocolHTTP);
+  EXPECT_NE(tracker.state(), ConnTracker::State::kDisabled);
+}
+
 TEST_F(ConnTrackerTest, DataEventsChangesCounter) {
   auto frame0 = event_gen_.InitRecvEvent<kProtocolHTTP>(kHTTPReq0);
   auto frame1 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPResp0);
@@ -491,6 +673,7 @@ TEST_F(ConnTrackerTest, MessagesErasedAfterExpiration) {
 
 // Tests that tracker state is kDisabled if the remote address is in the cluster's CIDR range.
 TEST_F(ConnTrackerTest, DisabledForIntraClusterRemoteEndpoint) {
+  StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
   struct socket_control_event_t conn = event_gen_.InitConn();
 
   // Set an address that falls in the intra-cluster address range.
@@ -507,6 +690,7 @@ TEST_F(ConnTrackerTest, DisabledForIntraClusterRemoteEndpoint) {
   EXPECT_EQ(tracker.state(), ConnTracker::State::kDisabled);
   EXPECT_EQ(std::string(tracker.disable_reason()),
             std::string("No client-side tracing: Remote endpoint is inside the cluster."));
+  EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords(), IsEmpty());
 }
 
 // Tests that tracker state is kDisabled if the remote address is localhost.
@@ -526,6 +710,43 @@ TEST_F(ConnTrackerTest, DisabledForLocalhostRemoteEndpoint) {
   EXPECT_EQ(tracker.state(), ConnTracker::State::kDisabled);
   EXPECT_EQ(std::string(tracker.disable_reason()),
             std::string("No client-side tracing: Remote endpoint is inside the cluster."));
+}
+
+// Tests that the client side of an intra-cluster connection is traced when
+// --stirling_conn_trace_client_side_in_cluster is set.
+TEST_F(ConnTrackerTest, TracedForIntraClusterRemoteEndpointWhenClientSideInClusterEnabled) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_conn_trace_client_side_in_cluster, true);
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  testing::SetIPv4RemoteAddr(&conn, "1.2.3.4");
+
+  CIDRBlock cidr;
+  ASSERT_OK(ParseCIDRBlock("1.2.3.4/14", &cidr));
+
+  ConnTracker tracker;
+  tracker.AddControlEvent(conn);
+  tracker.SetProtocol(kProtocolHTTP, "testing");
+  tracker.SetRole(kRoleClient, "testing");
+  tracker.IterationPreTick(now(), {cidr}, /*proc_parser*/ nullptr, /*connections*/ nullptr);
+  EXPECT_EQ(tracker.state(), ConnTracker::State::kTransferring);
+  EXPECT_EQ(std::string(tracker.disable_reason()), std::string(""));
+}
+
+// Same for a loopback remote endpoint (treated as in-cluster by default).
+TEST_F(ConnTrackerTest, TracedForLocalhostRemoteEndpointWhenClientSideInClusterEnabled) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_conn_trace_client_side_in_cluster, true);
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  conn.open.raddr.in6.sin6_addr = IN6ADDR_LOOPBACK_INIT;
+  conn.open.raddr.in6.sin6_family = AF_INET6;
+
+  CIDRBlock cidr;
+  ASSERT_OK(ParseCIDRBlock("1.2.3.4/14", &cidr));
+
+  ConnTracker tracker;
+  tracker.AddControlEvent(conn);
+  tracker.SetProtocol(kProtocolHTTP, "testing");
+  tracker.SetRole(kRoleClient, "testing");
+  tracker.IterationPreTick(now(), {cidr}, /*proc_parser*/ nullptr, /*connections*/ nullptr);
+  EXPECT_EQ(tracker.state(), ConnTracker::State::kTransferring);
 }
 
 // Tests that ConnTracker state is not updated when no cluster CIDR is specified.
@@ -630,6 +851,7 @@ TEST_F(ConnTrackerTest, DisabledForNonTrackedUPID) {
 }
 
 TEST_F(ConnTrackerTest, DisabledDueToParsingFailureRate) {
+  StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
   using mysql::testutils::GenErr;
   using mysql::testutils::GenRawPacket;
 
@@ -709,9 +931,94 @@ TEST_F(ConnTrackerTest, DisabledDueToParsingFailureRate) {
   EXPECT_EQ(std::string(tracker.disable_reason()),
             std::string("Connection does not appear parseable as protocol kProtocolMySQL"));
   EXPECT_EQ(records.size(), 0);
+
+  std::vector<ProbeStatusRecord> status =
+      StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+  ASSERT_THAT(status, SizeIs(1));
+  EXPECT_EQ(status[0].source_connector, "socket_tracer");
+  EXPECT_EQ(status[0].tracepoint, "conn_tracker");
+  EXPECT_EQ(status[0].status, px::statuspb::FAILED_PRECONDITION);
+  EXPECT_EQ(status[0].error, "Connection does not appear parseable as protocol kProtocolMySQL");
+  EXPECT_THAT(status[0].info, HasSubstr(R"("protocol":"kProtocolMySQL")"));
+}
+
+std::string RedisReplyNestedBeyondTheLimit() {
+  std::string reply;
+  for (int i = 0; i <= redis::kMaxNestingDepth; ++i) {
+    absl::StrAppend(&reply, "*1\r\n");
+  }
+  absl::StrAppend(&reply, "+x\r\n");
+  return reply;
+}
+
+TEST_F(ConnTrackerTest, AnOversizedMessageTripsTheBreaker) {
+  StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+  auto req = event_gen_.InitRecvEvent(kProtocolRedis, kRoleServer, "*1\r\n$4\r\nPING\r\n");
+  auto resp =
+      event_gen_.InitSendEvent(kProtocolRedis, kRoleServer, RedisReplyNestedBeyondTheLimit());
+
+  ConnTracker tracker;
+  tracker.AddDataEvent(std::move(req));
+  tracker.AddDataEvent(std::move(resp));
+  tracker.ProcessToRecords<redis::ProtocolTraits>();
+
+  EXPECT_EQ(tracker.state(), ConnTracker::State::kDisabled);
+  EXPECT_EQ(std::string(tracker.disable_reason()), "breaker:message:nesting");
+  ASSERT_TRUE(tracker.BreakerPending());
+
+  tracker.AnnounceBreaker("ns1/pod1", "c1", "node1");
+  EXPECT_FALSE(tracker.BreakerPending());
+
+  std::vector<ProbeStatusRecord> status =
+      StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+  ASSERT_THAT(status, SizeIs(1));
+  EXPECT_EQ(status[0].source_connector, "socket_tracer");
+  EXPECT_EQ(status[0].tracepoint, "breaker");
+  EXPECT_EQ(status[0].status, px::statuspb::RESOURCE_UNAVAILABLE);
+  EXPECT_EQ(status[0].error, "breaker:message:nesting");
+  EXPECT_THAT(status[0].info, HasSubstr(R"("state":"open")"));
+  EXPECT_THAT(status[0].info, HasSubstr(R"("reason":"breaker:message:nesting")"));
+  EXPECT_THAT(status[0].info, HasSubstr(R"("end_ns":0,)"));
+  EXPECT_THAT(status[0].info, HasSubstr(R"("pod":"ns1/pod1")"));
+  EXPECT_THAT(status[0].info, HasSubstr(R"("container":"c1")"));
+  EXPECT_THAT(status[0].info, HasSubstr(R"("node":"node1")"));
+  EXPECT_THAT(status[0].info, HasSubstr(R"("protocol":"kProtocolRedis")"));
+}
+
+TEST_F(ConnTrackerTest, AnOpenTripIsRepeatedAndClosedWithTheConnection) {
+  StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+  {
+    auto req = event_gen_.InitRecvEvent(kProtocolRedis, kRoleServer, "*1\r\n$4\r\nPING\r\n");
+    auto resp =
+        event_gen_.InitSendEvent(kProtocolRedis, kRoleServer, RedisReplyNestedBeyondTheLimit());
+    ConnTracker tracker;
+    tracker.AddDataEvent(std::move(req));
+    tracker.AddDataEvent(std::move(resp));
+    tracker.ProcessToRecords<redis::ProtocolTraits>();
+    tracker.AnnounceBreaker("ns1/pod1", "c1", "node1");
+    const int64_t opened = CurrentTimeNS();
+
+    tracker.ReEmitBreakerIfDue(opened + 30'000'000'000LL);
+    EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords(), SizeIs(1));
+
+    tracker.ReEmitBreakerIfDue(opened + 61'000'000'000LL);
+    std::vector<ProbeStatusRecord> again =
+        StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+    ASSERT_THAT(again, SizeIs(1));
+    EXPECT_THAT(again[0].info, HasSubstr(R"("state":"open")"));
+  }
+  std::vector<ProbeStatusRecord> closed =
+      StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+  ASSERT_THAT(closed, SizeIs(1));
+  EXPECT_EQ(closed[0].tracepoint, "breaker");
+  EXPECT_EQ(closed[0].status, px::statuspb::OK);
+  EXPECT_THAT(closed[0].info, HasSubstr(R"("state":"close")"));
+  EXPECT_THAT(closed[0].info, HasSubstr(R"("reason":"breaker:message:nesting")"));
+  EXPECT_THAT(closed[0].info, Not(HasSubstr(R"("end_ns":0,)")));
 }
 
 TEST_F(ConnTrackerTest, DisabledDueToStitchingFailureRate) {
+  StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
   using mysql::testutils::GenErr;
   using mysql::testutils::GenRawPacket;
 
@@ -760,6 +1067,13 @@ TEST_F(ConnTrackerTest, DisabledDueToStitchingFailureRate) {
   EXPECT_EQ(std::string(tracker.disable_reason()),
             "Connection does not appear to produce valid records of protocol kProtocolMySQL");
   EXPECT_EQ(records.size(), 0);
+
+  std::vector<ProbeStatusRecord> status =
+      StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
+  ASSERT_THAT(status, SizeIs(1));
+  EXPECT_EQ(status[0].tracepoint, "conn_tracker");
+  EXPECT_EQ(status[0].error,
+            "Connection does not appear to produce valid records of protocol kProtocolMySQL");
 }
 
 TEST_F(ConnTrackerTest, ConnStats) {

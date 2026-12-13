@@ -26,6 +26,12 @@
 namespace px {
 namespace stirling {
 namespace protocols {
+namespace redis {
+
+constexpr int kMaxNestingDepth = 32;
+constexpr size_t kMaxElementPayloadBytes = 16 * 1024;
+
+}  // namespace redis
 
 template <>
 size_t FindFrameBoundary<redis::Message>(message_type_t /*type*/, std::string_view buf,

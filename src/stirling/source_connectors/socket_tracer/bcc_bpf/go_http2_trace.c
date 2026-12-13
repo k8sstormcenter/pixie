@@ -27,7 +27,8 @@
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/go_grpc_types.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/symaddrs.h"
 
-#define MAX_HEADER_COUNT 59
+#define MAX_HEADER_COUNT 58
+#define MAX_GRPC_DATA_SLICE_COUNT 4
 
 BPF_PERF_OUTPUT(go_grpc_events);
 
@@ -60,6 +61,8 @@ BPF_HASH(http2_symaddrs_map, uint32_t, struct go_http2_symaddrs_t);
 // Key: encoder instance pointer
 // Value: Header attributes (e.g. stream_id, fd)
 BPF_HASH(active_write_headers_frame_map, void*, struct go_grpc_event_attr_t);
+
+BPF_HASH(active_read_frame_framer_map, struct tgid_goid_t, void*);
 
 // Meaning of flag bits in FrameHeader flags.
 // https://github.com/golang/net/blob/master/http2/frame.go
@@ -199,6 +202,13 @@ static __inline void fill_header_field(struct go_grpc_http2_header_event_t* even
   copy_header_field(&event->value, &value);
 }
 
+static __inline void fill_conn_attr(struct go_grpc_event_attr_t* attr,
+                                    const struct conn_info_t* conn_info) {
+  attr->conn_id = conn_info->conn_id;
+  attr->ssl = conn_info->ssl;
+  attr->ssl_source = conn_info->ssl_source;
+}
+
 static __inline void submit_headers(struct pt_regs* ctx, enum http2_probe_type_t probe_type,
                                     enum grpc_event_type_t type, int32_t fd, uint32_t stream_id,
                                     bool end_stream, void* fields_ptr, int64_t fields_len,
@@ -217,7 +227,7 @@ static __inline void submit_headers(struct pt_regs* ctx, enum http2_probe_type_t
   event->attr.probe_type = probe_type;
   event->attr.event_type = type;
   event->attr.timestamp_ns = bpf_ktime_get_ns();
-  event->attr.conn_id = conn_info->conn_id;
+  fill_conn_attr(&event->attr, conn_info);
   event->attr.stream_id = stream_id;
   event->attr.end_stream = false;
 
@@ -258,6 +268,8 @@ static __inline void submit_header(struct pt_regs* ctx, enum http2_probe_type_t 
   event->attr.event_type = type;
   event->attr.timestamp_ns = bpf_ktime_get_ns();
   event->attr.conn_id = attr->conn_id;
+  event->attr.ssl = attr->ssl;
+  event->attr.ssl_source = attr->ssl_source;
   event->attr.stream_id = attr->stream_id;
   event->attr.end_stream = false;
 
@@ -272,6 +284,14 @@ struct go_grpc_framer_t {
   void* writer;
   void* http2_framer;
 };
+
+static __inline int32_t get_fd_from_grpc_framer(const void* framer_ptr,
+                                                const struct go_http2_symaddrs_t* symaddrs) {
+  struct go_grpc_framer_t go_grpc_framer;
+  BPF_PROBE_READ_VAR(go_grpc_framer, framer_ptr);
+
+  return get_fd_from_http2_Framer(go_grpc_framer.http2_framer, symaddrs);
+}
 
 // Probes (*loopyWriter).writeHeader() inside gRPC-go, which writes HTTP2 headers to the server.
 //
@@ -330,11 +350,7 @@ int probe_loopy_writer_write_header(struct pt_regs* ctx) {
   void* framer_ptr;
   BPF_PROBE_READ_VAR(framer_ptr, loopy_writer_ptr + symaddrs->loopyWriter_framer_offset);
 
-  // TODO(oazizi): Stop using mirrored go structs, and use DWARF info instead.
-  struct go_grpc_framer_t go_grpc_framer;
-  BPF_PROBE_READ_VAR(go_grpc_framer, framer_ptr);
-
-  const int32_t fd = get_fd_from_http2_Framer(go_grpc_framer.http2_framer, symaddrs);
+  const int32_t fd = get_fd_from_grpc_framer(framer_ptr, symaddrs);
   if (fd == kInvalidFD) {
     return 0;
   }
@@ -769,7 +785,7 @@ int probe_http_http2writeResHeaders_write_frame(struct pt_regs* ctx) {
   }
 
   struct go_grpc_event_attr_t attr = {};
-  attr.conn_id = conn_info->conn_id;
+  fill_conn_attr(&attr, conn_info);
   attr.stream_id = stream_id;
 
   // We don't have the header values yet, and they are not easy to get from this probe,
@@ -790,7 +806,7 @@ int probe_http_http2writeResHeaders_write_frame(struct pt_regs* ctx) {
     event->attr.probe_type = k_probe_http_http2writeResHeaders_write_frame;
     event->attr.event_type = kHeaderEventWrite;
     event->attr.timestamp_ns = bpf_ktime_get_ns();
-    event->attr.conn_id = conn_info->conn_id;
+    fill_conn_attr(&event->attr, conn_info);
     event->attr.stream_id = stream_id;
     event->name.size = 0;
     event->value.size = 0;
@@ -824,7 +840,7 @@ static __inline void go_http2_submit_data(struct pt_regs* ctx, enum http2_probe_
     return;
   }
 
-  info->attr.conn_id = conn_info->conn_id;
+  fill_conn_attr(&info->attr, conn_info);
   info->attr.timestamp_ns = bpf_ktime_get_ns();
   info->attr.probe_type = probe_type;
   info->attr.event_type = type;
@@ -844,6 +860,11 @@ static __inline void go_http2_submit_data(struct pt_regs* ctx, enum http2_probe_
   uint32_t data_buf_size = min_uint32_t(data_len, MAX_DATA_SIZE);
   info->data_attr.data_buf_size = data_buf_size;
 
+  if (data_buf_size == 0) {
+    go_grpc_events.perf_submit(ctx, info, sizeof(info->attr) + sizeof(info->data_attr));
+    return;
+  }
+
   // Note that we have some black magic below with the string sizes.
   // This is to avoid passing a size of 0 to bpf_probe_read(),
   // which causes BPF verifier issues on kernel 4.14.
@@ -858,6 +879,262 @@ static __inline void go_http2_submit_data(struct pt_regs* ctx, enum http2_probe_
     go_grpc_events.perf_submit(ctx, info,
                                sizeof(info->attr) + sizeof(info->data_attr) + data_buf_size);
   }
+}
+
+static __inline void go_http2_submit_data_slice(struct pt_regs* ctx,
+                                                enum http2_probe_type_t probe_type, uint32_t tgid,
+                                                int32_t fd, enum grpc_event_type_t type,
+                                                uint32_t stream_id, bool end_stream,
+                                                const void* slice_ptr) {
+  char* data_ptr = NULL;
+  bpf_probe_read(&data_ptr, sizeof(char*), slice_ptr + kGoArrayPtrOffset);
+
+  int64_t data_len = 0;
+  bpf_probe_read(&data_len, sizeof(int64_t), slice_ptr + kGoArrayLenOffset);
+
+  go_http2_submit_data(ctx, probe_type, tgid, fd, type, stream_id, end_stream, data_ptr, data_len);
+}
+
+static __inline bool read_data_frame_header(const void* header_ptr, int32_t type_offset,
+                                            int32_t flags_offset, int32_t stream_id_offset,
+                                            uint32_t* stream_id, bool* end_stream) {
+  uint8_t frame_type;
+  bpf_probe_read(&frame_type, sizeof(uint8_t), header_ptr + type_offset);
+  if (frame_type != 0) {
+    return false;
+  }
+
+  uint8_t flags;
+  bpf_probe_read(&flags, sizeof(uint8_t), header_ptr + flags_offset);
+  *end_stream = flags & kFlagDataEndStream;
+
+  bpf_probe_read(stream_id, sizeof(uint32_t), header_ptr + stream_id_offset);
+  return true;
+}
+
+static __inline int submit_read_data_frame(struct pt_regs* ctx, enum http2_probe_type_t probe_type,
+                                           uint32_t tgid, int32_t fd, void* frame_ptr,
+                                           int32_t type_offset, int32_t flags_offset,
+                                           int32_t stream_id_offset, int32_t data_offset) {
+  if (frame_ptr == NULL) {
+    return 0;
+  }
+
+  uint32_t stream_id;
+  bool end_stream;
+  if (!read_data_frame_header(frame_ptr, type_offset, flags_offset, stream_id_offset, &stream_id,
+                              &end_stream)) {
+    return 0;
+  }
+
+  go_http2_submit_data_slice(ctx, probe_type, tgid, fd, kDataFrameEventRead, stream_id, end_stream,
+                             frame_ptr + data_offset);
+  return 0;
+}
+
+static __inline const void* get_slice_from_mem_buffer(struct go_interface buffer_intf,
+                                                      const struct go_http2_symaddrs_t* symaddrs) {
+  const int kTypeKindOffset = 23;
+  const uint8_t kKindMask = 0x1f;
+  const uint8_t kKindPointer = 22;
+  const uint8_t kKindSlice = 23;
+
+  void* type_ptr = NULL;
+  bpf_probe_read(&type_ptr, sizeof(type_ptr), (void*)(buffer_intf.type + kITabTypeOffset));
+
+  uint8_t kind = 0;
+  bpf_probe_read(&kind, sizeof(kind), type_ptr + kTypeKindOffset);
+  kind &= kKindMask;
+
+  if (kind == kKindSlice) {
+    return buffer_intf.ptr;
+  }
+  if (kind == kKindPointer) {
+    return buffer_intf.ptr + symaddrs->mem_buffer_data_offset;
+  }
+  return NULL;
+}
+
+static __inline int submit_grpc_handle_data(struct pt_regs* ctx, enum http2_probe_type_t probe_type,
+                                            uint32_t tgid, struct location_t t_loc,
+                                            struct location_t f_loc, int32_t conn_offset,
+                                            const struct go_http2_symaddrs_t* symaddrs) {
+  REQUIRE_LOCATION(t_loc, 0);
+  REQUIRE_LOCATION(f_loc, 0);
+
+  REQUIRE_SYMADDR(conn_offset, 0);
+  REQUIRE_SYMADDR(symaddrs->FrameHeader_Type_offset, 0);
+  REQUIRE_SYMADDR(symaddrs->FrameHeader_Flags_offset, 0);
+  REQUIRE_SYMADDR(symaddrs->FrameHeader_StreamID_offset, 0);
+  REQUIRE_SYMADDR(symaddrs->parsedDataFrame_FrameHeader_offset, 0);
+  REQUIRE_SYMADDR(symaddrs->parsedDataFrame_data_offset, 0);
+  REQUIRE_SYMADDR(symaddrs->mem_buffer_data_offset, 0);
+
+  const void* sp = (const void*)ctx->sp;
+  uint64_t* regs = go_regabi_regs(ctx);
+  if (regs == NULL) {
+    return 0;
+  }
+
+  void* transport_ptr = NULL;
+  assign_arg(&transport_ptr, sizeof(transport_ptr), t_loc, sp, regs);
+
+  void* frame_ptr = NULL;
+  assign_arg(&frame_ptr, sizeof(frame_ptr), f_loc, sp, regs);
+  if (frame_ptr == NULL) {
+    return 0;
+  }
+
+  struct go_interface conn_intf;
+  bpf_probe_read(&conn_intf, sizeof(conn_intf), transport_ptr + conn_offset);
+
+  const int32_t fd = get_fd_from_conn_intf(conn_intf);
+  if (fd == kInvalidFD) {
+    return 0;
+  }
+
+  uint32_t stream_id;
+  bool end_stream;
+  if (!read_data_frame_header(frame_ptr + symaddrs->parsedDataFrame_FrameHeader_offset,
+                              symaddrs->FrameHeader_Type_offset, symaddrs->FrameHeader_Flags_offset,
+                              symaddrs->FrameHeader_StreamID_offset, &stream_id, &end_stream)) {
+    return 0;
+  }
+
+  struct go_interface buffer_intf = {};
+  BPF_PROBE_READ_VAR(buffer_intf, frame_ptr + symaddrs->parsedDataFrame_data_offset);
+
+  const void* slice_ptr = get_slice_from_mem_buffer(buffer_intf, symaddrs);
+  if (slice_ptr == NULL) {
+    return 0;
+  }
+
+  go_http2_submit_data_slice(ctx, probe_type, tgid, fd, kDataFrameEventRead, stream_id, end_stream,
+                             slice_ptr);
+  return 0;
+}
+
+int probe_http2_client_handle_data(struct pt_regs* ctx) {
+  uint32_t tgid = bpf_get_current_pid_tgid() >> 32;
+  struct go_http2_symaddrs_t* symaddrs = http2_symaddrs_map.lookup(&tgid);
+  if (symaddrs == NULL) {
+    return 0;
+  }
+
+  return submit_grpc_handle_data(
+      ctx, k_probe_http2_client_handle_data, tgid, symaddrs->http2Client_handleData_t_loc,
+      symaddrs->http2Client_handleData_f_loc, symaddrs->http2Client_conn_offset, symaddrs);
+}
+
+int probe_http2_server_handle_data(struct pt_regs* ctx) {
+  uint32_t tgid = bpf_get_current_pid_tgid() >> 32;
+  struct go_http2_symaddrs_t* symaddrs = http2_symaddrs_map.lookup(&tgid);
+  if (symaddrs == NULL) {
+    return 0;
+  }
+
+  return submit_grpc_handle_data(
+      ctx, k_probe_http2_server_handle_data, tgid, symaddrs->http2Server_handleData_t_loc,
+      symaddrs->http2Server_handleData_f_loc, symaddrs->http2Server_conn_offset, symaddrs);
+}
+
+int probe_grpc_framer_write_data(struct pt_regs* ctx) {
+  uint32_t tgid = bpf_get_current_pid_tgid() >> 32;
+  struct go_http2_symaddrs_t* symaddrs = http2_symaddrs_map.lookup(&tgid);
+  if (symaddrs == NULL) {
+    return 0;
+  }
+
+  REQUIRE_LOCATION(symaddrs->framer_writeData_f_loc, 0);
+  REQUIRE_LOCATION(symaddrs->framer_writeData_streamID_loc, 0);
+  REQUIRE_LOCATION(symaddrs->framer_writeData_endStream_loc, 0);
+  REQUIRE_LOCATION(symaddrs->framer_writeData_data_ptr_loc, 0);
+  REQUIRE_LOCATION(symaddrs->framer_writeData_data_len_loc, 0);
+
+  const void* sp = (const void*)ctx->sp;
+  uint64_t* regs = go_regabi_regs(ctx);
+  if (regs == NULL) {
+    return 0;
+  }
+
+  void* framer_ptr = NULL;
+  assign_arg(&framer_ptr, sizeof(framer_ptr), symaddrs->framer_writeData_f_loc, sp, regs);
+
+  uint32_t stream_id = 0;
+  assign_arg(&stream_id, sizeof(stream_id), symaddrs->framer_writeData_streamID_loc, sp, regs);
+
+  bool end_stream = false;
+  assign_arg(&end_stream, sizeof(end_stream), symaddrs->framer_writeData_endStream_loc, sp, regs);
+
+  void* slices_ptr = NULL;
+  assign_arg(&slices_ptr, sizeof(slices_ptr), symaddrs->framer_writeData_data_ptr_loc, sp, regs);
+
+  int64_t slices_len = 0;
+  assign_arg(&slices_len, sizeof(slices_len), symaddrs->framer_writeData_data_len_loc, sp, regs);
+
+  const int32_t fd = get_fd_from_grpc_framer(framer_ptr, symaddrs);
+  if (fd == kInvalidFD) {
+    return 0;
+  }
+
+  if (slices_len <= 0) {
+    go_http2_submit_data(ctx, k_probe_grpc_framer_write_data, tgid, fd, kDataFrameEventWrite,
+                         stream_id, end_stream, NULL, 0);
+    return 0;
+  }
+
+  const int kSizeOfSlice = 24;
+#pragma unroll
+  for (unsigned int i = 0; i < MAX_GRPC_DATA_SLICE_COUNT; ++i) {
+    if (i < slices_len) {
+      const bool last = i + 1 == slices_len || i + 1 == MAX_GRPC_DATA_SLICE_COUNT;
+      go_http2_submit_data_slice(ctx, k_probe_grpc_framer_write_data, tgid, fd,
+                                 kDataFrameEventWrite, stream_id, end_stream && last,
+                                 slices_ptr + i * kSizeOfSlice);
+    }
+  }
+
+  return 0;
+}
+
+static __inline int stash_read_frame_framer(struct pt_regs* ctx, uint32_t tgid,
+                                            struct location_t fr_loc) {
+  uint64_t goid = get_goid(ctx);
+  if (goid == 0) {
+    return 0;
+  }
+  struct tgid_goid_t tgid_goid = {};
+  tgid_goid.tgid = tgid;
+  tgid_goid.goid = goid;
+
+  const void* sp = (const void*)ctx->sp;
+  uint64_t* regs = go_regabi_regs(ctx);
+  if (regs == NULL) {
+    return 0;
+  }
+
+  void* framer_ptr = NULL;
+  assign_arg(&framer_ptr, sizeof(framer_ptr), fr_loc, sp, regs);
+  active_read_frame_framer_map.update(&tgid_goid, &framer_ptr);
+  return 0;
+}
+
+static __inline void* pop_read_frame_framer(struct pt_regs* ctx, uint32_t tgid) {
+  uint64_t goid = get_goid(ctx);
+  if (goid == 0) {
+    return NULL;
+  }
+  struct tgid_goid_t tgid_goid = {};
+  tgid_goid.tgid = tgid;
+  tgid_goid.goid = goid;
+
+  void** framer_ptr = active_read_frame_framer_map.lookup(&tgid_goid);
+  if (framer_ptr == NULL) {
+    return NULL;
+  }
+  void* result = *framer_ptr;
+  active_read_frame_framer_map.delete(&tgid_goid);
+  return result;
 }
 
 // Probes golang.org/x/net/http2.Framer for payload.
@@ -915,54 +1192,10 @@ int probe_http2_framer_check_frame_order(struct pt_regs* ctx) {
     return 0;
   }
 
-  // ------------------------------------------------------
-  // Extract members of FrameHeader (type, flags, stream_id)
-  // ------------------------------------------------------
-
-  // All Frame types start with a frame header, so this is safe.
-  // TODO(oazizi): Is there a more robust way based on DWARF info.
-  // This would be required for dynamic tracing anyways.
-  void* frame_header_ptr = frame_interface.ptr;
-
-  uint8_t frame_type;
-  bpf_probe_read(&frame_type, sizeof(uint8_t),
-                 frame_header_ptr + symaddrs->FrameHeader_Type_offset);
-
-  uint8_t flags;
-  bpf_probe_read(&flags, sizeof(uint8_t), frame_header_ptr + symaddrs->FrameHeader_Flags_offset);
-  const bool end_stream = flags & kFlagDataEndStream;
-
-  uint32_t stream_id;
-  bpf_probe_read(&stream_id, sizeof(uint32_t),
-                 frame_header_ptr + symaddrs->FrameHeader_StreamID_offset);
-
-  // Consider only data frames (0).
-  if (frame_type != 0) {
-    return 0;
-  }
-
-  // ------------------------------------------------------
-  // Extract members of DataFrame (data)
-  // ------------------------------------------------------
-
-  // Reinterpret as data frame.
-  void* data_frame_ptr = frame_interface.ptr;
-
-  char* data_ptr;
-  bpf_probe_read(&data_ptr, sizeof(char*),
-                 data_frame_ptr + symaddrs->DataFrame_data_offset + kGoArrayPtrOffset);
-
-  int64_t data_len;
-  bpf_probe_read(&data_len, sizeof(int64_t),
-                 data_frame_ptr + symaddrs->DataFrame_data_offset + kGoArrayLenOffset);
-
-  // ------------------------------------------------------
-  // Submit
-  // ------------------------------------------------------
-
-  go_http2_submit_data(ctx, k_probe_http2_framer_check_frame_order, tgid, fd, kDataFrameEventRead,
-                       stream_id, end_stream, data_ptr, data_len);
-  return 0;
+  return submit_read_data_frame(
+      ctx, k_probe_http2_framer_check_frame_order, tgid, fd, frame_interface.ptr,
+      symaddrs->FrameHeader_Type_offset, symaddrs->FrameHeader_Flags_offset,
+      symaddrs->FrameHeader_StreamID_offset, symaddrs->DataFrame_data_offset);
 }
 
 // Probes net/http.http2Framer for HTTP2 payload.
@@ -1021,55 +1254,106 @@ int probe_http_http2framer_check_frame_order(struct pt_regs* ctx) {
     return 0;
   }
 
-  // ------------------------------------------------------
-  // Extract members of http2FrameHeader (type, flags, stream_id)
-  // ------------------------------------------------------
+  return submit_read_data_frame(
+      ctx, k_probe_http_http2Framer_check_frame_order, tgid, fd, frame_interface.ptr,
+      symaddrs->http2FrameHeader_Type_offset, symaddrs->http2FrameHeader_Flags_offset,
+      symaddrs->http2FrameHeader_StreamID_offset, symaddrs->http2DataFrame_data_offset);
+}
 
-  // All Frame types start with a frame header, so this is safe.
-  // TODO(oazizi): Is there a more robust way based on DWARF info.
-  // This would be required for dynamic tracing anyways.
-  void* frame_header_ptr = frame_interface.ptr;
+int probe_http2_framer_read_frame_for_header(struct pt_regs* ctx) {
+  uint32_t tgid = bpf_get_current_pid_tgid() >> 32;
+  struct go_http2_symaddrs_t* symaddrs = http2_symaddrs_map.lookup(&tgid);
+  if (symaddrs == NULL) {
+    return 0;
+  }
+  REQUIRE_LOCATION(symaddrs->http2_ReadFrameForHeader_fr_loc, 0);
+  return stash_read_frame_framer(ctx, tgid, symaddrs->http2_ReadFrameForHeader_fr_loc);
+}
 
-  uint8_t frame_type;
-  bpf_probe_read(&frame_type, sizeof(uint8_t),
-                 frame_header_ptr + symaddrs->http2FrameHeader_Type_offset);
+int probe_return_http2_framer_read_frame_for_header(struct pt_regs* ctx) {
+  uint32_t tgid = bpf_get_current_pid_tgid() >> 32;
+  struct go_http2_symaddrs_t* symaddrs = http2_symaddrs_map.lookup(&tgid);
+  if (symaddrs == NULL) {
+    return 0;
+  }
+  REQUIRE_LOCATION(symaddrs->http2_ReadFrameForHeader_retval0_loc, 0);
+  REQUIRE_SYMADDR(symaddrs->FrameHeader_Type_offset, 0);
+  REQUIRE_SYMADDR(symaddrs->FrameHeader_Flags_offset, 0);
+  REQUIRE_SYMADDR(symaddrs->FrameHeader_StreamID_offset, 0);
+  REQUIRE_SYMADDR(symaddrs->DataFrame_data_offset, 0);
 
-  uint8_t flags;
-  bpf_probe_read(&flags, sizeof(uint8_t),
-                 frame_header_ptr + symaddrs->http2FrameHeader_Flags_offset);
-  const bool end_stream = flags & kFlagDataEndStream;
-
-  uint32_t stream_id;
-  bpf_probe_read(&stream_id, sizeof(uint32_t),
-                 frame_header_ptr + symaddrs->http2FrameHeader_StreamID_offset);
-
-  // Consider only data frames (0).
-  if (frame_type != 0) {
+  void* framer_ptr = pop_read_frame_framer(ctx, tgid);
+  if (framer_ptr == NULL) {
     return 0;
   }
 
-  // ------------------------------------------------------
-  // Extract members of DataFrame (data)
-  // ------------------------------------------------------
+  const void* sp = (const void*)ctx->sp;
+  uint64_t* regs = go_regabi_regs(ctx);
+  if (regs == NULL) {
+    return 0;
+  }
 
-  // Reinterpret as data frame.
-  void* data_frame_ptr = frame_interface.ptr;
+  struct go_interface frame_interface = {};
+  assign_arg(&frame_interface, sizeof(frame_interface),
+             symaddrs->http2_ReadFrameForHeader_retval0_loc, sp, regs);
 
-  char* data_ptr;
-  bpf_probe_read(&data_ptr, sizeof(char*),
-                 data_frame_ptr + symaddrs->http2DataFrame_data_offset + kGoArrayPtrOffset);
+  int32_t fd = get_fd_from_http2_Framer(framer_ptr, symaddrs);
+  if (fd == kInvalidFD) {
+    return 0;
+  }
 
-  int64_t data_len;
-  bpf_probe_read(&data_len, sizeof(int64_t),
-                 data_frame_ptr + symaddrs->http2DataFrame_data_offset + kGoArrayLenOffset);
+  return submit_read_data_frame(
+      ctx, k_probe_http2_framer_read_frame_for_header, tgid, fd, frame_interface.ptr,
+      symaddrs->FrameHeader_Type_offset, symaddrs->FrameHeader_Flags_offset,
+      symaddrs->FrameHeader_StreamID_offset, symaddrs->DataFrame_data_offset);
+}
 
-  // ------------------------------------------------------
-  // Submit
-  // ------------------------------------------------------
+int probe_http_http2framer_read_frame_for_header(struct pt_regs* ctx) {
+  uint32_t tgid = bpf_get_current_pid_tgid() >> 32;
+  struct go_http2_symaddrs_t* symaddrs = http2_symaddrs_map.lookup(&tgid);
+  if (symaddrs == NULL) {
+    return 0;
+  }
+  REQUIRE_LOCATION(symaddrs->http2Framer_ReadFrameForHeader_fr_loc, 0);
+  return stash_read_frame_framer(ctx, tgid, symaddrs->http2Framer_ReadFrameForHeader_fr_loc);
+}
 
-  go_http2_submit_data(ctx, k_probe_http_http2Framer_check_frame_order, tgid, fd,
-                       kDataFrameEventRead, stream_id, end_stream, data_ptr, data_len);
-  return 0;
+int probe_return_http_http2framer_read_frame_for_header(struct pt_regs* ctx) {
+  uint32_t tgid = bpf_get_current_pid_tgid() >> 32;
+  struct go_http2_symaddrs_t* symaddrs = http2_symaddrs_map.lookup(&tgid);
+  if (symaddrs == NULL) {
+    return 0;
+  }
+  REQUIRE_LOCATION(symaddrs->http2Framer_ReadFrameForHeader_retval0_loc, 0);
+  REQUIRE_SYMADDR(symaddrs->http2FrameHeader_Type_offset, 0);
+  REQUIRE_SYMADDR(symaddrs->http2FrameHeader_Flags_offset, 0);
+  REQUIRE_SYMADDR(symaddrs->http2FrameHeader_StreamID_offset, 0);
+  REQUIRE_SYMADDR(symaddrs->http2DataFrame_data_offset, 0);
+
+  void* framer_ptr = pop_read_frame_framer(ctx, tgid);
+  if (framer_ptr == NULL) {
+    return 0;
+  }
+
+  const void* sp = (const void*)ctx->sp;
+  uint64_t* regs = go_regabi_regs(ctx);
+  if (regs == NULL) {
+    return 0;
+  }
+
+  struct go_interface frame_interface = {};
+  assign_arg(&frame_interface, sizeof(frame_interface),
+             symaddrs->http2Framer_ReadFrameForHeader_retval0_loc, sp, regs);
+
+  int32_t fd = get_fd_from_http_http2Framer(framer_ptr, symaddrs);
+  if (fd == kInvalidFD) {
+    return 0;
+  }
+
+  return submit_read_data_frame(
+      ctx, k_probe_http_http2Framer_read_frame_for_header, tgid, fd, frame_interface.ptr,
+      symaddrs->http2FrameHeader_Type_offset, symaddrs->http2FrameHeader_Flags_offset,
+      symaddrs->http2FrameHeader_StreamID_offset, symaddrs->http2DataFrame_data_offset);
 }
 
 // Probe for the golang.org/x/net/http2 library's frame writer.

@@ -62,7 +62,7 @@ class GRPCServer {
 
   GRPCServer() = default;
 
-  void LaunchServer(std::string go_version, bool use_https) {
+  void LaunchServer(std::string go_version, bool use_https, bool use_creds) {
     std::string server_path = absl::Substitute(kServerPath, go_version);
     server_path = px::testing::BazelRunfilePath(server_path).string();
     CHECK(fs::Exists(server_path));
@@ -71,14 +71,15 @@ class GRPCServer {
     // Let server pick random port in order avoid conflicting.
     const std::string port_flag = "--port=0";
 
-    PX_CHECK_OK(s_.Start({server_path, https_flag, port_flag}));
+    const std::string creds_flag = use_creds ? "--creds=true" : "--creds=false";
+    PX_CHECK_OK(s_.Start({server_path, https_flag, port_flag, creds_flag}));
     LOG(INFO) << "Server PID: " << s_.child_pid();
 
-    // Give some time for the server to start up.
-    sleep(2);
-
     std::string port_str;
-    PX_CHECK_OK(s_.Stdout(&port_str));
+    for (int i = 0; i < 30 && port_str.empty(); ++i) {
+      sleep(1);
+      PX_CHECK_OK(s_.Stdout(&port_str));
+    }
     CHECK(absl::SimpleAtoi(port_str, &port_));
     CHECK_NE(0, port_);
   }
@@ -118,6 +119,7 @@ struct TestParams {
   std::string go_version;
   bool use_compression;
   bool use_https;
+  bool use_creds = false;
 };
 
 using TestFixture = testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false>;
@@ -140,7 +142,7 @@ TEST_P(GRPCTraceTest, CaptureRPCTraceRecord) {
   auto params = GetParam();
 
   PX_SET_FOR_SCOPE(FLAGS_socket_tracer_enable_http2_gzip, params.use_compression);
-  server_.LaunchServer(params.go_version, params.use_https);
+  server_.LaunchServer(params.go_version, params.use_https, params.use_creds);
 
   // Deploy uprobes on the newly launched server.
   RefreshContext(/* blocking_deploy_uprobes */ true);
@@ -183,6 +185,8 @@ TEST_P(GRPCTraceTest, CaptureRPCTraceRecord) {
   EXPECT_EQ(static_cast<uint64_t>(HTTPContentType::kGRPC),
             rb[kHTTPContentTypeIdx]->Get<types::Int64Value>(idx).val);
 
+  EXPECT_EQ(rb[kHTTPReqBodyIdx]->Get<types::StringValue>(idx).string(),
+            "1 {\n  10: 105\n  15: 105\n  12: 0x7362614c\n}");
   EXPECT_EQ(rb[kHTTPRespBodyIdx]->Get<types::StringValue>(idx).string(), R"(1: "Hello PixieLabs")");
 }
 
@@ -192,7 +196,8 @@ INSTANTIATE_TEST_SUITE_P(SecurityModeTest, GRPCTraceTest,
                              // our knowledge, and to minimize test size to reduce flakiness.
                              TestParams{"1_23", true, true}, TestParams{"1_23", true, false},
                              TestParams{"1_24", true, true}, TestParams{"1_24", true, false},
-                             TestParams{"boringcrypto", true, true}));
+                             TestParams{"boringcrypto", true, true},
+                             TestParams{"1_24", true, true, true}));
 
 class PyGRPCTraceTest : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {
  protected:
@@ -202,6 +207,20 @@ class PyGRPCTraceTest : public testing::SocketTraceBPFTestFixture</* TClientSide
 
     // This enables uprobe attachment after stirling has started running.
     FLAGS_stirling_rescan_for_dlopen = true;
+  }
+
+  void WaitForGrpcCProbes(uint32_t pid) {
+    auto versions =
+        bpf_tools::WrappedBCCMap<uint32_t, uint64_t>::Create(&source_->BCC(), "grpc_c_versions");
+    for (int i = 0; i < 1200; ++i) {
+      if (versions->GetValue(pid).ok()) {
+        std::this_thread::sleep_for(kTransferDataPeriod);
+        LOG(INFO) << absl::Substitute("gRPC C probes for pid $0 after $1 ms", pid, 50 * i);
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    FAIL() << "No gRPC C probes for pid " << pid;
   }
 };
 
@@ -226,6 +245,7 @@ TEST_F(PyGRPCTraceTest, VerifyTraceRecords) {
   // First start the server so the process can be detected by socket tracer.
   PX_CHECK_OK(server.Run(std::chrono::seconds{60}, /*options*/ {},
                          /*args*/ {"python", "helloworld/greeter_server.py"}));
+  WaitForGrpcCProbes(server.process_pid());
   PX_CHECK_OK(
       client.Run(std::chrono::seconds{60},
                  /*options*/ {absl::Substitute("--network=container:$0", server.container_name())},

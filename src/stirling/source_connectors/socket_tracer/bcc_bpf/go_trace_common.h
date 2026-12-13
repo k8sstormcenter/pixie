@@ -91,6 +91,11 @@ static __inline void assign_arg(void* arg, size_t arg_size, struct location_t lo
 // Gets the ID of the go routine currently scheduled on the current tgid and pid.
 // We do that by accessing the thread local storage (fsbase) of the current pid from the
 // task_struct. From the tls, we find a pointer to the g struct and access the goid.
+struct tgid_goid_t {
+  uint32_t tgid;
+  int64_t goid;
+};
+
 static inline uint64_t get_goid(struct pt_regs* ctx) {
   uint64_t id = bpf_get_current_pid_tgid();
   uint32_t tgid = id >> 32;
@@ -119,6 +124,22 @@ static inline uint64_t get_goid(struct pt_regs* ctx) {
   bpf_probe_read_user(&g_addr, sizeof(void*), (void*)(fs_base + common_symaddrs->g_addr_offset));
   bpf_probe_read_user(&goid, sizeof(void*), (void*)(g_addr + common_symaddrs->g_goid_offset));
   return goid;
+}
+
+const int kITabTypeOffset = 8;
+
+static __inline void unwrap_tls_conn(struct go_interface* conn_intf,
+                                     const struct go_common_symaddrs_t* symaddrs) {
+  if (conn_intf->type != symaddrs->tls_Conn) {
+    return;
+  }
+  // TODO(ddelnano): The 4.14 verifier has stricter bounds checking limits when reading memory
+  // offsets. Without this check, the verifier rejects the program. This can be removed when 4.14
+  // kernel support is dropped.
+  if (symaddrs->tlsConn_conn_offset < 0 || symaddrs->tlsConn_conn_offset > 1024) {
+    return;
+  }
+  bpf_probe_read(conn_intf, sizeof(*conn_intf), conn_intf->ptr + symaddrs->tlsConn_conn_offset);
 }
 
 //-----------------------------------------------------------------------------
@@ -186,15 +207,22 @@ static __inline int32_t get_fd_from_conn_intf_core(struct go_interface conn_intf
                    conn_intf.ptr + symaddrs->syscallConn_conn_offset);
   }
 
-  if (conn_intf.type == symaddrs->tls_Conn) {
-    // TODO(ddelnano): The 4.14 verifier has stricter bounds checking limits when reading memory
-    // offsets. Without this check, the verifier rejects the program. This can be removed when 4.14
-    // kernel support is dropped.
-    if (symaddrs->tlsConn_conn_offset < 0 || symaddrs->tlsConn_conn_offset > 1024) {
-      return kInvalidFD;
+  unwrap_tls_conn(&conn_intf, symaddrs);
+
+  if (conn_intf.type != symaddrs->net_TCPConn && conn_intf.type != 0) {
+    int64_t conn_type = 0;
+    int64_t tcp_conn_type = 0;
+    bpf_probe_read(&conn_type, sizeof(conn_type), (void*)(conn_intf.type + kITabTypeOffset));
+    bpf_probe_read(&tcp_conn_type, sizeof(tcp_conn_type),
+                   (void*)(symaddrs->net_TCPConn + kITabTypeOffset));
+    if (conn_type != 0 && conn_type == tcp_conn_type) {
+      conn_intf.type = symaddrs->net_TCPConn;
     }
-    REQUIRE_SYMADDR(symaddrs->tlsConn_conn_offset, kInvalidFD);
-    bpf_probe_read(&conn_intf, sizeof(conn_intf), conn_intf.ptr + symaddrs->tlsConn_conn_offset);
+  }
+
+  if (conn_intf.type != symaddrs->net_TCPConn) {
+    bpf_probe_read(&conn_intf, sizeof(conn_intf), conn_intf.ptr);
+    unwrap_tls_conn(&conn_intf, symaddrs);
   }
 
   if (conn_intf.type != symaddrs->net_TCPConn) {

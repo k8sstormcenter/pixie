@@ -37,6 +37,21 @@ struct proc_exit_event_t {
   // See https://unix.stackexchange.com/questions/655950/command-args-and-process-name
   // It's assigned by bpf_get_current_comm() hence the name comm.
   char comm[MAX_CMD_SIZE];
+
+  uint64_t cgroup_id;
+};
+
+struct proc_fork_event_t {
+  struct upid_t upid;
+  struct upid_t parent_upid;
+};
+
+#define MAX_CGROUP_PATH_SIZE 256
+
+struct cgroup_event_t {
+  uint64_t cgroup_id;
+  bool removed;
+  char path[MAX_CGROUP_PATH_SIZE];
 };
 
 // Specifies the corresponding indexes of the entries of a per-cpu array.

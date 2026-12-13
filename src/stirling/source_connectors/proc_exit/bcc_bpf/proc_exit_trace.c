@@ -26,6 +26,10 @@
 #include "src/stirling/upid/upid.h"
 
 BPF_PERF_OUTPUT(proc_exit_events);
+BPF_PERF_OUTPUT(proc_fork_events);
+BPF_PERF_OUTPUT(cgroup_events);
+
+BPF_HASH(new_process_pids, uint64_t, uint32_t);
 
 // This array records singular values that are used by probes. We group them together to reduce the
 // number of arrays with only 1 element. Use of per-cpu array shall be the most efficient way,
@@ -61,10 +65,72 @@ TRACEPOINT_PROBE(sched, sched_process_exit) {
     event.upid.tgid = tgid;
     event.upid.start_time_ticks = read_start_boottime(task);
     event.exit_code = read_exit_code(task);
+    // Before Linux 5.5 the ID of a cgroup is not the inode number of its directory. The condition
+    // is constant when the probe is compiled on the host, which leaves no call for older kernels.
+    if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 5, 0)) {
+      event.cgroup_id = bpf_get_current_cgroup_id();
+    }
     bpf_get_current_comm(&event.comm, sizeof(event.comm));
 
     proc_exit_events.perf_submit(args, &event, sizeof(event));
   }
+
+  return 0;
+}
+
+TRACEPOINT_PROBE(task, task_newtask) {
+  if (args->clone_flags & CLONE_THREAD) {
+    return 0;
+  }
+
+  uint64_t id = bpf_get_current_pid_tgid();
+  uint32_t pid = args->pid;
+  new_process_pids.update(&id, &pid);
+
+  return 0;
+}
+
+int probe_wake_up_new_task(struct pt_regs* ctx) {
+  uint64_t id = bpf_get_current_pid_tgid();
+
+  uint32_t* pid = new_process_pids.lookup(&id);
+  if (pid == NULL) {
+    return 0;
+  }
+
+  struct task_struct* task = (struct task_struct*)PT_REGS_PARM1(ctx);
+  struct proc_fork_event_t event = {};
+
+  event.upid.tgid = *pid;
+  event.upid.start_time_ticks = read_start_boottime(task);
+  event.parent_upid.tgid = id >> 32;
+  event.parent_upid.start_time_ticks = get_tgid_start_time();
+
+  new_process_pids.delete(&id);
+  proc_fork_events.perf_submit(ctx, &event, sizeof(event));
+
+  return 0;
+}
+
+TRACEPOINT_PROBE(cgroup, cgroup_mkdir) {
+  struct cgroup_event_t event = {};
+
+  event.cgroup_id = args->id;
+  bpf_probe_read_str(&event.path, sizeof(event.path),
+                     (char*)args + (args->data_loc_path & 0xFFFF));
+
+  cgroup_events.perf_submit(args, &event, sizeof(event));
+
+  return 0;
+}
+
+TRACEPOINT_PROBE(cgroup, cgroup_rmdir) {
+  struct cgroup_event_t event = {};
+
+  event.cgroup_id = args->id;
+  event.removed = true;
+
+  cgroup_events.perf_submit(args, &event, sizeof(event));
 
   return 0;
 }

@@ -25,6 +25,8 @@
 #include <linux/net.h>
 #include <linux/socket.h>
 #include <net/inet_sock.h>
+#include <linux/fdtable.h>
+#include <linux/tcp.h>
 
 #define socklen_t size_t
 
@@ -37,12 +39,19 @@
 // This keeps instruction count below BPF's limit of 4096 per probe.
 #define LOOP_LIMIT BPF_LOOP_LIMIT
 #define PROTOCOL_VEC_LIMIT 3
+#define TLS_RECORD_LIMIT (BPF_LOOP_LIMIT > 41 ? 16 : 1)
+#define TLS_IOVEC_LIMIT 4
+#define TLS_RECORD_HEADER_SIZE 5
+#define TLS_HANDSHAKE_CONTENT_TYPE 0x16
+#define PGSQL_TLS_REQUEST 0x2f16d20408000000ULL
+#define TLS_HANDSHAKE_BYTES_LIMIT 4096
 
 const int32_t kInvalidFD = -1;
 
 // This is the amount of activity required on a connection before a new ConnStats event
 // is reported to user-space. It applies to read and write traffic combined.
 const int kConnStatsDataThreshold = 65536;
+const uint64_t kConnStatsTimeThresholdNS = 1000000000;
 
 // This is the perf buffer for BPF program to export data from kernel to user space.
 BPF_PERF_OUTPUT(socket_data_events);
@@ -123,6 +132,8 @@ BPF_HASH(active_sendfile_args_map, uint64_t, struct sendfile_args_t);
 // and use it as a heap allocated value.
 BPF_PERCPU_ARRAY(socket_data_event_buffer_heap, struct socket_data_event_t, 1);
 BPF_PERCPU_ARRAY(conn_stats_event_buffer_heap, struct conn_stats_event_t, 1);
+BPF_PERCPU_ARRAY(tls_record_scan_heap, struct tls_record_scan_t, 1);
+BPF_PERCPU_ARRAY(conn_info_heap, struct conn_info_t, 1);
 
 // This array records singular values that are used by probes. We group them together to reduce the
 // number of arrays with only 1 element.
@@ -157,9 +168,14 @@ static __inline void init_conn_info(uint32_t tgid, int32_t fd, struct conn_info_
 // the relevant map entries every time a ConnTracker is destroyed.
 static __inline struct conn_info_t* get_or_create_conn_info(uint32_t tgid, int32_t fd) {
   uint64_t tgid_fd = gen_tgid_fd(tgid, fd);
-  struct conn_info_t new_conn_info = {};
-  init_conn_info(tgid, fd, &new_conn_info);
-  return conn_info_map.lookup_or_init(&tgid_fd, &new_conn_info);
+  int kZero = 0;
+  struct conn_info_t* new_conn_info = conn_info_heap.lookup(&kZero);
+  if (new_conn_info == NULL) {
+    return NULL;
+  }
+  __builtin_memset(new_conn_info, 0, sizeof(struct conn_info_t));
+  init_conn_info(tgid, fd, new_conn_info);
+  return conn_info_map.lookup_or_init(&tgid_fd, new_conn_info);
 }
 
 static __inline enum ssl_source_t get_ssl_source(uint32_t tgid) {
@@ -238,6 +254,9 @@ static __inline struct conn_stats_event_t* fill_conn_stats_event(
   event->role = conn_info->role;
   event->wr_bytes = conn_info->wr_bytes;
   event->rd_bytes = conn_info->rd_bytes;
+  event->wire_tls_bytes = conn_info->wire_tls_bytes;
+  event->wire_non_tls_bytes = conn_info->wire_non_tls_bytes;
+  event->wire_unexamined_bytes = conn_info->wire_unexamined_bytes;
   event->conn_events = 0;
   event->timestamp_ns = bpf_ktime_get_ns();
   return event;
@@ -382,33 +401,40 @@ static __inline void read_sockaddr_kernel(struct conn_info_t* conn_info, const s
 static __inline void submit_new_conn(struct pt_regs* ctx, uint32_t tgid, int32_t fd,
                                      const struct sockaddr* addr, const struct sock* sock,
                                      enum endpoint_role_t role, enum source_function_t source_fn) {
-  struct conn_info_t conn_info = {};
-  init_conn_info(tgid, fd, &conn_info);
-  if (sock != NULL) {
-    read_sockaddr_kernel(&conn_info, sock);
-  } else if (addr != NULL) {
-    conn_info.raddr = *((union sockaddr_t*)addr);
+  int kZero = 0;
+  struct conn_info_t* conn_info = conn_info_heap.lookup(&kZero);
+  if (conn_info == NULL) {
+    return;
   }
-  conn_info.role = role;
+  __builtin_memset(conn_info, 0, sizeof(struct conn_info_t));
+  init_conn_info(tgid, fd, conn_info);
+  if (sock != NULL) {
+    read_sockaddr_kernel(conn_info, sock);
+  } else if (addr != NULL) {
+    conn_info->raddr = *((union sockaddr_t*)addr);
+  }
+  conn_info->role = role;
+  conn_info->tls_record_state[kEgress].synced = role != kRoleUnknown;
+  conn_info->tls_record_state[kIngress].synced = role != kRoleUnknown;
 
   uint64_t tgid_fd = gen_tgid_fd(tgid, fd);
-  conn_info_map.update(&tgid_fd, &conn_info);
+  conn_info_map.update(&tgid_fd, conn_info);
 
   // While we keep all sa_family types in conn_info_map,
   // we only send connections with supported protocols to user-space.
   // We use the same filter function to avoid sending data of unwanted connections as well.
-  if (!should_trace_sockaddr_family(conn_info.raddr.sa.sa_family)) {
+  if (!should_trace_sockaddr_family(conn_info->raddr.sa.sa_family)) {
     return;
   }
 
   struct socket_control_event_t control_event = {};
   control_event.type = kConnOpen;
   control_event.timestamp_ns = bpf_ktime_get_ns();
-  control_event.conn_id = conn_info.conn_id;
+  control_event.conn_id = conn_info->conn_id;
   control_event.source_fn = source_fn;
-  control_event.open.raddr = conn_info.raddr;
-  control_event.open.laddr = conn_info.laddr;
-  control_event.open.role = conn_info.role;
+  control_event.open.raddr = conn_info->raddr;
+  control_event.open.laddr = conn_info->laddr;
+  control_event.open.role = conn_info->role;
 
   socket_control_events.perf_submit(ctx, &control_event, sizeof(struct socket_control_event_t));
 }
@@ -777,8 +803,10 @@ static __inline void update_conn_stats(struct pt_regs* ctx, struct conn_info_t* 
   // Only send event if there's been enough of a change.
   // TODO(oazizi): Add elapsed time since last send as a triggering condition too.
   uint64_t total_bytes = conn_info->wr_bytes + conn_info->rd_bytes;
+  uint64_t now = bpf_ktime_get_ns();
   bool meets_activity_threshold =
-      total_bytes >= conn_info->last_reported_bytes + kConnStatsDataThreshold;
+      total_bytes >= conn_info->last_reported_bytes + kConnStatsDataThreshold ||
+      now >= conn_info->last_reported_ns + kConnStatsTimeThresholdNS;
   if (meets_activity_threshold) {
     struct conn_stats_event_t* event = fill_conn_stats_event(conn_info);
     if (event != NULL) {
@@ -786,7 +814,194 @@ static __inline void update_conn_stats(struct pt_regs* ctx, struct conn_info_t* 
     }
 
     conn_info->last_reported_bytes = conn_info->rd_bytes + conn_info->wr_bytes;
+    conn_info->last_reported_ns = now;
   }
+}
+
+static __inline bool is_tls_record_header(uint64_t header, uint8_t len) {
+  uint8_t content_type = header;
+  uint8_t version_major = header >> 8;
+  uint8_t version_minor = header >> 16;
+  uint32_t length = ((header >> 24) & 0xff) << 8 | ((header >> 32) & 0xff);
+  return content_type >= 0x14 && content_type <= 0x17 && (len < 2 || version_major == 0x03) &&
+         (len < 3 || version_minor <= 0x04) &&
+         (len < TLS_RECORD_HEADER_SIZE || length <= 16384 + 2048);
+}
+
+static __inline void skip_wire_tls_bytes(struct conn_info_t* conn_info,
+                                         struct tls_record_state_t* state, size_t bytes_count) {
+  conn_info->wire_unexamined_bytes += state->header_len + bytes_count;
+  state->synced = false;
+  state->remaining = 0;
+  state->header = 0;
+  state->header_len = 0;
+}
+
+static __inline void update_wire_tls_bytes(struct conn_info_t* conn_info,
+                                           enum traffic_direction_t direction,
+                                           struct tls_record_scan_t* scan) {
+  struct tls_record_state_t* state = &conn_info->tls_record_state[direction & 1];
+  scan->pos = 0;
+
+#pragma unroll
+  for (int i = 0; i <= TLS_RECORD_LIMIT; ++i) {
+    size_t in_record = min_size_t(state->remaining, scan->bytes_count - scan->pos);
+    conn_info->wire_tls_bytes += in_record;
+    state->remaining -= in_record;
+    scan->pos += in_record;
+    if (scan->pos >= scan->bytes_count) {
+      return;
+    }
+
+    scan->chunk = 0;
+    if (i == TLS_RECORD_LIMIT || scan->pos >= scan->buf_size ||
+        bpf_probe_read(&scan->chunk, TLS_RECORD_HEADER_SIZE,
+                       (const char*)(scan->buf + scan->pos)) != 0) {
+      break;
+    }
+    uint8_t held = state->header_len & 0x7;
+    uint64_t header = state->header | (scan->chunk << (8 * held));
+    size_t available = scan->buf_size - scan->pos;
+    bool is_header =
+        is_tls_record_header(header, min_size_t(held + available, TLS_RECORD_HEADER_SIZE));
+    if (is_header && held + available < TLS_RECORD_HEADER_SIZE) {
+      if (scan->buf_size != scan->bytes_count) {
+        break;
+      }
+      state->header = header & ((1ULL << (8 * (held + available))) - 1);
+      state->header_len = held + available;
+      return;
+    }
+    state->header = 0;
+    state->header_len = 0;
+    if (!is_header) {
+      if (state->synced) {
+        conn_info->wire_non_tls_bytes += held + scan->bytes_count - scan->pos;
+      } else {
+        conn_info->wire_unexamined_bytes += held + scan->bytes_count - scan->pos;
+      }
+      return;
+    }
+    if (!state->tls && (uint8_t)header != TLS_HANDSHAKE_CONTENT_TYPE) {
+      state->handshake_bytes = TLS_HANDSHAKE_BYTES_LIMIT;
+    }
+    if (!state->tls && (uint8_t)header == TLS_HANDSHAKE_CONTENT_TYPE &&
+        conn_info->role == kRoleUnknown && !conn_info->tls_record_state[(direction ^ 1) & 1].tls) {
+      conn_info->role = direction == kIngress ? kRoleServer : kRoleClient;
+    }
+    state->synced = true;
+    state->tls = true;
+    conn_info->wire_tls_bytes += held;
+    state->remaining =
+        TLS_RECORD_HEADER_SIZE - held + (((header >> 24) & 0xff) << 8 | ((header >> 32) & 0xff));
+  }
+
+  skip_wire_tls_bytes(conn_info, state, scan->bytes_count - scan->pos);
+}
+
+static __inline bool tcp_stream_totals(int32_t fd, uint64_t* sent, uint64_t* received) {
+  struct task_struct* task = (struct task_struct*)bpf_get_current_task();
+  struct files_struct* files = NULL;
+  struct fdtable* fdt = NULL;
+  struct file** fds = NULL;
+  struct file* file = NULL;
+  struct inode* inode = NULL;
+  struct socket* sock = NULL;
+  struct sock* sk = NULL;
+  umode_t mode = 0;
+  uint16_t type = 0;
+  if (fd < 0 || bpf_probe_read(&files, sizeof(files), &task->files) != 0 || files == NULL ||
+      bpf_probe_read(&fdt, sizeof(fdt), &files->fdt) != 0 || fdt == NULL ||
+      bpf_probe_read(&fds, sizeof(fds), &fdt->fd) != 0 || fds == NULL ||
+      bpf_probe_read(&file, sizeof(file), &fds[fd]) != 0 || file == NULL ||
+      bpf_probe_read(&inode, sizeof(inode), &file->f_inode) != 0 || inode == NULL ||
+      bpf_probe_read(&mode, sizeof(mode), &inode->i_mode) != 0 || (mode & S_IFMT) != S_IFSOCK ||
+      bpf_probe_read(&sock, sizeof(sock), &file->private_data) != 0 || sock == NULL ||
+      bpf_probe_read(&type, sizeof(type), &sock->type) != 0 || type != SOCK_STREAM ||
+      bpf_probe_read(&sk, sizeof(sk), &sock->sk) != 0 || sk == NULL) {
+    return false;
+  }
+  struct tcp_sock* tp = (struct tcp_sock*)sk;
+  uint64_t acked = 0;
+  uint64_t got = 0;
+  uint32_t write_seq = 0;
+  uint32_t snd_una = 0;
+  uint32_t rcv_nxt = 0;
+  uint32_t copied_seq = 0;
+  if (bpf_probe_read(&acked, sizeof(acked), &tp->bytes_acked) != 0 ||
+      bpf_probe_read(&write_seq, sizeof(write_seq), &tp->write_seq) != 0 ||
+      bpf_probe_read(&snd_una, sizeof(snd_una), &tp->snd_una) != 0 ||
+      bpf_probe_read(&got, sizeof(got), &tp->bytes_received) != 0 ||
+      bpf_probe_read(&rcv_nxt, sizeof(rcv_nxt), &tp->rcv_nxt) != 0 ||
+      bpf_probe_read(&copied_seq, sizeof(copied_seq), &tp->copied_seq) != 0) {
+    return false;
+  }
+  *sent = acked + (uint32_t)(write_seq - snd_una);
+  *received = got - (uint32_t)(rcv_nxt - copied_seq);
+  return true;
+}
+
+static __inline void sync_on_stream_start(struct conn_info_t* conn_info, int32_t fd,
+                                          enum traffic_direction_t direction,
+                                          size_t bytes_count) {
+  if (conn_info->tls_record_state[kEgress].synced || conn_info->tls_record_state[kIngress].synced ||
+      conn_info->rd_bytes + conn_info->wr_bytes != 0) {
+    return;
+  }
+  uint64_t sent = 0;
+  uint64_t received = 0;
+  if (!tcp_stream_totals(fd, &sent, &received)) {
+    return;
+  }
+  if (sent == (direction == kEgress ? bytes_count : 0)) {
+    conn_info->tls_record_state[kEgress].synced = true;
+  }
+  if (received == (direction == kIngress ? bytes_count : 0)) {
+    conn_info->tls_record_state[kIngress].synced = true;
+  }
+}
+
+static __inline void sync_on_pgsql_tls_request(struct conn_info_t* conn_info,
+                                               enum traffic_direction_t direction,
+                                               struct tls_record_scan_t* scan) {
+  if (conn_info->tls_record_state[direction & 1].synced ||
+      conn_info->rd_bytes + conn_info->wr_bytes != 0 || scan->buf_size != sizeof(scan->chunk)) {
+    return;
+  }
+  scan->chunk = 0;
+  if (bpf_probe_read(&scan->chunk, sizeof(scan->chunk), (const char*)scan->buf) != 0 ||
+      scan->chunk != PGSQL_TLS_REQUEST) {
+    return;
+  }
+  conn_info->tls_record_state[kEgress].synced = true;
+  conn_info->tls_record_state[kIngress].synced = true;
+}
+
+static __inline void submit_tls_handshake(struct pt_regs* ctx, enum traffic_direction_t direction,
+                                          enum source_function_t source_fn, bool force_trace_tgid,
+                                          struct conn_info_t* conn_info,
+                                          struct tls_record_scan_t* scan, size_t bytes_count) {
+  struct tls_record_state_t* state = &conn_info->tls_record_state[direction & 1];
+  if (state->handshake_bytes >= TLS_HANDSHAKE_BYTES_LIMIT ||
+      (!state->tls && state->header_len == 0)) {
+    return;
+  }
+
+  uint32_t protocol = kProtocolTLS;
+  uint64_t* control = control_map.lookup(&protocol);
+  if (!force_trace_tgid && (control == NULL || !(*control & conn_info->role))) {
+    return;
+  }
+
+  struct socket_data_event_t* event = fill_socket_data_event(source_fn, direction, conn_info);
+  if (event == NULL) {
+    return;
+  }
+  event->attr.protocol = kProtocolTLS;
+  event->attr.pos = state->handshake_bytes;
+  event->attr.prepend_length_header = false;
+  state->handshake_bytes += bytes_count;
+  perf_submit_buf(ctx, direction, (const char*)scan->buf, scan->buf_size, conn_info, event);
 }
 
 static __inline void process_data(const bool vecs, struct pt_regs* ctx, uint64_t id,
@@ -874,6 +1089,50 @@ static __inline void process_data(const bool vecs, struct pt_regs* ctx, uint64_t
     }
   }
 
+  if (!ssl && vecs && BPF_LOOP_LIMIT <= 41) {
+    conn_info->wire_unexamined_bytes += bytes_count;
+  } else if (!ssl) {
+    int kZero = 0;
+    struct tls_record_scan_t* scan = tls_record_scan_heap.lookup(&kZero);
+    if (scan != NULL) {
+      scan->bytes_count = bytes_count;
+      if (!vecs) {
+        scan->buf = (uint64_t)args->buf;
+        scan->buf_size = bytes_count;
+      } else {
+        scan->buf = 0;
+        scan->buf_size = 0;
+        bpf_probe_read(&scan->buf, 2 * sizeof(uint64_t), &args->iov[0]);
+        scan->buf_size = min_size_t(scan->buf_size, bytes_count);
+        scan->bytes_count = scan->buf_size;
+      }
+      sync_on_stream_start(conn_info, args->fd, direction, bytes_count);
+      sync_on_pgsql_tls_request(conn_info, direction, scan);
+      update_wire_tls_bytes(conn_info, direction, scan);
+      if (ENABLE_TLS_TRACING && !is_stirling_tgid(tgid) &&
+          conn_info->conn_id.tsid > conn_disabled_tsid) {
+        submit_tls_handshake(ctx, direction, args->source_fn, force_trace_tgid, conn_info, scan,
+                             bytes_count);
+      }
+      if (vecs) {
+        size_t left = bytes_count - scan->bytes_count;
+#pragma unroll
+        for (int i = 1; i < TLS_IOVEC_LIMIT && i < args->iovlen && left > 0; ++i) {
+          scan->buf = 0;
+          scan->buf_size = 0;
+          bpf_probe_read(&scan->buf, 2 * sizeof(uint64_t), &args->iov[i]);
+          scan->buf_size = min_size_t(scan->buf_size, left);
+          scan->bytes_count = scan->buf_size;
+          update_wire_tls_bytes(conn_info, direction, scan);
+          left -= scan->bytes_count;
+        }
+        if (left > 0) {
+          skip_wire_tls_bytes(conn_info, &conn_info->tls_record_state[direction & 1], left);
+        }
+      }
+    }
+  }
+
   // TODO(oazizi): For conn stats, we should be using the encrypted traffic to do the accounting,
   //               but that will break things with how we track data positions.
   //               For now, keep using plaintext data. In the future, this if statement should be:
@@ -955,6 +1214,7 @@ static __inline void process_syscall_sendfile(struct pt_regs* ctx, uint64_t id,
     socket_data_events.perf_submit(ctx, event, sizeof(event->attr));
   }
 
+  conn_info->wire_non_tls_bytes += bytes_count;
   update_conn_stats(ctx, conn_info, kEgress, bytes_count);
 
   return;
@@ -1289,6 +1549,10 @@ int syscall__probe_entry_recvfrom(struct pt_regs* ctx, int sockfd, char* buf, si
   uint64_t id = bpf_get_current_pid_tgid();
 
   propagate_fd_to_user_space_call(id, sockfd);
+
+  if (flags & MSG_PEEK) {
+    return 0;
+  }
 
   // Stash arguments.
   if (src_addr != NULL) {

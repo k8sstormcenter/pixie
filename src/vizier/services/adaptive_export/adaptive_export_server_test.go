@@ -27,7 +27,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -109,4 +112,42 @@ func TestHandler(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyUntilTriesAgainAfterAFailure(t *testing.T) {
+	calls := 0
+	err := applyUntil(context.Background(), time.Millisecond, func(context.Context) error {
+		calls++
+		if calls < 3 {
+			return errors.New("lookup clickhouse: no such host")
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 3, calls)
+}
+
+func TestApplyUntilEndsWithTheLastErrorWhenItsTimeIsUp(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	refused := errors.New("clickhouse answered 403 Forbidden")
+	calls := 0
+	err := applyUntil(ctx, time.Millisecond, func(context.Context) error {
+		calls++
+		return refused
+	})
+	assert.ErrorIs(t, err, refused)
+	assert.Greater(t, calls, 1)
+}
+
+func TestTheStartupProbeAllowsTheSchemaItsTime(t *testing.T) {
+	manifest, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "k8s", "aedx", "adaptive_export.yaml"))
+	require.NoError(t, err)
+	probe := regexp.MustCompile(`(?s)startupProbe:.*?periodSeconds: (\d+)\n\s+failureThreshold: (\d+)\n`).FindSubmatch(manifest)
+	require.Len(t, probe, 3, "the export has a startup probe with a period and a failure threshold")
+	period, err := strconv.Atoi(string(probe[1]))
+	require.NoError(t, err)
+	failures, err := strconv.Atoi(string(probe[2]))
+	require.NoError(t, err)
+	assert.Greater(t, time.Duration(period*failures)*time.Second, prepareTimeout+preparePause)
 }

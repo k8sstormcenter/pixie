@@ -37,7 +37,10 @@ const (
 	listenAddr       = ":8080"
 	defaultTokenFile = "/etc/aedx-rows/token"
 	maxRowsBytes     = 8 << 20
-	prepareTimeout   = time.Minute
+	// prepareTimeout is how long a start waits for ClickHouse to take the
+	// schema. The startup probe in k8s/aedx allows more than this.
+	prepareTimeout = time.Minute
+	preparePause   = 2 * time.Second
 )
 
 type store interface {
@@ -109,6 +112,23 @@ func newHandler(s store, tokenFile string) http.Handler {
 	return mux
 }
 
+// applyUntil calls apply until it succeeds or ctx ends, and then returns the
+// last error. At a first start the name of ClickHouse may not resolve yet.
+func applyUntil(ctx context.Context, pause time.Duration, apply func(context.Context) error) error {
+	for {
+		err := apply(ctx)
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(pause):
+			log.WithError(err).Warn("Schema not applied, trying again")
+		}
+	}
+}
+
 func main() {
 	ch, err := newClickHouse(os.Getenv)
 	if err != nil {
@@ -123,7 +143,9 @@ func main() {
 		log.WithError(err).Fatal("Schema not readable")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), prepareTimeout)
-	err = ch.prepare(ctx, schema)
+	err = applyUntil(ctx, preparePause, func(ctx context.Context) error {
+		return ch.prepare(ctx, schema)
+	})
 	cancel()
 	if err != nil {
 		log.WithError(err).Fatal("Schema not applied")

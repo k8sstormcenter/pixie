@@ -39,12 +39,21 @@ import (
 
 const chunkBytes = 1 << 20
 
+// notBeforeSkew is how far before its signing a token becomes valid, for a
+// PEM whose clock is behind the daemon's.
+const notBeforeSkew = time.Minute
+
 type serviceToken struct {
 	signingKey string
 }
 
 func (s serviceToken) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
-	token, err := utils.SignJWTClaims(utils.GenerateJWTForService("dx", "vizier"), s.signingKey)
+	claims := utils.GenerateJWTForService("dx", "vizier")
+	// The PEM refuses a token whose not-before time is unset.
+	now := time.Now()
+	claims.IssuedAt = now.Unix()
+	claims.NotBefore = now.Add(-notBeforeSkew).Unix()
+	token, err := utils.SignJWTClaims(claims, s.signingKey)
 	if err != nil {
 		return nil, err
 	}

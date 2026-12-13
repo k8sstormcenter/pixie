@@ -49,6 +49,9 @@ import (
 
 const testSigningKey = "test-signing-key"
 
+// pemLeeway is the leeway the PEM takes off a token's not-before time.
+const pemLeeway = 30 * time.Second
+
 type fakeVizier struct {
 	vizierpb.UnimplementedVizierServiceServer
 	responses []*vizierpb.ExecuteScriptResponse
@@ -64,6 +67,10 @@ func (f *fakeVizier) ExecuteScript(req *vizierpb.ExecuteScriptRequest, srv vizie
 	}
 	token, err := utils.ParseToken(strings.TrimPrefix(auth[0], "Bearer "), testSigningKey, "vizier")
 	if err != nil {
+		return status.Error(codes.Unauthenticated, "invalid token")
+	}
+	// As the PEM does: a not-before time below the leeway is refused.
+	if token.NotBefore().Unix() < int64(pemLeeway/time.Second) {
 		return status.Error(codes.Unauthenticated, "invalid token")
 	}
 	f.subjects = append(f.subjects, token.Subject())
@@ -181,6 +188,19 @@ func TestQueryStopsWhenAChunkIsRefused(t *testing.T) {
 		batch("t1", 1, &vizierpb.Column{ColData: &vizierpb.Column_Int64Data{Int64Data: &vizierpb.Int64Column{Data: []int64{1}}}}),
 	}}, testSigningKey)
 	assert.ErrorIs(t, p.query(context.Background(), "import px", func([]byte) error { return refused }), refused)
+}
+
+func TestTheTokenCarriesItsTimes(t *testing.T) {
+	now := time.Now()
+	md, err := serviceToken{signingKey: testSigningKey}.GetRequestMetadata(context.Background())
+	require.NoError(t, err)
+	token, err := utils.ParseToken(strings.TrimPrefix(md["authorization"], "Bearer "), testSigningKey, "vizier")
+	require.NoError(t, err)
+
+	assert.WithinDuration(t, now, token.IssuedAt(), 5*time.Second)
+	assert.WithinDuration(t, now.Add(-notBeforeSkew), token.NotBefore(), 5*time.Second)
+	assert.Greater(t, notBeforeSkew, pemLeeway)
+	assert.True(t, token.Expiration().After(now))
 }
 
 func TestQueryReportsWhatThePEMRefuses(t *testing.T) {

@@ -99,6 +99,12 @@ spec:
               fieldPath: metadata.namespace
         - name: TCMALLOC_SAMPLE_PARAMETER
           value: "1048576"
+        - name: PL_CLICKHOUSE_TLS_CA_CERT
+          value: /clickhouse-certs/ca.crt
+        - name: PL_CLICKHOUSE_TLS_CERT
+          value: /clickhouse-certs/tls.crt
+        - name: PL_CLICKHOUSE_TLS_KEY
+          value: /clickhouse-certs/tls.key
         ports:
         - containerPort: 59300
         volumeMounts:
@@ -106,6 +112,9 @@ spec:
           name: certs
         - name: sys
           mountPath: /sys
+          readOnly: true
+        - mountPath: /clickhouse-certs
+          name: clickhouse-certs
           readOnly: true
         resources: {}
         securityContext:
@@ -127,6 +136,10 @@ spec:
       - name: certs
         secret:
           secretName: service-tls-certs
+      - name: clickhouse-certs
+        secret:
+          secretName: clickhouse-client-tls
+          optional: true
       - name: sys
         hostPath:
           path: /sys

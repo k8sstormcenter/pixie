@@ -22,12 +22,15 @@
 #include "src/common/exec/subprocess.h"
 #include "src/stirling/core/output.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/container_images/go_grpc_client_containers.h"
+#include "src/stirling/source_connectors/socket_tracer/testing/container_images/go_grpc_h2c_container.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/container_images/go_grpc_server_containers.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/container_images/product_catalog_client_container.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/container_images/product_catalog_service_container.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/protocol_checkers.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/socket_trace_bpf_test_fixture.h"
 #include "src/stirling/testing/common.h"
+
+DECLARE_string(offsetgen_filepath);
 
 namespace px {
 namespace stirling {
@@ -52,11 +55,15 @@ using ::testing::UnorderedElementsAre;
 template <typename TClientServerContainers>
 class HTTP2TraceTest : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {
  protected:
-  HTTP2TraceTest() {
+  HTTP2TraceTest() : server_(std::string(TClientServerContainers::server_image_tar)) {
     // Run the server.
     // The container runner will make sure it is in the ready state before unblocking.
     // Stirling will run after this unblocks, as part of SocketTraceBPFTest SetUp().
     PX_CHECK_OK(server_.Run(std::chrono::seconds{60}));
+
+    auto f = ::px::testing::BazelRunfilePath("src/stirling/offsetgen_offsets.json");
+    FLAGS_offsetgen_filepath = f.string();
+    FLAGS_disable_dwarf_parsing = TClientServerContainers::disable_dwarf;
   }
 
   typename TClientServerContainers::ServerContainer server_;
@@ -66,51 +73,85 @@ class HTTP2TraceTest : public testing::SocketTraceBPFTestFixture</* TClientSideT
 struct Go1_18GRPCClientServerContainers {
   using ServerContainer = ::px::stirling::testing::Go1_18_GRPCServerContainer;
   using ClientContainer = ::px::stirling::testing::Go1_24_GRPCClientContainer;
+
+  static constexpr std::string_view server_image_tar = ServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = false;
 };
 
 struct Go1_19GRPCClientServerContainers {
   using ServerContainer = ::px::stirling::testing::Go1_19_GRPCServerContainer;
   using ClientContainer = ::px::stirling::testing::Go1_24_GRPCClientContainer;
+
+  static constexpr std::string_view server_image_tar = ServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = false;
 };
 
 struct Go1_20GRPCClientServerContainers {
   using ServerContainer = ::px::stirling::testing::Go1_20_GRPCServerContainer;
   using ClientContainer = ::px::stirling::testing::Go1_24_GRPCClientContainer;
+
+  static constexpr std::string_view server_image_tar = ServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = false;
 };
 
 struct Go1_21GRPCClientServerContainers {
   using ServerContainer = ::px::stirling::testing::Go1_21_GRPCServerContainer;
   using ClientContainer = ::px::stirling::testing::Go1_24_GRPCClientContainer;
+
+  static constexpr std::string_view server_image_tar = ServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = false;
 };
 
 struct Go1_22GRPCClientServerContainers {
   using ServerContainer = ::px::stirling::testing::Go1_22_GRPCServerContainer;
   using ClientContainer = ::px::stirling::testing::Go1_24_GRPCClientContainer;
+
+  static constexpr std::string_view server_image_tar = ServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = false;
+};
+
+struct Go1_22GRPCClientServerContainersNoDWARF {
+  using ServerContainer = ::px::stirling::testing::Go1_22_GRPCServerContainer;
+  using ClientContainer = ::px::stirling::testing::Go1_24_GRPCClientContainer;
+
+  static constexpr std::string_view server_image_tar = ServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = true;
 };
 
 struct Go1_23GRPCClientServerContainers {
   using ServerContainer = ::px::stirling::testing::Go1_23_GRPCServerContainer;
   using ClientContainer = ::px::stirling::testing::Go1_23_GRPCClientContainer;
+
+  static constexpr std::string_view server_image_tar = ServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = false;
 };
 
 struct Go1_24GRPCClientServerContainers {
   using ServerContainer = ::px::stirling::testing::Go1_24_GRPCServerContainer;
   using ClientContainer = ::px::stirling::testing::Go1_24_GRPCClientContainer;
+
+  static constexpr std::string_view server_image_tar = ServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = false;
 };
 
 struct GoBoringCryptoGRPCClientServerContainers {
   using ServerContainer = ::px::stirling::testing::GoBoringCryptoGRPCServerContainer;
   using ClientContainer = ::px::stirling::testing::GoBoringCryptoGRPCClientContainer;
+
+  static constexpr std::string_view server_image_tar = ServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = false;
 };
 
 typedef ::testing::Types<GoBoringCryptoGRPCClientServerContainers, Go1_18GRPCClientServerContainers,
                          Go1_19GRPCClientServerContainers, Go1_20GRPCClientServerContainers,
                          Go1_21GRPCClientServerContainers, Go1_22GRPCClientServerContainers,
-                         Go1_23GRPCClientServerContainers, Go1_24GRPCClientServerContainers>
+                         Go1_22GRPCClientServerContainersNoDWARF, Go1_23GRPCClientServerContainers,
+                         Go1_24GRPCClientServerContainers>
     GoVersions;
 TYPED_TEST_SUITE(HTTP2TraceTest, GoVersions);
 
 TYPED_TEST(HTTP2TraceTest, Basic) {
+  FLAGS_stirling_conn_trace_pid = this->server_.process_pid();
   this->StartTransferDataThread();
 
   // Run the client in the network of the server, so they can connect to each other.
@@ -301,6 +342,52 @@ TEST_F(ProductCatalogServiceTraceTest, Basic) {
     EXPECT_THAT(records, Contains(EqHTTPRecord(expected_record1)));
     EXPECT_THAT(records, Contains(EqHTTPRecord(expected_record2)));
     EXPECT_THAT(records, Contains(EqHTTPRecord(expected_record3)));
+  }
+}
+
+//-----------------------------------------------------------------------------
+// GoGRPCH2CTraceTest
+//-----------------------------------------------------------------------------
+
+class GoGRPCH2CTraceTest
+    : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {
+ protected:
+  GoGRPCH2CTraceTest() {
+    PX_CHECK_OK(server_.Run(std::chrono::seconds{60}));
+
+    auto f = ::px::testing::BazelRunfilePath("src/stirling/offsetgen_offsets.json");
+    FLAGS_offsetgen_filepath = f.string();
+  }
+
+  ::px::stirling::testing::GoGRPCH2CServerContainer server_;
+  ::px::stirling::testing::GoGRPCH2CClientContainer client_;
+};
+
+TEST_F(GoGRPCH2CTraceTest, CapturesUnaryCallsOnStrippedGo127Server) {
+  StartTransferDataThread();
+
+  PX_CHECK_OK(client_.Run(std::chrono::seconds{30},
+                          {absl::Substitute("--network=container:$0", server_.container_name())},
+                          {"-client", "-addr", "127.0.0.1:50051", "-count", "3"}));
+  client_.Wait();
+
+  StopTransferDataThread();
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kHTTPTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& rb, tablets);
+
+  const std::vector<size_t> target_record_indices =
+      FindRecordIdxMatchesPID(rb, kHTTPUPIDIdx, server_.process_pid());
+  std::vector<http::Record> records = ToRecordVector<http::Record>(rb, target_record_indices);
+
+  ASSERT_THAT(records, SizeIs(3));
+  for (const auto& record : records) {
+    EXPECT_EQ(record.req.req_path, "/grpc.health.v1.Health/Check");
+    EXPECT_EQ(record.req.req_method, "POST");
+    EXPECT_EQ(record.resp.resp_status, 200);
+  }
+  for (const auto& idx : target_record_indices) {
+    EXPECT_EQ(AccessRecordBatch<types::Int64Value>(rb, kHTTPMajorVersionIdx, idx).val, 2);
   }
 }
 

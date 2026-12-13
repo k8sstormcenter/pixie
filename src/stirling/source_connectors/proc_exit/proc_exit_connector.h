@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+#include <absl/container/flat_hash_map.h>
+
 #include "src/stirling/bpf_tools/bcc_wrapper.h"
 #include "src/stirling/core/source_connector.h"
 #include "src/stirling/source_connectors/proc_exit/bcc_bpf_intf/proc_exit.h"
@@ -52,6 +54,9 @@ class ProcExitConnector : public BCCSourceConnector {
   ~ProcExitConnector() override = default;
 
   void AcceptProcExitEvent(const struct proc_exit_event_t& event);
+  void AcceptProcForkEvent(const struct proc_fork_event_t& event);
+  void AcceptCgroupEvent(const struct cgroup_event_t& event);
+  void AcceptProcForkEventLoss(uint64_t lost);
 
  protected:
   explicit ProcExitConnector(std::string_view name);
@@ -62,6 +67,10 @@ class ProcExitConnector : public BCCSourceConnector {
 
  private:
   std::vector<struct proc_exit_event_t> events_;
+  std::vector<struct proc_fork_event_t> fork_events_;
+  std::vector<struct cgroup_event_t> cgroup_events_;
+  absl::flat_hash_map<uint64_t, std::string> cgroup_paths_;
+  std::vector<uint64_t> removed_cgroups_;
 
  private:
   // Update counters related to java process.
@@ -72,6 +81,7 @@ class ProcExitConnector : public BCCSourceConnector {
   prometheus::Counter& java_proc_crashed_counter_;
   prometheus::Counter& java_proc_crashed_with_profiler_counter_;
   prometheus::Counter& java_proc_crashed_without_profiler_counter_;
+  prometheus::Counter& proc_fork_events_lost_counter_;
   StirlingMonitor& monitor_ = *StirlingMonitor::GetInstance();
 };
 

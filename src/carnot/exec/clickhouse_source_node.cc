@@ -87,6 +87,7 @@ Status ClickHouseSourceNode::OpenImpl(ExecState*) {
   options.SetUser(username_);
   options.SetPassword(password_);
   options.SetDefaultDatabase(database_);
+  PX_RETURN_IF_ERROR(clickhouse_tls::Configure(plan_node_->insecure(), &options, &ssl_ctx_));
 
   try {
     client_ = std::make_unique<clickhouse::Client>(options);

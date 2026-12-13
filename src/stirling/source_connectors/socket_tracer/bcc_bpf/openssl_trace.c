@@ -119,6 +119,82 @@ static int get_fd(uint32_t tgid, void* ssl) {
 BPF_HASH(active_ssl_read_args_map, uint64_t, struct data_args_t);
 BPF_HASH(active_ssl_write_args_map, uint64_t, struct data_args_t);
 
+struct ssl_fd_key_t {
+  uint64_t tgid;
+  uint64_t ssl;
+};
+
+BPF_TABLE("lru_hash", struct ssl_fd_key_t, int32_t, ssl_fd_map, 10240);
+
+static __inline int32_t get_fd_set_on_ssl(uint32_t tgid, void* ssl) {
+  struct ssl_fd_key_t key = {.tgid = tgid, .ssl = (uint64_t)ssl};
+  int32_t* fd = ssl_fd_map.lookup(&key);
+  return fd == NULL ? kInvalidFD : *fd;
+}
+
+int probe_entry_SSL_set_fd(struct pt_regs* ctx) {
+  uint32_t tgid = bpf_get_current_pid_tgid() >> 32;
+  struct ssl_fd_key_t key = {.tgid = tgid, .ssl = (uint64_t)PT_REGS_PARM1(ctx)};
+  int32_t fd = (int32_t)PT_REGS_PARM2(ctx);
+  ssl_fd_map.update(&key, &fd);
+  return 0;
+}
+
+int probe_entry_SSL_free(struct pt_regs* ctx) {
+  uint32_t tgid = bpf_get_current_pid_tgid() >> 32;
+  struct ssl_fd_key_t key = {.tgid = tgid, .ssl = (uint64_t)PT_REGS_PARM1(ctx)};
+  ssl_fd_map.delete(&key);
+  return 0;
+}
+
+// An application that attaches its socket with SSL_set_bio (BIO_new_socket, or a BIO of its own
+// that reads the socket) never calls SSL_set_fd, so ssl_fd_map learns nothing from it. Its
+// handshake still reads and writes the socket: the syscalls nested in SSL_do_handshake (which
+// SSL_accept and SSL_connect call) give the fd before any application data is read.
+struct ssl_handshake_t {
+  uint64_t ssl;
+  // Whether this handshake created the thread's ssl_user_space_call_map entry. A handshake nested
+  // in an SSL_read (BoringSSL starts one there) leaves the entry to the SSL_read.
+  uint64_t owns_nested;
+};
+
+BPF_HASH(active_ssl_handshake_map, uint64_t, struct ssl_handshake_t);
+
+// Function signature being probed:
+// int SSL_do_handshake(SSL *s);
+int probe_entry_SSL_do_handshake(struct pt_regs* ctx) {
+  uint64_t id = bpf_get_current_pid_tgid();
+  struct ssl_handshake_t hs = {.ssl = (uint64_t)PT_REGS_PARM1(ctx), .owns_nested = 0};
+  if (ssl_user_space_call_map.lookup(&id) == NULL) {
+    struct nested_syscall_fd_t nested_syscall_fd = {
+        .fd = kInvalidFD,
+    };
+    ssl_user_space_call_map.update(&id, &nested_syscall_fd);
+    hs.owns_nested = 1;
+  }
+  active_ssl_handshake_map.update(&id, &hs);
+  return 0;
+}
+
+int probe_ret_SSL_do_handshake(struct pt_regs* ctx) {
+  uint64_t id = bpf_get_current_pid_tgid();
+  struct ssl_handshake_t* hs = active_ssl_handshake_map.lookup(&id);
+  if (hs == NULL) {
+    return 0;
+  }
+  struct nested_syscall_fd_t* nested = ssl_user_space_call_map.lookup(&id);
+  if (nested != NULL && nested->fd != kInvalidFD && !nested->mismatched_fds) {
+    struct ssl_fd_key_t key = {.tgid = id >> 32, .ssl = hs->ssl};
+    int32_t fd = nested->fd;
+    ssl_fd_map.update(&key, &fd);
+  }
+  if (hs->owns_nested) {
+    ssl_user_space_call_map.delete(&id);
+  }
+  active_ssl_handshake_map.delete(&id);
+  return 0;
+}
+
 static __inline int get_fd_and_eval_nested_syscall_detection(uint64_t pid_tgid) {
   struct nested_syscall_fd_t* nested_syscall_fd_ptr = ssl_user_space_call_map.lookup(&pid_tgid);
 
@@ -250,6 +326,7 @@ static int probe_entry_SSL_write_syscall_fd_access_agnostic(struct pt_regs* ctx,
   struct data_args_t write_args = {};
   write_args.source_fn = kSSLWrite;
   write_args.buf = buf;
+  write_args.fd = get_fd_set_on_ssl(tgid, ssl);
   if (is_ex_call) {
     size_t* ssl_ex_len = (size_t*)PT_REGS_PARM4(ctx);
     write_args.ssl_ex_len = ssl_ex_len;
@@ -278,11 +355,17 @@ static int probe_ret_SSL_write_syscall_fd_access_agnostic(struct pt_regs* ctx, b
   uint64_t id = bpf_get_current_pid_tgid();
 
   int fd = get_fd_and_eval_nested_syscall_detection(id);
+  struct data_args_t* write_args = active_ssl_write_args_map.lookup(&id);
+  if (fd == kInvalidFD && write_args != NULL && write_args->fd != kInvalidFD) {
+    fd = write_args->fd;
+    uint32_t tgid = id >> 32;
+    set_conn_as_ssl(tgid, fd, get_ssl_source(tgid));
+  }
   if (fd == kInvalidFD) {
+    active_ssl_write_args_map.delete(&id);
     return 0;
   }
 
-  struct data_args_t* write_args = active_ssl_write_args_map.lookup(&id);
   // Set socket fd
   if (write_args != NULL) {
     write_args->fd = fd;
@@ -317,6 +400,7 @@ static int probe_entry_SSL_read_syscall_fd_access_agnostic(struct pt_regs* ctx, 
   struct data_args_t read_args = {};
   read_args.source_fn = kSSLRead;
   read_args.buf = buf;
+  read_args.fd = get_fd_set_on_ssl(tgid, ssl);
   if (is_ex_call) {
     size_t* ssl_ex_len = (size_t*)PT_REGS_PARM4(ctx);
     read_args.ssl_ex_len = ssl_ex_len;
@@ -345,11 +429,17 @@ static int probe_ret_SSL_read_syscall_fd_access_agnostic(struct pt_regs* ctx, bo
   uint64_t id = bpf_get_current_pid_tgid();
 
   int fd = get_fd_and_eval_nested_syscall_detection(id);
+  struct data_args_t* read_args = active_ssl_read_args_map.lookup(&id);
+  if (fd == kInvalidFD && read_args != NULL && read_args->fd != kInvalidFD) {
+    fd = read_args->fd;
+    uint32_t tgid = id >> 32;
+    set_conn_as_ssl(tgid, fd, get_ssl_source(tgid));
+  }
   if (fd == kInvalidFD) {
+    active_ssl_read_args_map.delete(&id);
     return 0;
   }
 
-  struct data_args_t* read_args = active_ssl_read_args_map.lookup(&id);
   if (read_args != NULL) {
     read_args->fd = fd;
     process_openssl_data(ctx, id, kIngress, read_args, is_ex_call);

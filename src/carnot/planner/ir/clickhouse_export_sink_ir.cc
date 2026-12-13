@@ -31,24 +31,27 @@ ClickHouseExportSinkIR::RequiredInputColumns() const {
 }
 
 Status ClickHouseExportSinkIR::Init(OperatorIR* parent, const std::string& table_name,
-                                     const std::string& clickhouse_dsn) {
+                                    const std::string& clickhouse_dsn, bool insecure) {
   table_name_ = table_name;
 
   // Parse the ClickHouse DSN and initialize the config
   PX_ASSIGN_OR_RETURN(auto config, ParseClickHouseDSN(clickhouse_dsn));
+  config.set_insecure(insecure);
   clickhouse_config_ = std::make_unique<planpb::ClickHouseConfig>(config);
 
   return AddParent(parent);
 }
 
 StatusOr<planpb::ClickHouseConfig> ClickHouseExportSinkIR::ParseClickHouseDSN(const std::string& dsn) {
-  // Expected format: [clickhouse://]username:password@host:port/database
+  // Expected format: [clickhouse://]username[:password]@host:port/database
   // The clickhouse:// prefix is optional
-  std::regex dsn_regex(R"((?:clickhouse://)?([^:]+):([^@]+)@([^:]+):(\d+)/(.+))");
+  std::regex dsn_regex(R"((?:clickhouse://)?([^:@]+)(?::([^@]*))?@([^:]+):(\d+)/(.+))");
   std::smatch matches;
 
   if (!std::regex_match(dsn, matches, dsn_regex)) {
-    return error::InvalidArgument("Invalid ClickHouse DSN format. Expected: [clickhouse://]username:password@host:port/database");
+    return error::InvalidArgument(
+        "Invalid ClickHouse DSN format. Expected: "
+        "[clickhouse://]username[:password]@host:port/database");
   }
 
   planpb::ClickHouseConfig config;

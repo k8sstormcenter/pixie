@@ -42,9 +42,16 @@
 #include "src/stirling/source_connectors/socket_tracer/conn_trackers_manager.h"
 #include "src/stirling/source_connectors/socket_tracer/metrics.h"
 #include "src/stirling/utils/enum_map.h"
+#include "src/stirling/utils/monitor.h"
 
 DEFINE_bool(treat_loopback_as_in_cluster, true,
             "Whether loopback is treated as inside the cluster of not");
+
+DEFINE_bool(stirling_conn_trace_client_side_in_cluster,
+            gflags::BoolFromEnv("PX_STIRLING_CONN_TRACE_CLIENT_SIDE_IN_CLUSTER", false),
+            "If true, the client side of a connection is traced even when its remote endpoint is "
+            "inside the cluster. By default only the server side of intra-cluster traffic is "
+            "traced, so a client pod's own requests are not attributed to it.");
 
 DEFINE_int64(stirling_conn_trace_pid, kUnsetPIDFD, "Trace activity on this pid.");
 DEFINE_int64(stirling_conn_trace_fd, kUnsetPIDFD, "Trace activity on this fd.");
@@ -75,6 +82,9 @@ constexpr double kStitchFailureRateThreshold = 0.5;
 
 ConnTracker::~ConnTracker() {
   CONN_TRACE(2) << "Being destroyed";
+  if (breaker_.open && breaker_.announced) {
+    EmitBreakerRow(false, CurrentTimeNS());
+  }
   if (conn_info_map_mgr_ != nullptr) {
     conn_info_map_mgr_->ReleaseResources(conn_id_);
   }
@@ -132,16 +142,88 @@ void ConnTracker::AddConnCloseEvent(const socket_control_event_t& event) {
     }
     state_ptr->global.conn_closed = true;
   }
+  if (protocol() == traffic_protocol_t::kProtocolWebSocket) {
+    auto* state_ptr = protocol_state<protocols::websocket::StateWrapper>();
+    if (state_ptr != nullptr) {
+      state_ptr->global.conn_closed = true;
+    }
+  }
 
   send_data_.set_conn_closed();
   recv_data_.set_conn_closed();
+  handshake_send_data_.set_conn_closed();
+  handshake_recv_data_.set_conn_closed();
 
   CONN_TRACE(1) << absl::Substitute("conn_close: $0", ::ToString(event));
 
   MarkForDeath();
 }
 
+void ConnTracker::AddHandshakeEvent(std::unique_ptr<SocketDataEvent> event) {
+  SetRole(event->attr.role, "inferred from handshake event");
+
+  CheckTracker();
+  UpdateTimestamps(event->attr.timestamp_ns);
+
+  CONN_TRACE(1) << absl::Substitute("Handshake event: $0", event->ToString());
+
+  if (state() == State::kDisabled) {
+    return;
+  }
+
+  switch (event->attr.direction) {
+    case traffic_direction_t::kEgress: {
+      handshake_send_data_.AddData(std::move(event));
+    } break;
+    case traffic_direction_t::kIngress: {
+      handshake_recv_data_.AddData(std::move(event));
+    } break;
+  }
+}
+
+std::vector<protocols::tls::Record> ConnTracker::ProcessHandshakeToRecords() {
+  using TKey = protocols::tls::stream_id_t;
+  using TFrameType = protocols::tls::Frame;
+
+  if (role_ == kRoleUnknown) {
+    return {};
+  }
+  DataStream* req_data = (role_ == kRoleClient) ? &handshake_send_data_ : &handshake_recv_data_;
+  DataStream* resp_data = (role_ == kRoleClient) ? &handshake_recv_data_ : &handshake_send_data_;
+
+  protocols::NoState* state = nullptr;
+  req_data->InitFrames<TKey, TFrameType>();
+  resp_data->InitFrames<TKey, TFrameType>();
+  req_data->ProcessBytesToFrames<TKey, TFrameType, protocols::NoState>(message_type_t::kRequest,
+                                                                       state);
+  resp_data->ProcessBytesToFrames<TKey, TFrameType, protocols::NoState>(message_type_t::kResponse,
+                                                                        state);
+
+  auto result = protocols::tls::StitchFrames(&req_data->Frames<TKey, TFrameType>()[0],
+                                             &resp_data->Frames<TKey, TFrameType>()[0]);
+  return std::move(result.records);
+}
+
+void ConnTracker::CleanupHandshake(
+    size_t frame_size_limit_bytes, size_t buffer_size_limit_bytes,
+    std::chrono::time_point<std::chrono::steady_clock> frame_expiry_timestamp,
+    std::chrono::time_point<std::chrono::steady_clock> buffer_expiry_timestamp) {
+  using TKey = protocols::tls::stream_id_t;
+  using TFrameType = protocols::tls::Frame;
+
+  for (DataStream* stream : {&handshake_send_data_, &handshake_recv_data_}) {
+    stream->InitFrames<TKey, TFrameType>();
+    stream->CleanupFrames<TKey, TFrameType>(frame_size_limit_bytes, frame_expiry_timestamp);
+    stream->CleanupEvents(buffer_size_limit_bytes, buffer_expiry_timestamp);
+  }
+}
+
 void ConnTracker::AddDataEvent(std::unique_ptr<SocketDataEvent> event) {
+  if (event->attr.protocol == kProtocolTLS) {
+    AddHandshakeEvent(std::move(event));
+    return;
+  }
+
   SetRole(event->attr.role, "inferred from data_event");
   SetProtocol(event->attr.protocol, "inferred from data_event");
   SetSSL(event->attr.ssl, event->attr.ssl_source, "inferred from data_event");
@@ -158,7 +240,7 @@ void ConnTracker::AddDataEvent(std::unique_ptr<SocketDataEvent> event) {
     return;
   }
 
-  if (event->attr.protocol != protocol_) {
+  if (event->attr.protocol != protocol_ && event->attr.protocol != upgraded_from_) {
     return;
   }
 
@@ -211,6 +293,8 @@ void ConnTracker::AddConnStats(const conn_stats_event_t& event) {
 
     conn_stats_.set_bytes_recv(event.rd_bytes);
     conn_stats_.set_bytes_sent(event.wr_bytes);
+    conn_stats_.set_wire_bytes(event.wire_tls_bytes, event.wire_non_tls_bytes,
+                               event.wire_unexamined_bytes);
     conn_stats_.set_closed(event.conn_events & CONN_CLOSE);
 
     last_conn_stats_update_ = event.timestamp_ns;
@@ -246,6 +330,7 @@ endpoint_role_t InferHTTP2Role(bool write_event, const std::unique_ptr<HTTP2Head
 
 void ConnTracker::AddHTTP2Header(std::unique_ptr<HTTP2HeaderEvent> hdr) {
   SetProtocol(kProtocolHTTP2, "inferred from http2 headers");
+  SetSSL(hdr->attr.ssl, hdr->attr.ssl_source, "inferred from http2 headers");
 
   if (protocol_ != kProtocolHTTP2) {
     return;
@@ -323,6 +408,7 @@ void ConnTracker::AddHTTP2Header(std::unique_ptr<HTTP2HeaderEvent> hdr) {
 
 void ConnTracker::AddHTTP2Data(std::unique_ptr<HTTP2DataEvent> data) {
   SetProtocol(kProtocolHTTP2, "inferred from http2 data");
+  SetSSL(data->attr.ssl, data->attr.ssl_source, "inferred from http2 data");
 
   if (protocol_ != kProtocolHTTP2) {
     return;
@@ -376,7 +462,7 @@ void ConnTracker::AddHTTP2Data(std::unique_ptr<HTTP2DataEvent> data) {
         ::ToString(data->attr.conn_id));
   }
 
-  half_stream_ptr->AddData(data->payload);
+  half_stream_ptr->AddData(data->payload, FLAGS_max_body_bytes);
   if (data->attr.end_stream) {
     half_stream_ptr->AddEndStream();
   }
@@ -404,6 +490,8 @@ ConnTracker::ProcessToRecords<protocols::http2::ProtocolTraits>() {
 void ConnTracker::Reset() {
   send_data_.Reset();
   recv_data_.Reset();
+  handshake_send_data_.Reset();
+  handshake_recv_data_.Reset();
 
   protocol_state_.reset();
 }
@@ -675,6 +763,7 @@ auto CreateTraceRoles() {
   res.Set(kProtocolMux, {kRoleServer});
   res.Set(kProtocolAMQP, {kRoleServer});
   res.Set(kProtocolTLS, {kRoleServer});
+  res.Set(kProtocolWebSocket, {kRoleServer});
 
   DCHECK(res.AreAllKeysSet());
   return res;
@@ -688,6 +777,11 @@ bool ShouldTraceProtocolRole(traffic_protocol_t protocol, endpoint_role_t role) 
 }
 
 }  // namespace
+
+bool ConnTracker::ShouldTransferHandshake() const {
+  return state_ == State::kTransferring ||
+         (state_ == State::kCollecting && ShouldTraceProtocolRole(kProtocolTLS, role_));
+}
 
 void ConnTracker::UpdateState(const std::vector<CIDRBlock>& cluster_cidrs) {
   if (state_ == State::kDisabled) {
@@ -743,12 +837,14 @@ void ConnTracker::UpdateState(const std::vector<CIDRBlock>& cluster_cidrs) {
       DCHECK(open_info_.remote_addr.family == SockAddrFamily::kIPv4 ||
              open_info_.remote_addr.family == SockAddrFamily::kIPv6);
 
-      if (IsRemoteAddrInCluster(cluster_cidrs)) {
+      if (IsRemoteAddrInCluster(cluster_cidrs) &&
+          !FLAGS_stirling_conn_trace_client_side_in_cluster) {
         Disable("No client-side tracing: Remote endpoint is inside the cluster.");
         break;
       }
 
-      // Remote endpoint appears to be outside the cluster, so trace it.
+      // Remote endpoint appears to be outside the cluster (or in-cluster client-side tracing is
+      // enabled), so trace it.
       state_ = State::kTransferring;
     } break;
     case endpoint_role_t::kRoleUnknown:
@@ -812,7 +908,32 @@ void ConnTracker::IterationPreTick(
   UpdateState(cluster_cidrs);
 }
 
+bool ConnTracker::MaybeUpgradeToWebSocket() {
+  if (protocol_ != kProtocolHTTP) {
+    return false;
+  }
+  auto* state = protocol_state<protocols::http::StateWrapper>();
+  if (state == nullptr || !state->global.websocket_upgrade_accepted) {
+    return false;
+  }
+
+  protocols::websocket::StateWrapper ws_state;
+  ws_state.global.path = std::move(state->global.websocket_path);
+  ws_state.global.subprotocol = std::move(state->global.websocket_subprotocol);
+  ws_state.global.conn_closed = state->global.conn_closed;
+
+  CONN_TRACE(1) << "Protocol upgraded: HTTP->WebSocket";
+  upgraded_from_ = protocol_;
+  protocol_ = kProtocolWebSocket;
+  protocol_state_ = std::move(ws_state);
+  send_data_.SwitchProtocol(protocol_);
+  recv_data_.SwitchProtocol(protocol_);
+  return true;
+}
+
 void ConnTracker::IterationPostTick() {
+  ReEmitBreakerIfDue(CurrentTimeNS());
+
   if (death_countdown_ > 0) {
     --death_countdown_;
     CONN_TRACE(2) << absl::Substitute("Death countdown=$0", death_countdown_);
@@ -840,14 +961,78 @@ void ConnTracker::IterationPostTick() {
 
   if ((send_data().ParseFailureRate() > kParseFailureRateThreshold) ||
       (recv_data().ParseFailureRate() > kParseFailureRateThreshold)) {
-    Disable(absl::Substitute("Connection does not appear parseable as protocol $0",
-                             magic_enum::enum_name(protocol())));
+    DisableAndReport(absl::Substitute("Connection does not appear parseable as protocol $0",
+                                      magic_enum::enum_name(protocol())));
   }
 
   if (StitchFailureRate() > kStitchFailureRateThreshold) {
-    Disable(absl::Substitute("Connection does not appear to produce valid records of protocol $0",
-                             magic_enum::enum_name(protocol())));
+    DisableAndReport(
+        absl::Substitute("Connection does not appear to produce valid records of protocol $0",
+                         magic_enum::enum_name(protocol())));
   }
+}
+
+void ConnTracker::DisableAndReport(std::string_view reason) {
+  if (state_ == State::kDisabled) {
+    return;
+  }
+  Disable(reason);
+  StirlingMonitor::GetInstance()->AppendProbeStatusRecord(
+      "socket_tracer", "conn_tracker", error::FailedPrecondition(std::string(reason)),
+      absl::Substitute(R"({"pid":$0,"start_time_ticks":$1,"fd":$2,"protocol":"$3","role":"$4",)"
+                       R"("remote_addr":"$5","remote_port":$6})",
+                       conn_id_.upid.pid, conn_id_.upid.start_time_ticks, conn_id_.fd,
+                       magic_enum::enum_name(protocol()), magic_enum::enum_name(role()),
+                       open_info_.remote_addr.AddrStr(), open_info_.remote_addr.port()));
+}
+
+void ConnTracker::CheckBreaker() {
+  std::string reason = send_data_.TakeBreakerReason();
+  std::string recv_reason = recv_data_.TakeBreakerReason();
+  if (reason.empty()) {
+    reason = std::move(recv_reason);
+  }
+  if (reason.empty() || breaker_.open) {
+    return;
+  }
+  breaker_.open = true;
+  breaker_.reason = reason;
+  breaker_.start_ns = CurrentTimeNS();
+  Disable(reason);
+}
+
+void ConnTracker::AnnounceBreaker(std::string pod, std::string container, std::string node) {
+  if (!BreakerPending()) {
+    return;
+  }
+  breaker_.pod = std::move(pod);
+  breaker_.container = std::move(container);
+  breaker_.node = std::move(node);
+  breaker_.announced = true;
+  EmitBreakerRow(true, CurrentTimeNS());
+}
+
+void ConnTracker::ReEmitBreakerIfDue(int64_t now_ns) {
+  constexpr int64_t kRepeatNs = 60'000'000'000LL;
+  if (breaker_.open && breaker_.announced && now_ns - breaker_.last_emit_ns >= kRepeatNs) {
+    EmitBreakerRow(true, now_ns);
+  }
+}
+
+void ConnTracker::EmitBreakerRow(bool open, int64_t now_ns) {
+  breaker_.last_emit_ns = now_ns;
+  std::string info = absl::StrCat(
+      R"({"state":")", open ? "open" : "close", R"(","reason":")", breaker_.reason,
+      R"(","start_ns":)", breaker_.start_ns, R"(,"end_ns":)", open ? 0 : now_ns,
+      R"(,"value":0,"limit":0,"dropped":0,"pod":")", breaker_.pod, R"(","container":")",
+      breaker_.container, R"(","node":")", breaker_.node, R"(","pid":)", conn_id_.upid.pid,
+      R"(,"start_time_ticks":)", conn_id_.upid.start_time_ticks, R"(,"fd":)", conn_id_.fd,
+      R"(,"protocol":")", magic_enum::enum_name(protocol()), R"(","role":")",
+      magic_enum::enum_name(role()), R"(","remote_addr":")", open_info_.remote_addr.AddrStr(),
+      R"(","remote_port":)", open_info_.remote_addr.port(), "}");
+  Status status = open ? error::ResourceUnavailable(breaker_.reason) : Status::OK();
+  StirlingMonitor::GetInstance()->AppendProbeStatusRecord("socket_tracer", "breaker", status,
+                                                          info);
 }
 
 void ConnTracker::CheckProcForConnClose() {

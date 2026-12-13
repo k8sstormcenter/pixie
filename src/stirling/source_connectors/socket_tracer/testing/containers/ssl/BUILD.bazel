@@ -104,3 +104,24 @@ py3_image(
     base = ":python_base_with_ssl",
     main = "https_server.py",
 )
+
+py3_image(
+    name = "tls13_coalesced_client",
+    srcs = ["tls13_coalesced_client.py"],
+    base = ":python_base_with_ssl",
+    main = "tls13_coalesced_client.py",
+)
+
+py3_image(
+    name = "python_min_310_https_server_memory_bio",
+    srcs = ["https_server_memory_bio.py"],
+    base = ":python_base_with_ssl",
+    main = "https_server_memory_bio.py",
+)
+
+py3_image(
+    name = "python_https_server_set_bio",
+    srcs = ["https_server_set_bio.py"],
+    base = ":python_base_with_ssl",
+    main = "https_server_set_bio.py",
+)

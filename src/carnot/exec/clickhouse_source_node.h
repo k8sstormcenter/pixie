@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "src/carnot/clickhouse/tls.h"
 #include "src/carnot/exec/exec_node.h"
 #include "src/carnot/exec/exec_state.h"
 #include "src/carnot/plan/operators.h"
@@ -89,6 +90,7 @@ class ClickHouseSourceNode : public SourceNode {
   std::string partition_column_;  // Column used for partitioning
 
   // ClickHouse client
+  clickhouse_tls::SSLContext ssl_ctx_;
   std::unique_ptr<clickhouse::Client> client_;
 
   // Current batch results

@@ -135,6 +135,12 @@ struct go_http2_symaddrs_t {
   struct location_t http2_checkFrameOrder_fr_loc;  // 8
   struct location_t http2_checkFrameOrder_f_loc;   // 16
 
+  struct location_t http2Framer_ReadFrameForHeader_fr_loc;
+  struct location_t http2Framer_ReadFrameForHeader_retval0_loc;
+
+  struct location_t http2_ReadFrameForHeader_fr_loc;
+  struct location_t http2_ReadFrameForHeader_retval0_loc;
+
   // Arguments of net/http.(*http2writeResHeaders).writeFrame.
   struct location_t writeFrame_w_loc;    // 8
   struct location_t writeFrame_ctx_loc;  // 16
@@ -165,6 +171,18 @@ struct go_http2_symaddrs_t {
   struct location_t writeHeader_endStream_loc;  // 20
   struct location_t writeHeader_hf_ptr_loc;     // 24
   struct location_t writeHeader_hf_len_loc;     // 32
+
+  struct location_t framer_writeData_f_loc;
+  struct location_t framer_writeData_streamID_loc;
+  struct location_t framer_writeData_endStream_loc;
+  struct location_t framer_writeData_data_ptr_loc;
+  struct location_t framer_writeData_data_len_loc;
+
+  struct location_t http2Server_handleData_t_loc;
+  struct location_t http2Server_handleData_f_loc;
+
+  struct location_t http2Client_handleData_t_loc;
+  struct location_t http2Client_handleData_f_loc;
 
   // ---- struct member offsets ----
 
@@ -237,6 +255,11 @@ struct go_http2_symaddrs_t {
   int32_t http2bufferedWriter_w_offset;  // 0
   // Go 1.24 switched from a w io.Writer member to a conn net.Conn one.
   int32_t http2bufferedWriter_conn_offset;
+
+  int32_t parsedDataFrame_FrameHeader_offset;
+  int32_t parsedDataFrame_data_offset;
+
+  int32_t mem_buffer_data_offset;
 };
 
 struct go_tls_symaddrs_t {

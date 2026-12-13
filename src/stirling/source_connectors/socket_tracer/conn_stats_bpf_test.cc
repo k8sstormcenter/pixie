@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "src/common/system/kernel_version.h"
 #include "src/common/testing/testing.h"
 #include "src/stirling/core/output.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/client_server_system.h"
@@ -41,6 +42,9 @@ constexpr int kConnOpenIdx = conn_stats_idx::kConnOpen;
 constexpr int kConnCloseIdx = conn_stats_idx::kConnClose;
 constexpr int kBytesSentIdx = conn_stats_idx::kBytesSent;
 constexpr int kBytesRecvIdx = conn_stats_idx::kBytesRecv;
+constexpr int kWireTLSBytesIdx = conn_stats_idx::kWireTLSBytes;
+constexpr int kWireNonTLSBytesIdx = conn_stats_idx::kWireNonTLSBytes;
+constexpr int kWireUnexaminedBytesIdx = conn_stats_idx::kWireUnexaminedBytes;
 constexpr int kAddrFamilyIdx = conn_stats_idx::kAddrFamily;
 constexpr int kProtocolIdx = conn_stats_idx::kProtocol;
 constexpr int kRoleIdx = conn_stats_idx::kRole;
@@ -51,7 +55,26 @@ constexpr int kSSLIdx = conn_stats_idx::kSSL;
 class ConnStatsBPFTest : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {
  public:
   ConnStatsBPFTest() { FLAGS_stirling_conn_stats_sampling_ratio = 1; }
+
+  void ExpectServerWireBytes(uint32_t server_pid, int64_t tls, int64_t non_tls,
+                             int64_t unexamined) {
+    std::vector<TaggedRecordBatch> tablets =
+        ConsumeRecords(SocketTraceConnector::kConnStatsTableNum);
+    ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& rb, tablets);
+    auto indices = FindRecordIdxMatchesPID(rb, kUPIDIdx, server_pid);
+    ASSERT_FALSE(indices.empty());
+    int idx = indices.back();
+    EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kWireTLSBytesIdx, idx).val, tls);
+    EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kWireNonTLSBytesIdx, idx).val, non_tls);
+    EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kWireUnexaminedBytesIdx, idx).val,
+                unexamined);
+  }
 };
+
+constexpr std::string_view kTLSRecord{
+    "\x16\x03\x03\x00\x02"
+    "ab",
+    7};
 
 TEST_F(ConnStatsBPFTest, UnclassifiedEvents) {
   StartTransferDataThread();
@@ -95,6 +118,9 @@ TEST_F(ConnStatsBPFTest, UnclassifiedEvents) {
     EXPECT_THAT(addr_family, static_cast<int>(SockAddrFamily::kIPv4));
     EXPECT_THAT(protocol, kProtocolUnknown);
     EXPECT_THAT(role, kRoleServer);
+    EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kWireTLSBytesIdx, idx).val, 0);
+    EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kWireNonTLSBytesIdx, idx).val, 18);
+    EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kWireUnexaminedBytesIdx, idx).val, 0);
   }
 
   // Check client-side stats.
@@ -124,6 +150,127 @@ TEST_F(ConnStatsBPFTest, UnclassifiedEvents) {
     EXPECT_THAT(role, kRoleClient);
     EXPECT_THAT(ssl, false);
   }
+}
+
+TEST_F(ConnStatsBPFTest, ReportsAConnectionBeforeItCloses) {
+  StartTransferDataThread();
+
+  SendRecvScript script = {{{"req1"}, {"resp1"}}, {{"req2"}, {"resp2"}}, {{"req3"}, {"resp3"}}};
+
+  std::chrono::milliseconds server_response_latency{1500};
+
+  ClientServerSystem cs(server_response_latency);
+  cs.RunClientServer<&TCPSocket::Read, &TCPSocket::Write>(script);
+
+  StopTransferDataThread();
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kConnStatsTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& rb, tablets);
+  auto indices = FindRecordIdxMatchesPID(rb, kUPIDIdx, cs.ServerPID());
+  ASSERT_FALSE(indices.empty());
+  int idx = indices.front();
+  EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kConnCloseIdx, idx).val, 0);
+  EXPECT_GT(AccessRecordBatch<types::Int64Value>(rb, kBytesRecvIdx, idx).val, 0);
+}
+
+TEST_F(ConnStatsBPFTest, PreambleBeforeTLSRecords) {
+  StartTransferDataThread();
+
+  SendRecvScript script = {{{"req1"}, {"S"}}, {{"req2"}, {kTLSRecord}}};
+
+  std::chrono::milliseconds server_response_latency{200};
+
+  ClientServerSystem cs(server_response_latency);
+  cs.RunClientServer<&TCPSocket::Read, &TCPSocket::Write>(script);
+
+  StopTransferDataThread();
+
+  ExpectServerWireBytes(cs.ServerPID(), 7, 9, 0);
+}
+
+constexpr std::string_view kHTTPReq = "GET /index.html HTTP/1.1\r\nHost: test\r\n\r\n";
+constexpr std::string_view kHTTPResp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+constexpr int64_t kHTTPBytes = kHTTPReq.size() + kHTTPResp.size();
+
+pid_t RunForkedServer(std::string_view preamble) {
+  std::chrono::milliseconds server_response_latency{200};
+
+  TCPSocket server;
+  server.BindAndListen();
+
+  pid_t client_pid = fork();
+  if (client_pid == 0) {
+    TCPSocket client;
+    std::string data;
+    client.Connect(server);
+    client.Write(preamble);
+    client.Read(&data);
+    client.Write(kTLSRecord);
+    client.Read(&data);
+    client.Write(kHTTPReq);
+    client.Read(&data);
+    client.Close();
+    exit(0);
+  }
+
+  std::unique_ptr<TCPSocket> conn = server.Accept();
+  pid_t server_pid = fork();
+  if (server_pid == 0) {
+    std::string data;
+    conn->Read(&data);
+    std::this_thread::sleep_for(server_response_latency);
+    conn->Write("S");
+    conn->Read(&data);
+    std::this_thread::sleep_for(server_response_latency);
+    conn->Write(kTLSRecord);
+    conn->Read(&data);
+    std::this_thread::sleep_for(server_response_latency);
+    conn->Write(kHTTPResp);
+    conn->Close();
+    exit(0);
+  }
+  conn->Close();
+  waitpid(server_pid, 0, 0);
+  waitpid(client_pid, 0, 0);
+  server.Close();
+  return server_pid;
+}
+
+TEST_F(ConnStatsBPFTest, PGSQLTLSRequestReadByAForkedServer) {
+  StartTransferDataThread();
+
+  constexpr std::string_view kPGSQLTLSRequest{"\x00\x00\x00\x08\x04\xd2\x16\x2f", 8};
+  pid_t server_pid = RunForkedServer(kPGSQLTLSRequest);
+
+  StopTransferDataThread();
+
+  ExpectServerWireBytes(server_pid, 14, 9 + kHTTPBytes, 0);
+}
+
+TEST_F(ConnStatsBPFTest, OtherPreambleReadByAForkedServer) {
+  StartTransferDataThread();
+
+  constexpr std::string_view kPreamble{"\x00\x00\x00\x08\x04\xd2\x16\x2e", 8};
+  pid_t server_pid = RunForkedServer(kPreamble);
+
+  StopTransferDataThread();
+
+  ExpectServerWireBytes(server_pid, 14, kHTTPBytes, 9);
+}
+
+TEST_F(ConnStatsBPFTest, VectoredTLSRecords) {
+  StartTransferDataThread();
+
+  SendRecvScript script = {{{"req1"}, {kTLSRecord, kTLSRecord}}};
+
+  std::chrono::milliseconds server_response_latency{200};
+
+  ClientServerSystem cs(server_response_latency);
+  cs.RunClientServer<&TCPSocket::ReadV, &TCPSocket::WriteV>(script);
+
+  StopTransferDataThread();
+
+  ExpectServerWireBytes(cs.ServerPID(), 14, 4, 0);
 }
 
 // This test checks that BPF is recording the role properly with only the accept/connect syscalls.
@@ -407,7 +554,17 @@ TEST_F(ConnStatsBPFTest, SSLConnections) {
     //               once we perform our accounting on encrypted data.
     // The TLS handshake has 4 less bytes when using 127.0.0.1 instead of localhost.
     EXPECT_THAT(bytes_sent, 2486);
-    EXPECT_THAT(bytes_rcvd, 698);
+    auto kernel = system::GetCachedKernelVersion();
+    if (kernel.version > 5 || (kernel.version == 5 && kernel.major_rev >= 1)) {
+      EXPECT_THAT(bytes_rcvd, 697);
+      EXPECT_GT(AccessRecordBatch<types::Int64Value>(rb, kWireTLSBytesIdx, idx).val,
+                bytes_sent + bytes_rcvd);
+      EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kWireNonTLSBytesIdx, idx).val, 0);
+      EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kWireUnexaminedBytesIdx, idx).val, 0);
+    } else {
+      EXPECT_THAT(bytes_rcvd, 698);
+      EXPECT_GT(AccessRecordBatch<types::Int64Value>(rb, kWireTLSBytesIdx, idx).val, 0);
+    }
     EXPECT_THAT(addr_family, static_cast<int>(SockAddrFamily::kIPv4));
     EXPECT_THAT(protocol, kProtocolHTTP);
     EXPECT_THAT(role, kRoleServer);

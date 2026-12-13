@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/data_stream_buffer.h"
@@ -172,6 +173,7 @@ class DataStream : NotCopyMoveable {
   }
 
   int stat_invalid_frames() const { return stat_invalid_frames_; }
+  std::string TakeBreakerReason() { return std::exchange(breaker_reason_, ""); }
   int stat_valid_frames() const { return stat_valid_frames_; }
   int stat_raw_data_gaps() const { return stat_raw_data_gaps_; }
 
@@ -228,6 +230,13 @@ class DataStream : NotCopyMoveable {
   }
 
   void set_protocol(traffic_protocol_t protocol) { protocol_ = protocol; }
+
+  void SwitchProtocol(traffic_protocol_t protocol) {
+    protocol_ = protocol;
+    frames_ = std::monostate();
+    last_parse_state_ = ParseState::kInvalid;
+    has_new_events_ = true;
+  }
 
   /**
    * Cleanup frames that are parsed from the BPF events, when the condition is right.
@@ -331,6 +340,8 @@ class DataStream : NotCopyMoveable {
   int stat_valid_frames_ = 0;
   int stat_invalid_frames_ = 0;
   int stat_raw_data_gaps_ = 0;
+
+  std::string breaker_reason_;
 
   // A copy of the parse state from the last call to ProcessToRecords().
   ParseState last_parse_state_ = ParseState::kInvalid;

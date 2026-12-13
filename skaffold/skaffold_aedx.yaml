@@ -1,0 +1,69 @@
+---
+apiVersion: skaffold/v4beta1
+kind: Config
+build:
+  artifacts:
+  - image: vizier-adaptive_export_server_image
+    context: .
+    bazel:
+      target: //src/vizier/services/adaptive_export:adaptive_export_server_image.tar
+      args:
+      - --config=x86_64_sysroot
+      - --compilation_mode=opt
+  - image: vizier-dx_daemon_image
+    context: .
+    bazel:
+      target: //src/vizier/services/dx_daemon:dx_daemon_image.tar
+      args:
+      - --config=x86_64_sysroot
+      - --compilation_mode=opt
+  tagPolicy:
+    dateTime: {}
+  local:
+    push: true
+manifests:
+  kustomize:
+    paths:
+    - k8s/aedx
+deploy:
+  kubectl:
+    hooks:
+      before:
+      - host:
+          command:
+          - bash
+          - -c
+          - |
+            set -euo pipefail
+            ns=aedx
+            vizier="${AEDX_VIZIER_NAMESPACE:-pl}"
+            agent="${AEDX_NODE_AGENT_NAMESPACE:-kubescape}"
+            tls="${AEDX_CLICKHOUSE_TLS_DIR:-}"
+            apply() { kubectl -n "$ns" create "$@" --dry-run=client -o yaml | kubectl apply -f -; }
+            have() { kubectl -n "$ns" get "$@" >/dev/null 2>&1; }
+            value() {
+              kubectl -n "$1" get secret "$2" -o go-template="{{index .data \"$3\" | base64decode}}"
+            }
+            kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
+            if [ -n "${AEDX_CLICKHOUSE_ENDPOINT:-}" ] || ! have configmap adaptive-export-clickhouse; then
+              apply configmap adaptive-export-clickhouse \
+                --from-literal=endpoint="${AEDX_CLICKHOUSE_ENDPOINT:-https://clickhouse:8443}" \
+                --from-literal=database="${AEDX_CLICKHOUSE_DATABASE:-default}" \
+                --from-literal=user="${AEDX_CLICKHOUSE_USER:-adaptive_export}"
+            fi
+            if [ -n "$tls" ]; then
+              apply secret generic adaptive-export-clickhouse-tls --from-file=tls.crt="$tls/tls.crt" \
+                --from-file=tls.key="$tls/tls.key" --from-file=ca.crt="$tls/ca.crt"
+            elif ! have secret adaptive-export-clickhouse-tls; then
+              echo "set AEDX_CLICKHOUSE_TLS_DIR to a directory with tls.crt, tls.key and ca.crt" >&2
+              exit 1
+            fi
+            if ! have secret aedx-rows-token; then
+              token=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
+              apply secret generic aedx-rows-token --from-literal=token="$token"
+            fi
+            signing=$(value "$vizier" pl-cluster-secrets jwt-signing-key)
+            key=$(value "$agent" node-agent-direct-jwt key.pem)
+            apply secret generic dx-pem-direct --from-literal=jwt-signing-key="$signing"
+            apply secret generic node-agent-direct-jwt --from-literal=key.pem="$key"
+          os: [linux, darwin]

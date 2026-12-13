@@ -156,9 +156,13 @@ fork_only_files = [
     ".sops.yaml",                     # fork SOPS encryption config
     "PLATFORM.md",
     "ci/private/**",
+    "k8s/aedx/**",
     "k8s/vizier/bootstrap/adaptive_export_role.yaml",
     "private/**",                     # fork cloud deploy config (cockpit/, skaffold_cloud.yaml)
+    "skaffold/skaffold_aedx.yaml",
     "src/carnot/planner/ir/clickhouse_*",
+    "src/vizier/services/adaptive_export/**",
+    "src/vizier/services/dx_daemon/**",
     "src/vizier/services/metadata/local/**",
     "terraform/**",                   # fork IaC (auth0, cloud_deps, cockpit creds)
     "k8s/cloud_deps/base/opensearch/operator/opensearch_operator.yaml",

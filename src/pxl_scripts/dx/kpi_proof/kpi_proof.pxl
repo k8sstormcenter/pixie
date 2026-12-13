@@ -113,7 +113,7 @@ def by_suspicion(start_time: str, clickhouse_dsn: str, table: str, pod: str):
 
 def _called(df):
     return px.select((df.verdict == 'forest' or df.verdict == 'wire')
-                     or (df.verdict == 'dc_snoop' or df.verdict == 'malicious'), 1, 0)
+                     or (df.verdict == 'dentry_cache' or df.verdict == 'malicious'), 1, 0)
 
 
 def _finder(start_time: str, clickhouse_dsn: str, table: str, attack_pods: str):

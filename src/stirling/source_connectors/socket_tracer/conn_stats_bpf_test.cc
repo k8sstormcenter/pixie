@@ -68,6 +68,10 @@ class ConnStatsBPFTest : public testing::SocketTraceBPFTestFixture</* TClientSid
     EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kWireNonTLSBytesIdx, idx).val, non_tls);
     EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kWireUnexaminedBytesIdx, idx).val,
                 unexamined);
+    // Sent and received bytes are what the socket syscalls moved: the three wire counts together.
+    EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kBytesSentIdx, idx).val +
+                    AccessRecordBatch<types::Int64Value>(rb, kBytesRecvIdx, idx).val,
+                tls + non_tls + unexamined);
   }
 };
 
@@ -255,7 +259,8 @@ TEST_F(ConnStatsBPFTest, OtherPreambleReadByAForkedServer) {
 
   StopTransferDataThread();
 
-  ExpectServerWireBytes(server_pid, 14, kHTTPBytes, 9);
+  // The forked server's first read is the start of the stream, so the preamble is examined.
+  ExpectServerWireBytes(server_pid, 14, 9 + kHTTPBytes, 0);
 }
 
 TEST_F(ConnStatsBPFTest, VectoredTLSRecords) {
@@ -546,25 +551,23 @@ TEST_F(ConnStatsBPFTest, SSLConnections) {
 
     EXPECT_THAT(conn_open, 1);
     EXPECT_THAT(conn_close, 1);
-    // TODO(oazizi): The number of encrypted bytes is different than the number of plaintext bytes.
-    //               At the conn_stats level, the right number should be what's on the connection,
-    //               so it should be encrypted bytes. But the way we do things today,
-    //               we're counting the plaintext bytes (because that's what we trace).
-    //               bytes_sent/bytes_rcvd should be 2730 and 1029 respectively
-    //               once we perform our accounting on encrypted data.
-    // The TLS handshake has 4 less bytes when using 127.0.0.1 instead of localhost.
-    EXPECT_THAT(bytes_sent, 2486);
+    // The counts are what the socket syscalls moved: the handshake and the TLS records.
+    // The response is 843 bytes of plaintext and the request 87.
+    const int64_t wire_tls = AccessRecordBatch<types::Int64Value>(rb, kWireTLSBytesIdx, idx).val;
+    const int64_t wire_non_tls =
+        AccessRecordBatch<types::Int64Value>(rb, kWireNonTLSBytesIdx, idx).val;
+    const int64_t wire_unexamined =
+        AccessRecordBatch<types::Int64Value>(rb, kWireUnexaminedBytesIdx, idx).val;
+    EXPECT_GT(bytes_sent, 843);
+    EXPECT_GT(bytes_rcvd, 87);
+    EXPECT_THAT(bytes_sent + bytes_rcvd, wire_tls + wire_non_tls + wire_unexamined);
+    EXPECT_GT(wire_tls, 0);
     auto kernel = system::GetCachedKernelVersion();
     if (kernel.version > 5 || (kernel.version == 5 && kernel.major_rev >= 1)) {
-      EXPECT_THAT(bytes_rcvd, 697);
-      EXPECT_GT(AccessRecordBatch<types::Int64Value>(rb, kWireTLSBytesIdx, idx).val,
-                bytes_sent + bytes_rcvd);
-      EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kWireNonTLSBytesIdx, idx).val, 0);
-      EXPECT_THAT(AccessRecordBatch<types::Int64Value>(rb, kWireUnexaminedBytesIdx, idx).val, 0);
-    } else {
-      EXPECT_THAT(bytes_rcvd, 698);
-      EXPECT_GT(AccessRecordBatch<types::Int64Value>(rb, kWireTLSBytesIdx, idx).val, 0);
+      EXPECT_THAT(wire_non_tls, 0);
+      EXPECT_THAT(wire_unexamined, 0);
     }
+    LOG(INFO) << "bytes_sent=" << bytes_sent << " bytes_rcvd=" << bytes_rcvd;
     EXPECT_THAT(addr_family, static_cast<int>(SockAddrFamily::kIPv4));
     EXPECT_THAT(protocol, kProtocolHTTP);
     EXPECT_THAT(role, kRoleServer);

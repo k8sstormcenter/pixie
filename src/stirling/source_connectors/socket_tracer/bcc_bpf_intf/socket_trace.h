@@ -80,9 +80,14 @@ struct conn_info_t {
 
   enum ssl_source_t ssl_source;
 
-  // The number of bytes written/read on this connection.
+  // The position in the traced data stream, per direction: syscall bytes until a TLS library
+  // carries the connection, the library's plaintext bytes after that.
   int64_t wr_bytes;
   int64_t rd_bytes;
+
+  // The number of bytes socket syscalls wrote/read on this connection. Reported in conn_stats.
+  int64_t wire_wr_bytes;
+  int64_t wire_rd_bytes;
 
   // The previously reported values of bytes written/read.
   // Used for determining when to send updated conn_stats values.

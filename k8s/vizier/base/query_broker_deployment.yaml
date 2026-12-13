@@ -83,6 +83,12 @@ spec:
               key: PL_CLOUD_ADDR
         - name: PL_DATA_ACCESS
           value: "Full"
+        - name: PL_CLICKHOUSE_TLS_CA_CERT
+          value: /clickhouse-certs/ca.crt
+        - name: PL_CLICKHOUSE_TLS_CERT
+          value: /clickhouse-certs/tls.crt
+        - name: PL_CLICKHOUSE_TLS_KEY
+          value: /clickhouse-certs/tls.key
         envFrom:
         - configMapRef:
             name: pl-tls-config
@@ -91,6 +97,9 @@ spec:
         volumeMounts:
         - mountPath: /certs
           name: certs
+        - mountPath: /clickhouse-certs
+          name: clickhouse-certs
+          readOnly: true
         livenessProbe:
           httpGet:
             scheme: HTTPS
@@ -115,6 +124,10 @@ spec:
       - name: certs
         secret:
           secretName: service-tls-certs
+      - name: clickhouse-certs
+        secret:
+          secretName: clickhouse-client-tls
+          optional: true
       - name: envoy-yaml
         configMap:
           name: proxy-envoy-config

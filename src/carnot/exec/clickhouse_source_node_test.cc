@@ -339,6 +339,114 @@ TEST_F(ClickHouseSourceNodeTest, FilteredQuery) {
   EXPECT_GT(tester.node()->BytesProcessed(), 0);
 }
 
+namespace {
+
+// The operator of the two tests below: the rows of one partition of test_table.
+planpb::Operator PartitionedSourceOperatorPB(int port) {
+  planpb::Operator op;
+  op.set_op_type(planpb::OperatorType::CLICKHOUSE_SOURCE_OPERATOR);
+  auto* ch_op = op.mutable_clickhouse_source_op();
+  ch_op->set_host("localhost");
+  ch_op->set_port(port);
+  ch_op->set_username("default");
+  ch_op->set_password("test_password");
+  ch_op->set_database("default");
+  ch_op->set_insecure(true);
+  ch_op->set_query("SELECT id, name, value FROM test_table");
+  ch_op->set_batch_size(1024);
+  ch_op->set_streaming(false);
+  ch_op->add_column_names("id");
+  ch_op->add_column_names("name");
+  ch_op->add_column_names("value");
+  ch_op->add_column_types(types::DataType::INT64);
+  ch_op->add_column_types(types::DataType::STRING);
+  ch_op->add_column_types(types::DataType::FLOAT64);
+  ch_op->set_timestamp_column("timestamp");
+  ch_op->set_partition_column("partition_key");
+  ch_op->set_start_time(1000000000000000000LL);  // Year 2001 in nanoseconds
+  ch_op->set_end_time(9223372036854775807LL);    // Max int64
+  return op;
+}
+
+}  // namespace
+
+TEST_F(ClickHouseSourceNodeTest, PartitionIsTheNodeName) {
+  ASSERT_EQ(0, setenv("PL_NODE_NAME", "partition_a", 1));
+
+  std::unique_ptr<plan::Operator> plan_node =
+      plan::ClickHouseSourceOperator::FromProto(PartitionedSourceOperatorPB(kClickHousePort), 1);
+  RowDescriptor output_rd(
+      {types::DataType::INT64, types::DataType::STRING, types::DataType::FLOAT64});
+
+  auto tester = exec::ExecNodeTester<ClickHouseSourceNode, plan::ClickHouseSourceOperator>(
+      *plan_node, output_rd, std::vector<RowDescriptor>({}), exec_state_.get());
+
+  EXPECT_TRUE(tester.node()->HasBatchesRemaining());
+
+  // The rows of partition_a, and not the row of partition_b.
+  tester.GenerateNextResult().ExpectRowBatch(
+      RowBatchBuilder(output_rd, 2, /*eow*/ true, /*eos*/ true)
+          .AddColumn<types::Int64Value>({1, 2})
+          .AddColumn<types::StringValue>({"test1", "test2"})
+          .AddColumn<types::Float64Value>({10.5, 20.5})
+          .get());
+
+  EXPECT_FALSE(tester.node()->HasBatchesRemaining());
+  tester.Close();
+
+  EXPECT_EQ(2, tester.node()->RowsProcessed());
+  ASSERT_EQ(0, unsetenv("PL_NODE_NAME"));
+}
+
+TEST_F(ClickHouseSourceNodeTest, PartitionIsTheHostnameWithoutNodeName) {
+  ASSERT_EQ(0, unsetenv("PL_NODE_NAME"));
+
+  char hostname[256] = {};
+  ASSERT_EQ(0, gethostname(hostname, sizeof(hostname) - 1));
+
+  auto id_col = std::make_shared<clickhouse::ColumnUInt64>();
+  auto name_col = std::make_shared<clickhouse::ColumnString>();
+  auto value_col = std::make_shared<clickhouse::ColumnFloat64>();
+  auto timestamp_col = std::make_shared<clickhouse::ColumnDateTime>();
+  auto partition_key_col = std::make_shared<clickhouse::ColumnString>();
+  id_col->Append(4);
+  name_col->Append("test4");
+  value_col->Append(40.5);
+  timestamp_col->Append(std::time(nullptr));
+  partition_key_col->Append(hostname);
+
+  clickhouse::Block block;
+  block.AppendColumn("id", id_col);
+  block.AppendColumn("name", name_col);
+  block.AppendColumn("value", value_col);
+  block.AppendColumn("timestamp", timestamp_col);
+  block.AppendColumn("partition_key", partition_key_col);
+  client_->Insert("test_table", block);
+
+  std::unique_ptr<plan::Operator> plan_node =
+      plan::ClickHouseSourceOperator::FromProto(PartitionedSourceOperatorPB(kClickHousePort), 1);
+  RowDescriptor output_rd(
+      {types::DataType::INT64, types::DataType::STRING, types::DataType::FLOAT64});
+
+  auto tester = exec::ExecNodeTester<ClickHouseSourceNode, plan::ClickHouseSourceOperator>(
+      *plan_node, output_rd, std::vector<RowDescriptor>({}), exec_state_.get());
+
+  EXPECT_TRUE(tester.node()->HasBatchesRemaining());
+
+  // The row written under this machine's hostname, and none of the others.
+  tester.GenerateNextResult().ExpectRowBatch(
+      RowBatchBuilder(output_rd, 1, /*eow*/ true, /*eos*/ true)
+          .AddColumn<types::Int64Value>({4})
+          .AddColumn<types::StringValue>({"test4"})
+          .AddColumn<types::Float64Value>({40.5})
+          .get());
+
+  EXPECT_FALSE(tester.node()->HasBatchesRemaining());
+  tester.Close();
+
+  EXPECT_EQ(1, tester.node()->RowsProcessed());
+}
+
 }  // namespace exec
 }  // namespace carnot
 }  // namespace px

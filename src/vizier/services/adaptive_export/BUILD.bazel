@@ -51,6 +51,7 @@ pl_go_test(
     srcs = [
         "adaptive_export_server_test.go",
         "clickhouse_test.go",
+        "custom_table_test.go",
     ],
     data = ["//k8s/aedx:adaptive_export.yaml"],
     embed = [":adaptive_export_lib"],

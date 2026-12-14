@@ -58,6 +58,7 @@ pl_go_test(
         "export_test.go",
         "pem_test.go",
         "rules_test.go",
+        "scenarios_test.go",
     ],
     data = [
         "//k8s/aedx:rules.json",

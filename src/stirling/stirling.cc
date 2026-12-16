@@ -207,6 +207,9 @@ class StirlingImpl final : public Stirling {
   Status RemoveTracepoint(sole::uuid trace_id) override;
   void GetPublishProto(stirlingpb::Publish* publish_pb) override;
   void RegisterDataPushCallback(DataPushCallback f) override { data_push_callback_ = f; }
+  void RegisterTableReadyCallback(TableReadyCallback f) override {
+    table_ready_callback_ = std::move(f);
+  }
   void RegisterAgentMetadataCallback(AgentMetadataCallback f) override {
     DCHECK(f != nullptr);
     agent_metadata_callback_ = f;
@@ -319,6 +322,7 @@ class StirlingImpl final : public Stirling {
    *   std::unique_ptr<ColumnWrapperRecordBatch> data
    */
   DataPushCallback data_push_callback_ = nullptr;
+  TableReadyCallback table_ready_callback_ = nullptr;
 
   AgentMetadataCallback agent_metadata_callback_ = nullptr;
   ProcessParentCallback process_parent_callback_ = nullptr;
@@ -1060,7 +1064,7 @@ void StirlingImpl::RunCore() {
         // Phase 2: Push Data upstream.
         if (source->push_freq_mgr().Expired(now_plus_run_window) ||
             DataExceedsThreshold(source->data_tables())) {
-          source->PushData(data_push_callback_);
+          source->PushData(data_push_callback_, table_ready_callback_);
 
           // PushData() is normally a significant amount of work: update "time now".
           now = std::chrono::steady_clock::now();

@@ -76,5 +76,36 @@ TEST(SourceConnectorTest, PushToUnregisteredTableIdDoesNotAbort) {
   EXPECT_EQ(pushed, std::vector<uint64_t>{kRegisteredTableId});
 }
 
+TEST(SourceConnectorTest, DefersPushUntilTableReadyWithoutDroppingRecords) {
+  constexpr uint64_t kDynamicTableId = 24;
+  DataTable dynamic_table(kDynamicTableId, kTableA);
+  AppendRow<&kTableA>(&dynamic_table, 100);
+
+  TwoTableConnector connector;
+  connector.set_data_tables({&dynamic_table});
+
+  bool ready = false;
+  std::vector<size_t> pushed_row_counts;
+  auto push_cb = [&](uint32_t table_id, types::TabletID,
+                     std::unique_ptr<types::ColumnWrapperRecordBatch> rb) -> Status {
+    EXPECT_EQ(table_id, kDynamicTableId);
+    pushed_row_counts.push_back((*rb)[0]->Size());
+    return Status::OK();
+  };
+  auto ready_cb = [&](uint64_t table_id) { return table_id == kDynamicTableId && ready; };
+
+  // Before TableStore registers table_id=24, PushData neither calls push_cb nor drops the row.
+  connector.PushData(push_cb, ready_cb);
+  EXPECT_TRUE(pushed_row_counts.empty());
+  EXPECT_EQ(dynamic_table.Occupancy(), 1U);
+
+  // Once TracepointManager::UpdateSchema registers table_id=24, buffered + new rows flush cleanly.
+  AppendRow<&kTableA>(&dynamic_table, 200);
+  ready = true;
+  connector.PushData(push_cb, ready_cb);
+  EXPECT_EQ(pushed_row_counts, std::vector<size_t>{2U});
+  EXPECT_EQ(dynamic_table.Occupancy(), 0U);
+}
+
 }  // namespace stirling
 }  // namespace px

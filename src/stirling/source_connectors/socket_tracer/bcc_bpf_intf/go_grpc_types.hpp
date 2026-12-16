@@ -107,14 +107,15 @@ struct HTTP2HeaderEvent {
 
     // Copy name string (char) -- requires 1-byte alignment.
     name = std::string_view(name_data_ptr,
-                std::min<uint32_t>(name_len, sizeof(go_grpc_http2_header_event_t::name)));
+                            std::min<uint32_t>(name_len, HEADER_FIELD_STR_SIZE));
 
     // Copy value length (uint32_t) -- requires 4-byte alignment.
     uint32_t value_len = *reinterpret_cast<const uint32_t*>(value_len_ptr);
+    value_truncated = value_len > HEADER_FIELD_VALUE_STR_SIZE;
 
     // Copy value string (char) -- requires 1-byte alignment.
     value = std::string_view(value_data_ptr,
-                 std::min<uint32_t>(value_len, sizeof(go_grpc_http2_header_event_t::value)));
+                             std::min<uint32_t>(value_len, HEADER_FIELD_VALUE_STR_SIZE));
   }
 
   std::string ToString() const {
@@ -125,6 +126,7 @@ struct HTTP2HeaderEvent {
   go_grpc_event_attr_t attr;
   std::string_view name;
   std::string_view value;
+  bool value_truncated = false;
 };
 
 }  // namespace stirling

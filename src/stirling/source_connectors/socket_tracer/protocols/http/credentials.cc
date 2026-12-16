@@ -44,6 +44,7 @@ namespace http {
 namespace {
 
 constexpr size_t kFingerprintBytes = 8;
+constexpr std::string_view kTruncatedSuffix = "... [TRUNCATED]";
 constexpr std::array<std::string_view, 2> kAuthorizationHeaders = {"authorization",
                                                                    "proxy-authorization"};
 constexpr std::array<std::string_view, 3> kTokenHeaders = {"x-api-key", "x-auth-token", "api-key"};
@@ -63,6 +64,10 @@ bool Contains(const std::array<std::string_view, N>& names, std::string_view nam
 
 std::string Marker(std::string_view secret, std::string_view details = "") {
   return absl::StrCat("<cred:sha256=", CredentialFingerprint(secret), details, ">");
+}
+
+std::string TruncatedMarker(std::string_view details = "") {
+  return absl::StrCat("<cred:truncated", details, ">");
 }
 
 bool DecodeJwtPart(std::string_view part, rapidjson::Document* doc) {
@@ -102,10 +107,11 @@ std::optional<std::string> JwtClaims(std::string_view token) {
 }
 
 std::string RedactAuthorization(std::string_view value) {
+  const bool truncated = absl::ConsumeSuffix(&value, kTruncatedSuffix);
   std::string_view trimmed = absl::StripAsciiWhitespace(value);
   const size_t space = trimmed.find(' ');
   if (space == std::string_view::npos) {
-    return Marker(trimmed);
+    return truncated ? TruncatedMarker() : Marker(trimmed);
   }
   std::string_view scheme = trimmed.substr(0, space);
   std::string_view credential = absl::StripLeadingAsciiWhitespace(trimmed.substr(space + 1));
@@ -115,7 +121,7 @@ std::string RedactAuthorization(std::string_view value) {
     if (claims.has_value()) {
       details = absl::StrCat(" jwt=", claims.value());
     }
-  } else if (absl::EqualsIgnoreCase(scheme, "basic")) {
+  } else if (!truncated && absl::EqualsIgnoreCase(scheme, "basic")) {
     std::string decoded;
     if (absl::Base64Unescape(credential, &decoded)) {
       const size_t colon = decoded.find(':');
@@ -124,18 +130,28 @@ std::string RedactAuthorization(std::string_view value) {
       }
     }
   }
-  return absl::StrCat(scheme, " ", Marker(credential, details));
+  return absl::StrCat(scheme, " ", truncated ? TruncatedMarker(details) : Marker(credential, details));
 }
 
 std::string RedactSubprotocols(std::string_view value) {
+  const bool truncated = absl::ConsumeSuffix(&value, kTruncatedSuffix);
+  std::vector<std::string_view> parts = absl::StrSplit(value, ',');
   std::vector<std::string> protocols;
-  for (std::string_view protocol : absl::StrSplit(value, ',')) {
+  protocols.reserve(parts.size());
+  for (size_t idx = 0; idx < parts.size(); ++idx) {
+    std::string_view protocol = parts[idx];
+    const bool part_truncated = truncated && (idx + 1 == parts.size());
     const size_t start = protocol.find(kBearerSubprotocol);
     if (start == std::string_view::npos) {
-      protocols.emplace_back(protocol);
+      protocols.push_back(part_truncated ? TruncatedMarker() : std::string(protocol));
       continue;
     }
     std::string_view encoded = protocol.substr(start + kBearerSubprotocol.size());
+    if (part_truncated) {
+      protocols.push_back(
+          absl::StrCat(protocol.substr(0, start + kBearerSubprotocol.size()), TruncatedMarker()));
+      continue;
+    }
     std::string token;
     std::optional<std::string> claims;
     if (absl::WebSafeBase64Unescape(encoded, &token)) {
@@ -148,36 +164,52 @@ std::string RedactSubprotocols(std::string_view value) {
   return absl::StrJoin(protocols, ",");
 }
 
-std::string RedactCookie(std::string_view cookie) {
+std::string RedactCookie(std::string_view cookie, bool truncated = false) {
   std::string_view pair = absl::StripLeadingAsciiWhitespace(cookie);
   const size_t eq = pair.find('=');
   if (eq == std::string_view::npos) {
-    return std::string(pair);
+    return truncated ? TruncatedMarker() : std::string(pair);
   }
-  return absl::StrCat(pair.substr(0, eq + 1), Marker(pair.substr(eq + 1)));
+  return absl::StrCat(pair.substr(0, eq + 1),
+                      truncated ? TruncatedMarker() : Marker(pair.substr(eq + 1)));
 }
 
 std::string RedactCookies(std::string_view value) {
+  const bool truncated = absl::ConsumeSuffix(&value, kTruncatedSuffix);
+  std::vector<std::string_view> parts = absl::StrSplit(value, ';');
   std::vector<std::string> cookies;
-  for (std::string_view cookie : absl::StrSplit(value, ';')) {
-    cookies.push_back(RedactCookie(cookie));
+  cookies.reserve(parts.size());
+  for (size_t idx = 0; idx < parts.size(); ++idx) {
+    cookies.push_back(RedactCookie(parts[idx], truncated && (idx + 1 == parts.size())));
   }
   return absl::StrJoin(cookies, "; ");
 }
 
 std::string RedactSetCookie(std::string_view value) {
+  const bool truncated = absl::ConsumeSuffix(&value, kTruncatedSuffix);
   const size_t attributes = std::min(value.find(';'), value.size());
-  return absl::StrCat(RedactCookie(value.substr(0, attributes)), value.substr(attributes));
+  if (truncated && attributes == value.size()) {
+    return RedactCookie(value, /*truncated=*/true);
+  }
+  return absl::StrCat(RedactCookie(value.substr(0, attributes)), value.substr(attributes),
+                      truncated ? kTruncatedSuffix : "");
 }
 
-std::string RedactParams(std::string_view params) {
+std::string RedactParams(std::string_view params, bool truncated = false) {
+  std::vector<std::string_view> parts = absl::StrSplit(params, '&');
   std::vector<std::string> pairs;
-  for (std::string_view pair : absl::StrSplit(params, '&')) {
+  pairs.reserve(parts.size());
+  for (size_t idx = 0; idx < parts.size(); ++idx) {
+    std::string_view pair = parts[idx];
+    const bool part_truncated = truncated && (idx + 1 == parts.size());
     const size_t eq = pair.find('=');
     if (eq != std::string_view::npos && Contains(kCredentialFields, pair.substr(0, eq))) {
-      pairs.push_back(absl::StrCat(pair.substr(0, eq + 1), Marker(pair.substr(eq + 1))));
+      pairs.push_back(absl::StrCat(
+          pair.substr(0, eq + 1), part_truncated ? TruncatedMarker() : Marker(pair.substr(eq + 1))));
+    } else if (part_truncated && eq == std::string_view::npos) {
+      pairs.push_back(TruncatedMarker());
     } else {
-      pairs.emplace_back(pair);
+      pairs.push_back(part_truncated ? absl::StrCat(pair, kTruncatedSuffix) : std::string(pair));
     }
   }
   return absl::StrJoin(pairs, "&");
@@ -249,7 +281,7 @@ std::optional<std::string> RedactCredentialHeader(std::string_view name, std::st
     return RedactAuthorization(value);
   }
   if (Contains(kTokenHeaders, name)) {
-    return Marker(value);
+    return absl::EndsWith(value, kTruncatedSuffix) ? TruncatedMarker() : Marker(value);
   }
   if (absl::EqualsIgnoreCase(name, "cookie")) {
     return RedactCookies(value);
@@ -267,14 +299,17 @@ std::optional<std::string> RedactCredentialHeader(std::string_view name, std::st
 }
 
 std::string RedactCredentialPath(std::string_view path) {
+  const bool truncated = absl::ConsumeSuffix(&path, kTruncatedSuffix);
   const size_t query = path.find('?');
   if (query == std::string_view::npos) {
-    return std::string(path);
+    return truncated ? absl::StrCat(path, kTruncatedSuffix) : std::string(path);
   }
   const size_t fragment = std::min(path.find('#', query), path.size());
+  const bool query_truncated = truncated && (fragment == path.size());
   return absl::StrCat(path.substr(0, query + 1),
-                      RedactParams(path.substr(query + 1, fragment - query - 1)),
-                      path.substr(fragment));
+                      RedactParams(path.substr(query + 1, fragment - query - 1), query_truncated),
+                      path.substr(fragment),
+                      (truncated && !query_truncated) ? kTruncatedSuffix : "");
 }
 
 std::string RedactCredentialBody(std::string_view body) {

@@ -185,6 +185,57 @@ TEST(CredentialsTest, HeaderMapsAreRedacted) {
   EXPECT_EQ(nv.find("authorization")->second, absl::StrCat("Bearer ", Redacted("cs-canary-16")));
 }
 
+TEST(CredentialsTest, LargeServiceAccountBearerJwtKeepsFullFingerprintAndClaims) {
+  const std::string payload = absl::StrCat(
+      R"({"iss":"https://kubernetes.default.svc.cluster.local",)",
+      R"("sub":"system:serviceaccount:prod:worker-sa",)",
+      R"("aud":["https://kubernetes.default.svc.cluster.local"],)",
+      R"("exp":1763600000,"iat":1763599400,)",
+      R"("kubernetes.io":{"namespace":"prod","pod":{"name":"worker-1","uid":"u-1"}},)",
+      R"("pad":")", std::string(600, 'p'), R"("})");
+  const std::string sig = absl::WebSafeBase64Escape(std::string(256, 's'));
+  const std::string token =
+      absl::StrCat(absl::WebSafeBase64Escape(R"({"alg":"RS256","kid":"k1"})"), ".",
+                   absl::WebSafeBase64Escape(payload), ".", sig);
+  ASSERT_GT(token.size(), 1024U);
+  ASSERT_LT(token.size(), 2048U);
+
+  std::optional<std::string> redacted =
+      RedactCredentialHeader("authorization", absl::StrCat("Bearer ", token));
+  ASSERT_TRUE(redacted.has_value());
+  EXPECT_EQ(redacted.value(),
+            absl::StrCat(
+                "Bearer <cred:sha256=", CredentialFingerprint(token),
+                R"( jwt={"alg":"RS256","iss":"https://kubernetes.default.svc.cluster.local",)",
+                R"("sub":"system:serviceaccount:prod:worker-sa",)",
+                R"("aud":["https://kubernetes.default.svc.cluster.local"],"exp":1763600000,)",
+                R"("iat":1763599400,"kubernetes.io":{"namespace":"prod",)",
+                R"("pod":{"name":"worker-1","uid":"u-1"}}}>)"));
+}
+
+TEST(CredentialsTest, TruncatedCredentialsNeverEmitPrefixFingerprint) {
+  // Truncated mid-payload (>2048B): no sha256 fingerprint, no raw token bytes.
+  const std::string truncated_opaque =
+      absl::StrCat("Bearer ", std::string(2041, 't'), "... [TRUNCATED]");
+  EXPECT_EQ(RedactCredentialHeader("authorization", truncated_opaque), "Bearer <cred:truncated>");
+
+  // Truncated in signature after complete header.payload.: keeps decoded claims, omits sha256.
+  const std::string header_b64 = absl::WebSafeBase64Escape(R"({"alg":"RS256"})");
+  const std::string payload_b64 =
+      absl::WebSafeBase64Escape(R"({"iss":"https://k8s","sub":"system:serviceaccount:ns:sa"})");
+  const std::string truncated_jwt =
+      absl::StrCat("Bearer ", header_b64, ".", payload_b64, ".", std::string(1950, 's'),
+                   "... [TRUNCATED]");
+  EXPECT_EQ(RedactCredentialHeader("authorization", truncated_jwt),
+            R"(Bearer <cred:truncated jwt={"alg":"RS256","iss":"https://k8s",)"
+            R"("sub":"system:serviceaccount:ns:sa"}>)");
+
+  EXPECT_EQ(RedactCredentialHeader("x-api-key", absl::StrCat(std::string(2048, 'k'), "... [TRUNCATED]")),
+            "<cred:truncated>");
+  EXPECT_EQ(RedactCredentialHeader("cookie", "a=1; session=partial... [TRUNCATED]"),
+            absl::StrCat("a=", Redacted("1"), "; session=<cred:truncated>"));
+}
+
 }  // namespace http
 }  // namespace protocols
 }  // namespace stirling

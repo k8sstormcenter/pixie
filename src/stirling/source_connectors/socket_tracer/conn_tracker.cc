@@ -36,6 +36,7 @@
 #include "src/common/system/proc_pid_path.h"
 #include "src/common/system/socket_info.h"
 #include "src/common/system/system.h"
+#include "src/stirling/core/data_table.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/common.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/go_grpc_types.hpp"
 #include "src/stirling/source_connectors/socket_tracer/conn_stats.h"
@@ -402,7 +403,9 @@ void ConnTracker::AddHTTP2Header(std::unique_ptr<HTTP2HeaderEvent> hdr) {
     return;
   }
 
-  half_stream_ptr->AddHeader(std::string(hdr->name), std::string(hdr->value));
+  std::string val = hdr->value_truncated ? absl::StrCat(hdr->value, DataTable::kTruncatedMsg)
+                                         : std::string(hdr->value);
+  half_stream_ptr->AddHeader(std::string(hdr->name), std::move(val));
   half_stream_ptr->UpdateTimestamp(hdr->attr.timestamp_ns);
 }
 

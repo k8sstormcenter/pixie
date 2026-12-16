@@ -21,10 +21,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstring>
+#include <memory>
 #include <string>
 
 #include "src/common/base/types.h"
 #include "src/common/testing/test_environment.h"
+#include "src/stirling/core/data_table.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/http2_stream_generator.h"
 
 namespace px {
@@ -532,6 +535,53 @@ TEST_F(ConnTrackerHTTP2Test, StreamIDJumpBack) {
 
   EXPECT_THAT(records, UnorderedElementsAre(EqHTTP2Record(expected_record0),
                                             EqHTTP2Record(expected_record1)));
+}
+
+TEST_F(ConnTrackerHTTP2Test, LargeAndOversizedHeaderValues) {
+  const int kStreamID = 9;
+  auto frame_generator = testing::StreamEventGenerator(&mock_clock_, kConnID, kStreamID);
+
+  // Build raw BPF events to exercise HTTP2HeaderEvent wire decoding directly.
+  const std::string kLargeValue(1400, 'L');
+  go_grpc_http2_header_event_t raw_large = {};
+  raw_large.attr.conn_id = kConnID;
+  raw_large.attr.event_type = kHeaderEventWrite;
+  raw_large.attr.timestamp_ns = mock_clock_.now();
+  raw_large.attr.stream_id = kStreamID;
+  raw_large.name.size = 13;
+  memcpy(raw_large.name.msg, "authorization", 13);
+  raw_large.value.size = kLargeValue.size();
+  memcpy(raw_large.value.msg, kLargeValue.data(), kLargeValue.size());
+
+  auto large_hdr = std::make_unique<HTTP2HeaderEvent>(&raw_large);
+  EXPECT_FALSE(large_hdr->value_truncated);
+  EXPECT_EQ(large_hdr->value.size(), 1400U);
+
+  // Sentinel size (HEADER_FIELD_VALUE_STR_SIZE + 1 = 2049) marks >2048B truncation.
+  const std::string kOversizedPrefix(HEADER_FIELD_VALUE_STR_SIZE, 'Z');
+  go_grpc_http2_header_event_t raw_oversized = raw_large;
+  raw_oversized.name.size = 10;
+  memcpy(raw_oversized.name.msg, "x-overflow", 10);
+  raw_oversized.value.size = HEADER_FIELD_VALUE_BUF_SIZE;
+  memcpy(raw_oversized.value.msg, kOversizedPrefix.data(), kOversizedPrefix.size());
+  raw_oversized.value.msg[HEADER_FIELD_VALUE_STR_SIZE] = '!';
+
+  auto oversized_hdr = std::make_unique<HTTP2HeaderEvent>(&raw_oversized);
+  EXPECT_TRUE(oversized_hdr->value_truncated);
+  EXPECT_EQ(oversized_hdr->value.size(), HEADER_FIELD_VALUE_STR_SIZE);
+
+  tracker_.AddHTTP2Header(frame_generator.GenHeader<kHeaderEventWrite>(":method", "GET"));
+  tracker_.AddHTTP2Header(std::move(large_hdr));
+  tracker_.AddHTTP2Header(std::move(oversized_hdr));
+  tracker_.AddHTTP2Header(frame_generator.GenEndStreamHeader<kHeaderEventWrite>());
+  tracker_.AddHTTP2Header(frame_generator.GenHeader<kHeaderEventRead>(":status", "200"));
+  tracker_.AddHTTP2Header(frame_generator.GenEndStreamHeader<kHeaderEventRead>());
+
+  std::vector<http2::Record> records = tracker_.ProcessToRecords<http2::ProtocolTraits>();
+  ASSERT_EQ(records.size(), 1U);
+  EXPECT_EQ(records[0].send.headers().ValueByKey("authorization"), kLargeValue);
+  EXPECT_EQ(records[0].send.headers().ValueByKey("x-overflow"),
+            absl::StrCat(kOversizedPrefix, DataTable::kTruncatedMsg));
 }
 
 }  // namespace stirling

@@ -16,19 +16,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <chrono>
 #include <filesystem>
+#include <string>
 #include <thread>
+
+#include <absl/strings/escaping.h>
+#include <gmock/gmock.h>
+#include <grpcpp/grpcpp.h>
+#include <gtest/gtest.h>
 
 #include "src/common/exec/subprocess.h"
 #include "src/common/system/kernel_version.h"
 #include "src/common/system/proc_pid_path.h"
 #include "src/common/testing/testing.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/http/credentials.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/grpc.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/testing/greeter_server.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/testing/proto/greet.grpc.pb.h"
@@ -47,6 +52,7 @@ using ::px::types::ColumnWrapperRecordBatch;
 using ::testing::AllOf;
 using ::testing::AnyOf;
 using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::StrEq;
 
 StatusOr<md::UPID> ToUPID(uint32_t pid) {
@@ -198,6 +204,106 @@ INSTANTIATE_TEST_SUITE_P(SecurityModeTest, GRPCTraceTest,
                              TestParams{"1_24", true, true}, TestParams{"1_24", true, false},
                              TestParams{"boringcrypto", true, true},
                              TestParams{"1_24", true, true, true}));
+
+class GRPCTraceHeaderCapTest : public TestFixture {
+ protected:
+  void TearDown() override {
+    TestFixture::TearDown();
+    server_.s_.Kill();
+    CHECK_EQ(9, server_.s_.Wait()) << "Server should have been killed.";
+  }
+
+  GRPCServer server_;
+};
+
+TEST_F(GRPCTraceHeaderCapTest, LargeHeaderArrivesInFullAndOversizedTokenHasNoPrefixHash) {
+  server_.LaunchServer("1_24", /*use_https=*/false, /*use_creds=*/false);
+  RefreshContext(/* blocking_deploy_uprobes */ true);
+  StartTransferDataThread();
+
+  auto channel = ::grpc::CreateChannel(absl::StrCat("localhost:", server_.port()),
+                                       ::grpc::InsecureChannelCredentials());
+  auto stub = protocols::http2::testing::Greeter::NewStub(channel);
+
+  // 1) >= 1 KiB non-credential header + >= 1 KiB ServiceAccount-sized Bearer JWT (<= 2048B).
+  const std::string kLargeCustomVal(1200, 'v');
+  const std::string jwt_payload = absl::StrCat(
+      R"({"iss":"https://kubernetes.default.svc","sub":"system:serviceaccount:ns:pod-sa",)",
+      R"("kubernetes.io":{"namespace":"ns","pod":{"name":"pod-1","uid":"uid-1"}},)",
+      R"("pad":")", std::string(550, 'p'), R"("})");
+  const std::string jwt_sig = absl::WebSafeBase64Escape(std::string(256, 's'));
+  const std::string jwt_token =
+      absl::StrCat(absl::WebSafeBase64Escape(R"({"alg":"RS256","kid":"k1"})"), ".",
+                   absl::WebSafeBase64Escape(jwt_payload), ".", jwt_sig);
+  ASSERT_GT(jwt_token.size(), 1024U);
+  ASSERT_LE(7U + jwt_token.size(), 2048U);
+
+  {
+    ::grpc::ClientContext ctx;
+    ctx.AddMetadata("x-large-header", kLargeCustomVal);
+    ctx.AddMetadata("authorization", absl::StrCat("Bearer ", jwt_token));
+    protocols::http2::testing::HelloRequest req;
+    req.set_name("LargeHeader");
+    protocols::http2::testing::HelloReply reply;
+    ASSERT_TRUE(stub->SayHello(&ctx, req, &reply).ok());
+  }
+
+  // 2) > 2048B header values: non-credential gets explicit truncation marker,
+  //    and credential header emits <cred:truncated> with NO prefix sha256 fingerprint.
+  const std::string kOversizedCustomVal(2300, 'z');
+  const std::string kOversizedSecret(2300, 'q');
+  {
+    ::grpc::ClientContext ctx;
+    ctx.AddMetadata("x-oversized-header", kOversizedCustomVal);
+    ctx.AddMetadata("authorization", absl::StrCat("Bearer ", kOversizedSecret));
+    protocols::http2::testing::HelloRequest req;
+    req.set_name("OversizedHeader");
+    protocols::http2::testing::HelloReply reply;
+    ASSERT_TRUE(stub->SayHello(&ctx, req, &reply).ok());
+  }
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  StopTransferDataThread();
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kHTTPTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& rb, tablets);
+  const std::vector<size_t> indices = FindRecordIdxMatchesPID(rb, kHTTPUPIDIdx, server_.pid());
+  ASSERT_GE(indices.size(), 2U);
+
+  std::vector<std::string> req_headers_list;
+  for (size_t idx : indices) {
+    req_headers_list.push_back(std::string(rb[kHTTPReqHeadersIdx]->Get<types::StringValue>(idx)));
+  }
+
+  const std::string expected_full_auth =
+      absl::StrCat("Bearer <cred:sha256=", protocols::http::CredentialFingerprint(jwt_token),
+                   R"( jwt={\"alg\":\"RS256\",\"iss\":\"https://kubernetes.default.svc\",)"
+                   R"(\"sub\":\"system:serviceaccount:ns:pod-sa\",)"
+                   R"(\"kubernetes.io\":{\"namespace\":\"ns\",)"
+                   R"(\"pod\":{\"name\":\"pod-1\",\"uid\":\"uid-1\"}}}>)");
+
+  bool saw_large = false;
+  bool saw_oversized = false;
+  for (const std::string& hdrs : req_headers_list) {
+    if (absl::StrContains(hdrs, "x-large-header")) {
+      saw_large = true;
+      EXPECT_THAT(hdrs, HasSubstr(absl::StrCat(R"("x-large-header":")", kLargeCustomVal, R"(")")));
+      EXPECT_THAT(hdrs, HasSubstr(expected_full_auth));
+      EXPECT_THAT(hdrs, Not(HasSubstr(jwt_sig)));
+    }
+    if (absl::StrContains(hdrs, "x-oversized-header")) {
+      saw_oversized = true;
+      EXPECT_THAT(hdrs, HasSubstr(absl::StrCat(R"("x-oversized-header":")",
+                                               kOversizedCustomVal.substr(0, 2048),
+                                               R"(... [TRUNCATED]")")));
+      EXPECT_THAT(hdrs, HasSubstr(R"("authorization":"Bearer <cred:truncated>")"));
+      EXPECT_THAT(hdrs, Not(HasSubstr("sha256=")));
+      EXPECT_THAT(hdrs, Not(HasSubstr(kOversizedSecret.substr(0, 32))));
+    }
+  }
+  EXPECT_TRUE(saw_large);
+  EXPECT_TRUE(saw_oversized);
+}
 
 class PyGRPCTraceTest : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {
  protected:

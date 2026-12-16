@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <chrono>
 #include <ctime>
 #include <functional>
 #include <iomanip>
@@ -326,6 +327,28 @@ TEST_F(StirlingTest, no_data_callback_defined) {
   std::thread run_thread = std::thread(&Stirling::Run, stirling_.get());
   ASSERT_TRUE(run_thread.joinable());
   run_thread.join();
+}
+
+TEST_F(StirlingTest, register_and_immediate_remove_tracepoint) {
+  for (int iter = 0; iter < 10; ++iter) {
+    sole::uuid trace_id = sole::uuid4();
+    auto program = std::make_unique<dynamic_tracing::ir::logical::TracepointDeployment>();
+    program->add_tracepoints();
+    stirling_->RegisterTracepoint(trace_id, std::move(program));
+    ASSERT_OK(stirling_->RemoveTracepoint(trace_id));
+
+    StatusOr<stirlingpb::Publish> s;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+      s = stirling_->GetTracepointInfo(trace_id);
+      if (s.code() == px::statuspb::Code::NOT_FOUND) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    EXPECT_EQ(s.code(), px::statuspb::Code::NOT_FOUND);
+  }
 }
 
 }  // namespace stirling

@@ -1,0 +1,542 @@
+diff --git a/src/attached_probe.cpp b/src/attached_probe.cpp
+index 13e595a..bef7e11 100644
+--- a/src/attached_probe.cpp
++++ b/src/attached_probe.cpp
+@@ -124,7 +124,8 @@ void AttachedProbe::attach_kfunc(void)
+ 
+ int AttachedProbe::detach_kfunc(void)
+ {
+-  close(tracing_fd_);
++  if (tracing_fd_ >= 0)
++    close(tracing_fd_);
+   return 0;
+ }
+ 
+@@ -143,7 +144,8 @@ void AttachedProbe::attach_iter(void)
+ 
+ int AttachedProbe::detach_iter(void)
+ {
+-  close(linkfd_);
++  if (linkfd_ >= 0)
++    close(linkfd_);
+   return 0;
+ }
+ 
+@@ -151,56 +153,80 @@ AttachedProbe::AttachedProbe(Probe &probe,
+                              std::tuple<uint8_t *, uintptr_t> func,
+                              bool safe_mode,
+                              BPFfeature &feature,
+-                             BTF &btf)
+-    : probe_(probe), func_(func), btf_(btf)
++                             BTF &btf,
++                             std::map<std::string, int> *cached_prog_fds,
++                             uint64_t instance_id)
++    : probe_(probe),
++      func_(func),
++      btf_(btf),
++      cached_prog_fds_(cached_prog_fds),
++      instance_id_(instance_id)
+ {
+   load_prog(feature);
+   if (bt_verbose)
+     std::cerr << "Attaching " << probe_.orig_name << std::endl;
+-  switch (probe_.type)
++  try
+   {
+-    case ProbeType::special:
+-      // If BPF_PROG_TYPE_RAW_TRACEPOINT is available, no need to attach prog
+-      // to anything -- we will simply BPF_PROG_RUN it
+-      if (!feature.has_raw_tp_special())
++    switch (probe_.type)
++    {
++      case ProbeType::special:
++        // If BPF_PROG_TYPE_RAW_TRACEPOINT is available, no need to attach prog
++        // to anything -- we will simply BPF_PROG_RUN it
++        if (!feature.has_raw_tp_special())
++          attach_uprobe(safe_mode);
++        break;
++      case ProbeType::kprobe:
++        attach_kprobe(safe_mode);
++        break;
++      case ProbeType::kretprobe:
++        check_banned_kretprobes(probe_.attach_point);
++        attach_kprobe(safe_mode);
++        break;
++      case ProbeType::uprobe:
++      case ProbeType::uretprobe:
+         attach_uprobe(safe_mode);
+-      break;
+-    case ProbeType::kprobe:
+-      attach_kprobe(safe_mode);
+-      break;
+-    case ProbeType::kretprobe:
+-      check_banned_kretprobes(probe_.attach_point);
+-      attach_kprobe(safe_mode);
+-      break;
+-    case ProbeType::uprobe:
+-    case ProbeType::uretprobe:
+-      attach_uprobe(safe_mode);
+-      break;
+-    case ProbeType::tracepoint:
+-      attach_tracepoint();
+-      break;
+-    case ProbeType::profile:
+-      attach_profile();
+-      break;
+-    case ProbeType::interval:
+-      attach_interval();
+-      break;
+-    case ProbeType::software:
+-      attach_software();
+-      break;
+-    case ProbeType::hardware:
+-      attach_hardware();
+-      break;
+-    case ProbeType::kfunc:
+-    case ProbeType::kretfunc:
+-      attach_kfunc();
+-      break;
+-    case ProbeType::iter:
+-      attach_iter();
+-      break;
+-    default:
+-      LOG(FATAL) << "invalid attached probe type \""
+-                 << probetypeName(probe_.type) << "\"";
++        break;
++      case ProbeType::tracepoint:
++        attach_tracepoint();
++        break;
++      case ProbeType::profile:
++        attach_profile();
++        break;
++      case ProbeType::interval:
++        attach_interval();
++        break;
++      case ProbeType::software:
++        attach_software();
++        break;
++      case ProbeType::hardware:
++        attach_hardware();
++        break;
++      case ProbeType::kfunc:
++      case ProbeType::kretfunc:
++        attach_kfunc();
++        break;
++      case ProbeType::iter:
++        attach_iter();
++        break;
++      default:
++        LOG(FATAL) << "invalid attached probe type \""
++                   << probetypeName(probe_.type) << "\"";
++    }
++  }
++  catch (...)
++  {
++    for (int perf_event_fd : perf_event_fds_)
++      bpf_close_perf_event_fd(perf_event_fd);
++    perf_event_fds_.clear();
++    if (usdt_destructor_)
++      usdt_destructor_();
++    if (close_progfd_ && progfd_ >= 0)
++    {
++      erase_cached_progfd();
++      close(progfd_);
++      progfd_ = -1;
++    }
++    throw;
+   }
+ }
+ 
+@@ -208,22 +234,46 @@ AttachedProbe::AttachedProbe(Probe &probe,
+                              std::tuple<uint8_t *, uintptr_t> func,
+                              int pid,
+                              BPFfeature &feature,
+-                             BTF &btf)
+-    : probe_(probe), func_(func), btf_(btf)
++                             BTF &btf,
++                             std::map<std::string, int> *cached_prog_fds,
++                             uint64_t instance_id)
++    : probe_(probe),
++      func_(func),
++      btf_(btf),
++      cached_prog_fds_(cached_prog_fds),
++      instance_id_(instance_id)
+ {
+   load_prog(feature);
+-  switch (probe_.type)
++  try
+   {
+-    case ProbeType::usdt:
+-      attach_usdt(pid, feature);
+-      break;
+-    case ProbeType::watchpoint:
+-    case ProbeType::asyncwatchpoint:
+-      attach_watchpoint(pid, probe.mode);
+-      break;
+-    default:
+-      LOG(FATAL) << "invalid attached probe type \""
+-                 << probetypeName(probe_.type) << "\"";
++    switch (probe_.type)
++    {
++      case ProbeType::usdt:
++        attach_usdt(pid, feature);
++        break;
++      case ProbeType::watchpoint:
++      case ProbeType::asyncwatchpoint:
++        attach_watchpoint(pid, probe.mode);
++        break;
++      default:
++        LOG(FATAL) << "invalid attached probe type \""
++                   << probetypeName(probe_.type) << "\"";
++    }
++  }
++  catch (...)
++  {
++    for (int perf_event_fd : perf_event_fds_)
++      bpf_close_perf_event_fd(perf_event_fd);
++    perf_event_fds_.clear();
++    if (usdt_destructor_)
++      usdt_destructor_();
++    if (close_progfd_ && progfd_ >= 0)
++    {
++      erase_cached_progfd();
++      close(progfd_);
++      progfd_ = -1;
++    }
++    throw;
+   }
+ }
+ 
+@@ -243,9 +293,14 @@ AttachedProbe::~AttachedProbe()
+     case ProbeType::kprobe:
+     case ProbeType::kretprobe:
+       if (probe_.funcs.empty())
+-        err = bpf_detach_kprobe(eventname().c_str());
+-      else
++      {
++        if (!perf_event_fds_.empty())
++          err = bpf_detach_kprobe(eventname().c_str());
++      }
++      else if (linkfd_ >= 0)
++      {
+         close(linkfd_);
++      }
+       break;
+     case ProbeType::kfunc:
+     case ProbeType::kretfunc:
+@@ -259,10 +314,12 @@ AttachedProbe::~AttachedProbe()
+     case ProbeType::usdt:
+       if (usdt_destructor_)
+         usdt_destructor_();
+-      err = bpf_detach_uprobe(eventname().c_str());
++      if (!perf_event_fds_.empty())
++        err = bpf_detach_uprobe(eventname().c_str());
+       break;
+     case ProbeType::tracepoint:
+-      err = bpf_detach_tracepoint(probe_.path.c_str(), eventname().c_str());
++      if (!perf_event_fds_.empty())
++        err = bpf_detach_tracepoint(probe_.path.c_str(), eventname().c_str());
+       break;
+     case ProbeType::special:
+     case ProbeType::profile:
+@@ -280,7 +337,10 @@ AttachedProbe::~AttachedProbe()
+     LOG(ERROR) << "failed to detach probe: " << probe_.name;
+ 
+   if (close_progfd_ && progfd_ >= 0)
++  {
++    erase_cached_progfd();
+     close(progfd_);
++  }
+ }
+ 
+ const Probe &AttachedProbe::probe() const
+@@ -309,7 +369,8 @@ std::string AttachedProbe::eventprefix() const
+ std::string AttachedProbe::eventname() const
+ {
+   std::ostringstream offset_str;
+-  std::string index_str = "_" + std::to_string(probe_.index);
++  std::string index_str =
++      "_" + std::to_string(probe_.index) + "_" + std::to_string(instance_id_);
+   switch (probe_.type)
+   {
+     case ProbeType::kprobe:
+@@ -595,10 +656,11 @@ void AttachedProbe::resolve_offset_kprobe(bool safe_mode)
+       path, symbol, sym_offset, func_offset, safe_mode, probe_.type);
+ }
+ 
+-std::map<std::string, int> AttachedProbe::cached_prog_fds_;
+-
+ bool AttachedProbe::use_cached_progfd(void)
+ {
++  if (!cached_prog_fds_)
++    return false;
++
+   // Enabled for so far only for kprobes/kretprobes
+   if (probe_.type != ProbeType::kprobe && probe_.type != ProbeType::kretprobe)
+     return false;
+@@ -613,9 +675,9 @@ bool AttachedProbe::use_cached_progfd(void)
+   // fd as probe's progfd_.
+   // This way we prevent multiple copies of the same program
+   // loaded for wildcard probe.
+-  auto search = cached_prog_fds_.find(probe_.orig_name);
++  auto search = cached_prog_fds_->find(probe_.orig_name);
+ 
+-  if (search != cached_prog_fds_.end())
++  if (search != cached_prog_fds_->end())
+   {
+     progfd_ = search->second;
+     close_progfd_ = false;
+@@ -627,9 +689,22 @@ bool AttachedProbe::use_cached_progfd(void)
+ 
+ void AttachedProbe::cache_progfd(void)
+ {
++  if (!cached_prog_fds_)
++    return;
+   if (probe_.type != ProbeType::kprobe && probe_.type != ProbeType::kretprobe)
+     return;
+-  cached_prog_fds_[probe_.orig_name] = progfd_;
++  if (!has_wildcard(probe_.orig_name) || probe_.need_expansion)
++    return;
++  (*cached_prog_fds_)[probe_.orig_name] = progfd_;
++}
++
++void AttachedProbe::erase_cached_progfd(void)
++{
++  if (!cached_prog_fds_ || progfd_ < 0)
++    return;
++  auto it = cached_prog_fds_->find(probe_.orig_name);
++  if (it != cached_prog_fds_->end() && it->second == progfd_)
++    cached_prog_fds_->erase(it);
+ }
+ 
+ namespace {
+@@ -886,6 +961,7 @@ void AttachedProbe::attach_kprobe(bool safe_mode)
+       // an explicit match failed, so fail as the user must have wanted it
+       throw std::runtime_error("Error attaching probe: '" + probe_.name + "'");
+     }
++    return;
+   }
+ 
+   perf_event_fds_.push_back(perf_event_fd);
+@@ -1085,10 +1161,14 @@ void AttachedProbe::attach_tracepoint()
+   int perf_event_fd = bpf_attach_tracepoint(progfd_, probe_.path.c_str(),
+       eventname().c_str());
+ 
+-  if (perf_event_fd < 0 && probe_.name == probe_.orig_name)
++  if (perf_event_fd < 0)
+   {
+-    // do not fail if there are other attach points where attaching may succeed
+-    throw std::runtime_error("Error attaching probe: " + probe_.name);
++    if (probe_.name == probe_.orig_name)
++    {
++      // do not fail if there are other attach points where attaching may succeed
++      throw std::runtime_error("Error attaching probe: " + probe_.name);
++    }
++    return;
+   }
+ 
+   perf_event_fds_.push_back(perf_event_fd);
+diff --git a/src/attached_probe.h b/src/attached_probe.h
+index 9970a88..bc7e1ce 100644
+--- a/src/attached_probe.h
++++ b/src/attached_probe.h
+@@ -1,6 +1,8 @@
+ #pragma once
+ 
++#include <cstdint>
+ #include <functional>
++#include <map>
+ #include <string>
+ #include <tuple>
+ #include <vector>
+@@ -24,18 +26,26 @@ public:
+                 std::tuple<uint8_t *, uintptr_t> func,
+                 bool safe_mode,
+                 BPFfeature &feature,
+-                BTF &btf);
++                BTF &btf,
++                std::map<std::string, int> *cached_prog_fds = nullptr,
++                uint64_t instance_id = 0);
+   AttachedProbe(Probe &probe,
+                 std::tuple<uint8_t *, uintptr_t> func,
+                 int pid,
+                 BPFfeature &feature,
+-                BTF &btf);
++                BTF &btf,
++                std::map<std::string, int> *cached_prog_fds = nullptr,
++                uint64_t instance_id = 0);
+   ~AttachedProbe();
+   AttachedProbe(const AttachedProbe &) = delete;
+   AttachedProbe &operator=(const AttachedProbe &) = delete;
+ 
+   const Probe &probe() const;
+   int progfd() const;
++  bool is_attached() const
++  {
++    return !perf_event_fds_.empty() || linkfd_ >= 0 || tracing_fd_ >= 0;
++  }
+   int linkfd_ = -1;
+ 
+ private:
+@@ -74,9 +84,9 @@ private:
+   void attach_iter(void);
+   int detach_iter(void);
+ 
+-  static std::map<std::string, int> cached_prog_fds_;
+   bool use_cached_progfd(void);
+   void cache_progfd(void);
++  void erase_cached_progfd(void);
+ 
+   Probe &probe_;
+   std::tuple<uint8_t *, uintptr_t> func_;
+@@ -88,6 +98,8 @@ private:
+   std::function<void()> usdt_destructor_;
+ 
+   BTF &btf_;
++  std::map<std::string, int> *cached_prog_fds_ = nullptr;
++  uint64_t instance_id_ = 0;
+ };
+ 
+ class HelperVerifierError : public std::runtime_error
+diff --git a/src/bpftrace.cpp b/src/bpftrace.cpp
+index 4dd724c..763dc44 100644
+--- a/src/bpftrace.cpp
++++ b/src/bpftrace.cpp
+@@ -49,9 +49,13 @@ bool bt_verbose = false;
+ bool bt_verbose2 = false;
+ volatile sig_atomic_t BPFtrace::exitsig_recv = false;
+ volatile sig_atomic_t BPFtrace::sigusr1_recv = false;
++std::atomic<uint64_t> BPFtrace::next_instance_id_{1};
+ 
+ BPFtrace::~BPFtrace()
+ {
++  attached_probes_.clear();
++  cached_prog_fds_.clear();
++
+   for (const auto& pair : exe_sym_)
+   {
+     if (pair.second.second)
+@@ -795,8 +799,8 @@ std::vector<std::unique_ptr<AttachedProbe>> BPFtrace::attach_usdt_probe(
+ 
+   if (feature_->has_uprobe_refcnt() || !(file_activation && probe.path.size()))
+   {
+-    ret.emplace_back(
+-        std::make_unique<AttachedProbe>(probe, func, pid, *feature_, *btf_));
++    ret.emplace_back(std::make_unique<AttachedProbe>(
++        probe, func, pid, *feature_, *btf_, &cached_prog_fds_, instance_id_));
+     return ret;
+   }
+ 
+@@ -857,7 +861,7 @@ std::vector<std::unique_ptr<AttachedProbe>> BPFtrace::attach_usdt_probe(
+       }
+ 
+       ret.emplace_back(std::make_unique<AttachedProbe>(
+-          probe, func, pid_parsed, *feature_, *btf_));
++          probe, func, pid_parsed, *feature_, *btf_, &cached_prog_fds_, instance_id_));
+       break;
+     }
+   }
+@@ -944,13 +948,13 @@ std::vector<std::unique_ptr<AttachedProbe>> BPFtrace::attach_probe(
+              probe.type == ProbeType::asyncwatchpoint)
+     {
+       ret.emplace_back(std::make_unique<AttachedProbe>(
+-          probe, *section, pid, *feature_, *btf_));
++          probe, *section, pid, *feature_, *btf_, &cached_prog_fds_, instance_id_));
+       return ret;
+     }
+     else
+     {
+       ret.emplace_back(std::make_unique<AttachedProbe>(
+-          probe, *section, safe_mode_, *feature_, *btf_));
++          probe, *section, safe_mode_, *feature_, *btf_, &cached_prog_fds_, instance_id_));
+       return ret;
+     }
+   }
+@@ -1193,7 +1197,10 @@ int BPFtrace::deploy(BpfBytecode bytecode)
+       auto aps = attach_probe(*probes, bytecode_);
+ 
+       if (aps.empty())
++      {
++        attached_probes_.clear();
+         return -1;
++      }
+ 
+       for (auto &ap : aps)
+         attached_probes_.emplace_back(std::move(ap));
+@@ -1208,13 +1215,39 @@ int BPFtrace::deploy(BpfBytecode bytecode)
+       auto aps = attach_probe(*r_probes, bytecode_);
+ 
+       if (aps.empty())
++      {
++        attached_probes_.clear();
+         return -1;
++      }
+ 
+       for (auto &ap : aps)
+         attached_probes_.emplace_back(std::move(ap));
+     }
+   }
+ 
++  std::set<std::string> checked_clauses;
++  for (const auto &probe : resources.probes)
++  {
++    if (!checked_clauses.insert(probe.orig_name).second)
++      continue;
++
++    bool clause_attached = false;
++    for (const auto &ap : attached_probes_)
++    {
++      if (ap->probe().orig_name == probe.orig_name && ap->is_attached())
++      {
++        clause_attached = true;
++        break;
++      }
++    }
++    if (!clause_attached)
++    {
++      LOG(ERROR) << "Failed to attach any probe for: " << probe.orig_name;
++      attached_probes_.clear();
++      return -1;
++    }
++  }
++
+   // Kick the child to execute the command.
+   if (child_)
+   {
+diff --git a/src/bpftrace.h b/src/bpftrace.h
+index 0df4208..b71a45d 100644
+--- a/src/bpftrace.h
++++ b/src/bpftrace.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <atomic>
++#include <cstdint>
+ #include <iostream>
+ #include <map>
+ #include <memory>
+@@ -94,6 +96,7 @@ class BPFtrace
+ public:
+   BPFtrace(std::unique_ptr<Output> o = std::make_unique<TextOutput>(std::cout))
+       : traceable_funcs_(get_traceable_funcs()),
++        instance_id_(next_instance_id_.fetch_add(1, std::memory_order_relaxed)),
+         out_(std::move(o)),
+         feature_(std::make_unique<BPFfeature>()),
+         probe_matcher_(std::make_unique<ProbeMatcher>(this)),
+@@ -175,6 +178,8 @@ public:
+   std::map<libbpf::bpf_func_id, location> helper_use_loc_;
+   // mapping traceable functions to modules (or "vmlinux") that they appear in
+   FuncsModulesMap traceable_funcs_;
++  std::map<std::string, int> cached_prog_fds_;
++  uint64_t instance_id_;
+   std::vector<std::unique_ptr<AttachedProbe>> attached_probes_;
+ 
+   std::map<std::string, std::unique_ptr<PCAPwriter>> pcap_writers;
+@@ -244,6 +249,7 @@ private:
+   std::vector<uint8_t> find_empty_key(IMap &map, size_t size) const;
+   bool has_iter_ = false;
+   int epollfd_ = -1;
++  static std::atomic<uint64_t> next_instance_id_;
+ 
+   std::unordered_map<std::string, std::unique_ptr<Dwarf>> dwarves_;
+ };

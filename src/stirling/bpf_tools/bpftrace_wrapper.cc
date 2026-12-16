@@ -46,6 +46,7 @@ namespace bpf_tools {
 using ::bpftrace::Driver;
 using ::bpftrace::ast::Printer;
 
+
 std::string DumpDriver(const Driver& driver) {
   std::ostringstream oss;
 
@@ -267,10 +268,16 @@ Status BPFTraceWrapper::Deploy(const PrintfCallback& printf_callback) {
     bpftrace_.printf_callback_ = printf_callback;
   }
 
-  const std::lock_guard<std::mutex> lock(bpftrace_mutex());
-  int err = bpftrace_.deploy(bytecode_);
+  int err = 0;
+  std::string err_msg;
+  {
+    const std::lock_guard<std::mutex> lock(bpftrace_mutex());
+    CerrRedirect cerr_redirect;
+    err = bpftrace_.deploy(bytecode_);
+    err_msg = cerr_redirect.GetString();
+  }
   if (err != 0) {
-    return error::Internal("Failed to run BPF code.");
+    return error::Internal("Failed to run BPF code: $0", err_msg);
   }
   return Status::OK();
 }
@@ -280,7 +287,7 @@ void BPFTraceWrapper::PollPerfBuffers(int timeout_ms) {
 }
 
 void BPFTraceWrapper::Stop() {
-  // There is no need to manually cleanup bpftrace_.
+  bpftrace_.attached_probes_.clear();
 }
 
 Status BPFTraceWrapper::CheckPrintfs() const {

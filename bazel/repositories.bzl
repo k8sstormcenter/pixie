@@ -180,7 +180,7 @@ def _cc_deps():
     # _local_repo("com_github_iovisor_bcc", build_file = "//bazel/external/local_dev:bcc.BUILD")
     # _local_repo("com_github_iovisor_bpftrace", build_file = "//bazel/external/local_dev:bpftrace.BUILD")
     _bazel_repo("com_github_iovisor_bcc", build_file = "//bazel/external:bcc.BUILD")
-    _bazel_repo("com_github_iovisor_bpftrace", build_file = "//bazel/external:bpftrace.BUILD")
+    _bazel_repo("com_github_iovisor_bpftrace", build_file = "//bazel/external:bpftrace.BUILD", patches = ["//bazel/external:bpftrace_daemon_lifecycle.patch"], patch_args = ["-p1"])
 
     # TODO(jps): For jattach, consider using a patch and directly pulling from upstream (vs. fork).
     _git_repo("com_github_apangin_jattach", build_file = "//bazel/external:jattach.BUILD")

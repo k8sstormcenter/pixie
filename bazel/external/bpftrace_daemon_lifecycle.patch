@@ -1,5 +1,5 @@
 diff --git a/src/attached_probe.cpp b/src/attached_probe.cpp
-index 13e595a..bef7e11 100644
+index 13e595a..54de3bc 100644
 --- a/src/attached_probe.cpp
 +++ b/src/attached_probe.cpp
 @@ -124,7 +124,8 @@ void AttachedProbe::attach_kfunc(void)
@@ -250,17 +250,53 @@ index 13e595a..bef7e11 100644
  }
  
  const Probe &AttachedProbe::probe() const
-@@ -309,7 +369,8 @@ std::string AttachedProbe::eventprefix() const
+@@ -308,21 +368,41 @@ std::string AttachedProbe::eventprefix() const
+ 
  std::string AttachedProbe::eventname() const
  {
++  // Linux trace_probe.h caps MAX_EVENT_NAME_LEN at 64 (including NUL), and BCC
++  // appends "_<pid>" (~8 chars). Cap eventname() at 52 chars by truncating the
++  // sanitized base name while preserving prefix, offset, index, and instance_id.
++  constexpr size_t kMaxEventNameLen = 52;
    std::ostringstream offset_str;
 -  std::string index_str = "_" + std::to_string(probe_.index);
 +  std::string index_str =
 +      "_" + std::to_string(probe_.index) + "_" + std::to_string(instance_id_);
++  auto build_eventname = [&](const std::string &raw_name) {
++    std::string prefix = eventprefix();
++    std::string suffix = "_" + offset_str.str() + index_str;
++    std::string base = sanitise(raw_name);
++    if (prefix.size() + suffix.size() >= kMaxEventNameLen)
++    {
++      base.clear();
++    }
++    else
++    {
++      size_t max_base_len = kMaxEventNameLen - prefix.size() - suffix.size();
++      if (base.size() > max_base_len)
++        base.resize(max_base_len);
++    }
++    return prefix + base + suffix;
++  };
    switch (probe_.type)
    {
      case ProbeType::kprobe:
-@@ -595,10 +656,11 @@ void AttachedProbe::resolve_offset_kprobe(bool safe_mode)
+     case ProbeType::kretprobe:
+       offset_str << std::hex << offset_;
+-      return eventprefix() + sanitise(probe_.attach_point) + "_" +
+-             offset_str.str() + index_str;
++      return build_eventname(probe_.attach_point);
+     case ProbeType::special:
+     case ProbeType::uprobe:
+     case ProbeType::uretprobe:
+     case ProbeType::usdt:
+       offset_str << std::hex << offset_;
+-      return eventprefix() + sanitise(probe_.path) + "_" + offset_str.str() + index_str;
++      return build_eventname(probe_.path);
+     case ProbeType::tracepoint:
+       return probe_.attach_point;
+     default:
+@@ -595,10 +675,11 @@ void AttachedProbe::resolve_offset_kprobe(bool safe_mode)
        path, symbol, sym_offset, func_offset, safe_mode, probe_.type);
  }
  
@@ -274,7 +310,7 @@ index 13e595a..bef7e11 100644
    // Enabled for so far only for kprobes/kretprobes
    if (probe_.type != ProbeType::kprobe && probe_.type != ProbeType::kretprobe)
      return false;
-@@ -613,9 +675,9 @@ bool AttachedProbe::use_cached_progfd(void)
+@@ -613,9 +694,9 @@ bool AttachedProbe::use_cached_progfd(void)
    // fd as probe's progfd_.
    // This way we prevent multiple copies of the same program
    // loaded for wildcard probe.
@@ -286,7 +322,7 @@ index 13e595a..bef7e11 100644
    {
      progfd_ = search->second;
      close_progfd_ = false;
-@@ -627,9 +689,22 @@ bool AttachedProbe::use_cached_progfd(void)
+@@ -627,9 +708,22 @@ bool AttachedProbe::use_cached_progfd(void)
  
  void AttachedProbe::cache_progfd(void)
  {
@@ -310,7 +346,7 @@ index 13e595a..bef7e11 100644
  }
  
  namespace {
-@@ -886,6 +961,7 @@ void AttachedProbe::attach_kprobe(bool safe_mode)
+@@ -886,6 +980,7 @@ void AttachedProbe::attach_kprobe(bool safe_mode)
        // an explicit match failed, so fail as the user must have wanted it
        throw std::runtime_error("Error attaching probe: '" + probe_.name + "'");
      }
@@ -318,7 +354,7 @@ index 13e595a..bef7e11 100644
    }
  
    perf_event_fds_.push_back(perf_event_fd);
-@@ -1085,10 +1161,14 @@ void AttachedProbe::attach_tracepoint()
+@@ -1085,10 +1180,14 @@ void AttachedProbe::attach_tracepoint()
    int perf_event_fd = bpf_attach_tracepoint(progfd_, probe_.path.c_str(),
        eventname().c_str());
  

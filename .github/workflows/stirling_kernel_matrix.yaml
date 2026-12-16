@@ -72,7 +72,7 @@ jobs:
         socket_tracer="//src/stirling/source_connectors/socket_tracer"
         case "${SUITE}" in
           probes)
-            targets="//src/stirling/bpf_tools:bcc_wrapper_bpf_test ${socket_tracer}:uprobe_manager_bpf_test"
+            targets="//src/stirling/bpf_tools:bcc_wrapper_bpf_test //src/stirling/e2e_tests:probe_cleaner_bpf_test"
             ;;
           go)
             targets="${socket_tracer}:http2_trace_bpf_test ${socket_tracer}:grpc_trace_bpf_test"

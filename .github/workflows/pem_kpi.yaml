@@ -66,14 +66,14 @@ jobs:
           smoke)
             clang_targets="${st}/protocols/http:parse_test ${st}/protocols/dns:parse_test"
             clang_targets+=" ${st}/protocols/kafka:parse_test"
-            bpf_targets="//src/stirling/bpf_tools:bcc_wrapper_bpf_test ${st}:uprobe_manager_bpf_test"
+            bpf_targets="//src/stirling/bpf_tools:bcc_wrapper_bpf_test //src/stirling/e2e_tests:probe_cleaner_bpf_test"
             kernels_raw="6.8.12"
             suite_kind="qemu-bpf"
             ;;
           full-matrix)
-            clang_targets="${st}/protocols/http:parse_test ${st}/protocols/http2:http2_ZeroCopy_test"
+            clang_targets="${st}/protocols/http:parse_test ${st}/protocols/http2:grpc_test"
             clang_targets+=" ${st}/protocols/dns:parse_test ${st}/protocols/kafka:parse_test"
-            bpf_targets="//src/stirling/bpf_tools:bcc_wrapper_bpf_test ${st}:uprobe_manager_bpf_test"
+            bpf_targets="//src/stirling/bpf_tools:bcc_wrapper_bpf_test //src/stirling/e2e_tests:probe_cleaner_bpf_test"
             bpf_targets+=" ${st}:openssl_trace_bpf_test ${st}:go_tls_trace_bpf_test"
             bpf_targets+=" ${st}:http2_trace_bpf_test ${st}:grpc_trace_bpf_test"
             bpf_targets+=" //src/stirling/e2e_tests:bpf_map_leak_bpf_test"

@@ -20,6 +20,7 @@ on:
         required: false
 permissions:
   contents: read
+  packages: write
 jobs:
   nightly-perf-eval:
     name: Nightly Performance Evaluation
@@ -95,9 +96,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410  # v6.4.1
+      env:
+        EXPERIMENTS_JSON: ${{ needs.pr-perf-eval.outputs.experiments }}
       with:
         script: |
-          const experiments = JSON.parse('${{ needs.pr-perf-eval.outputs.experiments || '[]' }}');
+          const experiments = JSON.parse(process.env.EXPERIMENTS_JSON || '[]');
           let comment = 'Perf eval finished:\n\n';
           comment += '| Suite | Experiment Name | Status | Summary / URL |\n';
           comment += '| --- | --- | --- | --- |\n';

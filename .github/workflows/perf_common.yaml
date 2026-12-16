@@ -375,7 +375,7 @@ jobs:
         KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
         PX_API_KEY: ${{ secrets.PX_API_KEY }}
         SERVICE_ACCOUNT_KEY: ${{ secrets.GCP_SA_KEY }}
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ github.token }}
         CLOUD_ADDR: ${{ vars.PERF_CLOUD_ADDR || 'pixie.austrianopencloudcommunity.org:443' }}
         CONTAINER_REPO: ${{ vars.IMAGE_REPO || 'ghcr.io/k8sstormcenter' }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

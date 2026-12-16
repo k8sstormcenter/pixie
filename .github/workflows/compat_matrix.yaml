@@ -89,11 +89,15 @@ jobs:
         def t(default_val):
             return custom_targets if custom_targets else default_val
 
+        clang_std_args = (
+            "--//bazel/cc_toolchains:libc_version=glibc2_36 "
+            "--host_features=libc++ --host_features=-libstdc++ --config=sysroot-base"
+        )
         entries = []
         if profile in ("compiler-libc", "pem-core", "full"):
             entries.extend([
                 {"config": "clang", "targets": t(cc_targets), "kernel": kernel},
-                {"config": "clang-libstdc++", "targets": t(cc_targets), "kernel": kernel, "args": "--//bazel/cc_toolchains:libc_version=glibc2_36"},
+                {"config": "clang-libstdc++", "targets": t(cc_targets), "kernel": kernel, "args": clang_std_args},
                 {"config": "gcc", "targets": t(cc_targets), "kernel": kernel},
                 {"config": "x86_64_sysroot", "targets": t(cc_targets), "kernel": kernel},
             ])

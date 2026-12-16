@@ -14,6 +14,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+load("pending_upstream", "PENDING_UPSTREAM_IGNORED", "PENDING_UPSTREAM_NEW_FILES")
+
 source_repo = "git@github.com:pixie-io/pixie.git"
 dest_repo = "git@github.com:k8sstormcenter/pixie.git"
 
@@ -29,6 +31,7 @@ ignored_dirs = [
     ".github/workflows/cacher.yaml",  # runner name
     ".github/workflows/codeql.yaml",  # runner names
     ".github/workflows/copybara_px_api.yaml",  # fork GPG secret fallback
+    ".github/workflows/filename_linter.yaml",  # fork private-path allowlist
     ".github/workflows/perf.yaml",  # fork perf-eval suite routing
     ".github/workflows/perf_common.yaml",  # fork hermetic + cluster perf-eval
     ".github/workflows/pr_3p_deps.yaml",  # fork removed; preserve deletion
@@ -115,6 +118,7 @@ ignored_dirs = [
     "src/vizier/services/agent/pem/pem_main.cc",
     "src/vizier/services/agent/pem/pem_manager.cc",
     "src/vizier/services/agent/pem/pem_manager.h",
+    "src/vizier/services/agent/pem/direct_query_*",
     "src/vizier/services/cloud_connector/bridge/**",  # should be made generic and upstreamed
     "src/vizier/services/metadata/metadatapb/BUILD.bazel",
     "src/vizier/services/metadata/local/**",  # clickhouse testing changes, likely can be removed
@@ -153,6 +157,7 @@ fork_only_files = [
     ".github/workflows/pem_kpi.yaml",
     ".github/workflows/perf_clickhouse.yaml",
     ".github/workflows/perf_soc_attack.yaml",
+    ".github/workflows/release_channels.yaml",
     ".github/workflows/stirling_kernel_matrix.yaml",
     ".github/workflows/stirling_test.yaml",
     ".sops.yaml",  # fork SOPS encryption config
@@ -163,7 +168,6 @@ fork_only_files = [
     "src/carnot/planner/ir/clickhouse_*",
     "src/e2e_test/adaptive_export_loadtest/**",  # fork AE load-test harness
     "src/vizier/services/adaptive_export/**",
-    "src/vizier/services/agent/pem/direct_query_*",  # fork PEM direct-query server
     "src/vizier/services/agent/pem/DIRECT_QUERY_*",  # fork PEM direct-query contracts/docs
     "src/vizier/services/metadata/local/**",
     "terraform/**",  # fork IaC (auth0, cloud_deps, cockpit creds)
@@ -184,11 +188,11 @@ core.workflow(
     ),
     origin_files = glob(
         ["**"],
-        exclude = ignored_dirs,
+        exclude = ignored_dirs + PENDING_UPSTREAM_IGNORED + PENDING_UPSTREAM_NEW_FILES,
     ),
     destination_files = glob(
         ["**"],
-        exclude = ignored_dirs + fork_only_files,
+        exclude = ignored_dirs + PENDING_UPSTREAM_IGNORED + fork_only_files + PENDING_UPSTREAM_NEW_FILES,
     ),
     authoring = authoring.pass_thru("k8sstormcenter-buildbot <info@fusioncore.ai>"),
     mode = "ITERATIVE",

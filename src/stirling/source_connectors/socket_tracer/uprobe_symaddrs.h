@@ -23,6 +23,8 @@
 #include <string>
 #include <utility>
 
+#include <absl/strings/strip.h>
+
 #include "src/common/base/base.h"
 #include "src/stirling/obj_tools/dwarf_reader.h"
 #include "src/stirling/obj_tools/elf_reader.h"
@@ -136,8 +138,11 @@ class GoOffsetLocator {
     for (const auto& dep : build_info.deps) {
       // Find the related dependencies and strip the "v" prefix
       if (dep.path == "golang.org/x/net" || dep.path == "google.golang.org/grpc") {
-        VLOG(1) << absl::Substitute("Found dependency: $0, version: $1", dep.path, dep.version);
-        mod_version_map_[dep.path] = dep.version.substr(1);
+        const std::string& version = (dep.replace != nullptr && !dep.replace->version.empty())
+                                         ? dep.replace->version
+                                         : dep.version;
+        VLOG(1) << absl::Substitute("Found dependency: $0, version: $1", dep.path, version);
+        mod_version_map_[dep.path] = std::string(absl::StripPrefix(version, "v"));
       }
     }
     mod_version_map_["std"] = go_version_;

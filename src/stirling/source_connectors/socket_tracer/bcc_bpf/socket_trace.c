@@ -168,6 +168,20 @@ static __inline void init_conn_info(uint32_t tgid, int32_t fd, struct conn_info_
 // the relevant map entries every time a ConnTracker is destroyed.
 static __inline struct conn_info_t* get_or_create_conn_info(uint32_t tgid, int32_t fd) {
   uint64_t tgid_fd = gen_tgid_fd(tgid, fd);
+  // Kernels < 4.18 reject map_value pointers passed as value to bpf_map_update_elem (used by
+  // lookup_or_init), requiring a stack pointer (fp) instead.
+  if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0)) {
+    struct conn_info_t* conn_info = conn_info_map.lookup(&tgid_fd);
+    if (conn_info == NULL) {
+      // Scope the stack struct tightly so Clang reuses its stack slot for later locals.
+      {
+        struct conn_info_t new_conn_info = {};
+        init_conn_info(tgid, fd, &new_conn_info);
+        conn_info = conn_info_map.lookup_or_init(&tgid_fd, &new_conn_info);
+      }
+    }
+    return conn_info;
+  }
   int kZero = 0;
   struct conn_info_t* new_conn_info = conn_info_heap.lookup(&kZero);
   if (new_conn_info == NULL) {
@@ -398,14 +412,9 @@ static __inline void read_sockaddr_kernel(struct conn_info_t* conn_info, const s
   }
 }
 
-static __inline void submit_new_conn(struct pt_regs* ctx, uint32_t tgid, int32_t fd,
-                                     const struct sockaddr* addr, const struct sock* sock,
-                                     enum endpoint_role_t role, enum source_function_t source_fn) {
-  int kZero = 0;
-  struct conn_info_t* conn_info = conn_info_heap.lookup(&kZero);
-  if (conn_info == NULL) {
-    return;
-  }
+static __inline void populate_new_conn_info(uint32_t tgid, int32_t fd, const struct sockaddr* addr,
+                                            const struct sock* sock, enum endpoint_role_t role,
+                                            struct conn_info_t* conn_info) {
   __builtin_memset(conn_info, 0, sizeof(struct conn_info_t));
   init_conn_info(tgid, fd, conn_info);
   if (sock != NULL) {
@@ -416,9 +425,35 @@ static __inline void submit_new_conn(struct pt_regs* ctx, uint32_t tgid, int32_t
   conn_info->role = role;
   conn_info->tls_record_state[kEgress].synced = role != kRoleUnknown;
   conn_info->tls_record_state[kIngress].synced = role != kRoleUnknown;
+}
 
+static __inline void submit_new_conn(struct pt_regs* ctx, uint32_t tgid, int32_t fd,
+                                     const struct sockaddr* addr, const struct sock* sock,
+                                     enum endpoint_role_t role, enum source_function_t source_fn) {
+  struct conn_info_t* conn_info;
   uint64_t tgid_fd = gen_tgid_fd(tgid, fd);
-  conn_info_map.update(&tgid_fd, conn_info);
+  // Kernels < 4.18 reject map_value pointers passed as value to bpf_map_update_elem, requiring
+  // a stack pointer (fp) instead. On >= 4.18, clang eliminates the stack branch at compile time.
+  if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0)) {
+    // Scope the stack struct tightly so Clang reuses its stack slot for control_event and callers.
+    {
+      struct conn_info_t conn_info_stack;
+      populate_new_conn_info(tgid, fd, addr, sock, role, &conn_info_stack);
+      conn_info_map.update(&tgid_fd, &conn_info_stack);
+    }
+    conn_info = conn_info_map.lookup(&tgid_fd);
+    if (conn_info == NULL) {
+      return;
+    }
+  } else {
+    int kZero = 0;
+    conn_info = conn_info_heap.lookup(&kZero);
+    if (conn_info == NULL) {
+      return;
+    }
+    populate_new_conn_info(tgid, fd, addr, sock, role, conn_info);
+    conn_info_map.update(&tgid_fd, conn_info);
+  }
 
   // While we keep all sa_family types in conn_info_map,
   // we only send connections with supported protocols to user-space.
@@ -905,42 +940,73 @@ static __inline void update_wire_tls_bytes(struct conn_info_t* conn_info,
 }
 
 static __inline bool tcp_stream_totals(int32_t fd, uint64_t* sent, uint64_t* received) {
+  if (fd < 0) {
+    return false;
+  }
   struct task_struct* task = (struct task_struct*)bpf_get_current_task();
-  struct files_struct* files = NULL;
-  struct fdtable* fdt = NULL;
-  struct file** fds = NULL;
-  struct file* file = NULL;
-  struct inode* inode = NULL;
-  struct socket* sock = NULL;
-  struct sock* sk = NULL;
+  void* ptr = NULL;
   umode_t mode = 0;
   uint16_t type = 0;
-  if (fd < 0 || bpf_probe_read(&files, sizeof(files), &task->files) != 0 || files == NULL ||
-      bpf_probe_read(&fdt, sizeof(fdt), &files->fdt) != 0 || fdt == NULL ||
-      bpf_probe_read(&fds, sizeof(fds), &fdt->fd) != 0 || fds == NULL ||
-      bpf_probe_read(&file, sizeof(file), &fds[fd]) != 0 || file == NULL ||
-      bpf_probe_read(&inode, sizeof(inode), &file->f_inode) != 0 || inode == NULL ||
-      bpf_probe_read(&mode, sizeof(mode), &inode->i_mode) != 0 || (mode & S_IFMT) != S_IFSOCK ||
-      bpf_probe_read(&sock, sizeof(sock), &file->private_data) != 0 || sock == NULL ||
-      bpf_probe_read(&sk, sizeof(sk), &sock->sk) != 0 || sk == NULL ||
-      bpf_probe_read(&type, sizeof(type), &sk->sk_type) != 0 || type != SOCK_STREAM) {
+  if (bpf_probe_read(&ptr, sizeof(ptr), &task->files) != 0 || ptr == NULL) {
     return false;
   }
-  struct tcp_sock* tp = (struct tcp_sock*)sk;
-  uint64_t acked = 0;
-  uint64_t got = 0;
-  uint32_t write_seq = 0;
-  uint32_t snd_una = 0;
-  uint32_t rcv_nxt = 0;
-  uint32_t copied_seq = 0;
-  if (bpf_probe_read(&acked, sizeof(acked), &tp->bytes_acked) != 0 ||
-      bpf_probe_read(&write_seq, sizeof(write_seq), &tp->write_seq) != 0 ||
-      bpf_probe_read(&snd_una, sizeof(snd_una), &tp->snd_una) != 0 ||
-      bpf_probe_read(&got, sizeof(got), &tp->bytes_received) != 0 ||
-      bpf_probe_read(&rcv_nxt, sizeof(rcv_nxt), &tp->rcv_nxt) != 0 ||
-      bpf_probe_read(&copied_seq, sizeof(copied_seq), &tp->copied_seq) != 0) {
+  struct files_struct* files = (struct files_struct*)ptr;
+  if (bpf_probe_read(&ptr, sizeof(ptr), &files->fdt) != 0 || ptr == NULL) {
     return false;
   }
+  struct fdtable* fdt = (struct fdtable*)ptr;
+  if (bpf_probe_read(&ptr, sizeof(ptr), &fdt->fd) != 0 || ptr == NULL) {
+    return false;
+  }
+  struct file** fds = (struct file**)ptr;
+  if (bpf_probe_read(&ptr, sizeof(ptr), &fds[fd]) != 0 || ptr == NULL) {
+    return false;
+  }
+  struct file* file = (struct file*)ptr;
+  if (bpf_probe_read(&ptr, sizeof(ptr), &file->f_inode) != 0 || ptr == NULL) {
+    return false;
+  }
+  struct inode* inode = (struct inode*)ptr;
+  if (bpf_probe_read(&mode, sizeof(mode), &inode->i_mode) != 0 || (mode & S_IFMT) != S_IFSOCK) {
+    return false;
+  }
+  if (bpf_probe_read(&ptr, sizeof(ptr), &file->private_data) != 0 || ptr == NULL) {
+    return false;
+  }
+  struct socket* sock = (struct socket*)ptr;
+  if (bpf_probe_read(&type, sizeof(type), &sock->type) != 0 || type != SOCK_STREAM) {
+    return false;
+  }
+  if (bpf_probe_read(&ptr, sizeof(ptr), &sock->sk) != 0 || ptr == NULL) {
+    return false;
+  }
+  struct tcp_sock* tp = (struct tcp_sock*)ptr;
+  uint64_t val64 = 0;
+  uint32_t val32 = 0;
+  if (bpf_probe_read(&val64, sizeof(val64), &tp->bytes_acked) != 0) {
+    return false;
+  }
+  uint64_t acked = val64;
+  if (bpf_probe_read(&val32, sizeof(val32), &tp->write_seq) != 0) {
+    return false;
+  }
+  uint32_t write_seq = val32;
+  if (bpf_probe_read(&val32, sizeof(val32), &tp->snd_una) != 0) {
+    return false;
+  }
+  uint32_t snd_una = val32;
+  if (bpf_probe_read(&val64, sizeof(val64), &tp->bytes_received) != 0) {
+    return false;
+  }
+  uint64_t got = val64;
+  if (bpf_probe_read(&val32, sizeof(val32), &tp->rcv_nxt) != 0) {
+    return false;
+  }
+  uint32_t rcv_nxt = val32;
+  if (bpf_probe_read(&val32, sizeof(val32), &tp->copied_seq) != 0) {
+    return false;
+  }
+  uint32_t copied_seq = val32;
   *sent = acked + (uint32_t)(write_seq - snd_una);
   *received = got - (uint32_t)(rcv_nxt - copied_seq);
   return true;
@@ -949,6 +1015,9 @@ static __inline bool tcp_stream_totals(int32_t fd, uint64_t* sent, uint64_t* rec
 static __inline void sync_on_stream_start(struct conn_info_t* conn_info, int32_t fd,
                                           enum traffic_direction_t direction,
                                           size_t bytes_count) {
+  if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 2, 0)) {
+    return;
+  }
   if (conn_info->tls_record_state[kEgress].synced || conn_info->tls_record_state[kIngress].synced ||
       conn_info->rd_bytes + conn_info->wr_bytes != 0) {
     return;

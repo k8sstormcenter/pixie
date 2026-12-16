@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "upstream_repo": "pixie-io/pixie",
+  "upstream_branch": "main",
+  "entries": [
+    {
+      "id": "pr-2420",
+      "upstream_pr": 2420,
+      "title": "fix: dns message parsing for shortlived",
+      "branch": "pr-unsigned/dns-message-parsing",
+      "modified_files": [
+        "bazel/repository_locations.bzl",
+        "src/stirling/source_connectors/socket_tracer/protocols/dns/parse.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/dns/parse_test.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/dns/stitcher.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/dns/stitcher_test.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/dns/types.h",
+        "src/stirling/source_connectors/socket_tracer/protocols/dns/types_test.cc"
+      ],
+      "new_files": []
+    },
+    {
+      "id": "pr-2426",
+      "upstream_pr": 2426,
+      "title": "Fix bpftrace dynamic tracepoint cycling and overlapping probe lifecycle",
+      "branch": "fix/bpftrace-tracepoint-cycling",
+      "modified_files": [
+        "bazel/repository_locations.bzl",
+        "src/stirling/bpf_tools/bpftrace_wrapper.cc",
+        "src/stirling/bpf_tools/bpftrace_wrapper.h",
+        "src/stirling/bpf_tools/bpftrace_wrapper_bpf_test.cc",
+        "src/stirling/core/stirling_test.cc",
+        "src/stirling/source_connectors/dynamic_bpftrace/dynamic_bpftrace_connector_bpf_test.cc",
+        "src/stirling/stirling.cc"
+      ],
+      "new_files": []
+    },
+    {
+      "id": "pr-2427",
+      "upstream_pr": 2427,
+      "title": "bazel: upgrade uriparser to 0.9.9",
+      "branch": "upstream-pr/upgrade-uriparser-0.9.9",
+      "modified_files": [
+        "bazel/repository_locations.bzl"
+      ],
+      "new_files": []
+    },
+    {
+      "id": "pr-2428",
+      "upstream_pr": 2428,
+      "title": "Clean up active SSL args maps on kInvalidFD early return",
+      "branch": "fix/openssl-args-cleanup",
+      "modified_files": [
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/openssl_trace.c"
+      ],
+      "new_files": []
+    },
+    {
+      "id": "pr-2429",
+      "upstream_pr": 2429,
+      "title": "Deduplicate UProbeManager binary tracking by inode and skip undefined static TLS stubs",
+      "branch": "upstream-pr/fix-uprobe-static-tls-churn",
+      "modified_files": [
+        "src/stirling/source_connectors/socket_tracer/BUILD.bazel",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager.cc",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager.h"
+      ],
+      "new_files": [
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager_test.cc"
+      ]
+    },
+    {
+      "id": "pr-2430",
+      "upstream_pr": 2430,
+      "title": "(Feature) Add offset-free WolfSSL uprobe tracing to socket_tracer",
+      "branch": "feat/wolfssl-socket-tracer",
+      "modified_files": [
+        "src/stirling/source_connectors/socket_tracer/BUILD.bazel",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/BUILD.bazel",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/openssl_trace.c",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/socket_trace.c",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/common.h",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.h",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager.cc",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager.h"
+      ],
+      "new_files": [
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/wolfssl_trace.c",
+        "src/stirling/source_connectors/socket_tracer/testing/wolfssl/BUILD.bazel",
+        "src/stirling/source_connectors/socket_tracer/testing/wolfssl/wolfssl_shim.cc",
+        "src/stirling/source_connectors/socket_tracer/testing/wolfssl/wolfssl_shim.h",
+        "src/stirling/source_connectors/socket_tracer/testing/wolfssl/wolfssl_test_app.cc",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager_test.cc",
+        "src/stirling/source_connectors/socket_tracer/wolfssl_trace_bpf_test.cc"
+      ]
+    }
+  ]
+}

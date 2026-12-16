@@ -1,0 +1,175 @@
+---
+name: pixie-compat-matrix
+run-name: compat-${{ inputs.profile || 'pem-core' }} ${{ inputs.ref || github.ref_name }}
+on:
+  push:
+    branches:
+    - 'ci/pem-compat-and-perf-workflows'
+    paths:
+    - '.github/workflows/compat_matrix.yaml'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit SHA to verify"
+        required: true
+        type: string
+      profile:
+        description: "Compatibility matrix profile"
+        required: true
+        type: choice
+        default: pem-core
+        options:
+        - pem-core
+        - compiler-libc
+        - sanitizers
+        - bpf-sanitizers
+        - aarch64-sysroot
+        - full
+      targets:
+        description: "Optional space-separated Bazel test targets (defaults to golden PEM/Stirling/Carnot set)"
+        required: false
+        default: ''
+        type: string
+      kernel:
+        description: "Kernel version for bpf-sanitizers"
+        required: false
+        default: '6.8.12'
+        type: string
+permissions:
+  contents: read
+jobs:
+  register:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+    - run: echo "Registered pixie-compat-matrix workflow on ${GITHUB_REF_NAME}"
+
+  plan:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    env:
+      PROFILE: ${{ inputs.profile || 'pem-core' }}
+      CUSTOM_TARGETS: ${{ inputs.targets }}
+      KERNEL: ${{ inputs.kernel || '6.8.12' }}
+    steps:
+    - id: plan
+      shell: bash
+      run: |
+        python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+        import json
+        import os
+
+        profile = os.environ["PROFILE"]
+        custom_targets = os.environ.get("CUSTOM_TARGETS", "").strip()
+        kernel = os.environ.get("KERNEL", "6.8.12")
+
+        st = "//src/stirling/source_connectors/socket_tracer"
+        cc_targets = " ".join([
+            f"{st}/protocols/http:parse_test",
+            f"{st}/protocols/http2:grpc_test",
+            f"{st}/protocols/dns:parse_test",
+            f"{st}/protocols/kafka:parse_test",
+            f"{st}/protocols/pgsql:parse_test",
+            f"{st}/protocols/redis:parse_test",
+            "//src/stirling/obj_tools:elf_reader_test",
+            "//src/table_store/table:table_test",
+            "//src/carnot/planner/ir:ir_test",
+        ])
+        go_targets = " ".join([
+            "//src/api/go/pxapi:pxapi_test",
+            "//src/e2e_test/perf_tool/pkg/exporter:exporter_test",
+        ])
+        bpf_targets = " ".join([
+            "//src/stirling/bpf_tools:bcc_wrapper_bpf_test",
+            "//src/stirling/e2e_tests:probe_cleaner_bpf_test",
+        ])
+
+        def t(default_val):
+            return custom_targets if custom_targets else default_val
+
+        clang_std_args = (
+            "--//bazel/cc_toolchains:libc_version=glibc2_36 "
+            "--host_features=libc++ --host_features=-libstdc++ --config=sysroot-base"
+        )
+        entries = []
+        if profile in ("compiler-libc", "pem-core", "full"):
+            entries.extend([
+                {"config": "clang", "targets": t(cc_targets), "kernel": kernel},
+                {"config": "clang-libstdc++", "targets": t(cc_targets), "kernel": kernel, "args": clang_std_args},
+                {"config": "gcc", "targets": t(cc_targets), "kernel": kernel},
+                {"config": "x86_64_sysroot", "targets": t(cc_targets), "kernel": kernel},
+            ])
+        if profile in ("compiler-libc", "full"):
+            entries.append({"config": "clang-dbg", "targets": t(cc_targets), "kernel": kernel})
+            entries.append({"config": "aarch64_sysroot", "targets": t(cc_targets), "kernel": kernel})
+        if profile == "aarch64-sysroot":
+            entries.append({"config": "aarch64_sysroot", "targets": t(cc_targets), "kernel": kernel})
+        if profile in ("sanitizers", "pem-core", "full"):
+            entries.extend([
+                {"config": "asan", "targets": t(cc_targets), "kernel": kernel},
+                {"config": "tsan", "targets": t(cc_targets), "kernel": kernel},
+                {"config": "go_race", "targets": t(go_targets), "kernel": kernel},
+            ])
+        if profile in ("bpf-sanitizers", "full"):
+            entries.extend([
+                {"config": "qemu-bpf-asan", "targets": t(bpf_targets), "kernel": kernel},
+                {"config": "qemu-bpf-tsan", "targets": t(bpf_targets), "kernel": kernel},
+            ])
+
+        print("jobs=" + json.dumps(entries))
+        PY
+
+  matrix-test:
+    if: github.event_name != 'push'
+    needs: plan
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        entry: ${{ fromJson(needs.plan.outputs.jobs) }}
+    uses: ./.github/workflows/stirling_test.yaml
+    with:
+      ref: ${{ inputs.ref }}
+      targets: ${{ matrix.entry.targets }}
+      config: ${{ matrix.entry.config }}
+      kernel: ${{ matrix.entry.kernel }}
+      args: ${{ matrix.entry.args || '' }}
+      label: compat-${{ matrix.entry.config }}
+    secrets: inherit
+
+  report:
+    if: always() && github.event_name != 'push'
+    needs: matrix-test
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+      with:
+        pattern: testlogs-compat-*
+        path: logs
+    - name: Summarize Compatibility Matrix
+      shell: bash
+      run: |
+        mkdir -p report_out
+        sort -V logs/*/results.txt > report_out/compat_results.txt
+        {
+          echo "## Pixie Compatibility & Sanitizer Matrix (${{ inputs.profile }} @ ${{ inputs.ref }})"
+          echo ""
+          echo "| Config | Kernel / Env | Target | Outcome |"
+          echo "| --- | --- | --- | --- |"
+          awk '{
+            cfg=$1; krn=$2; tgt=$3;
+            out="";
+            for (i=4; i<=NF; i++) out = out (i>4 ? " " : "") $i;
+            printf "| `%s` | `%s` | `%s` | %s |\n", cfg, krn, tgt, out;
+          }' report_out/compat_results.txt
+        } | tee report_out/compat_summary.md | tee -a "${GITHUB_STEP_SUMMARY}"
+        ! grep -qE 'FAILED|TIMEOUT|NO STATUS|NO RESULT' report_out/compat_results.txt
+    - name: Upload Compatibility Report
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+      with:
+        name: compat-matrix-report
+        path: report_out/
+        if-no-files-found: ignore

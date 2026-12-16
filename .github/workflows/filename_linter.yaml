@@ -22,16 +22,16 @@ jobs:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       # Upstream forbids any path containing 'private' (copybara-excluded in OSS).
-      # This fork intentionally keeps fork-only infra under private/ and
-      # tools/private/, so those roots are allowed; the guard still blocks
+      # This fork intentionally keeps fork-only infra under private/, ci/private/,
+      # and tools/private/, so those roots are allowed; the guard still blocks
       # accidental new 'private' paths introduced anywhere else.
       run: |
         offending="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" \
           | grep -i 'private' \
-          | grep -vE '^(private/|tools/private/)' || true)"
+          | grep -vE '^(private/|tools/private/|ci/private/)' || true)"
         if [ -n "$offending" ]; then
           echo "This repo disallows dirnames or filenames with 'private' in it"
-          echo "(outside the fork infra roots private/ and tools/private/):"
+          echo "(outside the fork infra roots private/, ci/private/, and tools/private/):"
           echo "$offending"
           exit 1
         fi

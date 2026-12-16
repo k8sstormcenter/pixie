@@ -74,7 +74,9 @@ jobs:
       run: |
         tailscale status
         tailscale netcheck
-        api_host="$(kubectl --kubeconfig="$KUBECONFIG" config view --minify -o jsonpath='{.clusters[0].cluster.server}' | sed -E 's|https?://||; s|/.*||')"
+        jp='{.clusters[0].cluster.server}'
+        raw_server="$(kubectl --kubeconfig="$KUBECONFIG" config view --minify -o jsonpath="${jp}")"
+        api_host="$(echo "${raw_server}" | sed -E 's|https?://||; s|/.*||')"
         api_ip="${api_host%%:*}"
         api_port="${api_host##*:}"
         echo "--- tailscale ping ${api_ip} ---"
@@ -91,6 +93,15 @@ jobs:
       with:
         download_toplevel: 'true'
         BB_API_KEY: ${{ secrets.BB_IO_API_KEY }}
+    - name: Tune Bazel resources for 16-CPU runner
+      shell: bash
+      run: |
+        cat <<'EOF' >> github.bazelrc
+        build --experimental_remote_cache_eviction_retries=3
+        build --local_ram_resources=32000
+        build --local_cpu_resources=16
+        build --jobs=16
+        EOF
 
     # TODO(ddelnano): revert to `./.github/actions/gcloud_creds` once GCP_SA_KEY
     # is re-uploaded with `base64 -w0`. The shared composite uses plain

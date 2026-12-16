@@ -113,7 +113,10 @@ test:clang --config=tmp-sandbox
 # Build for Clang with libstdc++:
 build:clang-libstdc++ --config=clang-base
 build:clang-libstdc++ --//bazel/cc_toolchains:compiler=clang
-build:clang-libstdc++ --//bazel/cc_toolchains:libc_version=gnu
+build:clang-libstdc++ --//bazel/cc_toolchains:libc_version=glibc2_36
+build:clang-libstdc++ --host_features=libc++
+build:clang-libstdc++ --host_features=-libstdc++
+build:clang-libstdc++ --config=sysroot-base
 test:clang-libstdc++ --config=tmp-sandbox
 
 build:qemu-bpf --config=clang-base

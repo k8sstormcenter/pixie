@@ -20,6 +20,8 @@
 
 #include <unistd.h>
 
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -124,6 +126,53 @@ TEST(GoBinaryCacheTest, EvictsLeastRecentlyUsed) {
   EXPECT_NE(cache.Find(a), nullptr);
   EXPECT_EQ(cache.Find(b), nullptr);
   EXPECT_NE(cache.Find(c), nullptr);
+}
+
+std::filesystem::path CopyWithPatchedPclntabMagic(const std::filesystem::path& dst_dir,
+                                                  std::string_view filename, uint32_t magic) {
+  const std::string src = ::px::testing::BazelRunfilePath(
+      "src/stirling/obj_tools/testdata/go/cgo_tls/cgo_tls_stripped_binary");
+  const std::filesystem::path dst = dst_dir / filename;
+  std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing);
+
+  auto src_elf = obj_tools::ElfReader::Create(src).ConsumeValueOrDie();
+  ELFIO::section* sec = src_elf->SectionWithName(".gopclntab").ConsumeValueOrDie();
+  std::fstream fs(dst, std::ios::in | std::ios::out | std::ios::binary);
+  fs.seekp(sec->get_offset());
+  const char magic_le[4] = {
+      static_cast<char>(magic & 0xff),
+      static_cast<char>((magic >> 8) & 0xff),
+      static_cast<char>((magic >> 16) & 0xff),
+      static_cast<char>((magic >> 24) & 0xff),
+  };
+  fs.write(magic_le, sizeof(magic_le));
+  fs.close();
+  return dst;
+}
+
+TEST(GoBinaryCacheTest, ObfuscatedPclntabMagicIsNotAFailure) {
+  ::px::testing::TempDir dir;
+  const std::filesystem::path obf_bin =
+      CopyWithPatchedPclntabMagic(dir.path(), "garbled_go_bin", 0x12345678U);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<obj_tools::ElfReader> elf_reader,
+                       obj_tools::ElfReader::Create(obf_bin.string()));
+
+  GoUProbeSymAddrs symaddrs = AnalyzeGoUProbeBinary(obf_bin.string(), elf_reader.get(), true, true);
+  EXPECT_EQ(symaddrs.status.code(), px::statuspb::NOT_FOUND);
+  EXPECT_TRUE(symaddrs.failed_stage.empty());
+}
+
+TEST(GoBinaryCacheTest, UnsupportedStandardGoPclntabMagicReportsFailure) {
+  ::px::testing::TempDir dir;
+  const std::filesystem::path future_bin =
+      CopyWithPatchedPclntabMagic(dir.path(), "future_go_bin", 0xfffffff2U);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<obj_tools::ElfReader> elf_reader,
+                       obj_tools::ElfReader::Create(future_bin.string()));
+
+  GoUProbeSymAddrs symaddrs =
+      AnalyzeGoUProbeBinary(future_bin.string(), elf_reader.get(), true, true);
+  EXPECT_EQ(symaddrs.status.code(), px::statuspb::UNIMPLEMENTED);
+  EXPECT_EQ(symaddrs.failed_stage, "AnalyzeGoBinary");
 }
 
 }  // namespace stirling

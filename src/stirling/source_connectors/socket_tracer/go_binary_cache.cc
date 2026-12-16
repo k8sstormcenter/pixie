@@ -95,7 +95,9 @@ GoUProbeSymAddrs AnalyzeGoUProbeBinary(const std::string& binary, obj_tools::Elf
   StatusOr<GoBinaryInfo> go_binary_or = AnalyzeGoBinary(binary, elf_reader);
   if (!go_binary_or.ok()) {
     result.status = go_binary_or.status();
-    result.failed_stage = "AnalyzeGoBinary";
+    if (!error::IsNotFound(result.status)) {
+      result.failed_stage = "AnalyzeGoBinary";
+    }
     return result;
   }
   GoBinaryInfo go_binary = go_binary_or.ConsumeValueOrDie();

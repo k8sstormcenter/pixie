@@ -38,6 +38,7 @@ namespace {
 
 constexpr uint32_t kGo118PclntabMagic = 0xfffffff0;
 constexpr uint32_t kGo120PclntabMagic = 0xfffffff1;
+constexpr uint32_t kGoPclntabMagicMask = 0xfffffff0;
 constexpr size_t kPclntabHeaderSize = 72;
 constexpr uint8_t kPtrSize = 8;
 
@@ -176,6 +177,10 @@ Status GoPclntab::Init() {
   std::string_view header = std::string_view(pclntab).substr(0, kPclntabHeaderSize);
   magic_ = ::px::utils::LEndianBytesToInt<uint32_t>(header);
   if (magic_ != kGo118PclntabMagic && magic_ != kGo120PclntabMagic) {
+    if ((magic_ & kGoPclntabMagicMask) != kGoPclntabMagicMask) {
+      return error::NotFound("Non-standard or obfuscated pclntab magic=$0 in binary=$1",
+                             absl::Hex(magic_), elf_reader_->binary_path());
+    }
     return error::Unimplemented("Unsupported pclntab magic=$0 in binary=$1", absl::Hex(magic_),
                                 elf_reader_->binary_path());
   }

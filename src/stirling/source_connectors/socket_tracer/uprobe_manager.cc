@@ -99,6 +99,9 @@ void UProbeManager::Init(bool disable_go_tls_tracing, bool enable_http2_tracing,
   node_tlswrap_symaddrs_map_ =
       MapT<struct node_tlswrap_symaddrs_t>::Create(bcc_, "node_tlswrap_symaddrs_map");
   grpc_c_versions_map_ = MapT<uint64_t>::Create(bcc_, "grpc_c_versions");
+  wolfssl_fd_map_ =
+      WrappedBCCMap<struct wolfssl_fd_key_t, int32_t, /* user space managed */ false>::Create(
+          bcc_, "wolfssl_fd_map");
 }
 
 void UProbeManager::NotifyMMapEvent(upid_t upid) {
@@ -315,6 +318,7 @@ struct SSLLibMatcher {
 constexpr char kLibSSL_1_1[] = "libssl.so.1.1";
 constexpr char kLibSSL_3[] = "libssl.so.3";
 constexpr char kLibPython[] = "libpython";
+constexpr std::string_view kLibWolfSSL = "libwolfssl.so";
 
 static constexpr const auto kLibSSLMatchers = MakeArray<SSLLibMatcher>({
     SSLLibMatcher{
@@ -443,6 +447,39 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(uint32_t pid, bool
   return uprobe_count;
 }
 
+StatusOr<int> UProbeManager::AttachWolfSSLUProbesOnDynamicLib(uint32_t pid, bool* matched_lib) {
+  PX_ASSIGN_OR_RETURN(const std::vector<std::filesystem::path> container_lib_paths,
+                      FindHostPathForPIDLibs({kLibWolfSSL}, pid, proc_parser_.get(),
+                                             HostPathForPIDPathSearchType::kSearchTypeContains));
+
+  const std::filesystem::path& container_libwolfssl = container_lib_paths[0];
+  if (container_libwolfssl.empty()) {
+    return 0;
+  }
+
+  if (!fs::Exists(container_libwolfssl)) {
+    return error::Internal("libwolfssl not found [path = $0]", container_libwolfssl.string());
+  }
+
+  if (matched_lib != nullptr) {
+    *matched_lib = true;
+  }
+
+  PX_UNUSED(openssl_source_map_->SetValue(pid, kLibWolfSSLSource));
+
+  const std::string binary_key = ProbedBinaryKey(container_libwolfssl);
+  if (wolfssl_probed_binaries_.contains(binary_key)) {
+    return 0;
+  }
+
+  for (auto spec : kWolfSSLUProbes) {
+    spec.binary_path = container_libwolfssl.string();
+    PX_RETURN_IF_ERROR(LogAndAttachUProbe(spec));
+  }
+  wolfssl_probed_binaries_.insert(binary_key);
+  return kWolfSSLUProbes.size();
+}
+
 namespace {
 
 StatusOr<SemVer> GetNodeVersion(pid_t node_pid, const std::filesystem::path& node_exe) {
@@ -490,6 +527,33 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
   }
 
   PX_ASSIGN_OR_RETURN(auto elf_reader, ElfReader::Create(host_proc_exe));
+
+  // Check WolfSSL first: when WolfSSL is built with OpenSSL compatibility (--enable-opensslextra),
+  // a static binary exports both wolfSSL_write and SSL_write (where SSL_write wraps wolfSSL_write).
+  // Attaching only kWolfSSLUProbes avoids double-probing the same plaintext.
+  auto wolfssl_syms_or =
+      elf_reader->ListFuncSymbols("wolfSSL_write", obj_tools::SymbolMatchType::kExact);
+  if (!wolfssl_syms_or.ok() && !error::IsNotFound(wolfssl_syms_or.status())) {
+    return wolfssl_syms_or.status();
+  }
+  if (wolfssl_syms_or.ok() &&
+      std::any_of(
+          wolfssl_syms_or.ValueOrDie().begin(), wolfssl_syms_or.ValueOrDie().end(),
+          [](const ElfReader::SymbolInfo& sym) { return sym.address != 0 && sym.size > 0; })) {
+    int attached = 0;
+    if (!wolfssl_probed_binaries_.contains(binary_key)) {
+      for (auto spec : kWolfSSLUProbes) {
+        spec.binary_path = host_proc_exe.string();
+        PX_RETURN_IF_ERROR(LogAndAttachUProbe(spec));
+      }
+      wolfssl_probed_binaries_.insert(binary_key);
+      attached = kWolfSSLUProbes.size();
+    }
+    static_tls_binaries_.emplace(binary_key, true);
+    PX_UNUSED(openssl_source_map_->SetValue(pid, kStaticallyLinkedSource));
+    return attached;
+  }
+
   auto syms_or = elf_reader->ListFuncSymbols("SSL_write", obj_tools::SymbolMatchType::kExact);
   if (error::IsNotFound(syms_or.status())) {
     static_tls_binaries_.emplace(binary_key, false);
@@ -512,6 +576,7 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
     spec.probe_fn = absl::StrCat(spec.probe_fn, "_syscall_fd_access");
     PX_RETURN_IF_ERROR(LogAndAttachUProbe(spec));
   }
+  openssl_probed_binaries_.insert(binary_key);
   static_tls_binaries_.emplace(binary_key, true);
   PX_UNUSED(openssl_source_map_->SetValue(pid, kStaticallyLinkedSource));
   return kOpenSSLUProbes.size();
@@ -664,13 +729,25 @@ std::thread UProbeManager::RunDeployUProbesThread(const absl::flat_hash_set<md::
 }
 
 void UProbeManager::CleanupPIDMaps(const absl::flat_hash_set<md::UPID>& deleted_upids) {
+  if (deleted_upids.empty()) {
+    return;
+  }
+  absl::flat_hash_set<uint64_t> deleted_tgids;
   for (const auto& pid : deleted_upids) {
+    deleted_tgids.insert(pid.pid());
     PX_UNUSED(openssl_source_map_->RemoveValue(pid.pid()));
     PX_UNUSED(openssl_symaddrs_map_->RemoveValue(pid.pid()));
     PX_UNUSED(go_common_symaddrs_map_->RemoveValue(pid.pid()));
     PX_UNUSED(go_tls_symaddrs_map_->RemoveValue(pid.pid()));
     PX_UNUSED(go_http2_symaddrs_map_->RemoveValue(pid.pid()));
     PX_UNUSED(node_tlswrap_symaddrs_map_->RemoveValue(pid.pid()));
+  }
+  if (!wolfssl_probed_binaries_.empty() && wolfssl_fd_map_ != nullptr) {
+    for (const auto& [key, _] : wolfssl_fd_map_->GetTableOffline(/*clear_table*/ false)) {
+      if (deleted_tgids.contains(key.tgid)) {
+        PX_UNUSED(wolfssl_fd_map_->RemoveValue(key));
+      }
+    }
   }
 }
 
@@ -706,6 +783,20 @@ int UProbeManager::DeployOpenSSLUProbes(const absl::flat_hash_set<md::UPID>& pid
           dyn_count_or.ToString());
     }
 
+    auto wolfssl_count_or = AttachWolfSSLUProbesOnDynamicLib(pid.pid(), &matched_dynamic_lib);
+    if (wolfssl_count_or.ok()) {
+      uprobe_count += wolfssl_count_or.ValueOrDie();
+      VLOG(1) << absl::Substitute(
+          "Attaching WolfSSL uprobes on dynamic library succeeded for PID $0: $1 probes", pid.pid(),
+          wolfssl_count_or.ValueOrDie());
+    } else {
+      monitor_.AppendSourceStatusRecord("socket_tracer", wolfssl_count_or.status(),
+                                        "AttachWolfSSLUprobesOnDynamicLib");
+      VLOG(1) << absl::Substitute(
+          "Attaching WolfSSL uprobes on dynamic library failed for PID $0: $1", pid.pid(),
+          wolfssl_count_or.ToString());
+    }
+
     bool matched_nodejs = false;
     auto node_count_or = AttachNodeJsOpenSSLUprobes(pid.pid(), exe_path, &matched_nodejs);
     if (node_count_or.ok()) {
@@ -725,14 +816,14 @@ int UProbeManager::DeployOpenSSLUProbes(const absl::flat_hash_set<md::UPID>& pid
 
     // Attach uprobes to statically linked applications only if no dynamic or NodeJS TLS matched.
     if (FLAGS_stirling_trace_static_tls_binaries && !matched_dynamic_lib && !matched_nodejs &&
-        dyn_count_or.ok() && node_count_or.ok()) {
+        dyn_count_or.ok() && wolfssl_count_or.ok() && node_count_or.ok()) {
       auto static_count_or = AttachOpenSSLUProbesOnStaticBinary(pid.pid(), exe_path);
 
       if (static_count_or.ok()) {
         uprobe_count += static_count_or.ValueOrDie();
         if (static_count_or.ValueOrDie() > 0) {
           VLOG(1) << absl::Substitute(
-              "Attaching OpenSSL uprobes on executable statically linked OpenSSL library "
+              "Attaching TLS uprobes on executable statically linked TLS library "
               "succeeded for PID $0: $1 probes",
               pid.pid(), static_count_or.ValueOrDie());
         }
@@ -740,7 +831,7 @@ int UProbeManager::DeployOpenSSLUProbes(const absl::flat_hash_set<md::UPID>& pid
         monitor_.AppendSourceStatusRecord("socket_tracer", static_count_or.status(),
                                           "AttachOpenSSLUprobesStaticBinary");
         VLOG(1) << absl::Substitute(
-            "Attaching OpenSSL uprobes on executable statically linked OpenSSL library failed "
+            "Attaching TLS uprobes on executable statically linked TLS library failed "
             "for PID $0: $1",
             pid.pid(), static_count_or.ToString());
       }

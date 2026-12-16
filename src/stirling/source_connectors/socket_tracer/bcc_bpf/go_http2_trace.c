@@ -186,6 +186,16 @@ static __inline void copy_header_field(struct header_field_t* dst, struct gostri
   bpf_probe_read(dst->msg, dst->size, src->ptr);
 }
 
+static __inline void copy_header_value_field(struct header_value_field_t* dst,
+                                             struct gostring* src) {
+  if (src->len <= 0) {
+    dst->size = 0;
+    return;
+  }
+  dst->size = min_int64_t(src->len, (int64_t)HEADER_FIELD_VALUE_BUF_SIZE);
+  bpf_probe_read(dst->msg, dst->size, src->ptr);
+}
+
 static __inline void fill_header_field(struct go_grpc_http2_header_event_t* event,
                                        const void* header_field_ptr,
                                        const struct go_http2_symaddrs_t* symaddrs) {
@@ -196,7 +206,7 @@ static __inline void fill_header_field(struct go_grpc_http2_header_event_t* even
   BPF_PROBE_READ_VAR(value, header_field_ptr + symaddrs->HeaderField_Value_offset);
 
   copy_header_field(&event->name, &name);
-  copy_header_field(&event->value, &value);
+  copy_header_value_field(&event->value, &value);
 }
 
 static __inline void submit_headers(struct pt_regs* ctx, enum http2_probe_type_t probe_type,
@@ -262,7 +272,7 @@ static __inline void submit_header(struct pt_regs* ctx, enum http2_probe_type_t 
   event->attr.end_stream = false;
 
   copy_header_field(&event->name, name_ptr);
-  copy_header_field(&event->value, value_ptr);
+  copy_header_value_field(&event->value, value_ptr);
 
   go_grpc_events.perf_submit(ctx, event, sizeof(*event));
 }

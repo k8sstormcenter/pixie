@@ -16,14 +16,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <chrono>
 #include <filesystem>
+#include <string>
 #include <thread>
+
+#include <gmock/gmock.h>
+#include <grpcpp/grpcpp.h>
+#include <gtest/gtest.h>
 
 #include "src/common/exec/subprocess.h"
 #include "src/common/system/kernel_version.h"
@@ -193,6 +196,79 @@ INSTANTIATE_TEST_SUITE_P(SecurityModeTest, GRPCTraceTest,
                              TestParams{"1_23", true, true}, TestParams{"1_23", true, false},
                              TestParams{"1_24", true, true}, TestParams{"1_24", true, false},
                              TestParams{"boringcrypto", true, true}));
+
+class GRPCTraceHeaderCapTest : public TestFixture {
+ protected:
+  void TearDown() override {
+    TestFixture::TearDown();
+    server_.s_.Kill();
+    CHECK_EQ(9, server_.s_.Wait()) << "Server should have been killed.";
+  }
+
+  GRPCServer server_;
+};
+
+TEST_F(GRPCTraceHeaderCapTest, CapturesLargeHeadersAndMarksTruncatedValues) {
+  server_.LaunchServer("1_24", /*use_https=*/false);
+  RefreshContext(/* blocking_deploy_uprobes */ true);
+  StartTransferDataThread();
+
+  auto channel = ::grpc::CreateChannel(absl::StrCat("localhost:", server_.port()),
+                                       ::grpc::InsecureChannelCredentials());
+  auto stub = protocols::http2::testing::Greeter::NewStub(channel);
+
+  // 1) Header value > 128B and <= 2048B arrives intact without truncation.
+  const std::string kLargeCustomVal(1200, 'v');
+  {
+    ::grpc::ClientContext ctx;
+    ctx.AddMetadata("x-large-header", kLargeCustomVal);
+    protocols::http2::testing::HelloRequest req;
+    req.set_name("LargeHeader");
+    protocols::http2::testing::HelloReply reply;
+    ASSERT_TRUE(stub->SayHello(&ctx, req, &reply).ok());
+  }
+
+  // 2) Header value > 2048B is capped at 2048B with an explicit truncation marker.
+  const std::string kOversizedCustomVal(2300, 'z');
+  {
+    ::grpc::ClientContext ctx;
+    ctx.AddMetadata("x-oversized-header", kOversizedCustomVal);
+    protocols::http2::testing::HelloRequest req;
+    req.set_name("OversizedHeader");
+    protocols::http2::testing::HelloReply reply;
+    ASSERT_TRUE(stub->SayHello(&ctx, req, &reply).ok());
+  }
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  StopTransferDataThread();
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kHTTPTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& rb, tablets);
+  const std::vector<size_t> indices = FindRecordIdxMatchesPID(rb, kHTTPUPIDIdx, server_.pid());
+  ASSERT_GE(indices.size(), 2U);
+
+  std::vector<std::string> req_headers_list;
+  for (size_t idx : indices) {
+    req_headers_list.push_back(std::string(rb[kHTTPReqHeadersIdx]->Get<types::StringValue>(idx)));
+  }
+
+  bool saw_large = false;
+  bool saw_oversized = false;
+  for (const std::string& hdrs : req_headers_list) {
+    if (absl::StrContains(hdrs, "x-large-header")) {
+      saw_large = true;
+      EXPECT_THAT(hdrs, HasSubstr(absl::StrCat(R"("x-large-header":")", kLargeCustomVal, R"(")")));
+    }
+    if (absl::StrContains(hdrs, "x-oversized-header")) {
+      saw_oversized = true;
+      EXPECT_THAT(hdrs, HasSubstr(absl::StrCat(R"("x-oversized-header":")",
+                                               kOversizedCustomVal.substr(0, 2048),
+                                               R"(... [TRUNCATED]")")));
+    }
+  }
+  EXPECT_TRUE(saw_large);
+  EXPECT_TRUE(saw_oversized);
+}
 
 class PyGRPCTraceTest : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {
  protected:

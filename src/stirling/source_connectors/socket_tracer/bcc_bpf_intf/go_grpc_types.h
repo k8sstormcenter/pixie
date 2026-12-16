@@ -23,6 +23,10 @@
 
 // Must be a power of two, otherwise masking will break.
 #define HEADER_FIELD_STR_SIZE 128
+#define HEADER_FIELD_VALUE_STR_SIZE 2048
+// One sentinel byte beyond HEADER_FIELD_VALUE_STR_SIZE lets userspace detect
+// values exceeding 2048 bytes without adding BPF instructions in unrolled loops.
+#define HEADER_FIELD_VALUE_BUF_SIZE (HEADER_FIELD_VALUE_STR_SIZE + 1)
 #define MAX_DATA_SIZE 16384
 
 // These checks are here for compatibility with BPF_LEN_CAP.
@@ -33,6 +37,11 @@ static_assert((MAX_DATA_SIZE & (MAX_DATA_SIZE - 1)) == 0, "MAX_DATA_SIZE must be
 struct header_field_t {
   uint32_t size;
   char msg[HEADER_FIELD_STR_SIZE];
+};
+
+struct header_value_field_t {
+  uint32_t size;
+  char msg[HEADER_FIELD_VALUE_BUF_SIZE];
 };
 
 enum http2_probe_type_t {
@@ -72,7 +81,7 @@ struct go_grpc_http2_header_event_t {
   struct go_grpc_event_attr_t attr;
 
   struct header_field_t name;
-  struct header_field_t value;
+  struct header_value_field_t value;
 };
 
 struct go_grpc_data_event_t {

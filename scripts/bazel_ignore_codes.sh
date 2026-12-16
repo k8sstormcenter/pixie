@@ -19,6 +19,17 @@
 set +e
 bazel "$@"
 retval="$?"
+
+# 39 means BuildBuddy remote cache evicted an intermediate blob under --remote_download_minimal/toplevel.
+# Retry once with --remote_download_outputs=all so Bazel materializes evicted intermediates locally.
+if [[ "${retval}" == 39 ]]; then
+  echo "Bazel returned code 39 (remote cache blob eviction); retrying with --remote_download_outputs=all..." >&2
+  subcmd="$1"
+  shift
+  bazel "${subcmd}" --remote_download_outputs=all "$@"
+  retval="$?"
+fi
+
 # 4 means that tests not present.
 # 38 means that bes update failed.
 # Both are not fatal.

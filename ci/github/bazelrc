@@ -21,27 +21,28 @@ build --keep_backend_build_event_connections_alive=false
 build --remote_max_connections=128
 build --remote_retries=2
 build --remote_timeout=1h
+build --experimental_remote_cache_eviction_retries=3
 
 test --bes_timeout=10m
 test --experimental_inmemory_dotd_files
 test --experimental_inmemory_jdeps_files
 test --remote_max_connections=128
 test --remote_retries=2
+test --experimental_remote_cache_eviction_retries=3
 
-# Limit resources, this is needed to stay under the K8s resource allocations.
-build --local_ram_resources=40000
-test --local_ram_resources=40000
+# Limit resources for oracle-vm-16cpu-64gb-x86-64 DinD runners (16 CPUs, 64 GB RAM).
+build --local_ram_resources=32000
+test --local_ram_resources=32000
 
-# We have 14 CPUs allocated.
-build --local_cpu_resources=14
-test --local_cpu_resources=14
+# Allocate 16 CPUs so cpu:16 BPF/QEMU tests run 1 VM at a time without starving or oversubscribing.
+build --local_cpu_resources=16
+test --local_cpu_resources=16
 
-build --jobs 16
-test --jobs 16
+build --jobs=16
+test --jobs=16
 
-# For qemu, we allocate 46 cpus instead of 16.
-build:qemu-bpf --local_cpu_resources=46
-test:qemu-bpf --local_cpu_resources=46
+build:qemu-bpf --local_cpu_resources=16
+test:qemu-bpf --local_cpu_resources=16
 
-build:qemu-bpf --jobs=48
-test:qemu-bpf --jobs=48
+build:qemu-bpf --jobs=16
+test:qemu-bpf --jobs=16

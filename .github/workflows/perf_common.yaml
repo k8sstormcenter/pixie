@@ -14,53 +14,129 @@ on:
       tags:
         type: string
         required: false
+        default: ''
         description: "Comma separated list of tags to add to experiments"
     outputs:
       experiments:
-        description: "JSON array of the experiments completed (including datastudio links and experiment names)"
+        description: "JSON array of completed experiments and benchmark summaries"
         value: ${{ jobs.get-perf-outputs.outputs.experiments }}
-    secrets:
-      PERF_GCLOUD_KEY:
-        required: true
-      PERF_PX_API_KEY:
-        required: true
 permissions:
   contents: read
+  packages: write
 jobs:
   get-dev-image-with-extras:
     uses: ./.github/workflows/get_image.yaml
     with:
       image-base-name: "dev_image_with_extras"
       ref: ${{ inputs.ref }}
+
   generate-perf-matrix:
-    needs: get-dev-image-with-extras
-    runs-on: oracle-vm-16cpu-64gb-x86-64
-    container:
-      image: ${{ needs.get-dev-image-with-extras.outputs.image-with-tag }}
+    runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+    env:
+      SUITES: ${{ inputs.suites }}
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-      with:
-        ref: ${{ inputs.ref }}
-    - name: Add pwd to git safe dir
-      run: git config --global --add safe.directory `pwd`
-    - name: Use github bazel config
-      uses: ./.github/actions/bazelrc
-      with:
-        BB_API_KEY: ${{ secrets.BB_IO_API_KEY }}
     - name: Set matrix
       id: set-matrix
+      shell: bash
       run: |
-        matrix="$(bazel run //src/e2e_test/perf_tool -- github_matrix --suite="${{ inputs.suites }}")"
-        echo "Perf matrix: ${matrix}"
-        echo "matrix=${matrix}" >> $GITHUB_OUTPUT
+        python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+        import json
+        import os
+
+        raw_suites = [s.strip() for s in os.environ.get("SUITES", "pem-perf").split(",") if s.strip()]
+        cluster_suites = {
+            "nightly": [
+                "http-loadtest/100/100",
+                "http-loadtest/100/3000",
+                "sock-shop",
+                "online-boutique",
+                "kafka",
+                "app-overhead/http-loadtest/100/3000",
+            ],
+            "clickhouse-exec": ["clickhouse-export"],
+            "k8ssandra": ["px-k8ssandra"],
+            "http-grid": [
+                f"http-loadtest/{c}/{r}"
+                for c in (10, 100, 250, 500)
+                for r in (100, 1000, 2500, 5000)
+            ],
+        }
+        items = []
+        for entry in raw_suites:
+            if entry in ("pem-perf", "stirling-perf"):
+                items.append({
+                    "mode": "hermetic",
+                    "suite": "pem-perf",
+                    "experiment_name": "stirling-bpf-cpu-and-benchmarks",
+                    "slug": "pem-perf",
+                })
+            elif entry in ("benchmarks", "microbenchmarks"):
+                items.append({
+                    "mode": "hermetic",
+                    "suite": "benchmarks",
+                    "experiment_name": "pem-carnot-tablestore-benchmarks",
+                    "slug": "benchmarks",
+                })
+            elif entry == "stirling-bpf-perf":
+                items.append({
+                    "mode": "hermetic",
+                    "suite": "stirling-bpf-perf",
+                    "experiment_name": "stirling-wrapper-kprod-cpu-overhead",
+                    "slug": "stirling-bpf-perf",
+                })
+            elif entry == "pem-perf-all":
+                items.append({
+                    "mode": "hermetic",
+                    "suite": "stirling-bpf-perf",
+                    "experiment_name": "stirling-wrapper-kprod-cpu-overhead",
+                    "slug": "stirling-bpf-perf",
+                })
+                items.append({
+                    "mode": "hermetic",
+                    "suite": "benchmarks",
+                    "experiment_name": "pem-carnot-tablestore-benchmarks",
+                    "slug": "benchmarks",
+                })
+            elif ":" in entry:
+                suite_name, exp_name = entry.split(":", 1)
+                slug = f"{suite_name}-{exp_name}".replace("/", "-")
+                items.append({
+                    "mode": "cluster",
+                    "suite": suite_name,
+                    "experiment_name": exp_name,
+                    "slug": slug,
+                })
+            elif entry in cluster_suites:
+                for exp_name in cluster_suites[entry]:
+                    slug = f"{entry}-{exp_name}".replace("/", "-")
+                    items.append({
+                        "mode": "cluster",
+                        "suite": entry,
+                        "experiment_name": exp_name,
+                        "slug": slug,
+                    })
+            else:
+                slug = entry.replace("/", "-")
+                items.append({
+                    "mode": "cluster",
+                    "suite": entry,
+                    "experiment_name": entry,
+                    "slug": slug,
+                })
+        print("matrix=" + json.dumps({"include": items}))
+        PY
+
   run-perf-eval:
     needs: [get-dev-image-with-extras, generate-perf-matrix]
     runs-on: oracle-vm-16cpu-64gb-x86-64
+    timeout-minutes: 180
     container:
       image: ${{ needs.get-dev-image-with-extras.outputs.image-with-tag }}
+      options: --privileged --cap-add=NET_ADMIN
     strategy:
+      max-parallel: 2
       matrix: ${{ fromJson(needs.generate-perf-matrix.outputs.matrix) }}
       fail-fast: false
     steps:
@@ -72,46 +148,357 @@ jobs:
       run: git config --global --add safe.directory `pwd`
     - id: get-commit-sha
       run: |
-        git log
-        echo "commit-sha=$(git log -n 1 --format="%H")" >> $GITHUB_OUTPUT
+        git log -n 1 --oneline
+        echo "commit-sha=$(git log -n 1 --format="%H")" >> "$GITHUB_OUTPUT"
     - name: Use github bazel config
       uses: ./.github/actions/bazelrc
       with:
         download_toplevel: 'true'
         BB_API_KEY: ${{ secrets.BB_IO_API_KEY }}
-    - name: Install Pixie CLI
+    - name: Tune Bazel resources for 16-CPU runner
+      shell: bash
       run: |
-        bazel build -c opt //src/pixie_cli:px
-        p="$(bazel cquery -c opt //src/pixie_cli:px --output starlark --starlark:expr 'target.files.to_list()[0].path')"
-        cp "${p}" /usr/bin/px
-    - id: gcloud-creds
-      uses: ./.github/actions/gcloud_creds
-      with:
-        SERVICE_ACCOUNT_KEY: ${{ secrets.PERF_GCLOUD_KEY }}
-    - name: Run perf for ${{ matrix.suite }}/${{ matrix.experiment_name }}
-      id: run-perf
+        cat <<'EOF' >> github.bazelrc
+        build --experimental_remote_cache_eviction_retries=3
+        test --experimental_remote_cache_eviction_retries=3
+        build --local_ram_resources=32000
+        test --local_ram_resources=32000
+        build --local_cpu_resources=16
+        test --local_cpu_resources=16
+        build --jobs=16
+        test --jobs=16
+        build:qemu-bpf --local_cpu_resources=16
+        test:qemu-bpf --local_cpu_resources=16
+        build:qemu-bpf --jobs=16
+        test:qemu-bpf --jobs=16
+        EOF
+
+    - name: Run Hermetic PEM / Stirling / Carnot Perf Evaluation
+      if: matrix.mode == 'hermetic'
       env:
-        PX_API_KEY: ${{ secrets.PERF_PX_API_KEY }}
-        GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.gcloud-creds.outputs.gcloud-creds }}
+        SUITE: ${{ matrix.suite }}
+        EXPERIMENT_NAME: ${{ matrix.experiment_name }}
+        COMMIT_SHA: ${{ steps.get-commit-sha.outputs.commit-sha }}
+        TAGS: ${{ inputs.tags }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      shell: bash
       run: |
-        echo "$GOOGLE_APPLICATION_CREDENTIALS"
-        bazel run //src/e2e_test/perf_tool -- run --commit_sha "${{ steps.get-commit-sha.outputs.commit-sha }}" \
-          --gke_project pixie-oss \
-          --bq_project pixie-oss \
-          --container_repo "gcr.io/pixie-oss/pixie-perf" \
-          --ds_report_id "9701de3b-f906-4dd2-a1e9-48ca0b1e07e6" \
-          --tags "${{ inputs.tags }}" \
-          --suite "${{ matrix.suite }}" \
-          --experiment_name "${{ matrix.experiment_name }}" > run_output
-    - name: deactivate gcloud service account
-      run: gcloud auth revoke
-    # Github actions doesn't have native support for gathering outputs from matrix runs.
-    # So we upload an artifact for each one and gather them ourselves in `get-perf-outputs`.
+        set -euo pipefail
+        mkdir -p perf_results/benchmarks perf_results/logs
+        sysctl -w net.ipv6.conf.lo.disable_ipv6=0
+
+        run_bazel() {
+          ./scripts/bazel_ignore_codes.sh "$@" || {
+            rc=$?
+            if [[ "${rc}" == 39 ]]; then
+              sub="$1"
+              shift
+              ./scripts/bazel_ignore_codes.sh "${sub}" --remote_download_outputs=all "$@"
+            else
+              return "${rc}"
+            fi
+          }
+        }
+
+        stirling_cpu_pct=""
+        bpf_status="skipped"
+        if [[ "${SUITE}" == "pem-perf" ]] || [[ "${SUITE}" == "stirling-bpf-perf" ]]; then
+          sysctl -w kernel.unprivileged_userns_clone=1
+          sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bpf_targets=(
+            "//src/stirling/e2e_tests:stirling_perf_bpf_test"
+            "//src/stirling/e2e_tests:bpf_map_leak_bpf_test"
+            "//src/stirling/e2e_tests:probe_cleaner_bpf_test"
+          )
+          bpf_status="passed"
+          run_bazel test \
+            --config=qemu-bpf \
+            --compilation_mode=opt \
+            --//bazel/test_runners/qemu_with_kernel:kernel_version=6.8.12 \
+            --cache_test_results=no \
+            --flaky_test_attempts=2 \
+            --test_output=errors \
+            -- "${bpf_targets[@]}" \
+            2> >(tee perf_results/logs/bpf_stderr.log) || bpf_status="failed"
+
+          perf_log="bazel-testlogs/src/stirling/e2e_tests/stirling_perf_bpf_test/test.log"
+          if [[ -f "${perf_log}" ]]; then
+            cp "${perf_log}" perf_results/logs/stirling_perf_bpf_test.log
+            stirling_cpu_pct="$(grep "CPU usage" "${perf_log}" | tail -n 1 \
+              | awk -F'CPU usage: ' '{print $2}' | awk -F', ' '{print $3}' | tr -d '%' || true)"
+          fi
+        fi
+
+        bench_status="skipped"
+        if [[ "${SUITE}" == "pem-perf" ]] || [[ "${SUITE}" == "benchmarks" ]]; then
+          bench_targets=(
+            "//src/stirling/benchmarks:str_replace_benchmark"
+            "//src/stirling/benchmarks:str_builder_benchmark"
+            "//src/stirling/benchmarks:maps_and_vectors_iteration_benchmark"
+            "//src/stirling/benchmarks:symbolization_benchmark"
+            "//src/stirling/source_connectors/socket_tracer:socket_trace_connector_benchmark"
+            "//src/stirling/source_connectors/socket_tracer/protocols/common:data_stream_buffer_impl_benchmark"
+            "//src/stirling/source_connectors/socket_tracer/protocols/http:body_decoder_benchmark"
+            "//src/stirling/source_connectors/socket_tracer/protocols/pgsql:tostring_benchmark"
+            "//src/table_store/table:table_benchmark"
+            "//src/carnot:blocking_agg_benchmark"
+            "//src/carnot/exec:expression_evaluator_benchmark"
+            "//src/carnot/planner:logical_planner_benchmark"
+            "//src/carnot/udf:udf_eval_benchmark"
+          )
+          bench_status="passed"
+          run_bazel build --config=clang --compilation_mode=opt --remote_download_toplevel \
+            -- "${bench_targets[@]}" 2> >(tee perf_results/logs/bench_build_stderr.log) || bench_status="failed"
+
+          if [[ "${bench_status}" == "passed" ]]; then
+            for target in "${bench_targets[@]}"; do
+              pkg_and_name="${target#//}"
+              pkg="${pkg_and_name%%:*}"
+              bin_name="${pkg_and_name##*:}"
+              bin_path="bazel-bin/${pkg}/${bin_name}"
+              slug="${pkg//\//_}_${bin_name}"
+              if [[ -x "${bin_path}" ]]; then
+                "${bin_path}" \
+                  --benchmark_min_time=0.05s \
+                  --benchmark_out="perf_results/benchmarks/${slug}.json" \
+                  --benchmark_out_format=json \
+                  > "perf_results/logs/${slug}.txt" 2>&1 || bench_status="failed"
+              fi
+            done
+          fi
+
+          run_bazel test --config=clang --compilation_mode=opt \
+            --test_arg=-test.bench=. --test_arg=-test.benchtime=100ms --test_output=all \
+            //src/carnot/goplanner:go_benchmark \
+            > perf_results/logs/go_planner_benchmark.txt 2>&1 || bench_status="failed"
+        fi
+
+        export STIRLING_CPU_PCT="${stirling_cpu_pct}"
+        export BPF_STATUS="${bpf_status}"
+        export BENCH_STATUS="${bench_status}"
+        python3 - <<'PY'
+        import glob
+        import json
+        import os
+
+        suite = os.environ["SUITE"]
+        exp = os.environ["EXPERIMENT_NAME"]
+        sha = os.environ["COMMIT_SHA"]
+        cpu_pct = os.environ.get("STIRLING_CPU_PCT", "")
+        bpf_status = os.environ["BPF_STATUS"]
+        bench_status = os.environ["BENCH_STATUS"]
+        run_url = os.environ["RUN_URL"]
+
+        rows = []
+        for path in sorted(glob.glob("perf_results/benchmarks/*.json")):
+            target = os.path.basename(path)[:-5]
+            try:
+                data = json.load(open(path))
+            except Exception:
+                continue
+            for b in data.get("benchmarks", []):
+                rows.append({
+                    "binary": target,
+                    "name": b.get("name", ""),
+                    "cpu_time_ns": round(float(b.get("cpu_time", 0.0)), 2),
+                    "time_unit": b.get("time_unit", "ns"),
+                    "iterations": b.get("iterations", 0),
+                    "bytes_per_second": b.get("bytes_per_second"),
+                    "items_per_second": b.get("items_per_second"),
+                })
+
+        overall = "success"
+        if bpf_status == "failed" or bench_status == "failed":
+            overall = "failure"
+
+        summary_lines = [
+            f"## Pixie Perf Evaluation (`{suite}` @ `{sha[:12]}`)",
+            "",
+            f"- **Overall Status**: `{overall}`",
+            f"- **QEMU BPF Perf & Leak Suite (`6.8.12`)**: `{bpf_status}`"
+            + (f" (`stirling_wrapper` kProd CPU overhead: **{cpu_pct}%**, limit `<10%`)" if cpu_pct else ""),
+            f"- **C++ & Go Microbenchmark Suite (`clang -c opt`)**: `{bench_status}` ({len(rows)} benchmark cases)",
+            "",
+        ]
+        if rows:
+            summary_lines += [
+                "| Benchmark Case | CPU Time | Iterations | Throughput |",
+                "| --- | ---: | ---: | ---: |",
+            ]
+            for r in rows[:60]:
+                tp = ""
+                if r["items_per_second"]:
+                    tp = f"{r['items_per_second']:.2e} items/s"
+                elif r["bytes_per_second"]:
+                    tp = f"{r['bytes_per_second'] / (1024*1024):.1f} MiB/s"
+                summary_lines.append(
+                    f"| `{r['name']}` | {r['cpu_time_ns']} {r['time_unit']} | {r['iterations']} | {tp} |"
+                )
+
+        summary_md = "\n".join(summary_lines) + "\n"
+        with open("perf_results/summary.md", "w") as fh:
+            fh.write(summary_md)
+        step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if step_summary:
+            with open(step_summary, "a") as fh:
+                fh.write(summary_md)
+
+        out = {
+            "suite": suite,
+            "experiment_name": exp,
+            "commit_sha": sha,
+            "status": overall,
+            "bpf_status": bpf_status,
+            "bench_status": bench_status,
+            "stirling_cpu_pct": float(cpu_pct) if cpu_pct else None,
+            "benchmark_count": len(rows),
+            "datastudio_url": run_url,
+            "run_url": run_url,
+        }
+        with open("run_output", "w") as fh:
+            json.dump(out, fh)
+        with open("perf_results/perf_eval_summary.json", "w") as fh:
+            json.dump({**out, "benchmarks": rows}, fh, indent=2)
+
+        if overall != "success":
+            raise SystemExit(1)
+        PY
+
+    - name: Run Cluster perf_tool Evaluation
+      if: matrix.mode == 'cluster'
+      env:
+        SUITE: ${{ matrix.suite }}
+        EXPERIMENT_NAME: ${{ matrix.experiment_name }}
+        COMMIT_SHA: ${{ steps.get-commit-sha.outputs.commit-sha }}
+        TAGS: ${{ inputs.tags }}
+        TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        PX_API_KEY: ${{ secrets.PX_API_KEY }}
+        SERVICE_ACCOUNT_KEY: ${{ secrets.GCP_SA_KEY }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        CLOUD_ADDR: ${{ vars.PERF_CLOUD_ADDR || 'pixie.austrianopencloudcommunity.org:443' }}
+        CONTAINER_REPO: ${{ vars.IMAGE_REPO || 'ghcr.io/k8sstormcenter' }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p perf_results/parquet "${RUNNER_TEMP}"
+
+        # Apply parquet-local + recorder-cancel patches if this ref predates PRs #156/#157.
+        git fetch origin perf/local-export perf/recorder-cancel 2>/dev/null || true
+        if ! grep -q "parquet-local" src/e2e_test/perf_tool/cmd/run.go 2>/dev/null; then
+          git cherry-pick --no-commit 36ffccd5dc 2>/dev/null || git checkout -- .
+        fi
+        if ! grep -q "scriptExecutor" src/e2e_test/perf_tool/pkg/metrics/pxl_script_recorder.go 2>/dev/null; then
+          git cherry-pick --no-commit e7d5364ca4 2>/dev/null || git checkout -- src/e2e_test/perf_tool/pkg/metrics
+        fi
+
+        if [[ -n "${TS_AUTHKEY}" ]]; then
+          curl -fsSL https://tailscale.com/install.sh | sh
+          mkdir -p /var/run/tailscale /var/lib/tailscale
+          ts_flags=(--socket=/var/run/tailscale/tailscaled.sock --state=/var/lib/tailscale/tailscaled.state)
+          if [[ ! -e /dev/net/tun ]]; then
+            ts_flags+=(--tun=userspace-networking)
+          fi
+          tailscaled "${ts_flags[@]}" &
+          until tailscale status --json >/dev/null 2>&1; do sleep 1; done
+          tailscale up --authkey="${TS_AUTHKEY}" --accept-routes --hostname="pixie-perf-${GITHUB_RUN_ID}"
+        fi
+
+        export KUBECONFIG="${RUNNER_TEMP}/kubeconfig"
+        if [[ ",${TAGS}," == *",local-k3s,"* ]] || [[ -z "${KUBECONFIG_B64}" ]]; then
+          docker rm -f perf-k3s >/dev/null 2>&1 || true
+          docker run -d --privileged --name perf-k3s --network=host \
+            -v /lib/modules:/lib/modules:ro -v /sys:/sys:rw \
+            rancher/k3s:v1.31.4-k3s1 server --disable=traefik --write-kubeconfig-mode=644
+          for _ in $(seq 1 60); do
+            docker exec perf-k3s cat /etc/rancher/k3s/k3s.yaml > "${KUBECONFIG}" 2>/dev/null || true
+            if kubectl --kubeconfig="${KUBECONFIG}" get nodes 2>/dev/null | grep -q ' Ready'; then
+              break
+            fi
+            sleep 3
+          done
+          kubectl --kubeconfig="${KUBECONFIG}" get nodes
+        else
+          echo "${KUBECONFIG_B64}" | base64 -di > "${KUBECONFIG}"
+          chmod 600 "${KUBECONFIG}"
+          kubectl --kubeconfig="${KUBECONFIG}" get nodes
+        fi
+
+        if [[ -n "${GH_TOKEN}" ]]; then
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        fi
+
+        export_flags=(--export_backend=parquet-local --export_dir=perf_results/parquet)
+        if [[ ",${TAGS}," == *",gcs,"* ]] && [[ -n "${SERVICE_ACCOUNT_KEY}" ]]; then
+          printf '%s' "${SERVICE_ACCOUNT_KEY}" | base64 -di > /tmp/gcloud.json
+          chmod 600 /tmp/gcloud.json
+          export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcloud.json
+          sa="$(jq -r '.client_email' /tmp/gcloud.json)"
+          gcloud auth activate-service-account "${sa}" --key-file=/tmp/gcloud.json
+          gcloud auth configure-docker
+          export_flags=(--export_backend=parquet-gcs --gcs_bucket=k8sstormcenter-soc-perf)
+        fi
+
+        ./scripts/bazel_ignore_codes.sh build --config=x86_64_sysroot //src/pixie_cli:px
+        install -m 0755 bazel-bin/src/pixie_cli/px_/px /usr/local/bin/px
+
+        bazel run //src/e2e_test/perf_tool:perf_tool -- run \
+          --api_key="${PX_API_KEY}" \
+          --cloud_addr="${CLOUD_ADDR}" \
+          --commit_sha="${COMMIT_SHA}" \
+          --suite="${SUITE}" \
+          --experiment_name="${EXPERIMENT_NAME}" \
+          --use_local_cluster \
+          --container_repo="${CONTAINER_REPO}" \
+          "${export_flags[@]}" \
+          --tags="${TAGS}"
+
+        jq -cn \
+          --arg suite "${SUITE}" \
+          --arg exp "${EXPERIMENT_NAME}" \
+          --arg sha "${COMMIT_SHA}" \
+          --arg url "${RUN_URL}" \
+          '{suite:$suite, experiment_name:$exp, commit_sha:$sha, status:"success", datastudio_url:$url, run_url:$url}' \
+          > run_output
+
+    - name: Cleanup cluster / Tailscale
+      if: always() && matrix.mode == 'cluster'
+      shell: bash
+      run: |
+        docker rm -f perf-k3s >/dev/null 2>&1 || true
+        gcloud auth revoke >/dev/null 2>&1 || true
+        tailscale logout >/dev/null 2>&1 || true
+
+    - name: Ensure run_output exists on failure
+      if: failure()
+      env:
+        SUITE: ${{ matrix.suite }}
+        EXPERIMENT_NAME: ${{ matrix.experiment_name }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      shell: bash
+      run: |
+        [[ -s run_output ]] || jq -cn \
+          --arg suite "${SUITE}" \
+          --arg exp "${EXPERIMENT_NAME}" \
+          --arg url "${RUN_URL}" \
+          '{suite:$suite, experiment_name:$exp, status:"failure", datastudio_url:$url, run_url:$url}' \
+          > run_output
+
     - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+      if: always()
       with:
-        name: ${{ hashFiles('run_output') }}
+        name: perf-output-${{ matrix.slug }}
         path: run_output
-        if-no-files-found: error
+        if-no-files-found: warn
+
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+      if: always()
+      with:
+        name: perf-details-${{ matrix.slug }}
+        path: perf_results/
+        if-no-files-found: ignore
+
   get-perf-outputs:
     runs-on: ubuntu-latest
     if: success() || failure()
@@ -120,8 +507,18 @@ jobs:
       experiments: ${{ steps.get-outputs.outputs.run_output }}
     steps:
     - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+      with:
+        pattern: perf-output-*
+        path: outputs
     - id: get-outputs
+      shell: bash
       run: |
-        all_run_output="$(cat */run_output | jq --slurp -c '.[]')"
-        echo "${all_run_output}" | jq
-        echo "run_output=${all_run_output}" >> $GITHUB_OUTPUT
+        shopt -s nullglob
+        files=(outputs/*/run_output)
+        if [[ "${#files[@]}" -eq 0 ]]; then
+          all_run_output="[]"
+        else
+          all_run_output="$(cat "${files[@]}" | jq -s -c '.')"
+        fi
+        echo "${all_run_output}" | jq .
+        echo "run_output=${all_run_output}" >> "$GITHUB_OUTPUT"

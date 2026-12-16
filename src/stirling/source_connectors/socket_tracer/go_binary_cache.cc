@@ -20,6 +20,8 @@
 
 #include <sys/stat.h>
 
+#include <cerrno>
+#include <cstring>
 #include <utility>
 
 #include "src/common/fs/fs_wrapper.h"
@@ -35,12 +37,27 @@ int64_t ToNanos(const struct timespec& ts) {
   return static_cast<int64_t>(ts.tv_sec) * 1000 * 1000 * 1000 + ts.tv_nsec;
 }
 
+FileVersion FileVersionFromStat(const struct stat& st) {
+  return FileVersion{static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+                     static_cast<int64_t>(st.st_size), ToNanos(st.st_mtim), ToNanos(st.st_ctim)};
+}
+
 }  // namespace
 
 StatusOr<FileVersion> GetFileVersion(const std::filesystem::path& path) {
   PX_ASSIGN_OR_RETURN(const struct stat st, fs::Stat(path));
-  return FileVersion{static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
-                     static_cast<int64_t>(st.st_size), ToNanos(st.st_mtim), ToNanos(st.st_ctim)};
+  return FileVersionFromStat(st);
+}
+
+StatusOr<FileVersion> GetFileVersion(int fd) {
+  if (fd < 0) {
+    return error::InvalidArgument("Invalid file descriptor");
+  }
+  struct stat st = {};
+  if (fstat(fd, &st) != 0) {
+    return error::System("fstat failed: $0", std::strerror(errno));
+  }
+  return FileVersionFromStat(st);
 }
 
 const GoUProbeSymAddrs* GoBinaryCache::Find(const FileVersion& version) {

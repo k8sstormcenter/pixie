@@ -220,6 +220,7 @@ class ElfReader {
     return byte_code;
   }
 
+  int binary_fd() const { return binary_fd_; }
   uint64_t binary_reads() const { return binary_reads_; }
 
   ~ElfReader();

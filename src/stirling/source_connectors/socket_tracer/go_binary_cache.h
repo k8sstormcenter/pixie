@@ -54,6 +54,7 @@ struct FileVersion {
 };
 
 StatusOr<FileVersion> GetFileVersion(const std::filesystem::path& path);
+StatusOr<FileVersion> GetFileVersion(int fd);
 
 struct GoUProbeSymAddrs {
   Status status;

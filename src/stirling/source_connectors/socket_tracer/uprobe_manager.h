@@ -118,6 +118,8 @@ class UProbeManager {
   bool ThreadsRunning() { return num_deploy_uprobes_threads_ != 0; }
 
  private:
+  friend class UProbeManagerTest;
+
   inline static constexpr auto kHTTP2ProbeTmpls = MakeArray<UProbeTmpl>({
       // Probes on Golang net/http2 library.
       UProbeTmpl{
@@ -542,17 +544,23 @@ class UProbeManager {
    * @param elf_reader ELF reader for the binary.
    * @return The number of uprobes deployed, or error. Zero if the binary was probed before.
    */
-  StatusOr<int> AttachGoHTTP2UProbes(const std::string& binary, obj_tools::ElfReader* elf_reader);
+  StatusOr<int> AttachGoHTTP2UProbes(const std::string& binary, const std::string& binary_key,
+                                     obj_tools::ElfReader* elf_reader);
 
   /**
    * Attaches the required probes for GoTLS tracing to the specified binary, if it is a compatible
    * Go binary.
    *
    * @param binary The path to the binary on which to deploy Go HTTP2 probes.
+   * @param binary_key Stable device:inode key of the binary.
    * @param elf_reader ELF reader for the binary.
    * @return The number of uprobes deployed, or error. Zero if the binary was probed before.
    */
-  StatusOr<int> AttachGoTLSUProbes(const std::string& binary, obj_tools::ElfReader* elf_reader);
+  StatusOr<int> AttachGoTLSUProbes(const std::string& binary, const std::string& binary_key,
+                                   obj_tools::ElfReader* elf_reader);
+
+  int AttachGoUProbesForBinary(const std::string& binary, const std::string& binary_key,
+                               const GoUProbeSymAddrs& symaddrs, obj_tools::ElfReader* elf_reader);
 
   /**
    * Attaches the required probes for OpenSSL tracing to the specified PID, if it uses OpenSSL.
@@ -614,7 +622,7 @@ class UProbeManager {
   Status UpdateOpenSSLSymAddrs(px::stirling::obj_tools::RawFptrManager* fptrManager,
                                std::filesystem::path container_lib, uint32_t pid);
   void UpdateGoSymAddrs(const GoUProbeSymAddrs& symaddrs, const std::vector<int32_t>& pids);
-  void CacheGoSymAddrs(const std::string& binary, const FileVersion& version,
+  void CacheGoSymAddrs(const std::string& binary, const FileVersion& version, int binary_fd,
                        const GoUProbeSymAddrs& symaddrs);
   void ReportGoAnalysisFailure(const std::string& binary, const GoUProbeSymAddrs& symaddrs);
   Status UpdateNodeTLSWrapSymAddrs(int32_t pid, const std::filesystem::path& node_exe,
@@ -658,7 +666,6 @@ class UProbeManager {
   // TODO(oazizi): How should these sets be cleaned up of old binaries, once they are deleted?
   //               Without clean-up, these could consume more-and-more memory.
   absl::flat_hash_set<std::string> openssl_probed_binaries_;
-  absl::flat_hash_set<std::string> scanned_binaries_;
   absl::flat_hash_set<std::string> uprobe_opt_out_;
   absl::flat_hash_set<std::string> go_probed_binaries_;
   absl::flat_hash_set<std::string> go_http2_probed_binaries_;

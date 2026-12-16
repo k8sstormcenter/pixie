@@ -143,7 +143,7 @@ void UProbeManager::NotifyMMapEvent(upid_t upid) {
 
 Status UProbeManager::LogAndAttachUProbe(const bpf_tools::UProbeSpec& spec) {
   auto s = bcc_->AttachUProbe(spec);
-  if (!s.ok()) {
+  if (!s.ok() && fs::Exists(spec.binary_path)) {
     monitor_.AppendProbeStatusRecord("socket_tracer", spec.probe_fn, s, spec.ToJSON());
   }
   return s;
@@ -247,8 +247,11 @@ void UProbeManager::UpdateGoSymAddrs(const GoUProbeSymAddrs& symaddrs,
 }
 
 void UProbeManager::CacheGoSymAddrs(const std::string& binary, const FileVersion& version,
-                                    const GoUProbeSymAddrs& symaddrs) {
+                                    int binary_fd, const GoUProbeSymAddrs& symaddrs) {
   StatusOr<FileVersion> current = GetFileVersion(binary);
+  if (!current.ok()) {
+    current = GetFileVersion(binary_fd);
+  }
   if (current.ok() && current.ValueOrDie() == version) {
     go_binary_cache_.Insert(version, symaddrs);
   }
@@ -580,23 +583,64 @@ StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const uint32_t pid,
 }
 
 StatusOr<int> UProbeManager::AttachGoTLSUProbes(const std::string& binary,
+                                                const std::string& binary_key,
                                                 obj_tools::ElfReader* elf_reader) {
-  auto result = go_tls_probed_binaries_.insert(ProbedBinaryKey(binary));
-  if (!result.second) {
-    // This is not a new binary, so nothing more to do.
+  if (go_tls_probed_binaries_.contains(binary_key) || !fs::Exists(binary)) {
     return 0;
   }
-  return AttachUProbeTmpl(kGoTLSUProbeTmpls, binary, elf_reader);
+  PX_ASSIGN_OR_RETURN(int count, AttachUProbeTmpl(kGoTLSUProbeTmpls, binary, elf_reader));
+  go_tls_probed_binaries_.insert(binary_key);
+  return count;
 }
 
 StatusOr<int> UProbeManager::AttachGoHTTP2UProbes(const std::string& binary,
+                                                  const std::string& binary_key,
                                                   obj_tools::ElfReader* elf_reader) {
-  auto result = go_http2_probed_binaries_.insert(ProbedBinaryKey(binary));
-  if (!result.second) {
-    // This is not a new binary, so nothing more to do.
+  if (go_http2_probed_binaries_.contains(binary_key) || !fs::Exists(binary)) {
     return 0;
   }
-  return AttachUProbeTmpl(kHTTP2ProbeTmpls, binary, elf_reader);
+  PX_ASSIGN_OR_RETURN(int count, AttachUProbeTmpl(kHTTP2ProbeTmpls, binary, elf_reader));
+  go_http2_probed_binaries_.insert(binary_key);
+  return count;
+}
+
+int UProbeManager::AttachGoUProbesForBinary(const std::string& binary,
+                                            const std::string& binary_key,
+                                            const GoUProbeSymAddrs& symaddrs,
+                                            obj_tools::ElfReader* elf_reader) {
+  if (!fs::Exists(binary)) {
+    return 0;
+  }
+  int uprobe_count = 0;
+  if (symaddrs.tls.has_value() && !go_tls_probed_binaries_.contains(binary_key)) {
+    VLOG(1) << absl::Substitute("Attempting to attach Go TLS uprobes to binary $0", binary);
+    StatusOr<int> attach_status = AttachGoTLSUProbes(binary, binary_key, elf_reader);
+    if (!attach_status.ok()) {
+      if (fs::Exists(binary)) {
+        monitor_.AppendSourceStatusRecord("socket_tracer", attach_status.status(),
+                                          "AttachGoTLSUProbes");
+        LOG_FIRST_N(WARNING, 10) << absl::Substitute("Failed to attach GoTLS Uprobes to $0: $1",
+                                                     binary, attach_status.ToString());
+      }
+    } else {
+      uprobe_count += attach_status.ValueOrDie();
+    }
+  }
+
+  if (symaddrs.http2.has_value() && !go_http2_probed_binaries_.contains(binary_key)) {
+    StatusOr<int> attach_status = AttachGoHTTP2UProbes(binary, binary_key, elf_reader);
+    if (!attach_status.ok()) {
+      if (fs::Exists(binary)) {
+        monitor_.AppendSourceStatusRecord("socket_tracer", attach_status.status(),
+                                          "AttachGoHTTP2UProbes");
+        LOG_FIRST_N(WARNING, 10) << absl::Substitute("Failed to attach HTTP2 Uprobes to $0: $1",
+                                                     binary, attach_status.ToString());
+      }
+    } else {
+      uprobe_count += attach_status.ValueOrDie();
+    }
+  }
+  return uprobe_count;
 }
 
 namespace {
@@ -882,10 +926,6 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
       VLOG(1) << absl::Substitute(kUprobeSkippedMessage, binary_filepath);
       continue;
     }
-    // Don't bother rescanning binaries that have been scanned before to avoid unnecessary work.
-    if (!scanned_binaries_.insert(binary).second) {
-      continue;
-    }
 
     if (cfg_disable_self_probing_) {
       // Don't try to attach uprobes to self.
@@ -896,10 +936,23 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
     }
 
     PX_ASSIGN_OR(const FileVersion version, GetFileVersion(binary), continue);
+    const std::string binary_key = absl::StrCat(version.dev, ":", version.ino);
     const GoUProbeSymAddrs* cached = go_binary_cache_.Find(version);
     if (cached != nullptr) {
       if (cached->status.ok()) {
         UpdateGoSymAddrs(*cached, pid_vec);
+        const bool need_tls_probes =
+            cached->tls.has_value() && !go_tls_probed_binaries_.contains(binary_key);
+        const bool need_http2_probes =
+            cached->http2.has_value() && !go_http2_probed_binaries_.contains(binary_key);
+        if ((need_tls_probes || need_http2_probes) && fs::Exists(binary)) {
+          StatusOr<std::unique_ptr<ElfReader>> cached_elf_or = ElfReader::Create(binary);
+          if (cached_elf_or.ok() &&
+              obj_tools::PopulateGoPclntabSymbols(cached_elf_or.ValueOrDie().get()).ok()) {
+            uprobe_count += AttachGoUProbesForBinary(binary, binary_key, *cached,
+                                                     cached_elf_or.ValueOrDie().get());
+          }
+        }
       }
       continue;
     }
@@ -907,11 +960,16 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
     // Read binary's symbols.
     StatusOr<std::unique_ptr<ElfReader>> elf_reader_status = ElfReader::Create(binary);
     if (!elf_reader_status.ok()) {
-      LOG(WARNING) << absl::Substitute(
-          "Cannot analyze binary $0 for uprobe deployment. "
-          "If file is under /var/lib, container may have terminated. "
-          "Message = $1",
-          binary, elf_reader_status.msg());
+      if (fs::Exists(binary)) {
+        GoUProbeSymAddrs non_elf_result;
+        non_elf_result.status = elf_reader_status.status();
+        CacheGoSymAddrs(binary, version, -1, non_elf_result);
+        LOG(WARNING) << absl::Substitute(
+            "Cannot analyze binary $0 for uprobe deployment. "
+            "If file is under /var/lib, container may have terminated. "
+            "Message = $1",
+            binary, elf_reader_status.msg());
+      }
       continue;
     }
     std::unique_ptr<ElfReader> elf_reader = elf_reader_status.ConsumeValueOrDie();
@@ -919,39 +977,13 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
     const GoUProbeSymAddrs symaddrs =
         AnalyzeGoUProbeBinary(binary, elf_reader.get(), !cfg_disable_go_tls_tracing_,
                               !cfg_disable_go_tls_tracing_ && cfg_enable_http2_tracing_);
-    CacheGoSymAddrs(binary, version, symaddrs);
+    CacheGoSymAddrs(binary, version, elf_reader->binary_fd(), symaddrs);
     if (!symaddrs.status.ok()) {
       ReportGoAnalysisFailure(binary, symaddrs);
       continue;
     }
     UpdateGoSymAddrs(symaddrs, pid_vec);
-
-    // GoTLS Probes.
-    if (symaddrs.tls.has_value()) {
-      VLOG(1) << absl::Substitute("Attempting to attach Go TLS uprobes to binary $0", binary);
-      StatusOr<int> attach_status = AttachGoTLSUProbes(binary, elf_reader.get());
-      if (!attach_status.ok()) {
-        monitor_.AppendSourceStatusRecord("socket_tracer", attach_status.status(),
-                                          "AttachGoTLSUProbes");
-        LOG_FIRST_N(WARNING, 10) << absl::Substitute("Failed to attach GoTLS Uprobes to $0: $1",
-                                                     binary, attach_status.ToString());
-      } else {
-        uprobe_count += attach_status.ValueOrDie();
-      }
-    }
-
-    // Go HTTP2 Probes.
-    if (symaddrs.http2.has_value()) {
-      StatusOr<int> attach_status = AttachGoHTTP2UProbes(binary, elf_reader.get());
-      if (!attach_status.ok()) {
-        monitor_.AppendSourceStatusRecord("socket_tracer", attach_status.status(),
-                                          "AttachGoHTTP2UProbes");
-        LOG_FIRST_N(WARNING, 10) << absl::Substitute("Failed to attach HTTP2 Uprobes to $0: $1",
-                                                     binary, attach_status.ToString());
-      } else {
-        uprobe_count += attach_status.ValueOrDie();
-      }
-    }
+    uprobe_count += AttachGoUProbesForBinary(binary, binary_key, symaddrs, elf_reader.get());
   }
 
   return uprobe_count;

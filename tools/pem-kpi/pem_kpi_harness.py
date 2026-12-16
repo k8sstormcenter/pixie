@@ -14,13 +14,13 @@
 # limitations under the License.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit PEM Performance & Bug KPI Harness + MarmotGraph Sink.
+"""Explicit PEM Performance & Bug KPI Harness + Metrics Sink.
 
 Parses Pixie Stirling / PEM Bazel test logs, JUnit XMLs, wrapper perf logs,
 kprobe/uprobe debugfs snapshots, and optional cluster telemetry JSON — either
 from a local CI artifact directory or directly from a GitHub Actions run
 (`--from-gh-run <run_id>`) — evaluates regression gates, and optionally pushes
-`PemRun` + `PemTargetMetric` instances to MarmotGraph.
+`PemRun` + `PemTargetMetric` instances to an external metrics sink.
 """
 
 from __future__ import annotations
@@ -43,8 +43,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
 
-DEFAULT_KG_URL = "http://100.123.232.21:18000"
-DEFAULT_KG_TOKEN = "kubescape-fa"
+DEFAULT_KG_URL = ""
+DEFAULT_KG_TOKEN = ""
 DEFAULT_REPO = "k8sstormcenter/pixie"
 VOCAB = "https://kg.agents.local/vocab/"
 INST_PREFIX = "https://kg.agents.local/api/instances/"
@@ -820,7 +820,7 @@ def build_kg_instance(kind: str, key: str, props: dict[str, Any], token: str) ->
     return iid, doc
 
 
-class MarmotClient:
+class MetricsSinkClient:
     def __init__(self, kg_url: str = DEFAULT_KG_URL, token: str = DEFAULT_KG_TOKEN, space: str | None = None):
         self.kg_url = kg_url.rstrip("/")
         self.token = token
@@ -921,10 +921,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-cpu-pct", type=float, default=10.0, help="Max allowed PEM CPU %% (default: 10.0)")
     p.add_argument("--json-out", help="Write scored summary JSON to file")
     p.add_argument("--markdown-out", help="Write Markdown table summary to file (e.g. $GITHUB_STEP_SUMMARY)")
-    p.add_argument("--push-kg", action="store_true", help="Push PemRun and PemTargetMetric to MarmotGraph")
-    p.add_argument("--kg-url", default=os.environ.get("KG_URL", DEFAULT_KG_URL))
-    p.add_argument("--kg-token", default=os.environ.get("KG_TOKEN", DEFAULT_KG_TOKEN))
-    p.add_argument("--kg-space", default=os.environ.get("KG_SPACE"))
+    p.add_argument("--push-kg", action="store_true", help="Push PemRun and PemTargetMetric to PEM metrics sink")
+    p.add_argument(
+        "--kg-url",
+        default=os.environ.get("PEM_METRICS_URL") or os.environ.get("KG_URL", DEFAULT_KG_URL),
+    )
+    p.add_argument(
+        "--kg-token",
+        default=os.environ.get("PEM_METRICS_TOKEN") or os.environ.get("KG_TOKEN", DEFAULT_KG_TOKEN),
+    )
+    p.add_argument(
+        "--kg-space",
+        default=os.environ.get("PEM_METRICS_DATASET") or os.environ.get("KG_SPACE"),
+    )
     p.add_argument("--enforce-gates", action="store_true", help="Exit non-zero if regression gates FAIL")
     return p
 
@@ -975,8 +984,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(md)
 
-    if args.push_kg:
-        client = MarmotClient(kg_url=args.kg_url, token=args.kg_token, space=args.kg_space)
+    if args.push_kg and args.kg_url:
+        client = MetricsSinkClient(kg_url=args.kg_url, token=args.kg_token, space=args.kg_space)
         ok, bad = client.push_all(pem_run, target_metrics)
         print(f"kg: pushed {ok}/{ok + bad} instances to {client.space}")
         if bad > 0:

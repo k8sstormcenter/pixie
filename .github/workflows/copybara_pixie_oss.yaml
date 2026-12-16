@@ -121,6 +121,7 @@ jobs:
           dry_dest="/tmp/copybara-dryrun-dest.git"
           rm -rf "${dry_dest}"
           git init --bare "${dry_dest}"
+          git -C "${dry_dest}" config receive.shallowUpdate true
           git push "${dry_dest}" "${before_sha}:refs/heads/main"
 
           # Use public HTTPS origin if SSH key is unavailable in dry-run context.

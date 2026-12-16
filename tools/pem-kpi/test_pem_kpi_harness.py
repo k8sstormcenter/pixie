@@ -338,12 +338,12 @@ class TestPemKpiHarness(unittest.TestCase):
             "pemCpuPct": None,
             "tlsEncryptedRows": None,
         }
-        iid1, doc1 = pkh.build_kg_instance("PemRun", "run-123", props, "kubescape-fa")
-        iid2, _ = pkh.build_kg_instance("PemRun", "run-123", props, "kubescape-fa")
+        iid1, doc1 = pkh.build_kg_instance("PemRun", "run-123", props, "ci-bot")
+        iid2, _ = pkh.build_kg_instance("PemRun", "run-123", props, "ci-bot")
         self.assertEqual(iid1, iid2)
         self.assertEqual(iid1, str(uuid.uuid5(pkh.UUID_NS, "PemRun:run-123")))
         self.assertEqual(doc1["@type"], ["https://kg.agents.local/vocab/PemRun"])
-        self.assertEqual(doc1[pkh.VOCAB + "author"], "kubescape-fa")
+        self.assertEqual(doc1[pkh.VOCAB + "author"], "ci-bot")
         self.assertEqual(doc1[pkh.VOCAB + "targetsTotal"], 5)
         self.assertNotIn(pkh.VOCAB + "pemCpuPct", doc1)
         self.assertNotIn(pkh.VOCAB + "tlsEncryptedRows", doc1)
@@ -352,12 +352,12 @@ class TestPemKpiHarness(unittest.TestCase):
             "PemTargetMetric",
             "run-123/6.8.12///src/stirling:http_test",
             {"target": "//src/stirling:http_test", "capturePct": None},
-            "kubescape-fa",
+            "ci-bot",
         )
         self.assertEqual(tm_doc["@type"], ["https://kg.agents.local/vocab/PemTargetMetric"])
         self.assertNotIn(pkh.VOCAB + "capturePct", tm_doc)
 
-    def test_12_marmot_client_upsert_409_fallback_post_to_put(self) -> None:
+    def test_12_metrics_sink_client_upsert_409_fallback_post_to_put(self) -> None:
         seen_requests: list[tuple[str, str]] = []
 
         class FakeResp:
@@ -382,7 +382,7 @@ class TestPemKpiHarness(unittest.TestCase):
                 )
             return FakeResp()
 
-        client = pkh.MarmotClient(kg_url="http://kg.local", token="tok", space="agent-tok")
+        client = pkh.MetricsSinkClient(kg_url="http://kg.local", token="tok", space="agent-tok")
         with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
             iid, st, body = client.upsert("PemRun", "r1", {"runId": "r1"})
 
@@ -487,8 +487,8 @@ class TestPemKpiHarness(unittest.TestCase):
         self.assertEqual(metrics["kv"]["pod_attribution_pct"], 91.2)
         self.assertEqual(metrics["kv"]["tls_encrypted_rows"], 42)
 
-    def test_16_marmot_client_push_all_counts_ok_and_bad(self) -> None:
-        client = pkh.MarmotClient(kg_url="http://kg.local", token="tok")
+    def test_16_metrics_sink_client_push_all_counts_ok_and_bad(self) -> None:
+        client = pkh.MetricsSinkClient(kg_url="http://kg.local", token="tok")
         pem_run = {"runId": "r-1", "gateStatus": "PASS"}
         targets = [
             {"runId": "r-1", "kernel": "6.8.12", "target": "//a:b"},

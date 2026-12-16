@@ -214,7 +214,10 @@ def evaluate_entries(
     upstream_repo = data.get("upstream_repo", "pixie-io/pixie")
     upstream_branch = data.get("upstream_branch", "main")
     upstream_ref: str | None = None
-    if check_upstream_tree:
+    needs_tree_check = check_upstream_tree and any(
+        not e.get("upstream_pr") for e in data.get("entries", [])
+    )
+    if needs_tree_check:
         upstream_ref = fetch_upstream_ref(repo_root, upstream_repo, upstream_branch)
 
     results: list[dict[str, Any]] = []

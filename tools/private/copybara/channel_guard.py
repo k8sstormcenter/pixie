@@ -72,13 +72,6 @@ FORK_ONLY_UPSTREAM_PREFIXES = OUT_OF_TREE_MAIN_PREFIXES + (
     "terraform/",
 )
 
-FORK_INFRA_HYGIENE_SKIP_PREFIXES = (
-    ".github/",
-    "ci/private/",
-    "tools/pem-kpi/",
-    "tools/private/",
-)
-
 TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{2,}")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 PRIVATE_KEY_RE = re.compile(r"BEGIN [A-Z0-9 ]*PRIVATE KEY")
@@ -129,12 +122,7 @@ def scan_text_for_hygiene(label: str, text: str) -> list[str]:
     return issues
 
 
-def check_range_hygiene(
-    repo_root: Path,
-    base_ref: str,
-    head_ref: str,
-    skip_fork_infra_diffs: bool = False,
-) -> list[str]:
+def check_range_hygiene(repo_root: Path, base_ref: str, head_ref: str) -> list[str]:
     issues: list[str] = []
     log_res = run_git(
         ["log", "--format=%h %s%n%b", f"{base_ref}..{head_ref}"],
@@ -156,10 +144,6 @@ def check_range_hygiene(
         if line.startswith("+") and not line.startswith("+++"):
             if cur_file == "tools/private/copybara/channel_guard.py":
                 continue
-            if skip_fork_infra_diffs and any(
-                cur_file.startswith(pref) for pref in FORK_INFRA_HYGIENE_SKIP_PREFIXES
-            ):
-                continue
             added_lines.append(line[1:])
     if added_lines:
         issues.extend(scan_text_for_hygiene(f"added diff lines ({base_ref}...{head_ref})", "\n".join(added_lines)))
@@ -168,12 +152,7 @@ def check_range_hygiene(
 
 def cmd_hygiene(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
-    issues = check_range_hygiene(
-        repo_root,
-        args.base_ref,
-        args.head_ref,
-        skip_fork_infra_diffs=True,
-    )
+    issues = check_range_hygiene(repo_root, args.base_ref, args.head_ref)
     if issues:
         for item in issues:
             print(f"error: {item}", file=sys.stderr)
@@ -192,12 +171,7 @@ def cmd_main_guard(args: argparse.Namespace) -> int:
     oot_hits = [
         p for p in diff_files if any(p == pref or p.startswith(pref) for pref in OUT_OF_TREE_MAIN_PREFIXES)
     ]
-    hygiene_issues = check_range_hygiene(
-        repo_root,
-        args.base_ref,
-        args.head_ref,
-        skip_fork_infra_diffs=True,
-    )
+    hygiene_issues = check_range_hygiene(repo_root, args.base_ref, args.head_ref)
 
     if oot_hits or hygiene_issues:
         for path in oot_hits:

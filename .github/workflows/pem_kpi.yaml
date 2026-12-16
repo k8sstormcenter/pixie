@@ -29,9 +29,9 @@ on:
         default: '5.4.254 5.10.224 5.15.165 6.1.106 6.8.12'
         type: string
       push_kg:
-        description: "Push PemRun and PemTargetMetric instances to MarmotGraph"
+        description: "Push PemRun and PemTargetMetric instances to configured PEM metrics sink"
         required: false
-        default: true
+        default: false
         type: boolean
 permissions:
   contents: read
@@ -143,8 +143,9 @@ jobs:
       TARGET_REF: ${{ needs.plan.outputs.ref }}
       SUITE_KIND: ${{ needs.plan.outputs.suite_kind }}
       PUSH_KG: ${{ inputs.push_kg }}
-      KG_URL: ${{ vars.KG_URL || 'http://100.123.232.21:18000' }}
-      KG_TOKEN: ${{ secrets.KG_TOKEN || 'kubescape-fa' }}
+      PEM_METRICS_URL: ${{ vars.PEM_METRICS_URL || '' }}
+      PEM_METRICS_TOKEN: ${{ secrets.PEM_METRICS_TOKEN || '' }}
+      PEM_METRICS_DATASET: ${{ vars.PEM_METRICS_DATASET || '' }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
     - name: Download testlogs artifacts
@@ -165,12 +166,12 @@ jobs:
       run: |
         set -euo pipefail
         extra_flags=()
-        if [[ "${PUSH_KG}" == "true" ]]; then
-          kg_spaces="${KG_URL}/v3/spaces?stage=RELEASED"
-          if curl -sfm 5 -H "Authorization: Bearer ${KG_TOKEN}" "${kg_spaces}" >/dev/null 2>&1; then
+        if [[ "${PUSH_KG}" == "true" && -n "${PEM_METRICS_URL}" ]]; then
+          kg_spaces="${PEM_METRICS_URL}/v3/spaces?stage=RELEASED"
+          if curl -sfm 5 -H "Authorization: Bearer ${PEM_METRICS_TOKEN}" "${kg_spaces}" >/dev/null 2>&1; then
             extra_flags+=("--push-kg")
           else
-            echo "::notice::MarmotGraph (${KG_URL}) is not directly reachable from this hosted runner;"
+            echo "::notice::PEM metrics sink is not reachable from this hosted runner; continuing."
           fi
         fi
         python3 tools/pem-kpi/pem_kpi_harness.py logs \

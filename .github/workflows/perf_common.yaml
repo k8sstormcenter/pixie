@@ -385,7 +385,6 @@ jobs:
         EXPERIMENT_NAME: ${{ matrix.experiment_name }}
         COMMIT_SHA: ${{ steps.get-commit-sha.outputs.commit-sha }}
         TAGS: ${{ inputs.tags }}
-        TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
         PX_API_KEY: ${{ secrets.PX_API_KEY }}
         SERVICE_ACCOUNT_KEY: ${{ secrets.GCP_SA_KEY }}
@@ -405,18 +404,6 @@ jobs:
         fi
         if ! grep -q "scriptExecutor" src/e2e_test/perf_tool/pkg/metrics/pxl_script_recorder.go 2>/dev/null; then
           git cherry-pick --no-commit e7d5364ca4 2>/dev/null || git checkout -- src/e2e_test/perf_tool/pkg/metrics
-        fi
-
-        if [[ -n "${TS_AUTHKEY}" ]]; then
-          curl -fsSL https://tailscale.com/install.sh | sh
-          mkdir -p /var/run/tailscale /var/lib/tailscale
-          ts_flags=(--socket=/var/run/tailscale/tailscaled.sock --state=/var/lib/tailscale/tailscaled.state)
-          if [[ ! -e /dev/net/tun ]]; then
-            ts_flags+=(--tun=userspace-networking)
-          fi
-          tailscaled "${ts_flags[@]}" &
-          until tailscale status --json >/dev/null 2>&1; do sleep 1; done
-          tailscale up --authkey="${TS_AUTHKEY}" --accept-routes --hostname="pixie-perf-${GITHUB_RUN_ID}"
         fi
 
         export KUBECONFIG="${RUNNER_TEMP}/kubeconfig"
@@ -476,13 +463,12 @@ jobs:
           '{suite:$suite, experiment_name:$exp, commit_sha:$sha, status:"success", datastudio_url:$url, run_url:$url}' \
           > run_output
 
-    - name: Cleanup cluster / Tailscale
+    - name: Cleanup cluster
       if: always() && matrix.mode == 'cluster'
       shell: bash
       run: |
         docker rm -f perf-k3s >/dev/null 2>&1 || true
         gcloud auth revoke >/dev/null 2>&1 || true
-        tailscale logout >/dev/null 2>&1 || true
 
     - name: Ensure run_output exists on failure
       if: failure()

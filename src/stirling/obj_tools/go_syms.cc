@@ -18,7 +18,10 @@
 
 #include "src/stirling/obj_tools/go_syms.h"
 
+#include <algorithm>
 #include <iterator>
+#include <string>
+#include <utility>
 
 #include "src/stirling/obj_tools/go_pclntab.h"
 #include "src/stirling/utils/binary_decoder.h"
@@ -248,7 +251,7 @@ StatusOr<BuildInfo> ReadModInfo(const std::string& mod) {
       }
       std::vector<std::string_view> replace_parts = absl::StrSplit(line.substr(3), '\t');
 
-      if (replace_parts.size() != 3) {
+      if (replace_parts.size() != 2 && replace_parts.size() != 3) {
         return error::InvalidArgument(
             absl::Substitute("Invalid module replacement line format: $0", line));
       }
@@ -256,7 +259,9 @@ StatusOr<BuildInfo> ReadModInfo(const std::string& mod) {
       std::unique_ptr<Module> replacement = std::make_unique<Module>();
       replacement->path = replace_parts[0];
       replacement->version = replace_parts[1];
-      replacement->sum = replace_parts[2];
+      if (replace_parts.size() == 3) {
+        replacement->sum = replace_parts[2];
+      }
       last_module->replace = std::move(replacement);
     }
     // TODO(ddelnano): Handle the build flags line in the future
@@ -278,13 +283,18 @@ StatusOr<std::pair<std::string, BuildInfo>> ReadGoBuildInfo(ElfReader* elf_reade
     return ReadBuildVersion(elf_reader);
   }
   auto section = build_info_section_s.ConsumeValueOrDie();
-  int offset = section->get_offset();
-  PX_ASSIGN_OR_RETURN(std::string_view buildInfoByteCode,
-                      elf_reader->BinaryByteCode<char>(offset, 64 * 1024));
+  constexpr size_t kDefaultBuildInfoReadSize = 64 * 1024;
+  constexpr size_t kMaxBuildInfoReadSize = 16 * 1024 * 1024;
+  size_t offset = section->get_offset();
+  size_t read_size = section->get_size() > 0
+                         ? std::min<size_t>(section->get_size(), kMaxBuildInfoReadSize)
+                         : kDefaultBuildInfoReadSize;
+  PX_ASSIGN_OR_RETURN(std::string build_info_bytes,
+                      elf_reader->BinaryByteCode<char>(offset, read_size));
 
-  BinaryDecoder binary_decoder(buildInfoByteCode);
+  BinaryDecoder binary_decoder(build_info_bytes);
 
-  PX_CHECK_OK(binary_decoder.ExtractStringUntil(kGoBuildInfoMagic));
+  PX_RETURN_IF_ERROR(binary_decoder.ExtractStringUntil(kGoBuildInfoMagic));
   PX_ASSIGN_OR_RETURN(uint8_t ptr_size, binary_decoder.ExtractBEInt<uint8_t>());
   PX_ASSIGN_OR_RETURN(uint8_t endianness, binary_decoder.ExtractBEInt<uint8_t>());
 
@@ -295,7 +305,7 @@ StatusOr<std::pair<std::string, BuildInfo>> ReadGoBuildInfo(ElfReader* elf_reade
   // header specified by the varint encoded string data
   if ((endianness & 0x2) != 0) {
     // Skip the remaining 16 bytes of buildinfo header
-    PX_CHECK_OK(binary_decoder.ExtractBufIgnore(16));
+    PX_RETURN_IF_ERROR(binary_decoder.ExtractBufIgnore(16));
 
     PX_ASSIGN_OR_RETURN(uint64_t size, binary_decoder.ExtractUVarInt());
     PX_ASSIGN_OR_RETURN(go_version, binary_decoder.ExtractString(size));
@@ -366,7 +376,7 @@ StatusOr<std::pair<std::string, BuildInfo>> ReadGoBuildInfo(ElfReader* elf_reade
     // contains more than the sentinel strings. This check reflects upstream's implementation
     // https://github.com/golang/go/blob/cb7a091d729eab75ccfdaeba5a0605f05addf422/src/debug/buildinfo/buildinfo.go#L214-L215
     if (mod_size >= 33 && mod_info.at(mod_size - 17) == '\n') {
-      mod_info.erase(0, 16);
+      mod_info = mod_info.substr(16, mod_size - 32);
       PX_ASSIGN_OR_RETURN(build_info, ReadModInfo(mod_info));
     }
   }

@@ -27,6 +27,8 @@
 #include <utility>
 #include <vector>
 
+#include <absl/strings/strip.h>
+
 #include "src/common/base/base.h"
 #include "src/stirling/obj_tools/dwarf_reader.h"
 #include "src/stirling/obj_tools/elf_reader.h"
@@ -183,7 +185,7 @@ class GoOffsetLocator {
                                          ? dep.replace->version
                                          : dep.version;
         VLOG(1) << absl::Substitute("Found dependency: $0, version: $1", dep.path, version);
-        pkg_version_map_[dep.path] = version.substr(1);
+        pkg_version_map_[dep.path] = std::string(absl::StripPrefix(version, "v"));
       }
     }
     pkg_version_map_["std"] = go_version_;

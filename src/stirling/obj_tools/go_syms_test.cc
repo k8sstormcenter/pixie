@@ -28,6 +28,7 @@
 
 #include <elfio/elfio.hpp>
 
+#include "src/common/testing/temp_dir.h"
 #include "src/common/testing/testing.h"
 
 namespace px {
@@ -440,6 +441,79 @@ TEST(IsGoExecutableTest, StrippedCBinaryIsNotGo) {
       px::testing::BazelRunfilePath("src/stirling/obj_tools/testdata/cc/stripped_test_exe");
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<ElfReader> elf_reader, ElfReader::Create(path));
   EXPECT_FALSE(IsGoExecutable(elf_reader.get()));
+}
+
+void AppendUVarInt(uint64_t val, std::string* out) {
+  while (val >= 0x80) {
+    out->push_back(static_cast<char>((val & 0x7f) | 0x80));
+    val >>= 7;
+  }
+  out->push_back(static_cast<char>(val));
+}
+
+TEST(ReadGoBuildInfoTest, BuildinfoSectionLargerThan64KiB) {
+  std::string mod_body =
+      "path\tgithub.com/open-telemetry/opentelemetry-collector-releases/contrib\n"
+      "mod\tgithub.com/open-telemetry/opentelemetry-collector-releases/contrib\tv0.114.0\n";
+  for (int i = 0; i < 900; ++i) {
+    absl::StrAppend(&mod_body, "dep\tgithub.com/example/component-", i,
+                    "\tv0.114.0\th1:0123456789abcdef0123456789abcdef01234567890=\n");
+  }
+  absl::StrAppend(&mod_body, "dep\tgolang.org/x/net\tv0.33.0\th1:net=\n");
+  absl::StrAppend(&mod_body, "dep\tgoogle.golang.org/grpc\tv1.68.0\n");
+  absl::StrAppend(&mod_body, "=>\t../local/grpc\t(devel)\n");
+
+  const std::string kSentinelStart(16, 'S');
+  const std::string kSentinelEnd = absl::StrCat("\n", std::string(15, 'E'));
+  const std::string framed_mod = absl::StrCat(kSentinelStart, mod_body, kSentinelEnd);
+  ASSERT_GT(framed_mod.size(), 64U * 1024U);
+
+  std::string section_bytes;
+  section_bytes.append("\xff\x20\x47\x6f\x20\x62\x75\x69\x6c\x64\x69\x6e\x66\x3a", 14);
+  section_bytes.push_back(8);    // ptr_size
+  section_bytes.push_back(0x2);  // inline varint format (Go 1.18+)
+  section_bytes.append(16, '\0');
+
+  const std::string kGoVer = "go1.24.2";
+  AppendUVarInt(kGoVer.size(), &section_bytes);
+  section_bytes.append(kGoVer);
+  AppendUVarInt(framed_mod.size(), &section_bytes);
+  section_bytes.append(framed_mod);
+
+  ELFIO::elfio writer;
+  writer.create(ELFIO::ELFCLASS64, ELFIO::ELFDATA2LSB);
+  writer.set_os_abi(ELFIO::ELFOSABI_LINUX);
+  writer.set_type(ELFIO::ET_EXEC);
+  writer.set_machine(ELFIO::EM_X86_64);
+
+  ELFIO::section* buildinfo_sec = writer.sections.add(".go.buildinfo");
+  buildinfo_sec->set_type(ELFIO::SHT_PROGBITS);
+  buildinfo_sec->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_WRITE);
+  buildinfo_sec->set_addr_align(16);
+  buildinfo_sec->set_data(section_bytes.data(), section_bytes.size());
+
+  ELFIO::segment* load_seg = writer.segments.add();
+  load_seg->set_type(ELFIO::PT_LOAD);
+  load_seg->set_flags(ELFIO::PF_R | ELFIO::PF_W);
+  load_seg->set_align(0x1000);
+  load_seg->add_section_index(buildinfo_sec->get_index(), buildinfo_sec->get_addr_align());
+
+  ::px::testing::TempDir temp_dir;
+  const std::filesystem::path elf_path = temp_dir.path() / "large_buildinfo_go_bin";
+  ASSERT_TRUE(writer.save(elf_path.string()));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<ElfReader> elf_reader, ElfReader::Create(elf_path.string()));
+  ASSERT_OK_AND_ASSIGN(auto pair, ReadGoBuildInfo(elf_reader.get()));
+  EXPECT_EQ(pair.first, "1.24.2");
+  EXPECT_EQ(pair.second.deps.size(), 902U);
+  EXPECT_THAT(pair.second.deps,
+              Contains(AllOf(Field(&Module::path, StrEq("golang.org/x/net")),
+                             Field(&Module::version, StrEq("v0.33.0")))));
+  EXPECT_THAT(pair.second.deps,
+              Contains(AllOf(Field(&Module::path, StrEq("google.golang.org/grpc")),
+                             Field(&Module::replace,
+                                   Pointee(AllOf(Field(&Module::path, StrEq("../local/grpc")),
+                                                 Field(&Module::version, StrEq("(devel)"))))))));
 }
 
 }  // namespace obj_tools

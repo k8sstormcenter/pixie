@@ -208,6 +208,49 @@ TEST_F(TracepointManagerTest, CreateTracepointPreconditionFailed) {
   EXPECT_EQ(statuspb::FAILED_STATE, update.state());
 }
 
+TEST_F(TracepointManagerTest, RemovePendingTracepointReportsCancelledStatus) {
+  auto register_msg = std::make_unique<px::vizier::messages::VizierMessage>();
+  auto* tracepoint_req =
+      register_msg->mutable_tracepoint_message()->mutable_register_tracepoint_request();
+  sole::uuid tracepoint_id = sole::uuid4();
+  ToProto(tracepoint_id, tracepoint_req->mutable_id());
+  auto* tracepoint = tracepoint_req->mutable_tracepoint_deployment();
+  tracepoint->set_name("short_ttl_tracepoint");
+
+  EXPECT_CALL(stirling_,
+              RegisterTracepoint(tracepoint_id,
+                                 ::testing::Pointee(testing::proto::EqualsProto(*tracepoint))));
+  EXPECT_OK(tracepoint_manager_->HandleMessage(std::move(register_msg)));
+
+  EXPECT_CALL(stirling_, GetTracepointInfo(tracepoint_id))
+      .WillOnce(Return(error::ResourceUnavailable("Probe deployment in progress.")));
+
+  time_system_->Sleep(std::chrono::seconds(5));
+  dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(0, nats_conn_->published_msgs().size());
+
+  auto remove_msg = std::make_unique<px::vizier::messages::VizierMessage>();
+  auto* remove_req = remove_msg->mutable_tracepoint_message()->mutable_remove_tracepoint_request();
+  ToProto(tracepoint_id, remove_req->mutable_id());
+
+  EXPECT_CALL(stirling_, RemoveTracepoint(tracepoint_id)).WillOnce(Return(Status::OK()));
+  EXPECT_OK(tracepoint_manager_->HandleMessage(std::move(remove_msg)));
+
+  EXPECT_CALL(stirling_, GetTracepointInfo(tracepoint_id))
+      .WillRepeatedly(Return(error::ResourceUnavailable("Probe removal in progress.")));
+
+  time_system_->Sleep(std::chrono::seconds(5));
+  dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
+
+  ASSERT_EQ(1, nats_conn_->published_msgs().size());
+  auto update = extractTracepointInfoUpdate(nats_conn_->published_msgs()[0]);
+  EXPECT_EQ(statuspb::TERMINATED_STATE, update.state());
+  EXPECT_EQ(statuspb::CANCELLED, update.status().err_code());
+  EXPECT_EQ("Tracepoint terminated before reaching RUNNING_STATE "
+            "(queued behind PEM initialization or prior compilation)",
+            update.status().msg());
+}
+
 }  // namespace agent
 }  // namespace vizier
 }  // namespace px

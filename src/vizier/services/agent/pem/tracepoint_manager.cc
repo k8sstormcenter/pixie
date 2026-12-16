@@ -191,6 +191,13 @@ void TracepointManager::Monitor() {
         current_state = statuspb::FAILED_STATE;
         probe_status = s;
       }
+    } else if (tracepoint.current_state == statuspb::PENDING_STATE &&
+               current_state == statuspb::TERMINATED_STATE) {
+      probe_status = error::Cancelled(
+          "Tracepoint terminated before reaching RUNNING_STATE "
+          "(queued behind PEM initialization or prior compilation)");
+      LOG(WARNING) << absl::Substitute("Tracepoint[$0]::$1: $2", id.str(), tracepoint.name,
+                                       probe_status.msg());
     } else {
       probe_status = s_or_publish.status();
     }

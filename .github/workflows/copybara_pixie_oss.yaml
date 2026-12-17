@@ -121,8 +121,10 @@ jobs:
           dry_dest="/tmp/copybara-dryrun-dest.git"
           rm -rf "${dry_dest}"
           git init --bare "${dry_dest}"
+          git -C "${dry_dest}" symbolic-ref HEAD refs/heads/main
           git -C "${dry_dest}" config receive.shallowUpdate true
-          git push "${dry_dest}" "${before_sha}:refs/heads/main"
+          sim_base="$(git rev-parse HEAD)"
+          git push "${dry_dest}" "${sim_base}:refs/heads/main"
 
           # Use public HTTPS origin if SSH key is unavailable in dry-run context.
           sky_target="tools/private/copybara/copy.bara.sky"
@@ -135,20 +137,22 @@ jobs:
 
           ./ci/private/run_copybara.sh "${sky_target}" \
             --git-destination-url "file://${dry_dest}" \
+            --git-destination-push dryrun-main \
+            --force \
             "${extra_args[@]}"
 
-          after_sha="$(git -C "${dry_dest}" rev-parse refs/heads/main)"
-          count="$(git -C "${dry_dest}" rev-list --count "${before_sha}..${after_sha}")"
+          after_sha="$(git -C "${dry_dest}" rev-parse refs/heads/dryrun-main)"
+          count="$(git -C "${dry_dest}" rev-list --count "${sim_base}..${after_sha}")"
           {
             echo "### Copybara Dry-Run Simulation"
             echo ""
-            echo "- **Baseline \`main\`**: \`${before_sha:0:12}\`"
+            echo "- **Baseline \`main\`**: \`${sim_base:0:12}\`"
             echo "- **Simulated \`main\`**: \`${after_sha:0:12}\`"
             echo "- **Commits simulated**: \`${count}\` (remote \`main\` untouched)"
             if [[ "${count}" -gt 0 ]]; then
               echo ""
               echo "\`\`\`text"
-              git -C "${dry_dest}" log --oneline "${before_sha}..${after_sha}"
+              git -C "${dry_dest}" log --oneline "${sim_base}..${after_sha}"
               echo "\`\`\`"
             fi
           } >> "${GITHUB_STEP_SUMMARY}"

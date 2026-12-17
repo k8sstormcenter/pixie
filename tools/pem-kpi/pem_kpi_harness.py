@@ -50,7 +50,7 @@ VOCAB = "https://kg.agents.local/vocab/"
 INST_PREFIX = "https://kg.agents.local/api/instances/"
 UUID_NS = uuid.UUID("6f1d4b2e-0000-4000-8000-000000000001")
 
-VALID_SUITES = ("clang", "qemu-bpf", "kernel-matrix", "perf-loss", "k3s-live")
+VALID_SUITES = ("clang", "qemu-bpf", "kernel-matrix", "perf-loss", "k3s-live", "uprobe-stress")
 
 RESULTS_RE = re.compile(
     r"^(?P<config>\S+)\s+(?P<kernel>\S+)\s+(?P<target>//\S+)\s+"
@@ -68,13 +68,22 @@ PROBE_STATUS_RE = re.compile(
 )
 PROBE_ERROR_RE = re.compile(
     r"(?:bpf:\s*(?:Failed to load program|Argument list too long)|"
+    r"Unable to initialize BCC BPF program|"
     r"Program too large \(\d+ insns\)|"
     r"Failed to load [A-Za-z0-9_]+:\s*-\d+|"
-    r"Failed to attach (?:GoTLS|HTTP2|gRPC-C|OpenSSL) [Uu]?[Pp]robes?|"
+    r"Failed to attach (?:GoTLS|HTTP2|gRPC-C|OpenSSL|WolfSSL) [Uu]?[Pp]robes?|"
+    r"Failed to attach gRPC-C probe|"
+    r"Failed to attach a data parser parse probe|"
     r"Attaching .*? uprobes .*? failed|"
+    r"Unable to detach (?:uprobe|kprobe)|"
     r"Wasn't able to remove all Stirling probes|"
     r"No kprobes deployed)"
 )
+UPROBE_DETACH_ERROR_RE = re.compile(
+    r"(?:Failed to detach uprobe|Unable to detach (?:uprobe|kprobe)|failed to close perf event FDs)",
+    re.IGNORECASE,
+)
+GO_SYMADDR_WARN_RE = re.compile(r"Cannot deploy Go uprobes on binary")
 PERF_LOSS_LINE_RE = re.compile(
     r"(?:perf buffer lost|ringbuf[ _]events[ _]lost[:=]?|Lost)\s+(\d+)\s*(?:events|samples|records)?",
     re.IGNORECASE,
@@ -86,7 +95,7 @@ PARSE_ERR_LINE_RE = re.compile(
 CPU_USAGE_RE = re.compile(
     r"CPU usage:\s*[0-9.]+%\s*user,\s*[0-9.]+%\s*system,\s*([0-9.]+)%\s*total"
 )
-RSS_MIB_RE = re.compile(r"(?:pem_rss_mib|rss_mib|RSS)\s*[:=]\s*([0-9.]+)\s*(?:MiB)?", re.IGNORECASE)
+RSS_MIB_RE = re.compile(r"\b(?:pem_rss_mib|rss_mib|RSS)\s*[:=]\s*([0-9.]+)\s*(?:MiB)?", re.IGNORECASE)
 RSS_KB_RE = re.compile(r"Maximum resident set size \(kbytes\):\s*(\d+)")
 MAP_LEAK_RE = re.compile(
     r"(?:(\d+)\s+(?:write|read|map|bpf)\s+entries\s+left\s+behind|leaked_bpf_maps\s*[:=]\s*(\d+))",
@@ -189,6 +198,18 @@ def parse_log_metrics(text: str) -> dict[str, Any]:
     )
     probes_skipped = len(SKIPPED_PROBE_RE.findall(text))
     probe_errors = 0
+    uprobe_detach_err_regex = 0
+    uprobe_detach_err_kv = 0
+    leaked_perf_fds_kv = 0
+    survival_pcts: list[float] = []
+    dup_factors: list[float] = []
+    churn_cycles_kv = 0
+    map_deltas: list[int] = []
+    fd_deltas: list[int] = []
+    rss_deltas: list[float] = []
+    split_header_queries_kv: list[int] = []
+    go_symaddr_regex = 0
+    go_symaddr_kv = 0
     events_lost = 0
     parse_errors = 0
     map_leaks = 0
@@ -230,6 +251,12 @@ def parse_log_metrics(text: str) -> dict[str, Any]:
         if PROBE_ERROR_RE.search(line):
             probe_errors += 1
 
+        if UPROBE_DETACH_ERROR_RE.search(line):
+            uprobe_detach_err_regex += 1
+
+        if GO_SYMADDR_WARN_RE.search(line):
+            go_symaddr_regex += 1
+
         for m_loss in PERF_LOSS_LINE_RE.finditer(line):
             events_lost += int(m_loss.group(1))
 
@@ -257,17 +284,57 @@ def parse_log_metrics(text: str) -> dict[str, Any]:
         m_kv = KPI_KV_RE.search(line)
         if m_kv:
             for tok in m_kv.group(1).split():
-                if "=" in tok:
-                    k, v = tok.split("=", 1)
-                    try:
-                        kv_overrides[k.strip()] = float(v) if "." in v else int(v)
-                    except ValueError:
-                        pass
+                if "=" not in tok:
+                    continue
+                raw_k, raw_v = tok.split("=", 1)
+                k = raw_k.strip()
+                v_clean = raw_v.strip().rstrip(",;")
+                try:
+                    num_val: float | int = (
+                        float(v_clean) if ("." in v_clean or "e" in v_clean.lower()) else int(v_clean)
+                    )
+                except ValueError:
+                    continue
+                kv_overrides[k] = num_val
+                if k in ("uprobe_detach_errors", "uprobeDetachErrors"):
+                    uprobe_detach_err_kv += int(num_val)
+                elif k in ("leaked_perf_event_fds", "leakedPerfEventFds"):
+                    leaked_perf_fds_kv += int(num_val)
+                elif k in ("uprobe_survival_pct", "uprobeSurvivalPct"):
+                    survival_pcts.append(float(num_val))
+                elif k in ("uprobe_duplicate_factor", "uprobeDuplicateFactor"):
+                    dup_factors.append(float(num_val))
+                elif k in ("churn_cycles", "churn_cycles_completed", "churnCyclesCompleted"):
+                    churn_cycles_kv += int(num_val)
+                elif k in ("bpf_map_entries_delta", "bpfMapEntriesDelta"):
+                    map_deltas.append(int(num_val))
+                elif k in ("open_fds_delta", "openFdsDelta"):
+                    fd_deltas.append(int(num_val))
+                elif k in ("rss_delta_mib", "rssDeltaMib"):
+                    rss_deltas.append(float(num_val))
+                elif k in ("split_header_queries_captured", "splitHeaderQueriesCaptured"):
+                    split_header_queries_kv.append(int(num_val))
+                elif k in ("go_symaddr_warnings", "goSymaddrWarnings"):
+                    go_symaddr_kv += int(num_val)
 
     return {
         "probesAttached": probes_attached,
         "probesSkipped": probes_skipped,
         "probeErrors": probe_errors,
+        "uprobeDetachErrors": max(uprobe_detach_err_regex, uprobe_detach_err_kv),
+        "leakedPerfEventFds": leaked_perf_fds_kv,
+        "uprobeSurvivalPct": min(survival_pcts) if survival_pcts else None,
+        "uprobeDuplicateFactor": (
+            max(dup_factors, key=lambda x: abs(x - 1.0)) if dup_factors else None
+        ),
+        "churnCyclesCompleted": churn_cycles_kv,
+        "bpfMapEntriesDelta": max(map_deltas) if map_deltas else None,
+        "openFdsDelta": max(fd_deltas) if fd_deltas else None,
+        "rssDeltaMib": max(rss_deltas) if rss_deltas else None,
+        "splitHeaderQueriesCaptured": (
+            sum(split_header_queries_kv) if split_header_queries_kv else None
+        ),
+        "goSymaddrWarnings": max(go_symaddr_regex, go_symaddr_kv),
         "eventsLost": events_lost,
         "parseErrors": parse_errors,
         "leakedBpfMaps": map_leaks,
@@ -356,6 +423,11 @@ def score_artifact_dir(
     workflow_conclusion: str | None = None,
     max_events_lost: int = 0,
     max_cpu_pct: float = 10.0,
+    max_rss_mib: float | None = None,
+    min_kernels_passed: int = 0,
+    min_churn_cycles: int = 0,
+    max_map_delta: int = 0,
+    max_open_fds_delta: int | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     ts = normalize_timestamp(measured_at)
     sha12 = (git_sha or "000000000000")[:12]
@@ -461,7 +533,8 @@ def score_artifact_dir(
             if "bazel-testlogs" not in p.parts:
                 wrapper_logs.append(p)
 
-    sorted_kernels = sorted(k for k in kernels_seen if k and k != "unknown")
+    non_host_seen = sorted(k for k in kernels_seen if k and k not in ("unknown", "host"))
+    sorted_kernels = non_host_seen or sorted(k for k in kernels_seen if k and k != "unknown")
     if telemetry.get("kernel"):
         run_kernel = str(telemetry["kernel"])
     elif len(sorted_kernels) > 1:
@@ -499,11 +572,50 @@ def score_artifact_dir(
     total_probes_attached = 0
     total_probes_skipped = 0
     total_probe_errors = 0
+    total_uprobe_detach_errors = 0
+    total_leaked_perf_fds = 0
+    total_churn_cycles = 0
+    total_go_symaddr_warnings = 0
     total_events_lost = 0
     total_map_leaks = 0
+    survival_values: list[float] = []
+    dup_factor_values: list[float] = []
+    map_delta_values: list[int] = []
+    fd_delta_values: list[int] = []
+    rss_delta_values: list[float] = []
+    split_header_values: list[int] = []
     cpu_values: list[float] = []
     rss_values: list[float] = []
     run_kv: dict[str, float | int] = {}
+
+    def accumulate_parsed(parsed_obj: dict[str, Any]) -> None:
+        nonlocal total_probes_attached, total_probes_skipped, total_probe_errors
+        nonlocal total_uprobe_detach_errors, total_leaked_perf_fds, total_churn_cycles
+        nonlocal total_go_symaddr_warnings, total_events_lost
+        total_probes_attached += parsed_obj["probesAttached"]
+        total_probes_skipped += parsed_obj["probesSkipped"]
+        total_probe_errors += parsed_obj["probeErrors"]
+        total_uprobe_detach_errors += parsed_obj["uprobeDetachErrors"]
+        total_leaked_perf_fds += parsed_obj["leakedPerfEventFds"]
+        total_churn_cycles += parsed_obj["churnCyclesCompleted"]
+        total_go_symaddr_warnings += parsed_obj["goSymaddrWarnings"]
+        total_events_lost += parsed_obj["eventsLost"]
+        if parsed_obj["uprobeSurvivalPct"] is not None:
+            survival_values.append(float(parsed_obj["uprobeSurvivalPct"]))
+        if parsed_obj["uprobeDuplicateFactor"] is not None:
+            dup_factor_values.append(float(parsed_obj["uprobeDuplicateFactor"]))
+        if parsed_obj["bpfMapEntriesDelta"] is not None:
+            map_delta_values.append(int(parsed_obj["bpfMapEntriesDelta"]))
+        if parsed_obj["openFdsDelta"] is not None:
+            fd_delta_values.append(int(parsed_obj["openFdsDelta"]))
+        if parsed_obj["rssDeltaMib"] is not None:
+            rss_delta_values.append(float(parsed_obj["rssDeltaMib"]))
+        if parsed_obj["splitHeaderQueriesCaptured"] is not None:
+            split_header_values.append(int(parsed_obj["splitHeaderQueriesCaptured"]))
+        if parsed_obj["pemCpuPct"] is not None:
+            cpu_values.append(parsed_obj["pemCpuPct"])
+        if parsed_obj["pemRssMib"] is not None:
+            rss_values.append(parsed_obj["pemRssMib"])
 
     for (kern, tgt), rec in sorted(target_entries.items()):
         combined_log = "\n".join(rec["logs"])
@@ -512,11 +624,8 @@ def score_artifact_dir(
         proto = classify_protocol(tgt)
         kv = parsed["kv"]
         run_kv.update(kv)
+        accumulate_parsed(parsed)
 
-        total_probes_attached += parsed["probesAttached"]
-        total_probes_skipped += parsed["probesSkipped"]
-        total_probe_errors += parsed["probeErrors"]
-        total_events_lost += parsed["eventsLost"]
         map_leak_cnt = parsed["leakedBpfMaps"]
         if (
             rec["status"] in ("FAILED", "TIMEOUT")
@@ -525,11 +634,6 @@ def score_artifact_dir(
         ):
             map_leak_cnt = max(1, map_leak_cnt)
         total_map_leaks += map_leak_cnt
-
-        if parsed["pemCpuPct"] is not None:
-            cpu_values.append(parsed["pemCpuPct"])
-        if parsed["pemRssMib"] is not None:
-            rss_values.append(parsed["pemRssMib"])
 
         t_ovr = target_Overrides.get(tgt) or target_Overrides.get(proto) or {}
         capture_pct = t_ovr.get("capturePct", kv.get("capture_pct"))
@@ -562,16 +666,9 @@ def score_artifact_dir(
 
     for wl in wrapper_logs:
         w_parsed = parse_log_metrics(wl.read_text(encoding="utf-8", errors="replace"))
-        total_probes_attached += w_parsed["probesAttached"]
-        total_probes_skipped += w_parsed["probesSkipped"]
-        total_probe_errors += w_parsed["probeErrors"]
-        total_events_lost += w_parsed["eventsLost"]
+        accumulate_parsed(w_parsed)
         total_map_leaks += w_parsed["leakedBpfMaps"]
         run_kv.update(w_parsed["kv"])
-        if w_parsed["pemCpuPct"] is not None:
-            cpu_values.append(w_parsed["pemCpuPct"])
-        if w_parsed["pemRssMib"] is not None:
-            rss_values.append(w_parsed["pemRssMib"])
         if not target_entries:
             label = f"//stirling/wrapper:{wl.parent.name if wl.parent != artifact_dir else wl.stem}"
             st = "FAILED" if (w_parsed["eventsLost"] > max_events_lost or w_parsed["probesSkipped"] > 0) else "PASSED"
@@ -619,14 +716,56 @@ def score_artifact_dir(
         leaked_uprobes = int(telemetry["leakedUprobes"])
     if "leakedBpfMaps" in telemetry:
         total_map_leaks = int(telemetry["leakedBpfMaps"])
+    if "leakedPerfEventFds" in telemetry:
+        total_leaked_perf_fds = int(telemetry["leakedPerfEventFds"])
     if "probesAttached" in telemetry:
         total_probes_attached = int(telemetry["probesAttached"])
     if "probesSkipped" in telemetry:
         total_probes_skipped = int(telemetry["probesSkipped"])
     if "probeErrors" in telemetry:
         total_probe_errors = int(telemetry["probeErrors"])
+    if "uprobeDetachErrors" in telemetry:
+        total_uprobe_detach_errors = int(telemetry["uprobeDetachErrors"])
+    if "goSymaddrWarnings" in telemetry:
+        total_go_symaddr_warnings = int(telemetry["goSymaddrWarnings"])
     if "ringbufEventsLost" in telemetry:
         total_events_lost = int(telemetry["ringbufEventsLost"])
+    if "churnCyclesCompleted" in telemetry:
+        total_churn_cycles = int(telemetry["churnCyclesCompleted"])
+    elif "churnCycles" in telemetry:
+        total_churn_cycles = int(telemetry["churnCycles"])
+
+    uprobe_survival_pct = (
+        float(telemetry["uprobeSurvivalPct"])
+        if telemetry.get("uprobeSurvivalPct") is not None
+        else (min(survival_values) if survival_values else None)
+    )
+    uprobe_duplicate_factor = (
+        float(telemetry["uprobeDuplicateFactor"])
+        if telemetry.get("uprobeDuplicateFactor") is not None
+        else (max(dup_factor_values, key=lambda x: abs(x - 1.0)) if dup_factor_values else None)
+    )
+    bpf_map_entries_delta = (
+        int(telemetry["bpfMapEntriesDelta"])
+        if telemetry.get("bpfMapEntriesDelta") is not None
+        else (max(map_delta_values) if map_delta_values else 0)
+    )
+    open_fds_delta_reported = telemetry.get("openFdsDelta") is not None or bool(fd_delta_values)
+    open_fds_delta = (
+        int(telemetry["openFdsDelta"])
+        if telemetry.get("openFdsDelta") is not None
+        else (max(fd_delta_values) if fd_delta_values else 0)
+    )
+    rss_delta_mib = (
+        round(float(telemetry["rssDeltaMib"]), 2)
+        if telemetry.get("rssDeltaMib") is not None
+        else (round(max(rss_delta_values), 2) if rss_delta_values else None)
+    )
+    split_header_queries = (
+        int(telemetry["splitHeaderQueriesCaptured"])
+        if telemetry.get("splitHeaderQueriesCaptured") is not None
+        else (sum(split_header_values) if split_header_values else None)
+    )
 
     targets_total = len(target_metrics)
     targets_failed = sum(1 for m in target_metrics if m["status"] in ("FAILED", "TIMEOUT"))
@@ -635,6 +774,40 @@ def score_artifact_dir(
         pass_rate_pct = round(100.0 * targets_passed / targets_total, 2)
     else:
         pass_rate_pct = 0.0 if workflow_conclusion in ("failure", "cancelled", "timed_out") else 100.0
+
+    per_kernel_statuses: dict[str, list[str]] = {}
+    for tm in target_metrics:
+        per_kernel_statuses.setdefault(tm["kernel"], []).append(tm["status"])
+    real_target_kernels = [
+        k for k in sorted(per_kernel_statuses) if k and k not in ("unknown", "host")
+    ]
+    non_unknown_kernels = [k for k in sorted(per_kernel_statuses) if k and k != "unknown"]
+    if real_target_kernels:
+        counted_kernels = real_target_kernels
+    elif non_unknown_kernels:
+        counted_kernels = non_unknown_kernels
+    else:
+        counted_kernels = sorted(per_kernel_statuses.keys())
+
+    if counted_kernels:
+        kernels_tested = len(counted_kernels)
+        kernels_passed = sum(
+            1
+            for k in counted_kernels
+            if per_kernel_statuses[k]
+            and all(s not in ("FAILED", "TIMEOUT") for s in per_kernel_statuses[k])
+        )
+    elif telemetry and run_kernel not in ("", "unknown"):
+        kernels_tested = 1
+        kernels_passed = 0 if workflow_conclusion in ("failure", "cancelled", "timed_out") else 1
+    else:
+        kernels_tested = 0
+        kernels_passed = 0
+
+    if "kernelsTested" in telemetry:
+        kernels_tested = int(telemetry["kernelsTested"])
+    if "kernelsPassed" in telemetry:
+        kernels_passed = int(telemetry["kernelsPassed"])
 
     pem_cpu_pct = (
         float(telemetry["pemCpuPct"])
@@ -658,6 +831,8 @@ def score_artifact_dir(
         "workflowRunId": str(workflow_run_id),
         "suite": run_suite,
         "kernel": run_kernel,
+        "kernelsTested": kernels_tested,
+        "kernelsPassed": kernels_passed,
         "targetsTotal": targets_total,
         "targetsPassed": targets_passed,
         "targetsFailed": targets_failed,
@@ -665,10 +840,20 @@ def score_artifact_dir(
         "probesAttached": total_probes_attached,
         "probesSkipped": total_probes_skipped,
         "probeErrors": total_probe_errors,
+        "uprobeDetachErrors": total_uprobe_detach_errors,
+        "goSymaddrWarnings": total_go_symaddr_warnings,
         "leakedKprobes": leaked_kprobes,
         "leakedUprobes": leaked_uprobes,
         "leakedBpfMaps": total_map_leaks,
-        "leakedTotal": leaked_kprobes + leaked_uprobes + total_map_leaks,
+        "leakedPerfEventFds": total_leaked_perf_fds,
+        "leakedTotal": leaked_kprobes + leaked_uprobes + total_map_leaks + total_leaked_perf_fds,
+        "uprobeSurvivalPct": uprobe_survival_pct,
+        "uprobeDuplicateFactor": uprobe_duplicate_factor,
+        "churnCyclesCompleted": total_churn_cycles,
+        "bpfMapEntriesDelta": bpf_map_entries_delta,
+        "openFdsDelta": open_fds_delta,
+        "rssDeltaMib": rss_delta_mib,
+        "splitHeaderQueriesCaptured": split_header_queries,
         "ringbufEventsLost": total_events_lost,
         "pemCpuPct": round(float(pem_cpu_pct), 2) if pem_cpu_pct is not None else None,
         "pemRssMib": round(float(pem_rss_mib), 2) if pem_rss_mib is not None else None,
@@ -679,10 +864,18 @@ def score_artifact_dir(
         "failReason": "-",
     }
 
+    effective_max_open_fds = (
+        0 if (max_open_fds_delta is None and open_fds_delta_reported) else max_open_fds_delta
+    )
     gate_status, fail_reason = evaluate_gates(
         pem_run,
         max_events_lost=max_events_lost,
         max_cpu_pct=max_cpu_pct,
+        max_rss_mib=max_rss_mib,
+        min_kernels_passed=min_kernels_passed,
+        min_churn_cycles=min_churn_cycles,
+        max_map_delta=max_map_delta,
+        max_open_fds_delta=effective_max_open_fds,
         workflow_conclusion=workflow_conclusion,
     )
     pem_run["gateStatus"] = gate_status
@@ -695,26 +888,59 @@ def evaluate_gates(
     *,
     max_events_lost: int = 0,
     max_cpu_pct: float = 10.0,
+    max_rss_mib: float | None = None,
+    min_kernels_passed: int = 0,
+    min_churn_cycles: int = 0,
+    max_map_delta: int = 0,
+    max_open_fds_delta: int | None = None,
     workflow_conclusion: str | None = None,
 ) -> tuple[str, str]:
     reasons: list[str] = []
     if pem_run["targetsFailed"] > 0:
         reasons.append(f"targetsFailed={pem_run['targetsFailed']}")
+    kernels_passed = pem_run.get("kernelsPassed", 0)
+    if min_kernels_passed > 0 and kernels_passed < min_kernels_passed:
+        reasons.append(f"kernelsPassed={kernels_passed}<{min_kernels_passed}")
     if pem_run["probesSkipped"] > 0:
         reasons.append(f"probesSkipped={pem_run['probesSkipped']}")
     if pem_run["probeErrors"] > 0:
         reasons.append(f"probeErrors={pem_run['probeErrors']}")
+    uprobe_detach_errors = pem_run.get("uprobeDetachErrors", 0)
+    if uprobe_detach_errors > 0:
+        reasons.append(f"uprobeDetachErrors={uprobe_detach_errors}")
     if pem_run["leakedKprobes"] > 0:
         reasons.append(f"leakedKprobes={pem_run['leakedKprobes']}")
     if pem_run["leakedUprobes"] > 0:
         reasons.append(f"leakedUprobes={pem_run['leakedUprobes']}")
     if pem_run["leakedBpfMaps"] > 0:
         reasons.append(f"leakedBpfMaps={pem_run['leakedBpfMaps']}")
+    leaked_perf_fds = pem_run.get("leakedPerfEventFds", 0)
+    if leaked_perf_fds > 0:
+        reasons.append(f"leakedPerfEventFds={leaked_perf_fds}")
+    survival_pct = pem_run.get("uprobeSurvivalPct")
+    if survival_pct is not None and survival_pct < 100.0:
+        reasons.append(f"uprobeSurvivalPct={survival_pct}<100.0")
+    dup_factor = pem_run.get("uprobeDuplicateFactor")
+    if dup_factor is not None and abs(dup_factor - 1.0) > 1e-6:
+        reasons.append(f"uprobeDuplicateFactor={dup_factor}!=1.0")
+    churn_cycles = pem_run.get("churnCyclesCompleted", 0)
+    if churn_cycles < min_churn_cycles:
+        reasons.append(f"churnCyclesCompleted={churn_cycles}<{min_churn_cycles}")
+    map_delta = pem_run.get("bpfMapEntriesDelta", 0)
+    if map_delta > max_map_delta:
+        reasons.append(f"bpfMapEntriesDelta={map_delta}>{max_map_delta}")
+    open_fds_delta = pem_run.get("openFdsDelta", 0)
+    effective_fd_limit = 0 if max_open_fds_delta is None else max_open_fds_delta
+    if open_fds_delta > effective_fd_limit:
+        reasons.append(f"openFdsDelta={open_fds_delta}>{effective_fd_limit}")
     if pem_run["ringbufEventsLost"] > max_events_lost:
         reasons.append(f"ringbufEventsLost={pem_run['ringbufEventsLost']}>{max_events_lost}")
     cpu = pem_run.get("pemCpuPct")
     if cpu is not None and cpu > max_cpu_pct:
         reasons.append(f"pemCpuPct={cpu}>{max_cpu_pct}")
+    rss = pem_run.get("pemRssMib")
+    if max_rss_mib is not None and rss is not None and rss > max_rss_mib:
+        reasons.append(f"pemRssMib={rss}>{max_rss_mib}")
     if pem_run["targetsTotal"] == 0 and workflow_conclusion in ("failure", "cancelled", "timed_out"):
         reasons.append(f"workflow={workflow_conclusion}")
     if reasons:
@@ -739,6 +965,11 @@ def score_from_gh_run(
     suite: str | None = None,
     max_events_lost: int = 0,
     max_cpu_pct: float = 10.0,
+    max_rss_mib: float | None = None,
+    min_kernels_passed: int = 0,
+    min_churn_cycles: int = 0,
+    max_map_delta: int = 0,
+    max_open_fds_delta: int | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     meta = json.loads(gh_api_bytes(f"repos/{repo}/actions/runs/{gh_run_id}").decode("utf-8"))
     jobs_meta = json.loads(
@@ -762,7 +993,10 @@ def score_from_gh_run(
 
     inferred_suite = suite
     if not inferred_suite:
-        if "matrix" in wf_name:
+        lower_title = display_title.lower()
+        if "uprobe-stress" in wf_name or "uprobe-stress" in lower_title:
+            inferred_suite = "uprobe-stress"
+        elif "matrix" in wf_name or "full-matrix" in lower_title:
             inferred_suite = "kernel-matrix"
         elif "loss" in wf_name or "perf" in wf_name:
             inferred_suite = "perf-loss"
@@ -804,6 +1038,11 @@ def score_from_gh_run(
             workflow_conclusion=conclusion,
             max_events_lost=max_events_lost,
             max_cpu_pct=max_cpu_pct,
+            max_rss_mib=max_rss_mib,
+            min_kernels_passed=min_kernels_passed,
+            min_churn_cycles=min_churn_cycles,
+            max_map_delta=max_map_delta,
+            max_open_fds_delta=max_open_fds_delta,
         )
 
 
@@ -871,12 +1110,25 @@ def render_markdown_summary(pem_run: dict[str, Any], target_metrics: list[dict[s
         return "-" if v is None else f"{v}{suf}"
 
     targets_val = f"`{pem_run['targetsPassed']} / {pem_run['targetsTotal']}` (`{pem_run['passRatePct']}%`)"
+    kernels_val = f"`{pem_run.get('kernelsPassed', 0)} / {pem_run.get('kernelsTested', 0)}`"
     probes_val = f"`{pem_run['probesAttached']}` / `{pem_run['probesSkipped']}`"
     leaks_val = (
-        f"`{pem_run['leakedKprobes']}` / `{pem_run['leakedUprobes']}` / `{pem_run['leakedBpfMaps']}`"
+        f"`{pem_run['leakedKprobes']}` / `{pem_run['leakedUprobes']}` / "
+        f"`{pem_run['leakedBpfMaps']}` / `{pem_run.get('leakedPerfEventFds', 0)}`"
+    )
+    uprobe_val = (
+        f"`{pem_run.get('uprobeDetachErrors', 0)}` / "
+        f"`{fmt(pem_run.get('uprobeSurvivalPct'), '%')}` / "
+        f"`{fmt(pem_run.get('uprobeDuplicateFactor'), 'x')}`"
+    )
+    churn_delta_val = (
+        f"`{pem_run.get('churnCyclesCompleted', 0)}` / "
+        f"`{pem_run.get('bpfMapEntriesDelta', 0)}` / "
+        f"`{pem_run.get('openFdsDelta', 0)}`"
     )
     cpu_rss_val = f"`{fmt(pem_run['pemCpuPct'], '%')}` / `{fmt(pem_run['pemRssMib'], ' MiB')}`"
     pod_tls_val = f"`{fmt(pem_run['podAttributionPct'], '%')}` / `{fmt(pem_run['tlsEncryptedRows'])}`"
+    err_warn_val = f"`{pem_run['probeErrors']}` / `{pem_run.get('goSymaddrWarnings', 0)}`"
     lines = [
         f"## PEM KPI Gate: **{pem_run['gateStatus']}** (`{pem_run['runId']}`)",
         "",
@@ -884,12 +1136,15 @@ def render_markdown_summary(pem_run: dict[str, Any], target_metrics: list[dict[s
         "|---|---:|---|",
         f"| Suite / Kernel | `{pem_run['suite']}` / `{pem_run['kernel']}` | info |",
         f"| Branch / SHA | `{pem_run['branch']}` @ `{pem_run['gitSha']}` | info |",
+        f"| Kernels Passed / Tested | {kernels_val} | `>= min_kernels_passed` |",
         f"| Targets Passed / Total | {targets_val} | `targetsFailed == 0` |",
         f"| Probes Attached / Skipped (`#161`) | {probes_val} | `probesSkipped == 0` |",
-        f"| Probe Errors | `{pem_run['probeErrors']}` | `probeErrors == 0` |",
-        f"| Leaked Kprobes / Uprobes / Maps (`#137`) | {leaks_val} | `all == 0` |",
+        f"| Probe Errors / Go Symaddr Warns | {err_warn_val} | `probeErrors == 0` |",
+        f"| Uprobe Detach Errs / Survival / Dup Factor | {uprobe_val} | `0` / `100%` / `1.0x` |",
+        f"| Leaked Kprobes / Uprobes / Maps / PMU FDs | {leaks_val} | `all == 0` |",
+        f"| Churn Cycles / Map Delta / Open FDs Delta | {churn_delta_val} | `churn & delta gates` |",
         f"| Ringbuf Events Lost | `{pem_run['ringbufEventsLost']}` | `<= max_events_lost` |",
-        f"| PEM CPU % / RSS MiB | {cpu_rss_val} | `CPU <= 10.0%` |",
+        f"| PEM CPU % / RSS MiB | {cpu_rss_val} | `CPU & RSS caps` |",
         f"| Pod Attribution % (`#80`) / TLS Rows | {pod_tls_val} | correlation |",
         f"| Gate Fail Reason | `{pem_run['failReason']}` | - |",
         "",
@@ -928,6 +1183,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--telemetry-json", help="Optional cluster JSON telemetry path")
     p.add_argument("--max-events-lost", type=int, default=0, help="Max allowed ringbuf events lost (default: 0)")
     p.add_argument("--max-cpu-pct", type=float, default=10.0, help="Max allowed PEM CPU %% (default: 10.0)")
+    p.add_argument("--max-rss-mib", type=float, default=None, help="Optional max allowed PEM RSS MiB")
+    p.add_argument("--min-kernels-passed", type=int, default=0, help="Min required passed kernels (default: 0)")
+    p.add_argument("--min-churn-cycles", type=int, default=0, help="Min required process churn cycles (default: 0)")
+    p.add_argument("--max-map-delta", type=int, default=0, help="Max allowed BPF map entries delta (default: 0)")
+    p.add_argument(
+        "--max-open-fds-delta",
+        type=int,
+        default=None,
+        help="Max allowed open FDs delta (default: 0 when reported)",
+    )
     p.add_argument("--json-out", help="Write scored summary JSON to file")
     p.add_argument("--markdown-out", help="Write Markdown table summary to file (e.g. $GITHUB_STEP_SUMMARY)")
     p.add_argument("--push-kg", action="store_true", help="Push PemRun and PemTargetMetric to PEM metrics sink")
@@ -959,6 +1224,11 @@ def main(argv: list[str] | None = None) -> int:
             suite=args.suite,
             max_events_lost=args.max_events_lost,
             max_cpu_pct=args.max_cpu_pct,
+            max_rss_mib=args.max_rss_mib,
+            min_kernels_passed=args.min_kernels_passed,
+            min_churn_cycles=args.min_churn_cycles,
+            max_map_delta=args.max_map_delta,
+            max_open_fds_delta=args.max_open_fds_delta,
         )
     elif art_dir:
         pem_run, target_metrics = score_artifact_dir(
@@ -973,6 +1243,11 @@ def main(argv: list[str] | None = None) -> int:
             telemetry_path=Path(args.telemetry_json) if args.telemetry_json else None,
             max_events_lost=args.max_events_lost,
             max_cpu_pct=args.max_cpu_pct,
+            max_rss_mib=args.max_rss_mib,
+            min_kernels_passed=args.min_kernels_passed,
+            min_churn_cycles=args.min_churn_cycles,
+            max_map_delta=args.max_map_delta,
+            max_open_fds_delta=args.max_open_fds_delta,
         )
     else:
         print("error: specify either an artifact directory or --from-gh-run <run_id>", file=sys.stderr)

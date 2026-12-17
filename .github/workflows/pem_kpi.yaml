@@ -5,6 +5,7 @@ on:
   push:
     branches:
     - 'ci/pem-compat-and-perf-workflows'
+    - 'ci/pem-stress-kpi-harness'
     paths:
     - '.github/workflows/pem_kpi.yaml'
   workflow_dispatch:
@@ -21,12 +22,13 @@ on:
         default: smoke
         options:
         - smoke
+        - uprobe-stress
         - full-matrix
         - perf-loss
       kernels:
-        description: "Space separated list of kernel versions (used by full-matrix)"
+        description: "Space separated list of kernel versions (used by uprobe-stress and full-matrix)"
         required: false
-        default: '5.4.254 5.10.224 5.15.165 6.1.106 6.8.12'
+        default: '4.14.254 5.10.224 6.1.106 6.8.12'
         type: string
       push_kg:
         description: "Push PemRun and PemTargetMetric instances to configured PEM metrics sink"
@@ -51,17 +53,25 @@ jobs:
       clang_targets: ${{ steps.plan.outputs.clang_targets }}
       bpf_targets: ${{ steps.plan.outputs.bpf_targets }}
       kernels: ${{ steps.plan.outputs.kernels }}
+      kernel_count: ${{ steps.plan.outputs.kernel_count }}
     env:
       INPUT_REF: ${{ inputs.ref }}
       DEFAULT_REF: ${{ github.ref_name }}
       SUITE: ${{ inputs.suite || 'smoke' }}
-      KERNELS: ${{ inputs.kernels || '5.4.254 5.10.224 5.15.165 6.1.106 6.8.12' }}
+      KERNELS: ${{ inputs.kernels || '4.14.254 5.10.224 6.1.106 6.8.12' }}
     steps:
     - id: plan
       shell: bash
       run: |
         ref="${INPUT_REF:-${DEFAULT_REF}}"
         st="//src/stirling/source_connectors/socket_tracer"
+        dyn_bt="//src/stirling/source_connectors/dynamic_bpftrace"
+        stress_bpf="//src/stirling/bpf_tools:bcc_wrapper_bpf_test"
+        stress_bpf+=" //src/stirling/bpf_tools:bpftrace_wrapper_bpf_test"
+        stress_bpf+=" ${dyn_bt}:dynamic_bpftrace_connector_bpf_test"
+        stress_bpf+=" ${st}:uprobe_manager_bpf_test"
+        stress_bpf+=" //src/stirling/e2e_tests:bpf_map_leak_bpf_test"
+        stress_bpf+=" //src/stirling/e2e_tests:probe_cleaner_bpf_test"
         case "${SUITE}" in
           smoke)
             clang_targets="${st}/protocols/http:parse_test ${st}/protocols/dns:parse_test"
@@ -70,13 +80,19 @@ jobs:
             kernels_raw="6.8.12"
             suite_kind="qemu-bpf"
             ;;
+          uprobe-stress)
+            clang_targets="${st}:uprobe_manager_test ${st}:uprobe_symaddrs_test ${st}/protocols/dns:parse_test"
+            bpf_targets="${stress_bpf}"
+            kernels_raw="${KERNELS}"
+            suite_kind="uprobe-stress"
+            ;;
           full-matrix)
             clang_targets="${st}/protocols/http:parse_test ${st}/protocols/http2:grpc_test"
             clang_targets+=" ${st}/protocols/dns:parse_test ${st}/protocols/kafka:parse_test"
-            bpf_targets="//src/stirling/bpf_tools:bcc_wrapper_bpf_test //src/stirling/e2e_tests:probe_cleaner_bpf_test"
+            clang_targets+=" ${st}:uprobe_manager_test ${st}:uprobe_symaddrs_test"
+            bpf_targets="${stress_bpf}"
             bpf_targets+=" ${st}:openssl_trace_bpf_test ${st}:go_tls_trace_bpf_test"
             bpf_targets+=" ${st}:http2_trace_bpf_test ${st}:grpc_trace_bpf_test"
-            bpf_targets+=" //src/stirling/e2e_tests:bpf_map_leak_bpf_test"
             kernels_raw="${KERNELS}"
             suite_kind="kernel-matrix"
             ;;
@@ -95,12 +111,14 @@ jobs:
         esac
         split='split(" ") | map(select(length > 0))'
         kernels_json="$(jq -cn --arg v "${kernels_raw}" "\$v | ${split}")"
+        kernel_count="$(jq -rn --argjson k "${kernels_json}" '$k | length')"
         {
           echo "ref=${ref}"
           echo "suite_kind=${suite_kind}"
           echo "clang_targets=${clang_targets}"
           echo "bpf_targets=${bpf_targets}"
           echo "kernels=${kernels_json}"
+          echo "kernel_count=${kernel_count}"
         } >> "${GITHUB_OUTPUT}"
 
   clang-test:
@@ -142,6 +160,7 @@ jobs:
     env:
       TARGET_REF: ${{ needs.plan.outputs.ref }}
       SUITE_KIND: ${{ needs.plan.outputs.suite_kind }}
+      KERNEL_COUNT: ${{ needs.plan.outputs.kernel_count }}
       PUSH_KG: ${{ inputs.push_kg }}
       PEM_METRICS_URL: ${{ vars.PEM_METRICS_URL || '' }}
       PEM_METRICS_TOKEN: ${{ secrets.PEM_METRICS_TOKEN || '' }}
@@ -166,6 +185,9 @@ jobs:
       run: |
         set -euo pipefail
         extra_flags=()
+        if [[ "${KERNEL_COUNT:-0}" -gt 1 ]]; then
+          extra_flags+=("--min-kernels-passed" "${KERNEL_COUNT}")
+        fi
         if [[ "${PUSH_KG}" == "true" && -n "${PEM_METRICS_URL}" ]]; then
           kg_spaces="${PEM_METRICS_URL}/v3/spaces?stage=RELEASED"
           if curl -sfm 5 -H "Authorization: Bearer ${PEM_METRICS_TOKEN}" "${kg_spaces}" >/dev/null 2>&1; then

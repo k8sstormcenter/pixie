@@ -56,10 +56,17 @@ namespace px {
 namespace stirling {
 
 /**
- * Returns a stable deduplication key ("<st_dev>:<st_ino>") for a binary or shared library path,
- * falling back to the path string if stat() fails. This ensures paths under different mount
- * namespaces (e.g. "/proc/<pid>/root/...") that resolve to the same underlying inode share a key.
+ * Returns a stable deduplication key
+ * ("<dev_major>:<dev_minor>:<ino>:<size>:<mtime_sec>.<mtime_nsec>") for a binary or shared library
+ * path, unwrapping overlayfs mounts to their backing lowerdir/upperdir inode and falling back to
+ * the path string if stat() fails.
+ *
+ * When map_entry (from /proc/<pid>/maps) is already available, passing it avoids re-reading
+ * /proc/<pid>/maps on the fast path (< 1 us).
  */
+std::string ResolveBackingBinaryKey(const std::filesystem::path& binary,
+                                    const system::ProcParser::MapEntry* map_entry = nullptr);
+
 std::string ProbedBinaryKey(const std::filesystem::path& binary);
 
 /**

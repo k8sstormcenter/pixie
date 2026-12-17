@@ -116,8 +116,8 @@ static int get_fd(uint32_t tgid, void* ssl) {
  * BPF probe function entry-points
  ***********************************************************/
 
-BPF_HASH(active_ssl_read_args_map, uint64_t, struct data_args_t);
-BPF_HASH(active_ssl_write_args_map, uint64_t, struct data_args_t);
+BPF_TABLE("lru_hash", uint64_t, struct data_args_t, active_ssl_read_args_map, 10240);
+BPF_TABLE("lru_hash", uint64_t, struct data_args_t, active_ssl_write_args_map, 10240);
 
 static __inline int get_fd_and_eval_nested_syscall_detection(uint64_t pid_tgid) {
   struct nested_syscall_fd_t* nested_syscall_fd_ptr = ssl_user_space_call_map.lookup(&pid_tgid);
@@ -128,7 +128,12 @@ static __inline int get_fd_and_eval_nested_syscall_detection(uint64_t pid_tgid) 
     return kInvalidFD;
   }
 
-  bool mismatched_fds = nested_syscall_fd_ptr->mismatched_fds;
+  if (nested_syscall_fd_ptr->start_boottime != get_task_start_boottime()) {
+    ssl_user_space_call_map.delete(&pid_tgid);
+    return kInvalidFD;
+  }
+
+  bool mismatched_fds = nested_syscall_fd_ptr->mismatched_fds != 0;
 
   if (ENABLE_TLS_DEBUG_SOURCES || mismatched_fds) {
     int error_status_idx = kOpenSSLTraceStatusIdx;
@@ -241,7 +246,9 @@ static int probe_entry_SSL_write_syscall_fd_access_agnostic(struct pt_regs* ctx,
   void* ssl = (void*)PT_REGS_PARM1(ctx);
 
   struct nested_syscall_fd_t nested_syscall_fd = {
+      .start_boottime = get_task_start_boottime(),
       .fd = kInvalidFD,
+      .mismatched_fds = 0,
   };
   ssl_user_space_call_map.update(&id, &nested_syscall_fd);
 
@@ -308,7 +315,9 @@ static int probe_entry_SSL_read_syscall_fd_access_agnostic(struct pt_regs* ctx, 
   void* ssl = (void*)PT_REGS_PARM1(ctx);
 
   struct nested_syscall_fd_t nested_syscall_fd = {
+      .start_boottime = get_task_start_boottime(),
       .fd = kInvalidFD,
+      .mismatched_fds = 0,
   };
   ssl_user_space_call_map.update(&id, &nested_syscall_fd);
 
@@ -365,4 +374,19 @@ int probe_ret_SSL_read_ex_syscall_fd_access(struct pt_regs* ctx) {
 
 int probe_ret_SSL_read_syscall_fd_access(struct pt_regs* ctx) {
   return probe_ret_SSL_read_syscall_fd_access_agnostic(ctx, false);
+}
+
+// Function signature being probed:
+// void SSL_free(SSL *ssl);
+int probe_entry_SSL_free(struct pt_regs* ctx) {
+  const void* ssl = (const void*)PT_REGS_PARM1(ctx);
+  if (ssl == NULL) {
+    return 0;
+  }
+  struct tgid_ptr_key_t key = {};
+  key.tgid = bpf_get_current_pid_tgid() >> 32;
+  key.pad = 0;
+  key.ptr = ssl;
+  node_ssl_tls_wrap_map.delete(&key);
+  return 0;
 }

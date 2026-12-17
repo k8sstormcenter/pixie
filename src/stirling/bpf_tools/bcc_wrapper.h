@@ -312,8 +312,14 @@ class BCCWrapperImpl : public BCCWrapper {
  private:
   FRIEND_TEST(BCCWrapperTest, DetachUProbe);
 
+  struct AttachedUProbe {
+    UProbeSpec spec;
+    uint64_t offset = 0;
+  };
+
   Status DetachKProbe(const KProbeSpec& probe);
   Status DetachUProbe(const UProbeSpec& probe);
+  Status DetachAttachedUProbe(const AttachedUProbe& attached);
   Status DetachTracepoint(const TracepointSpec& probe);
   Status DetachPerfEvent(const PerfEventSpec& perf_event);
 
@@ -329,7 +335,7 @@ class BCCWrapperImpl : public BCCWrapper {
   std::string GetKProbeTargetName(const KProbeSpec& probe);
 
   std::vector<KProbeSpec> kprobes_;
-  std::vector<UProbeSpec> uprobes_;
+  std::vector<AttachedUProbe> uprobes_;
   std::vector<TracepointSpec> tracepoints_;
   std::vector<PerfEventSpec> perf_events_;
 

@@ -94,6 +94,81 @@
         "src/stirling/source_connectors/socket_tracer/uprobe_manager_test.cc",
         "src/stirling/source_connectors/socket_tracer/wolfssl_trace_bpf_test.cc"
       ]
+    },
+    {
+      "id": "musl-https-mirror-urls",
+      "upstream_pr": null,
+      "title": "build: add HTTPS and Debian mirror URLs for musl 1.2.3",
+      "branch": "upstream-pr/musl-https-mirror-urls",
+      "modified_files": [
+        "bazel/repository_locations.bzl"
+      ],
+      "new_files": []
+    },
+    {
+      "id": "mysql-prepend-length-header",
+      "upstream_pr": null,
+      "title": "stirling: preserve 4-byte header on split-read MySQL protocol inference",
+      "branch": "upstream-pr/mysql-prepend-length-header",
+      "modified_files": [
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/protocol_inference.h",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/protocol_inference_test.cc",
+        "src/stirling/source_connectors/socket_tracer/mysql_trace_bpf_test.cc",
+        "src/stirling/source_connectors/socket_tracer/socket_trace_connector.cc",
+        "src/stirling/source_connectors/socket_tracer/socket_trace_connector_test.cc"
+      ],
+      "new_files": []
+    },
+    {
+      "id": "fix-bcc-detach-uprobe-exited-pid",
+      "upstream_pr": null,
+      "title": "Detach BCC uprobes cleanly when target binary path no longer exists",
+      "branch": "upstream-pr/fix-bcc-detach-uprobe-exited-pid",
+      "modified_files": [
+        "src/stirling/bpf_tools/bcc_wrapper.cc",
+        "src/stirling/bpf_tools/bcc_wrapper.h",
+        "src/stirling/bpf_tools/bcc_wrapper_bpf_test.cc"
+      ],
+      "new_files": []
+    },
+    {
+      "id": "uprobe-overlayfs-detach-and-stress",
+      "upstream_pr": null,
+      "title": "Fix overlayfs uprobe deduplication and partial-attach rollback",
+      "branch": "fix/uprobe-overlayfs-detach-and-stress",
+      "modified_files": [
+        "src/common/system/proc_parser.cc",
+        "src/common/system/proc_parser.h",
+        "src/stirling/source_connectors/socket_tracer/BUILD.bazel",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager.cc",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager.h"
+      ],
+      "new_files": [
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager_bpf_test.cc",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager_test.cc"
+      ]
+    },
+    {
+      "id": "bpf-lru-inflight-maps",
+      "upstream_pr": null,
+      "title": "Use LRU hash and task start_boottime guards for transient socket_tracer BPF maps",
+      "branch": "upstream-pr/bpf-lru-inflight-maps",
+      "modified_files": [
+        "src/stirling/e2e_tests/BUILD.bazel",
+        "src/stirling/e2e_tests/bpf_map_leak_bpf_test.cc",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/go_http2_trace.c",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/go_tls_trace.c",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/node_openssl_trace.c",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/openssl_trace.c",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/socket_trace.c",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/common.h",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/common.hpp",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.h",
+        "src/stirling/source_connectors/socket_tracer/socket_trace_connector.cc"
+      ],
+      "new_files": [
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/wolfssl_trace.c"
+      ]
     }
   ]
 }

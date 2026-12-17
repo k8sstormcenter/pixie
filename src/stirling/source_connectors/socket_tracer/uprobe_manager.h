@@ -58,14 +58,26 @@ namespace px {
 namespace stirling {
 
 /**
- * Describes a UProbe template.
- * In particular, allows for partial symbol matches using SymbolMatchType.
+ * Returns a stable deduplication key
+ * ("<dev_major>:<dev_minor>:<ino>:<size>:<mtime_sec>.<mtime_nsec>") for a binary or shared library
+ * path, unwrapping overlayfs mounts to their backing lowerdir/upperdir inode and falling back to
+ * the path string if stat() fails.
+ *
+ * When map_entry (from /proc/<pid>/maps) is already available, passing it avoids re-reading
+ * /proc/<pid>/maps on the fast path (< 1 us).
  */
+std::string ResolveBackingBinaryKey(const std::filesystem::path& binary,
+                                    const system::ProcParser::MapEntry* map_entry = nullptr);
+
 std::string ProbedBinaryKey(const std::filesystem::path& binary);
 
 std::vector<obj_tools::ElfReader::SymbolInfo> SymbolsWithUniqueAddresses(
     std::vector<obj_tools::ElfReader::SymbolInfo> symbols);
 
+/**
+ * Describes a UProbe template.
+ * In particular, allows for partial symbol matches using SymbolMatchType.
+ */
 struct UProbeTmpl {
   std::string_view symbol;
   obj_tools::SymbolMatchType match_type;
@@ -627,8 +639,7 @@ class UProbeManager {
    * @return The number of uprobes deployed. It is not an error if the binary
    *         does not use OpenSSL; instead the return value will be zero.
    */
-  StatusOr<int> AttachOpenSSLUProbesOnDynamicLib(uint32_t pid,
-                                                 bool* matched_dynamic_lib = nullptr);
+  StatusOr<int> AttachOpenSSLUProbesOnDynamicLib(uint32_t pid, bool* matched_dynamic_lib = nullptr);
 
   /**
    * Attaches the required probes for OpenSSL tracing the executable of the specified PID.

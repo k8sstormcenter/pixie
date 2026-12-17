@@ -30,3 +30,14 @@ pl_cc_binary(
     visibility = ["//src/stirling:__subpackages__"],
     deps = ["//src/common/system:cc_library"],
 )
+
+pl_cc_binary(
+    name = "tls_server",
+    testonly = True,
+    srcs = ["tls_server.cc"],
+    visibility = ["//src/stirling:__subpackages__"],
+    deps = [
+        "@boringssl//:crypto",
+        "@boringssl//:ssl",
+    ],
+)

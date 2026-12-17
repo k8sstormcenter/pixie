@@ -94,10 +94,24 @@ TEST(BCCWrapperTest, InitWithTaskStructResolver) {
 }
 
 TEST(BCCWrapperTest, DetachUProbe) {
+  auto count_perf_event_fds = []() -> int64_t {
+    int64_t count = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+      auto link_or = fs::ReadSymlink(entry.path());
+      if (link_or.ok() && absl::StrContains(link_or.ValueOrDie().string(), "perf_event")) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
   TestExeWrapper test_exe;
 
   BCCWrapperImpl bcc_wrapper;
   ASSERT_OK(bcc_wrapper.InitBPFProgram(kBCCProgram));
+
+  const int64_t baseline_perf_fds = count_perf_event_fds();
 
   UProbeSpec spec = {
       .binary_path = test_exe.path(),
@@ -108,19 +122,23 @@ TEST(BCCWrapperTest, DetachUProbe) {
   {
     ASSERT_OK(bcc_wrapper.AttachUProbe(spec));
     EXPECT_EQ(1, bcc_wrapper.num_attached_probes());
+    EXPECT_EQ(baseline_perf_fds + 1, count_perf_event_fds());
 
     ASSERT_OK(bcc_wrapper.DetachUProbe(spec));
     EXPECT_EQ(0, bcc_wrapper.num_attached_probes());
+    EXPECT_EQ(baseline_perf_fds, count_perf_event_fds());
   }
 
   {
     ASSERT_OK(bcc_wrapper.AttachUProbe(spec));
     EXPECT_EQ(1, bcc_wrapper.num_attached_probes());
+    EXPECT_EQ(baseline_perf_fds + 1, count_perf_event_fds());
 
-    // Remove the binary.
+    // Remove the binary and verify DetachUProbe still closes perf_event_fd and removes the probe.
     ASSERT_OK(fs::Remove(test_exe.path()));
     ASSERT_OK(bcc_wrapper.DetachUProbe(spec));
     EXPECT_EQ(0, bcc_wrapper.num_attached_probes());
+    EXPECT_EQ(baseline_perf_fds, count_perf_event_fds());
   }
 }
 

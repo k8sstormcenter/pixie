@@ -22,11 +22,13 @@
 #include <openssl/md5.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
 #include <tuple>
@@ -70,9 +72,333 @@ using ::px::system::KernelVersion;
 using ::px::system::KernelVersionOrder;
 using ::px::system::ProcPidRootPath;
 
+namespace {
+
+bool ParseProcRootPath(std::string_view binary_str, pid_t* pid_out,
+                       std::string* container_path_out) {
+  std::string_view proc_prefix = FLAGS_proc_path;
+  while (proc_prefix.size() > 1 && proc_prefix.back() == '/') {
+    proc_prefix.remove_suffix(1);
+  }
+  if (absl::StartsWith(binary_str, proc_prefix) && binary_str.size() > proc_prefix.size() + 1 &&
+      binary_str[proc_prefix.size()] == '/') {
+    std::string_view rest = binary_str.substr(proc_prefix.size() + 1);
+    const size_t slash = rest.find('/');
+    if (slash != std::string_view::npos) {
+      std::string_view pid_str = rest.substr(0, slash);
+      std::string_view after_pid = rest.substr(slash);
+      pid_t pid = -1;
+      if (absl::SimpleAtoi(pid_str, &pid) && pid > 0 && absl::StartsWith(after_pid, "/root/")) {
+        *pid_out = pid;
+        *container_path_out = std::string(after_pid.substr(5));
+        return true;
+      }
+    }
+  }
+  *pid_out = -1;
+  *container_path_out = std::string(binary_str);
+  return false;
+}
+
+std::string UnescapeMountInfoField(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] == '\\' && i + 3 < raw.size() && raw[i + 1] >= '0' && raw[i + 1] <= '3' &&
+        raw[i + 2] >= '0' && raw[i + 2] <= '7' && raw[i + 3] >= '0' && raw[i + 3] <= '7') {
+      char ch = static_cast<char>(((raw[i + 1] - '0') << 6) | ((raw[i + 2] - '0') << 3) |
+                                  (raw[i + 3] - '0'));
+      out.push_back(ch);
+      i += 3;
+      continue;
+    }
+    out.push_back(raw[i]);
+  }
+  return out;
+}
+
+std::vector<std::string> SplitUnescaped(std::string_view s, char delim) {
+  std::vector<std::string> parts;
+  std::string cur;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '\\' && i + 1 < s.size()) {
+      cur.push_back(s[++i]);
+    } else if (s[i] == delim) {
+      parts.push_back(std::move(cur));
+      cur.clear();
+    } else {
+      cur.push_back(s[i]);
+    }
+  }
+  parts.push_back(std::move(cur));
+  return parts;
+}
+
+bool PathMatchesMountPoint(std::string_view path, std::string_view mount_point) {
+  if (mount_point == "/") {
+    return absl::StartsWith(path, "/");
+  }
+  if (!absl::StartsWith(path, mount_point)) {
+    return false;
+  }
+  return path.size() == mount_point.size() || path[mount_point.size()] == '/';
+}
+
+bool IsKnownNonOverlayHostMinor(uint32_t dev_minor, bool mark_if_set = false) {
+  static absl::Mutex mu(absl::kConstInit);
+  static absl::flat_hash_set<uint32_t>* const known = new absl::flat_hash_set<uint32_t>();
+  absl::MutexLock lock(&mu);
+  if (mark_if_set) {
+    known->insert(dev_minor);
+    return true;
+  }
+  return known->contains(dev_minor);
+}
+
+bool TryResolveOverlayBackingStat(pid_t pid, uint32_t dev_minor, std::string_view target_path,
+                                  struct stat* out_st, int depth = 0) {
+  if (depth >= 4) {
+    return false;
+  }
+  if (FLAGS_proc_path == "/proc" && IsKnownNonOverlayHostMinor(dev_minor)) {
+    return false;
+  }
+
+  const std::filesystem::path mountinfo_path =
+      (pid > 0) ? system::ProcPidPath(pid, "mountinfo")
+                : (std::filesystem::path(FLAGS_proc_path) / "self" / "mountinfo");
+  PX_ASSIGN_OR(const std::string content, px::ReadFileToString(mountinfo_path), return false);
+
+  const std::string target_dev = absl::StrCat("0:", dev_minor);
+  std::string best_root;
+  std::string best_mount_point;
+  std::string_view best_post;
+  bool found_mount = false;
+
+  for (std::string_view line : absl::StrSplit(content, '\n', absl::SkipWhitespace())) {
+    const size_t sep = line.find(" - ");
+    if (sep == std::string_view::npos) {
+      continue;
+    }
+    std::vector<std::string_view> pre =
+        absl::StrSplit(line.substr(0, sep), ' ', absl::SkipWhitespace());
+    if (pre.size() < 5 || pre[2] != target_dev) {
+      continue;
+    }
+    std::string mount_root = UnescapeMountInfoField(pre[3]);
+    std::string mount_point = UnescapeMountInfoField(pre[4]);
+    if (!PathMatchesMountPoint(target_path, mount_point)) {
+      continue;
+    }
+    if (!found_mount || mount_point.size() >= best_mount_point.size()) {
+      best_root = std::move(mount_root);
+      best_mount_point = std::move(mount_point);
+      best_post = line.substr(sep + 3);
+      found_mount = true;
+    }
+  }
+
+  if (!found_mount) {
+    if (pid <= 0 && FLAGS_proc_path == "/proc") {
+      IsKnownNonOverlayHostMinor(dev_minor, /*mark_if_set*/ true);
+    }
+    return false;
+  }
+
+  std::vector<std::string_view> post =
+      absl::StrSplit(best_post, absl::MaxSplits(' ', 2), absl::SkipWhitespace());
+  if (post.empty()) {
+    return false;
+  }
+  if (post[0] != "overlay") {
+    if (FLAGS_proc_path == "/proc" &&
+        (post[0] == "btrfs" || (pid <= 0 && best_mount_point == "/"))) {
+      IsKnownNonOverlayHostMinor(dev_minor, /*mark_if_set*/ true);
+    }
+    return false;
+  }
+  if (post.size() < 3) {
+    return false;
+  }
+
+  std::string upperdir;
+  std::vector<std::string> lowerdirs;
+  // Note: super_opts in mountinfo use unescaped commas; extract raw substrings before unescaping
+  // colons inside lowerdir.
+  std::string_view super_opts = post[2];
+  size_t opt_start = 0;
+  while (opt_start <= super_opts.size()) {
+    size_t opt_end = opt_start;
+    while (opt_end < super_opts.size()) {
+      if (super_opts[opt_end] == '\\' && opt_end + 1 < super_opts.size()) {
+        opt_end += 2;
+        continue;
+      }
+      if (super_opts[opt_end] == ',') {
+        break;
+      }
+      ++opt_end;
+    }
+    std::string_view opt = super_opts.substr(opt_start, opt_end - opt_start);
+    if (absl::StartsWith(opt, "upperdir=")) {
+      upperdir = SplitUnescaped(opt.substr(9), ',')[0];
+    } else if (absl::StartsWith(opt, "lowerdir=")) {
+      lowerdirs = SplitUnescaped(opt.substr(9), ':');
+    }
+    opt_start = opt_end + 1;
+  }
+
+  std::string_view suffix = (best_mount_point == "/")
+                                ? target_path.substr(1)
+                                : (target_path.size() > best_mount_point.size()
+                                       ? target_path.substr(best_mount_point.size() + 1)
+                                       : std::string_view{});
+  std::filesystem::path rel_in_ovl =
+      (best_root == "/" || best_root.empty())
+          ? std::filesystem::path(suffix)
+          : (std::filesystem::path(best_root.substr(1)) / std::filesystem::path(suffix));
+
+  std::vector<std::string> layers;
+  layers.reserve(1 + lowerdirs.size());
+  if (!upperdir.empty()) {
+    layers.push_back(std::move(upperdir));
+  }
+  for (auto& l : lowerdirs) {
+    if (!l.empty()) {
+      layers.push_back(std::move(l));
+    }
+  }
+
+  for (const std::string& layer : layers) {
+    const std::filesystem::path cand_path = rel_in_ovl.empty()
+                                                ? std::filesystem::path(layer)
+                                                : (std::filesystem::path(layer) / rel_in_ovl);
+    auto cand_st_or = fs::Stat(cand_path);
+    if (cand_st_or.ok() && S_ISREG(cand_st_or.ValueOrDie().st_mode)) {
+      struct stat cand_st = cand_st_or.ValueOrDie();
+      if (major(cand_st.st_dev) == 0) {
+        TryResolveOverlayBackingStat(-1, minor(cand_st.st_dev), cand_path.string(), &cand_st,
+                                     depth + 1);
+      }
+      *out_st = cand_st;
+      return true;
+    }
+    if (pid > 0) {
+      const std::filesystem::path ns_cand_path = ProcPidRootPath(pid, cand_path);
+      auto ns_st_or = fs::Stat(ns_cand_path);
+      if (ns_st_or.ok() && S_ISREG(ns_st_or.ValueOrDie().st_mode)) {
+        struct stat cand_st = ns_st_or.ValueOrDie();
+        if (major(cand_st.st_dev) == 0) {
+          TryResolveOverlayBackingStat(pid, minor(cand_st.st_dev), cand_path.string(), &cand_st,
+                                       depth + 1);
+        }
+        *out_st = cand_st;
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+class ScopedUProbeBatch {
+ public:
+  ScopedUProbeBatch(bpf_tools::BCCWrapper* bcc,
+                    std::function<Status(const bpf_tools::UProbeSpec&)> attach_fn)
+      : bcc_(bcc), attach_fn_(std::move(attach_fn)) {}
+
+  ~ScopedUProbeBatch() {
+    if (!committed_) {
+      Rollback();
+    }
+  }
+
+  Status Attach(const bpf_tools::UProbeSpec& spec) {
+    Status s = attach_fn_(spec);
+    if (s.ok()) {
+      attached_.push_back(spec);
+    }
+    return s;
+  }
+
+  void Rollback() {
+    for (auto it = attached_.rbegin(); it != attached_.rend(); ++it) {
+      Status s = bcc_->DetachUProbe(*it);
+      LOG_IF(WARNING, !s.ok()) << absl::Substitute("Failed to roll back uprobe $0: $1",
+                                                   it->ToString(), s.msg());
+    }
+    attached_.clear();
+  }
+
+  void Commit() { committed_ = true; }
+  int count() const { return static_cast<int>(attached_.size()); }
+
+ private:
+  bpf_tools::BCCWrapper* bcc_;
+  std::function<Status(const bpf_tools::UProbeSpec&)> attach_fn_;
+  std::vector<bpf_tools::UProbeSpec> attached_;
+  bool committed_ = false;
+};
+
+}  // namespace
+
+std::string ResolveBackingBinaryKey(const std::filesystem::path& binary,
+                                    const system::ProcParser::MapEntry* map_entry) {
+  const std::string binary_str = binary.string();
+  PX_ASSIGN_OR(struct stat st, fs::Stat(binary), return binary_str);
+
+  uint32_t dev_major = major(st.st_dev);
+  uint32_t dev_minor = minor(st.st_dev);
+  uint64_t ino = st.st_ino;
+
+  pid_t parsed_pid = -1;
+  std::string container_path;
+  const bool is_proc_root = ParseProcRootPath(binary_str, &parsed_pid, &container_path);
+
+  if (map_entry != nullptr && map_entry->inode != 0) {
+    dev_major = map_entry->dev_major;
+    dev_minor = map_entry->dev_minor;
+    ino = map_entry->inode;
+  } else if (is_proc_root) {
+    std::vector<system::ProcParser::MapEntry> entries;
+    if (system::ProcParser().ParseProcPIDMaps(parsed_pid, &entries).ok()) {
+      const system::ProcParser::MapEntry* matched = nullptr;
+      for (const auto& entry : entries) {
+        if (entry.inode == 0 || entry.pathname != container_path) {
+          continue;
+        }
+        matched = &entry;
+        if (absl::StrContains(entry.permissions, "x")) {
+          break;
+        }
+      }
+      if (matched != nullptr) {
+        dev_major = matched->dev_major;
+        dev_minor = matched->dev_minor;
+        ino = matched->inode;
+      }
+    }
+  }
+
+  // On Linux >= 6.5 (ovl_mmap backing_file) and nested overlay-on-overlay setups, /proc/<pid>/maps
+  // reports an anonymous superblock (0:<minor>). When dev_major == 0, check mountinfo to unwrap
+  // any overlayfs mount to its real lowerdir/upperdir backing file.
+  if (dev_major == 0) {
+    struct stat backing_st = {};
+    if (TryResolveOverlayBackingStat(parsed_pid, dev_minor, container_path, &backing_st)) {
+      dev_major = major(backing_st.st_dev);
+      dev_minor = minor(backing_st.st_dev);
+      ino = backing_st.st_ino;
+      st = backing_st;
+    }
+  }
+
+  return absl::StrCat(dev_major, ":", dev_minor, ":", ino, ":", st.st_size, ":", st.st_mtim.tv_sec,
+                      ".", st.st_mtim.tv_nsec);
+}
+
 std::string ProbedBinaryKey(const std::filesystem::path& binary) {
-  PX_ASSIGN_OR(const struct stat st, fs::Stat(binary), return binary.string());
-  return absl::StrCat(st.st_dev, ":", st.st_ino);
+  return ResolveBackingBinaryKey(binary, nullptr);
 }
 
 constexpr std::string_view kUprobeSkippedMessage =
@@ -124,7 +450,8 @@ StatusOr<int> UProbeManager::AttachUProbeTmpl(const ArrayView<UProbeTmpl>& probe
                                               obj_tools::ElfReader* elf_reader) {
   using bpf_tools::BPFProbeAttachType;
 
-  int uprobe_count = 0;
+  ScopedUProbeBatch batch(bcc_,
+                          [this](const bpf_tools::UProbeSpec& s) { return LogAndAttachUProbe(s); });
   for (const auto& tmpl : probe_tmpls) {
     bpf_tools::UProbeSpec spec = {binary,
                                   /*symbol*/ {},
@@ -145,8 +472,7 @@ StatusOr<int> UProbeManager::AttachUProbeTmpl(const ArrayView<UProbeTmpl>& probe
         case BPFProbeAttachType::kEntry:
         case BPFProbeAttachType::kReturn: {
           spec.symbol = symbol_info.name;
-          PX_RETURN_IF_ERROR(LogAndAttachUProbe(spec));
-          ++uprobe_count;
+          PX_RETURN_IF_ERROR(batch.Attach(spec));
           break;
         }
         case BPFProbeAttachType::kReturnInsts: {
@@ -163,8 +489,7 @@ StatusOr<int> UProbeManager::AttachUProbeTmpl(const ArrayView<UProbeTmpl>& probe
           for (const uint64_t& addr : ret_inst_addrs) {
             spec.attach_type = BPFProbeAttachType::kEntry;
             spec.address = addr;
-            PX_RETURN_IF_ERROR(LogAndAttachUProbe(spec));
-            ++uprobe_count;
+            PX_RETURN_IF_ERROR(batch.Attach(spec));
           }
           break;
         }
@@ -173,7 +498,8 @@ StatusOr<int> UProbeManager::AttachUProbeTmpl(const ArrayView<UProbeTmpl>& probe
       }
     }
   }
-  return uprobe_count;
+  batch.Commit();
+  return batch.count();
 }
 
 Status UProbeManager::UpdateOpenSSLSymAddrs(obj_tools::RawFptrManager* fptr_manager,
@@ -231,67 +557,57 @@ StatusOr<struct node_tlswrap_symaddrs_t> UProbeManager::UpdateNodeTLSWrapSymAddr
 
 enum class HostPathForPIDPathSearchType { kSearchTypeEndsWith, kSearchTypeContains };
 
-// Find the paths for some libraries, which may be inside of a container.
-// Return those paths as a vector, in the same order that they came in as function arguments.
-// e.g. input: lib_names = {"libssl.so.1.1", "libcrypto.so.1.1"}
-// output: {"/usr/lib/mount/abc...def/usr/lib/libssl.so.1.1",
-// "/usr/lib/mount/abc...def/usr/lib/libcrypto.so.1.1"}
-StatusOr<std::vector<std::filesystem::path>> FindHostPathForPIDLibs(
-    const std::vector<std::string_view>& lib_names, uint32_t pid, system::ProcParser* proc_parser,
+struct ResolvedPIDLib {
+  std::filesystem::path host_path;
+  system::ProcParser::MapEntry map_entry;
+};
+
+std::vector<ResolvedPIDLib> MatchPIDLibsFromMaps(
+    const std::vector<std::string_view>& lib_names, uint32_t pid,
+    const std::vector<system::ProcParser::MapEntry>& map_entries,
     HostPathForPIDPathSearchType search_type) {
-  // TODO(jps): use a mutable map<string, path> as the function argument.
-  // i.e. mapping from lib_name to lib_path.
-  // This would relieve the caller of the burden of tracking which entry
-  // in the vector belonged to which library it wanted to find.
-
-  PX_ASSIGN_OR_RETURN(const absl::flat_hash_set<std::string> mapped_lib_paths,
-                      proc_parser->GetMapPaths(pid));
-
-  // container_libs: final function output.
-  // found_vector: tracks the found status of each lib.
-  // Initialize the return vector with empty paths,
-  // and setup our state to "nothing found yet"
-  std::vector<std::filesystem::path> container_libs(lib_names.size());
-  std::vector<bool> found_vector(lib_names.size(), false);
+  std::vector<ResolvedPIDLib> resolved(lib_names.size());
+  std::vector<bool> found_exec(lib_names.size(), false);
 
   for (const auto& [lib_idx, lib_name] : Enumerate(lib_names)) {
-    if (found_vector[lib_idx]) {
-      // This lib has already been found,
-      // do not search through the mapped lib paths found by GetMapPaths.
-      continue;
-    }
-
-    for (const auto& mapped_lib_path : mapped_lib_paths) {
+    for (const auto& entry : map_entries) {
+      if (entry.pathname.empty()) {
+        continue;
+      }
       if (HostPathForPIDPathSearchType::kSearchTypeEndsWith == search_type) {
-        if (!absl::EndsWith(mapped_lib_path, lib_name)) {
+        if (!absl::EndsWith(entry.pathname, lib_name)) {
           continue;
         }
       } else if (HostPathForPIDPathSearchType::kSearchTypeContains == search_type) {
-        if (!absl::StrContains(mapped_lib_path, lib_name)) {
+        if (!absl::StrContains(entry.pathname, lib_name)) {
           continue;
         }
       }
 
-      // We found a mapped_lib_path that matches to the desired lib_name.
-      const auto container_lib_path = ProcPidRootPath(pid, mapped_lib_path);
-
-      // Assign the resolved path into the output vector at the appropriate index.
-      // Update found status,
-      // and continue to search current set of mapped libs for next desired lib.
-      container_libs[lib_idx] = container_lib_path;
-      found_vector[lib_idx] = true;
+      const bool is_exec = absl::StrContains(entry.permissions, "x");
+      if (resolved[lib_idx].host_path.empty() || (!found_exec[lib_idx] && is_exec)) {
+        resolved[lib_idx].host_path = ProcPidRootPath(pid, entry.pathname);
+        resolved[lib_idx].map_entry = entry;
+        found_exec[lib_idx] = is_exec;
+        if (is_exec && entry.inode != 0) {
+          break;
+        }
+      }
+    }
+    if (!resolved[lib_idx].host_path.empty()) {
       VLOG(1) << absl::Substitute("Resolved lib $0 to $1", lib_name,
-                                  container_libs[lib_idx].string());
-      break;
+                                  resolved[lib_idx].host_path.string());
     }
   }
-  return container_libs;
+  return resolved;
 }
 
-StatusOr<std::vector<std::filesystem::path>> FindHostPathForPIDLibs(
-    const std::vector<std::string_view>& lib_names, uint32_t pid, system::ProcParser* proc_parser) {
-  return FindHostPathForPIDLibs(lib_names, pid, proc_parser,
-                                HostPathForPIDPathSearchType::kSearchTypeEndsWith);
+StatusOr<std::vector<ResolvedPIDLib>> FindHostLibsForPID(
+    const std::vector<std::string_view>& lib_names, uint32_t pid, system::ProcParser* proc_parser,
+    HostPathForPIDPathSearchType search_type) {
+  std::vector<system::ProcParser::MapEntry> map_entries;
+  PX_RETURN_IF_ERROR(proc_parser->ParseProcPIDMaps(pid, &map_entries));
+  return MatchPIDLibsFromMaps(lib_names, pid, map_entries, search_type);
 }
 
 enum class SSLSocketFDAccess {
@@ -383,6 +699,9 @@ std::string ProbeFuncForSocketAccessMethod(std::string_view probe_fn,
 // Return error if something unexpected occurs.
 // Return 0 if nothing unexpected, but there is nothing to deploy (e.g. no OpenSSL detected).
 StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(uint32_t pid, bool* matched_lib) {
+  std::vector<system::ProcParser::MapEntry> map_entries;
+  PX_RETURN_IF_ERROR(proc_parser_->ParseProcPIDMaps(pid, &map_entries));
+
   int uprobe_count = 0;
   for (auto ssl_library_match : kLibSSLMatchers) {
     const auto libssl = ssl_library_match.libssl;
@@ -392,11 +711,11 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(uint32_t pid, bool
     const auto search_type = ssl_library_match.search_type;
 
     // Find paths to libssl.so and libcrypto.so for the pid, if they are in use (i.e. mapped).
-    PX_ASSIGN_OR_RETURN(const std::vector<std::filesystem::path> container_lib_paths,
-                        FindHostPathForPIDLibs(lib_names, pid, proc_parser_.get(), search_type));
+    const std::vector<ResolvedPIDLib> resolved_libs =
+        MatchPIDLibsFromMaps(lib_names, pid, map_entries, search_type);
 
-    const std::filesystem::path container_libssl = container_lib_paths[0];
-    const std::filesystem::path container_libcrypto = container_lib_paths[1];
+    const std::filesystem::path& container_libssl = resolved_libs[0].host_path;
+    const std::filesystem::path& container_libcrypto = resolved_libs[1].host_path;
 
     if ((container_libssl.empty() || container_libcrypto.empty())) {
       // Looks like this process doesn't have dynamic OpenSSL library installed, because it did not
@@ -428,31 +747,35 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(uint32_t pid, bool
     // the BPF map is updated. This value is cleaned up when the upid terminates.
     PX_UNUSED(openssl_source_map_->SetValue(pid, ssl_source));
 
-    // Only try probing .so files whose inode we haven't already set probes on.
-    const std::string binary_key = ProbedBinaryKey(container_libssl);
+    // Only try probing .so files whose backing inode we haven't already set probes on.
+    const std::string binary_key =
+        ResolveBackingBinaryKey(container_libssl, &resolved_libs[0].map_entry);
     if (openssl_probed_binaries_.contains(binary_key)) {
       continue;
     }
 
+    ScopedUProbeBatch batch(
+        bcc_, [this](const bpf_tools::UProbeSpec& s) { return LogAndAttachUProbe(s); });
     for (auto spec : kOpenSSLUProbes) {
       spec.binary_path = container_libssl.string();
       spec.probe_fn =
           ProbeFuncForSocketAccessMethod(spec.probe_fn, ssl_library_match.socket_fd_access);
 
-      PX_RETURN_IF_ERROR(LogAndAttachUProbe(spec));
-      ++uprobe_count;
+      PX_RETURN_IF_ERROR(batch.Attach(spec));
     }
+    batch.Commit();
+    uprobe_count += batch.count();
     openssl_probed_binaries_.insert(binary_key);
   }
   return uprobe_count;
 }
 
 StatusOr<int> UProbeManager::AttachWolfSSLUProbesOnDynamicLib(uint32_t pid, bool* matched_lib) {
-  PX_ASSIGN_OR_RETURN(const std::vector<std::filesystem::path> container_lib_paths,
-                      FindHostPathForPIDLibs({kLibWolfSSL}, pid, proc_parser_.get(),
-                                             HostPathForPIDPathSearchType::kSearchTypeContains));
+  PX_ASSIGN_OR_RETURN(const std::vector<ResolvedPIDLib> resolved_libs,
+                      FindHostLibsForPID({kLibWolfSSL}, pid, proc_parser_.get(),
+                                         HostPathForPIDPathSearchType::kSearchTypeContains));
 
-  const std::filesystem::path& container_libwolfssl = container_lib_paths[0];
+  const std::filesystem::path& container_libwolfssl = resolved_libs[0].host_path;
   if (container_libwolfssl.empty()) {
     return 0;
   }
@@ -467,17 +790,21 @@ StatusOr<int> UProbeManager::AttachWolfSSLUProbesOnDynamicLib(uint32_t pid, bool
 
   PX_UNUSED(openssl_source_map_->SetValue(pid, kLibWolfSSLSource));
 
-  const std::string binary_key = ProbedBinaryKey(container_libwolfssl);
+  const std::string binary_key =
+      ResolveBackingBinaryKey(container_libwolfssl, &resolved_libs[0].map_entry);
   if (wolfssl_probed_binaries_.contains(binary_key)) {
     return 0;
   }
 
+  ScopedUProbeBatch batch(bcc_,
+                          [this](const bpf_tools::UProbeSpec& s) { return LogAndAttachUProbe(s); });
   for (auto spec : kWolfSSLUProbes) {
     spec.binary_path = container_libwolfssl.string();
-    PX_RETURN_IF_ERROR(LogAndAttachUProbe(spec));
+    PX_RETURN_IF_ERROR(batch.Attach(spec));
   }
+  batch.Commit();
   wolfssl_probed_binaries_.insert(binary_key);
-  return kWolfSSLUProbes.size();
+  return batch.count();
 }
 
 namespace {
@@ -542,12 +869,15 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
           [](const ElfReader::SymbolInfo& sym) { return sym.address != 0 && sym.size > 0; })) {
     int attached = 0;
     if (!wolfssl_probed_binaries_.contains(binary_key)) {
+      ScopedUProbeBatch batch(
+          bcc_, [this](const bpf_tools::UProbeSpec& s) { return LogAndAttachUProbe(s); });
       for (auto spec : kWolfSSLUProbes) {
         spec.binary_path = host_proc_exe.string();
-        PX_RETURN_IF_ERROR(LogAndAttachUProbe(spec));
+        PX_RETURN_IF_ERROR(batch.Attach(spec));
       }
+      batch.Commit();
       wolfssl_probed_binaries_.insert(binary_key);
-      attached = kWolfSSLUProbes.size();
+      attached = batch.count();
     }
     static_tls_binaries_.emplace(binary_key, true);
     PX_UNUSED(openssl_source_map_->SetValue(pid, kStaticallyLinkedSource));
@@ -571,15 +901,18 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
     return 0;
   }
 
+  ScopedUProbeBatch batch(bcc_,
+                          [this](const bpf_tools::UProbeSpec& s) { return LogAndAttachUProbe(s); });
   for (auto spec : kOpenSSLUProbes) {
     spec.binary_path = host_proc_exe.string();
     spec.probe_fn = absl::StrCat(spec.probe_fn, "_syscall_fd_access");
-    PX_RETURN_IF_ERROR(LogAndAttachUProbe(spec));
+    PX_RETURN_IF_ERROR(batch.Attach(spec));
   }
+  batch.Commit();
   openssl_probed_binaries_.insert(binary_key);
   static_tls_binaries_.emplace(binary_key, true);
   PX_UNUSED(openssl_source_map_->SetValue(pid, kStaticallyLinkedSource));
-  return kOpenSSLUProbes.size();
+  return batch.count();
 }
 
 StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const uint32_t pid,
@@ -624,18 +957,21 @@ StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const uint32_t pid,
 
   // These probes are attached on OpenSSL dynamic library (if present) as well.
   // Here they are attached on statically linked OpenSSL library (eg. for node).
+  ScopedUProbeBatch openssl_batch(
+      bcc_, [this](const bpf_tools::UProbeSpec& s) { return LogAndAttachUProbe(s); });
   for (auto spec : kOpenSSLUProbes) {
     spec.binary_path = host_proc_exe.string();
-    PX_RETURN_IF_ERROR(LogAndAttachUProbe(spec));
+    PX_RETURN_IF_ERROR(openssl_batch.Attach(spec));
   }
 
   // These are node-specific probes.
   PX_ASSIGN_OR_RETURN(auto uprobe_tmpls, GetNodeOpensslUProbeTmpls(ver));
   PX_ASSIGN_OR_RETURN(auto elf_reader, ElfReader::Create(host_proc_exe));
   PX_ASSIGN_OR_RETURN(int count, AttachUProbeTmpl(uprobe_tmpls, host_proc_exe, elf_reader.get()));
+  openssl_batch.Commit();
 
   nodejs_binaries_.emplace(binary_key, symbol_offsets);
-  return kOpenSSLUProbes.size() + count;
+  return openssl_batch.count() + count;
 }
 
 StatusOr<int> UProbeManager::AttachGoTLSUProbes(
@@ -741,6 +1077,9 @@ void UProbeManager::CleanupPIDMaps(const absl::flat_hash_set<md::UPID>& deleted_
     PX_UNUSED(go_tls_symaddrs_map_->RemoveValue(pid.pid()));
     PX_UNUSED(go_http2_symaddrs_map_->RemoveValue(pid.pid()));
     PX_UNUSED(node_tlswrap_symaddrs_map_->RemoveValue(pid.pid()));
+    if (grpc_c_versions_map_ != nullptr) {
+      PX_UNUSED(grpc_c_versions_map_->RemoveValue(pid.pid()));
+    }
   }
   if (!wolfssl_probed_binaries_.empty() && wolfssl_fd_map_ != nullptr) {
     for (const auto& [key, _] : wolfssl_fd_map_->GetTableOffline(/*clear_table*/ false)) {
@@ -892,11 +1231,11 @@ StatusOr<int> UProbeManager::AttachGrpcCUProbesOnDynamicPythonLib(uint32_t pid) 
   const std::vector<std::string_view> lib_names = {kGrpcCPythonLibPrefix};
 
   // Find path to grpc-c shared object, if it's used (i.e. mapped).
-  PX_ASSIGN_OR_RETURN(const std::vector<std::filesystem::path> container_lib_paths,
-                      FindHostPathForPIDLibs(lib_names, pid, proc_parser_.get(),
-                                             HostPathForPIDPathSearchType::kSearchTypeContains));
+  PX_ASSIGN_OR_RETURN(const std::vector<ResolvedPIDLib> resolved_libs,
+                      FindHostLibsForPID(lib_names, pid, proc_parser_.get(),
+                                         HostPathForPIDPathSearchType::kSearchTypeContains));
 
-  const std::filesystem::path container_libgrpcc = container_lib_paths[0];
+  const std::filesystem::path& container_libgrpcc = resolved_libs[0].host_path;
 
   if (container_libgrpcc.empty()) {
     // Looks like this process doesn't have dynamic grpc-c library mapped.
@@ -908,8 +1247,9 @@ StatusOr<int> UProbeManager::AttachGrpcCUProbesOnDynamicPythonLib(uint32_t pid) 
                            pid);
   }
 
-  // Only try probing .so files whose inode we haven't already set probes on.
-  const std::string binary_key = ProbedBinaryKey(container_libgrpcc);
+  // Only try probing .so files whose backing inode we haven't already set probes on.
+  const std::string binary_key =
+      ResolveBackingBinaryKey(container_libgrpcc, &resolved_libs[0].map_entry);
   auto cached_it = grpc_c_probed_binaries_.find(binary_key);
   if (cached_it != grpc_c_probed_binaries_.end()) {
     PX_RETURN_IF_ERROR(grpc_c_versions_map_->SetValue(pid, cached_it->second));
@@ -938,34 +1278,39 @@ StatusOr<int> UProbeManager::AttachGrpcCUProbesOnDynamicPythonLib(uint32_t pid) 
   // This currently works only for non-stripped versions of the shared object.
   VLOG(1) << absl::Substitute("Attaching GRPC-C uprobes to $0 for pid $1",
                               container_libgrpcc.string(), pid);
+  ScopedUProbeBatch batch(bcc_,
+                          [this](const bpf_tools::UProbeSpec& s) { return bcc_->AttachUProbe(s); });
   for (auto spec : kGrpcCUProbes) {
     spec.binary_path = container_libgrpcc.string();
-    auto return_value = bcc_->AttachUProbe(spec);
+    auto return_value = batch.Attach(spec);
     if (!return_value.ok()) {
       LOG(WARNING) << absl::Substitute("Failed to attach gRPC-C probe $0 to pid $1 and file $2",
                                        spec.symbol, pid, container_libgrpcc.string());
+      PX_UNUSED(grpc_c_versions_map_->RemoveValue(pid));
       return return_value;
     }
   }
   bool attached_data_parser_parse_probe = false;
   for (auto spec : kGrpcCDataParserParseUProbes) {
     spec.binary_path = container_libgrpcc.string();
-    auto return_value = bcc_->AttachUProbe(spec);
+    auto return_value = batch.Attach(spec);
     if (return_value.ok()) {
       attached_data_parser_parse_probe = true;
       break;
     }
   }
   if (!attached_data_parser_parse_probe) {
+    PX_UNUSED(grpc_c_versions_map_->RemoveValue(pid));
     return error::Internal("Failed to attach a data parser parse probe, pid=$0.", pid);
   }
+  batch.Commit();
 
   grpc_c_probed_binaries_.emplace(binary_key, version);
 
   VLOG(1) << absl::Substitute("Successfully attached $0 gRPC-C probes to pid $1",
                               kGrpcCUProbes.size(), pid);
 
-  return kGrpcCUProbes.size() + 1;  // +1 for the data parser parse probe.
+  return batch.count();
 }
 
 int UProbeManager::DeployGrpcCUProbes(const absl::flat_hash_set<md::UPID>& pids) {

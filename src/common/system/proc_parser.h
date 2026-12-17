@@ -143,6 +143,9 @@ class ProcParser {
     uint64_t vmem_end = 0;
     std::string permissions;
     std::string offset;
+    uint32_t dev_major = 0;
+    uint32_t dev_minor = 0;
+    uint64_t inode = 0;
     std::string pathname;
 
     int64_t size_bytes = 0;
@@ -257,12 +260,27 @@ class ProcParser {
   Status ParseProcPIDSMaps(int32_t pid, std::vector<ProcessSMaps>* out) const;
 
   /**
+   * Lightweight entry for /proc/<pid>/maps (without /proc/<pid>/smaps memory counters).
+   */
+  struct MapEntry {
+    uint64_t vmem_start = 0;
+    uint64_t vmem_end = 0;
+    std::string permissions;
+    uint64_t offset = 0;
+    uint32_t dev_major = 0;
+    uint32_t dev_minor = 0;
+    uint64_t inode = 0;
+    std::string pathname;
+  };
+
+  /**
    * @param pid process id for which to search /proc/<pid>/maps
    * @param out A valid pointer to a vector that will contain the output structs.
    * @return Status containing a hash set of ProcessSMap objects representing all the content in
    * /proc/<pid>/maps
    **/
   Status ParseProcPIDMaps(int32_t pid, std::vector<ProcessSMaps>* out) const;
+  Status ParseProcPIDMaps(int32_t pid, std::vector<MapEntry>* out) const;
 
   /**
    * Parses /proc/<pid>/smaps_rollup for "PSS" the proportional set size memory usage.

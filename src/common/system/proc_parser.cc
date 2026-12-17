@@ -516,6 +516,13 @@ Status ProcParser::ParseProcMapsFile(int32_t pid, std::string filename,
       smap_info.vmem_end = std::strtoull(vmem[1].data(), NULL, 16);
       smap_info.permissions = std::string(split[1]);
       smap_info.offset = split[2];
+      std::vector<std::string_view> dev_parts =
+          absl::StrSplit(split[3], absl::MaxSplits(':', 1), absl::SkipWhitespace());
+      if (dev_parts.size() == 2) {
+        PX_UNUSED(absl::SimpleHexAtoi(dev_parts[0], &smap_info.dev_major));
+        PX_UNUSED(absl::SimpleHexAtoi(dev_parts[1], &smap_info.dev_minor));
+      }
+      PX_UNUSED(absl::SimpleAtoi(split[4], &smap_info.inode));
       smap_info.pathname = "[anonymous]";
       if (split.size() == kProcMapNumFields) {
         smap_info.pathname = absl::StripAsciiWhitespace(split[kProcMapNumFields - 1]);
@@ -530,6 +537,45 @@ Status ProcParser::ParseProcMapsFile(int32_t pid, std::string filename,
 
 Status ProcParser::ParseProcPIDMaps(int32_t pid, std::vector<ProcessSMaps>* out) const {
   return this->ParseProcMapsFile(pid, "maps", out);
+}
+
+Status ProcParser::ParseProcPIDMaps(int32_t pid, std::vector<MapEntry>* out) const {
+  CHECK(out != nullptr);
+  static constexpr int kProcMapNumFields = 6;
+  const std::filesystem::path proc_pid_maps_path = ProcPidPath(pid, "maps");
+  PX_ASSIGN_OR_RETURN(std::string content, px::ReadFileToString(proc_pid_maps_path));
+
+  for (std::string_view line : absl::StrSplit(content, '\n', absl::SkipWhitespace())) {
+    std::vector<std::string_view> split =
+        absl::StrSplit(line, absl::MaxSplits(' ', kProcMapNumFields - 1), absl::SkipWhitespace());
+    if (split.size() < kProcMapNumFields - 1) {
+      return error::Internal("Failed to parse file: $0.", proc_pid_maps_path.string());
+    }
+    std::vector<std::string_view> vmem =
+        absl::StrSplit(split[0], absl::MaxSplits('-', 1), absl::SkipWhitespace());
+    if (vmem.size() != 2) {
+      return error::Internal("Failed to parse vmem range in file: $0.",
+                             proc_pid_maps_path.string());
+    }
+
+    MapEntry& entry = out->emplace_back();
+    PX_UNUSED(absl::SimpleHexAtoi(vmem[0], &entry.vmem_start));
+    PX_UNUSED(absl::SimpleHexAtoi(vmem[1], &entry.vmem_end));
+    entry.permissions = std::string(split[1]);
+    PX_UNUSED(absl::SimpleHexAtoi(split[2], &entry.offset));
+
+    std::vector<std::string_view> dev_parts =
+        absl::StrSplit(split[3], absl::MaxSplits(':', 1), absl::SkipWhitespace());
+    if (dev_parts.size() == 2) {
+      PX_UNUSED(absl::SimpleHexAtoi(dev_parts[0], &entry.dev_major));
+      PX_UNUSED(absl::SimpleHexAtoi(dev_parts[1], &entry.dev_minor));
+    }
+    PX_UNUSED(absl::SimpleAtoi(split[4], &entry.inode));
+    if (split.size() == kProcMapNumFields) {
+      entry.pathname = std::string(absl::StripAsciiWhitespace(split[kProcMapNumFields - 1]));
+    }
+  }
+  return Status::OK();
 }
 
 Status ProcParser::ParseProcPIDSMaps(int32_t pid, std::vector<ProcessSMaps>* out) const {

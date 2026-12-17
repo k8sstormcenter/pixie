@@ -214,7 +214,7 @@ DEFINE_int32(stirling_conn_stats_unattributed_max,
              "The most conn_stats keys held at once (see stirling_conn_stats_unattributed_hold_s). "
              "Past it, the stats of another unknown process are dropped at once and counted.");
 
-DEFINE_uint32(stirling_bpf_loop_limit, 41,
+DEFINE_uint32(stirling_bpf_loop_limit, 34,
               "The maximum number of iovecs to capture for syscalls. "
               "Set conservatively for older kernels by default to keep the instruction count below "
               "BPF's limit for version 4 kernels (4096 per probe).");

@@ -23,13 +23,13 @@
 
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/symaddrs.h"
 
-// Key: SSL object pointer.
+// Key: {TGID, SSL object pointer}.
 // Value: Associated TLSWrap object pointer.
-BPF_HASH(node_ssl_tls_wrap_map, void*, void*);
+BPF_TABLE("lru_hash", struct tgid_ptr_key_t, void*, node_ssl_tls_wrap_map, 10240);
 
 // Tracks the currently-in-progress TLSWrap member function's this pointer, i.e., the pointer to the
 // TLSWrap object.
-BPF_HASH(active_TLSWrap_memfn_this, uint64_t, void*);
+BPF_TABLE("lru_hash", uint64_t, void*, active_TLSWrap_memfn_this, 10240);
 
 // Maps that communicates the offsets of symbols related to reading file descriptor from TLSWrap
 // pointer of a node executable.
@@ -56,9 +56,13 @@ static __inline void update_node_ssl_tls_wrap_map(void* ssl) {
   }
 
   // The TLSWrap object associated with SSL object might change. So even if node_ssl_tls_wrap_map
-  // might already have value for &ssl, we still blindly update to the new one.
+  // might already have value for {tgid, ssl}, we still blindly update to the new one.
   // TODO(yzhao): Investigate how SSL can associate with different TLSWrap objects.
-  node_ssl_tls_wrap_map.update(&ssl, &tls_wrap);
+  struct tgid_ptr_key_t key = {};
+  key.tgid = bpf_get_current_pid_tgid() >> 32;
+  key.pad = 0;
+  key.ptr = ssl;
+  node_ssl_tls_wrap_map.update(&key, &tls_wrap);
 }
 
 // Reads fd by chasing pointers fields and offsets starting from the pointer to a TLSWrap object.
@@ -104,13 +108,17 @@ static __inline int32_t get_fd_from_tlswrap_ptr(const struct node_tlswrap_symadd
 // * Get TLSWrap object's address from node_ssl_tls_wrap_map
 // * Get FD from TLSWrap object, with fields' offsets from userspace
 static __inline int32_t get_fd_node(uint32_t tgid, void* ssl) {
-  void** tls_wrap_ptr = node_ssl_tls_wrap_map.lookup(&ssl);
-  if (tls_wrap_ptr == NULL) {
+  const struct node_tlswrap_symaddrs_t* symaddrs = node_tlswrap_symaddrs_map.lookup(&tgid);
+  if (symaddrs == NULL) {
     return kInvalidFD;
   }
 
-  const struct node_tlswrap_symaddrs_t* symaddrs = node_tlswrap_symaddrs_map.lookup(&tgid);
-  if (symaddrs == NULL) {
+  struct tgid_ptr_key_t key = {};
+  key.tgid = tgid;
+  key.pad = 0;
+  key.ptr = ssl;
+  void** tls_wrap_ptr = node_ssl_tls_wrap_map.lookup(&key);
+  if (tls_wrap_ptr == NULL) {
     return kInvalidFD;
   }
 

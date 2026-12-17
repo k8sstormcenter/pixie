@@ -23,7 +23,9 @@
 #include <algorithm>
 #include <map>
 #include <string>
+#include <utility>
 
+#include <absl/hash/hash.h>
 #include <absl/strings/substitute.h>
 #include <magic_enum/magic_enum.hpp>
 
@@ -48,3 +50,16 @@ inline bool operator==(const struct conn_id_t& a, const struct conn_id_t& b) {
 }
 
 inline bool operator!=(const struct conn_id_t& a, const struct conn_id_t& b) { return !(a == b); }
+
+inline bool operator==(const struct tgid_ptr_key_t& a, const struct tgid_ptr_key_t& b) {
+  return a.tgid == b.tgid && a.pad == b.pad && a.ptr == b.ptr;
+}
+
+inline bool operator!=(const struct tgid_ptr_key_t& a, const struct tgid_ptr_key_t& b) {
+  return !(a == b);
+}
+
+template <typename H>
+H AbslHashValue(H h, const struct tgid_ptr_key_t& key) {
+  return H::combine(std::move(h), key.tgid, key.pad, key.ptr);
+}

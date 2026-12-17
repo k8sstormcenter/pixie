@@ -74,50 +74,45 @@ BPF_HASH(conn_disabled_map, uint64_t, uint64_t);
 // Map from thread to its ongoing accept() syscall's input argument.
 // Tracks accept() call from entry -> exit.
 // Key is {tgid, pid}.
-BPF_HASH(active_accept_args_map, uint64_t, struct accept_args_t);
+BPF_TABLE("lru_hash", uint64_t, struct accept_args_t, active_accept_args_map, 10240);
 
 // Map from thread to its ongoing connect() syscall's input argument.
 // Tracks connect() call from entry -> exit.
 // Key is {tgid, pid}.
-BPF_HASH(active_connect_args_map, uint64_t, struct connect_args_t);
+BPF_TABLE("lru_hash", uint64_t, struct connect_args_t, active_connect_args_map, 10240);
 
 // Map from thread to its sock* struct. This facilitates capturing
 // the local address of a tcp socket during connect() syscalls.
 // Key is {tgid, pid}.
-BPF_HASH(tcp_connect_args_map, uint64_t, struct sock*);
+BPF_TABLE("lru_hash", uint64_t, struct sock*, tcp_connect_args_map, 10240);
 
 // Map from thread to its ongoing write() syscall's input argument.
 // Tracks write() call from entry -> exit.
 // Key is {tgid, pid}.
-BPF_HASH(active_write_args_map, uint64_t, struct data_args_t);
+BPF_TABLE("lru_hash", uint64_t, struct data_args_t, active_write_args_map, 10240);
 
 // Map from thread to its ongoing read() syscall's input argument.
 // Tracks read() call from entry -> exit.
 // Key is {tgid, pid}.
-BPF_HASH(active_read_args_map, uint64_t, struct data_args_t);
-
-struct nested_syscall_fd_t {
-  int fd;
-  bool mismatched_fds;
-};
+BPF_TABLE("lru_hash", uint64_t, struct data_args_t, active_read_args_map, 10240);
 
 // Map used to verify if SSL_write or SSL_read are on the stack during a syscall in
 // order to propagate the socket fd back to the SSL_write and SSL_read return probes.
 // Key is pid tgid.
 // Value is nested_syscall_fd struct.
-BPF_HASH(ssl_user_space_call_map, uint64_t, struct nested_syscall_fd_t);
+BPF_TABLE("lru_hash", uint64_t, struct nested_syscall_fd_t, ssl_user_space_call_map, 10240);
 
 BPF_HASH(openssl_source_map, uint32_t, enum ssl_source_t);
 
 // Map from thread to its ongoing close() syscall's input argument.
 // Tracks close() call from entry -> exit.
 // Key is {tgid, pid}.
-BPF_HASH(active_close_args_map, uint64_t, struct close_args_t);
+BPF_TABLE("lru_hash", uint64_t, struct close_args_t, active_close_args_map, 10240);
 
 // Map from thread to its ongoing sendfile syscall's input argument.
 // Tracks sendfile() call from entry -> exit.
 // Key is {tgid, pid}.
-BPF_HASH(active_sendfile_args_map, uint64_t, struct sendfile_args_t);
+BPF_TABLE("lru_hash", uint64_t, struct sendfile_args_t, active_sendfile_args_map, 10240);
 
 // BPF programs are limited to a 512-byte stack. We store this value per CPU
 // and use it as a heap allocated value.
@@ -179,6 +174,17 @@ static __inline void set_conn_as_ssl(uint32_t tgid, int32_t fd, enum ssl_source_
   conn_info->ssl_source = ssl_source;
 }
 
+// Reads the current task's start_boottime (or real_start_time on Linux < 5.5) in nanoseconds.
+// Avoids group_leader dereference and clock_t division to keep hot syscall return probes lean,
+// while uniquely identifying each task across (tgid, pid) reuse after SIGKILL.
+static __inline uint64_t get_task_start_boottime() {
+  const struct task_struct* task = (const struct task_struct*)bpf_get_current_task();
+  uint64_t start_boottime_offset = task_struct_start_boottime_offset();
+  uint64_t start_boottime = 0;
+  bpf_probe_read(&start_boottime, sizeof(uint64_t), (const uint8_t*)task + start_boottime_offset);
+  return start_boottime;
+}
+
 // Writes the syscall fd to a BPF map key created by an active tls call (the SSL_write/SSL_read
 // probes and ensures that set_conn_as_ssl is called for the tgid and pid. The majority of syscall
 // probes should call this on function entry, however, there are certain probes which are
@@ -187,19 +193,29 @@ static __inline void set_conn_as_ssl(uint32_t tgid, int32_t fd, enum ssl_source_
 // first via sock_event).
 static __inline void propagate_fd_to_user_space_call(uint64_t pid_tgid, int fd) {
   struct nested_syscall_fd_t* nested_syscall_fd_ptr = ssl_user_space_call_map.lookup(&pid_tgid);
-  if (nested_syscall_fd_ptr != NULL) {
-    int current_fd = nested_syscall_fd_ptr->fd;
-    if (current_fd == kInvalidFD) {
-      nested_syscall_fd_ptr->fd = fd;
-    } else if (current_fd != fd) {
-      // Found two different fds during a single SSL_write/SSL_read call. This invalidates
-      // our tls tracing assumptions and must be recorded.
-      nested_syscall_fd_ptr->mismatched_fds = true;
-    }
-
-    uint32_t tgid = pid_tgid >> 32;
-    set_conn_as_ssl(tgid, fd, get_ssl_source(tgid));
+  if (nested_syscall_fd_ptr == NULL) {
+    return;
   }
+
+  // If the prior task with this (tgid, pid) was killed (e.g. SIGKILL) mid-SSL_read/SSL_write,
+  // its uretprobe never ran. Evict the stale entry immediately so a recycled plaintext task
+  // never gets its socket fd poisoned as SSL.
+  if (nested_syscall_fd_ptr->start_boottime != get_task_start_boottime()) {
+    ssl_user_space_call_map.delete(&pid_tgid);
+    return;
+  }
+
+  int current_fd = nested_syscall_fd_ptr->fd;
+  if (current_fd == kInvalidFD) {
+    nested_syscall_fd_ptr->fd = fd;
+  } else if (current_fd != fd) {
+    // Found two different fds during a single SSL_write/SSL_read call. This invalidates
+    // our tls tracing assumptions and must be recorded.
+    nested_syscall_fd_ptr->mismatched_fds = 1;
+  }
+
+  uint32_t tgid = pid_tgid >> 32;
+  set_conn_as_ssl(tgid, fd, get_ssl_source(tgid));
 }
 
 static __inline struct socket_data_event_t* fill_socket_data_event(

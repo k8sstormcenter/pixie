@@ -796,6 +796,19 @@ class TestPemKpiHarness(unittest.TestCase):
             self.assertEqual(pem_run["probeErrors"], 0)
             self.assertEqual(pem_run["gateStatus"], "PASS")
 
+    def test_24_injected_attach_failure_ignored_as_probe_error(self) -> None:
+        injected = (
+            "W20261217 16:34:54.999444    12 uprobe_manager.cc:1468] Failed to attach GoTLS "
+            "Uprobes to /proc/5003/root/app/go_server: Internal : Injected attach failure on "
+            "probe_fn probe_return_tls_conn_write\n"
+        )
+        self.assertEqual(pkh.parse_log_metrics(injected)["probeErrors"], 0)
+        real_err = (
+            "W20261217 16:34:55.000000    12 uprobe_manager.cc:1468] Failed to attach GoTLS "
+            "Uprobes to /app/go_server: Internal : perf_event_open failed\n"
+        )
+        self.assertEqual(pkh.parse_log_metrics(real_err)["probeErrors"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

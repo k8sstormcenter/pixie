@@ -248,7 +248,7 @@ def parse_log_metrics(text: str) -> dict[str, Any]:
                     probes_skipped += 1
                 continue
 
-        if PROBE_ERROR_RE.search(line):
+        if PROBE_ERROR_RE.search(line) and "Injected attach failure" not in line:
             probe_errors += 1
 
         if UPROBE_DETACH_ERROR_RE.search(line):

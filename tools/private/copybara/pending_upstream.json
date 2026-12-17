@@ -169,6 +169,25 @@
       "new_files": [
         "src/stirling/source_connectors/socket_tracer/bcc_bpf/wolfssl_trace.c"
       ]
+    },
+    {
+      "id": "mongodb-op-compressed",
+      "upstream_pr": null,
+      "title": "Support MongoDB OP_COMPRESSED frames and harden wire protocol parsing",
+      "branch": "upstream-pr/mongodb-op-compressed",
+      "modified_files": [
+        "src/stirling/source_connectors/socket_tracer/mongodb_trace_bpf_test.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/mongodb/BUILD.bazel",
+        "src/stirling/source_connectors/socket_tracer/protocols/mongodb/decode.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/mongodb/decode.h",
+        "src/stirling/source_connectors/socket_tracer/protocols/mongodb/parse.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/mongodb/parse_test.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/mongodb/stitcher.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/mongodb/stitcher_test.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/mongodb/types.h",
+        "src/stirling/source_connectors/socket_tracer/testing/containers/mongodb/client.py"
+      ],
+      "new_files": []
     }
   ]
 }

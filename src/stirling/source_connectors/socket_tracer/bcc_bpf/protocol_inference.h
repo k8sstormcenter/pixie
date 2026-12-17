@@ -346,6 +346,9 @@ static __inline enum message_type_t infer_mysql_message(const char* buf, size_t 
   // Be careful, though: trade-off is higher rates of false positives.
   if (com == kComConnect || com == kComQuery || com == kComStmtPrepare || com == kComStmtExecute ||
       com == kComStmtClose) {
+    if (use_prev_buf && conn_info->protocol == kProtocolUnknown) {
+      conn_info->prepend_length_header = true;
+    }
     return kRequest;
   }
   return kUnknown;
@@ -741,12 +744,16 @@ static __inline struct protocol_message_t infer_protocol(const char* buf, size_t
     inferred_message.protocol = kProtocolNATS;
   }
 
-  conn_info->prev_count = count;
-  if (count == 4) {
-    conn_info->prev_buf[0] = buf[0];
-    conn_info->prev_buf[1] = buf[1];
-    conn_info->prev_buf[2] = buf[2];
-    conn_info->prev_buf[3] = buf[3];
+  if (conn_info->prepend_length_header) {
+    conn_info->prev_count = 0;
+  } else {
+    conn_info->prev_count = count;
+    if (count == 4) {
+      conn_info->prev_buf[0] = buf[0];
+      conn_info->prev_buf[1] = buf[1];
+      conn_info->prev_buf[2] = buf[2];
+      conn_info->prev_buf[3] = buf[3];
+    }
   }
 
   return inferred_message;

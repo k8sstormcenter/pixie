@@ -83,6 +83,14 @@ struct conn_id_t {
   uint64_t tsid;
 };
 
+// Process-scoped pointer key for user-space object maps (e.g. Go HPACK encoder, NodeJS SSL*).
+// Explicit pad field ensures zero unnamed padding holes on the BPF stack across kernels >= 4.14.
+struct tgid_ptr_key_t {
+  uint32_t tgid;
+  uint32_t pad;
+  const void* ptr;
+};
+
 // Specifies the corresponding indexes of the entries of a per-cpu array.
 enum control_value_index_t {
   // This specify one pid to monitor. This is used during test to eliminate noise.

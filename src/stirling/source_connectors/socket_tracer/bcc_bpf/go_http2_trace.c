@@ -53,16 +53,18 @@ BPF_HASH(http2_symaddrs_map, uint32_t, struct go_http2_symaddrs_t);
 
 // This map is used to help extract HTTP2 headers from the net/http library.
 // The tracing process requires multiple probes:
-//  - The primary probe collects context and sets this map entry.
-//  - Dependent probes trace functions called by the primary function;
-//    these read the map to get the context.
-//  - The return probe of the primary function deletes the map entry.
+//  - The primary probe (writeFrame) collects context and updates this map entry.
+//  - Dependent probes trace (*hpack.Encoder).WriteField called multiple times synchronously
+//    within writeFrame; these read the map to join each header field with its stream/conn context.
+//  - Keying by {tgid, encoder_ptr} prevents cross-process Go heap pointer collisions, and using
+//    lru_hash bounds capacity without requiring a Go uretprobe.
 //
-// Key: encoder instance pointer
+// Key: {tgid, encoder instance pointer}
 // Value: Header attributes (e.g. stream_id, fd)
-BPF_HASH(active_write_headers_frame_map, void*, struct go_grpc_event_attr_t);
+BPF_TABLE("lru_hash", struct tgid_ptr_key_t, struct go_grpc_event_attr_t,
+          active_write_headers_frame_map, 10240);
 
-BPF_HASH(active_read_frame_framer_map, struct tgid_goid_t, void*);
+BPF_TABLE("lru_hash", struct tgid_goid_t, void*, active_read_frame_framer_map, 10240);
 
 // Meaning of flag bits in FrameHeader flags.
 // https://github.com/golang/net/blob/master/http2/frame.go
@@ -261,10 +263,14 @@ static __inline void submit_headers(struct pt_regs* ctx, enum http2_probe_type_t
 }
 
 static __inline void submit_header(struct pt_regs* ctx, enum http2_probe_type_t probe_type,
-                                   enum grpc_event_type_t type, void* encoder_ptr,
+                                   enum grpc_event_type_t type, uint32_t tgid, void* encoder_ptr,
                                    struct gostring* name_ptr, struct gostring* value_ptr,
                                    const struct go_http2_symaddrs_t* symaddrs) {
-  struct go_grpc_event_attr_t* attr = active_write_headers_frame_map.lookup(&encoder_ptr);
+  struct tgid_ptr_key_t key = {};
+  key.tgid = tgid;
+  key.pad = 0;
+  key.ptr = encoder_ptr;
+  struct go_grpc_event_attr_t* attr = active_write_headers_frame_map.lookup(&key);
   if (attr == NULL) {
     return;
   }
@@ -705,8 +711,8 @@ int probe_hpack_header_encoder(struct pt_regs* ctx) {
   // Process
   // ------------------------------------------------------
 
-  submit_header(ctx, k_probe_hpack_header_encoder, kHeaderEventWrite, encoder_ptr, &name, &value,
-                symaddrs);
+  submit_header(ctx, k_probe_hpack_header_encoder, kHeaderEventWrite, tgid, encoder_ptr, &name,
+                &value, symaddrs);
 
   return 0;
 }
@@ -800,10 +806,15 @@ int probe_http_http2writeResHeaders_write_frame(struct pt_regs* ctx) {
 
   // We don't have the header values yet, and they are not easy to get from this probe,
   // so we just stash the information collected so far.
-  // A separate probe, on the hpack encoder monitors the headers being encoded,
+  // A separate probe on the hpack encoder monitors the headers being encoded,
   // and joins that information with the stashed information collected here.
-  // The key is the encoder instance.
-  active_write_headers_frame_map.update(&henc_addr, &attr);
+  // Keyed by {tgid, encoder instance} in an lru_hash so multi-header frames retain context across
+  // all synchronous WriteField calls while closed connections are bounded by LRU eviction.
+  struct tgid_ptr_key_t key = {};
+  key.tgid = tgid;
+  key.pad = 0;
+  key.ptr = henc_addr;
+  active_write_headers_frame_map.update(&key, &attr);
 
   // TODO(oazizi): Content beyond this point needs to move to return probe of the same function.
 
@@ -824,10 +835,6 @@ int probe_http_http2writeResHeaders_write_frame(struct pt_regs* ctx) {
 
     go_grpc_events.perf_submit(ctx, event, sizeof(*event));
   }
-
-  // TODO(oazizi): We are leaking BPF map entries until this line is activated,
-  // which can only happen once we have return probes enabled.
-  // active_write_headers_frame_map.update(&henc_addr, &attr);
 
   return 0;
 }

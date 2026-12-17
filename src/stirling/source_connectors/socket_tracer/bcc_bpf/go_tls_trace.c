@@ -37,7 +37,7 @@ struct go_tls_conn_args {
 // Key is tgid + goid (goroutine id).
 // Value is a pointer to the argument to the crypto/tls.(*Conn) Write and Read functions.
 // This map is used to connect arguments to return values.
-BPF_HASH(active_tls_conn_op_map, struct tgid_goid_t, struct go_tls_conn_args);
+BPF_TABLE("lru_hash", struct tgid_goid_t, struct go_tls_conn_args, active_tls_conn_op_map, 10240);
 
 // Probe for the crypto/tls library's write.
 //

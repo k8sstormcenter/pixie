@@ -506,6 +506,296 @@ class TestPemKpiHarness(unittest.TestCase):
         self.assertEqual(ok, 2)
         self.assertEqual(bad, 1)
 
+    def test_17_uprobe_stress_suite_and_full_pem_kpi_kv_parsing(self) -> None:
+        self.assertIn("uprobe-stress", pkh.VALID_SUITES)
+        kpi_line = (
+            "PEM_KPI: uprobe_detach_errors=0 leaked_perf_event_fds=0 "
+            "uprobe_survival_pct=100.0 uprobe_duplicate_factor=1.0 churn_cycles=50 "
+            "bpf_map_entries_delta=0 rss_delta_mib=1.2 open_fds_delta=0 "
+            "split_header_queries_captured=25\n"
+        )
+        metrics = pkh.parse_log_metrics(kpi_line)
+        self.assertEqual(metrics["uprobeDetachErrors"], 0)
+        self.assertEqual(metrics["leakedPerfEventFds"], 0)
+        self.assertEqual(metrics["uprobeSurvivalPct"], 100.0)
+        self.assertEqual(metrics["uprobeDuplicateFactor"], 1.0)
+        self.assertEqual(metrics["churnCyclesCompleted"], 50)
+        self.assertEqual(metrics["bpfMapEntriesDelta"], 0)
+        self.assertEqual(metrics["rssDeltaMib"], 1.2)
+        self.assertEqual(metrics["openFdsDelta"], 0)
+        self.assertEqual(metrics["splitHeaderQueriesCaptured"], 25)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_label = "//src/stirling/source_connectors/socket_tracer:uprobe_manager_bpf_test"
+            (root / "results.txt").write_text(
+                f"qemu-bpf 6.8.12 {target_label} PASSED in 3.0s\n",
+                encoding="utf-8",
+            )
+            lf = (
+                root
+                / "bazel-testlogs"
+                / "src"
+                / "stirling"
+                / "source_connectors"
+                / "socket_tracer"
+                / "uprobe_manager_bpf_test"
+                / "test.log"
+            )
+            lf.parent.mkdir(parents=True, exist_ok=True)
+            lf.write_text(kpi_line, encoding="utf-8")
+
+            pem_run, _ = pkh.score_artifact_dir(
+                root,
+                suite="uprobe-stress",
+                min_churn_cycles=50,
+            )
+            self.assertEqual(pem_run["suite"], "uprobe-stress")
+            self.assertEqual(pem_run["uprobeDetachErrors"], 0)
+            self.assertEqual(pem_run["leakedPerfEventFds"], 0)
+            self.assertEqual(pem_run["uprobeSurvivalPct"], 100.0)
+            self.assertEqual(pem_run["uprobeDuplicateFactor"], 1.0)
+            self.assertEqual(pem_run["churnCyclesCompleted"], 50)
+            self.assertEqual(pem_run["bpfMapEntriesDelta"], 0)
+            self.assertEqual(pem_run["rssDeltaMib"], 1.2)
+            self.assertEqual(pem_run["openFdsDelta"], 0)
+            self.assertEqual(pem_run["splitHeaderQueriesCaptured"], 25)
+            self.assertEqual(pem_run["gateStatus"], "PASS")
+
+    def test_18_uprobe_detach_errors_regex_kv_telemetry_and_gate(self) -> None:
+        log_regex_only = (
+            "Failed to detach uprobe p_ssl_write\n"
+            "Unable to detach uprobe p_ssl_read\n"
+            "Unable to detach kprobe p_sys_open\n"
+            "failed to close perf event FDs for pid 42\n"
+        )
+        m1 = pkh.parse_log_metrics(log_regex_only)
+        self.assertEqual(m1["uprobeDetachErrors"], 4)
+
+        # Summary PEM_KPI matching regex count should not double-count
+        m2 = pkh.parse_log_metrics(log_regex_only + "PEM_KPI: uprobe_detach_errors=4\n")
+        self.assertEqual(m2["uprobeDetachErrors"], 4)
+
+        # PEM_KPI reporting additional silent detach errors takes the max
+        m3 = pkh.parse_log_metrics("PEM_KPI: uprobe_detach_errors=2\n")
+        self.assertEqual(m3["uprobeDetachErrors"], 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "results.txt").write_text(
+                "qemu-bpf 6.8.12 //src/stirling:uprobe_manager_bpf_test PASSED in 1.0s\n",
+                encoding="utf-8",
+            )
+            lf = root / "bazel-testlogs" / "src" / "stirling" / "uprobe_manager_bpf_test" / "test.log"
+            lf.parent.mkdir(parents=True, exist_ok=True)
+            lf.write_text("Failed to detach uprobe p_go_tls\n", encoding="utf-8")
+
+            fail_run, _ = pkh.score_artifact_dir(root)
+            self.assertEqual(fail_run["uprobeDetachErrors"], 1)
+            self.assertEqual(fail_run["gateStatus"], "FAIL")
+            self.assertIn("uprobeDetachErrors=1", fail_run["failReason"])
+
+            (root / "telemetry.json").write_text(
+                json.dumps({"uprobeDetachErrors": 0}), encoding="utf-8"
+            )
+            override_run, _ = pkh.score_artifact_dir(root)
+            self.assertEqual(override_run["uprobeDetachErrors"], 0)
+            self.assertEqual(override_run["gateStatus"], "PASS")
+
+    def test_19_pmu_leaked_perf_event_fds_on_modern_kernels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "results.txt").write_text(
+                "qemu-bpf 6.8.12 //src/stirling:uprobe_manager_bpf_test PASSED in 1.5s\n",
+                encoding="utf-8",
+            )
+            # On >= 4.17 kernels using PMU perf_event_open, debugfs uprobe_events stays empty
+            (root / "uprobe_events_before.txt").write_text("", encoding="utf-8")
+            (root / "uprobe_events_after.txt").write_text("", encoding="utf-8")
+            lf = root / "bazel-testlogs" / "src" / "stirling" / "uprobe_manager_bpf_test" / "test.log"
+            lf.parent.mkdir(parents=True, exist_ok=True)
+            lf.write_text("PEM_KPI: leaked_perf_event_fds=3\n", encoding="utf-8")
+
+            pem_run, _ = pkh.score_artifact_dir(root)
+            self.assertEqual(pem_run["leakedUprobes"], 0)
+            self.assertEqual(pem_run["leakedPerfEventFds"], 3)
+            self.assertEqual(pem_run["leakedTotal"], 3)
+            self.assertEqual(pem_run["gateStatus"], "FAIL")
+            self.assertIn("leakedPerfEventFds=3", pem_run["failReason"])
+
+    def test_20_uprobe_survival_pct_and_overlayfs_duplicate_factor_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "results.txt").write_text(
+                "qemu-bpf 6.8.12 //src/stirling:t1 PASSED in 1.0s\n"
+                "qemu-bpf 6.8.12 //src/stirling:t2 PASSED in 1.0s\n",
+                encoding="utf-8",
+            )
+            lf1 = root / "bazel-testlogs" / "src" / "stirling" / "t1" / "test.log"
+            lf2 = root / "bazel-testlogs" / "src" / "stirling" / "t2" / "test.log"
+            lf1.parent.mkdir(parents=True, exist_ok=True)
+            lf2.parent.mkdir(parents=True, exist_ok=True)
+
+            # Default None when neither survival nor duplicate factor emitted
+            lf1.write_text("Number of uprobes deployed = 2\n", encoding="utf-8")
+            lf2.write_text("Number of uprobes deployed = 2\n", encoding="utf-8")
+            base_run, _ = pkh.score_artifact_dir(root)
+            self.assertIsNone(base_run["uprobeSurvivalPct"])
+            self.assertIsNone(base_run["uprobeDuplicateFactor"])
+            self.assertEqual(base_run["gateStatus"], "PASS")
+
+            # 100.0% survival and 1.0x (within 1e-6) duplicate factor pass
+            lf1.write_text(
+                "PEM_KPI: uprobe_survival_pct=100.0 uprobe_duplicate_factor=1.0000001\n",
+                encoding="utf-8",
+            )
+            pass_run, _ = pkh.score_artifact_dir(root)
+            self.assertEqual(pass_run["gateStatus"], "PASS")
+
+            # Worst-case aggregation across targets: min survival (85.0%) and max |dup - 1.0| (3.0x overlayfs)
+            lf1.write_text(
+                "PEM_KPI: uprobe_survival_pct=100.0 uprobe_duplicate_factor=1.0\n",
+                encoding="utf-8",
+            )
+            lf2.write_text(
+                "PEM_KPI: uprobe_survival_pct=85.0 uprobe_duplicate_factor=3.0\n",
+                encoding="utf-8",
+            )
+            fail_run, _ = pkh.score_artifact_dir(root)
+            self.assertEqual(fail_run["uprobeSurvivalPct"], 85.0)
+            self.assertEqual(fail_run["uprobeDuplicateFactor"], 3.0)
+            self.assertEqual(fail_run["gateStatus"], "FAIL")
+            self.assertIn("uprobeSurvivalPct=85.0<100.0", fail_run["failReason"])
+            self.assertIn("uprobeDuplicateFactor=3.0!=1.0", fail_run["failReason"])
+
+    def test_21_churn_cycles_bpf_map_delta_open_fds_delta_and_rss_cap_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "results.txt").write_text(
+                "qemu-bpf 6.8.12 //src/stirling:stress_test PASSED in 2.0s\n",
+                encoding="utf-8",
+            )
+            lf = root / "bazel-testlogs" / "src" / "stirling" / "stress_test" / "test.log"
+            lf.parent.mkdir(parents=True, exist_ok=True)
+            lf.write_text(
+                "RSS: 256.0 MiB\n"
+                "PEM_KPI: churn_cycles=30 bpf_map_entries_delta=5 open_fds_delta=2\n",
+                encoding="utf-8",
+            )
+
+            fail_run, _ = pkh.score_artifact_dir(
+                root,
+                min_churn_cycles=50,
+                max_map_delta=0,
+                max_rss_mib=200.0,
+            )
+            self.assertEqual(fail_run["gateStatus"], "FAIL")
+            self.assertIn("churnCyclesCompleted=30<50", fail_run["failReason"])
+            self.assertIn("bpfMapEntriesDelta=5>0", fail_run["failReason"])
+            self.assertIn("openFdsDelta=2>0", fail_run["failReason"])
+            self.assertIn("pemRssMib=256.0>200.0", fail_run["failReason"])
+
+            pass_run, _ = pkh.score_artifact_dir(
+                root,
+                min_churn_cycles=30,
+                max_map_delta=5,
+                max_open_fds_delta=2,
+                max_rss_mib=300.0,
+            )
+            self.assertEqual(pass_run["gateStatus"], "PASS")
+
+    def test_22_multi_kernel_coverage_fields_and_min_kernels_passed_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clang_dir = root / "testlogs-clang"
+            clang_dir.mkdir()
+            (clang_dir / "results.txt").write_text(
+                "clang host //src/stirling:parse_test PASSED in 0.5s\n",
+                encoding="utf-8",
+            )
+            for idx, kern in enumerate(("4.14.254", "5.10.224", "6.1.106", "6.8.12")):
+                b = root / f"testlogs-{kern}-{idx}"
+                b.mkdir()
+                (b / "results.txt").write_text(
+                    f"qemu-bpf {kern} //src/stirling:uprobe_manager_bpf_test PASSED in 2.0s\n",
+                    encoding="utf-8",
+                )
+
+            json_out = root / "summary.json"
+            rc_ok = pkh.main(
+                [
+                    str(root),
+                    "--suite",
+                    "uprobe-stress",
+                    "--min-kernels-passed",
+                    "4",
+                    "--json-out",
+                    str(json_out),
+                    "--enforce-gates",
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            scored = json.loads(json_out.read_text(encoding="utf-8"))["run"]
+            self.assertEqual(scored["kernel"], "matrix-4x")
+            self.assertEqual(scored["kernelsTested"], 4)
+            self.assertEqual(scored["kernelsPassed"], 4)
+            self.assertEqual(scored["gateStatus"], "PASS")
+
+            # Requiring 5 kernels when only 4 QEMU kernels ran (even with clang host present) must fail
+            rc_missing = pkh.main(
+                [
+                    str(root),
+                    "--suite",
+                    "uprobe-stress",
+                    "--min-kernels-passed",
+                    "5",
+                    "--enforce-gates",
+                ]
+            )
+            self.assertEqual(rc_missing, 1)
+
+            # Failing one kernel drops kernelsPassed from 4 to 3
+            (root / "testlogs-4.14.254-0" / "results.txt").write_text(
+                "qemu-bpf 4.14.254 //src/stirling:uprobe_manager_bpf_test FAILED in 2.0s\n",
+                encoding="utf-8",
+            )
+            fail_run, _ = pkh.score_artifact_dir(root, min_kernels_passed=4)
+            self.assertEqual(fail_run["kernelsTested"], 4)
+            self.assertEqual(fail_run["kernelsPassed"], 3)
+            self.assertEqual(fail_run["gateStatus"], "FAIL")
+            self.assertIn("kernelsPassed=3<4", fail_run["failReason"])
+
+    def test_23_probe_error_re_blind_spots_and_go_symaddr_warnings(self) -> None:
+        err_lines = [
+            "Unable to initialize BCC BPF program: -1",
+            "Failed to attach gRPC-C probe fn to pid 101 and file /bin/app",
+            "Failed to attach a data parser parse probe, pid=101.",
+            "Unable to detach uprobe p_ssl_read",
+            "Unable to detach kprobe p_sys_open",
+        ]
+        for line in err_lines:
+            parsed = pkh.parse_log_metrics(line)
+            self.assertEqual(parsed["probeErrors"], 1, f"missed probe error line: {line}")
+
+        warn_log = (
+            "W1217 00:00:00 uprobe_manager.cc:268] Cannot deploy Go uprobes on binary /app (stripped)\n"
+            "W1217 00:00:01 uprobe_manager.cc:268] Cannot deploy Go uprobes on binary /srv (no pclntab)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "results.txt").write_text(
+                "qemu-bpf 6.8.12 //src/stirling:uprobe_manager_bpf_test PASSED in 1.0s\n",
+                encoding="utf-8",
+            )
+            lf = root / "bazel-testlogs" / "src" / "stirling" / "uprobe_manager_bpf_test" / "test.log"
+            lf.parent.mkdir(parents=True, exist_ok=True)
+            lf.write_text(warn_log, encoding="utf-8")
+
+            pem_run, _ = pkh.score_artifact_dir(root)
+            self.assertEqual(pem_run["goSymaddrWarnings"], 2)
+            self.assertEqual(pem_run["probeErrors"], 0)
+            self.assertEqual(pem_run["gateStatus"], "PASS")
+
 
 if __name__ == "__main__":
     unittest.main()

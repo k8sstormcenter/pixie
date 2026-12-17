@@ -79,10 +79,11 @@ int probe_entry_wolfSSL_free(struct pt_regs* ctx) {
 
 static __inline int probe_entry_wolfSSL_write_impl(struct pt_regs* ctx, bool is_ex_call) {
   uint64_t id = bpf_get_current_pid_tgid();
+  uint64_t start_boottime = get_task_start_boottime();
 
-  // Guard against nested wrapper calls (e.g. wolfSSL_send -> wolfSSL_write).
+  // Guard against nested wrapper calls (e.g. wolfSSL_send -> wolfSSL_write) on the same task.
   struct data_args_t* existing = active_ssl_write_args_map.lookup(&id);
-  if (existing != NULL) {
+  if (existing != NULL && existing->start_boottime == start_boottime) {
     existing->ssl_call_depth += 1;
     return 0;
   }
@@ -95,7 +96,9 @@ static __inline int probe_entry_wolfSSL_write_impl(struct pt_regs* ctx, bool is_
   }
 
   struct nested_syscall_fd_t nested_syscall_fd = {
+      .start_boottime = start_boottime,
       .fd = kInvalidFD,
+      .mismatched_fds = 0,
   };
   ssl_user_space_call_map.update(&id, &nested_syscall_fd);
 
@@ -105,6 +108,7 @@ static __inline int probe_entry_wolfSSL_write_impl(struct pt_regs* ctx, bool is_
   write_args.buf = (const char*)PT_REGS_PARM2(ctx);
   write_args.ssl_ptr = ssl;
   write_args.ssl_call_depth = 1;
+  write_args.start_boottime = start_boottime;
   if (is_ex_call) {
     write_args.ssl_ex_len = (size_t*)PT_REGS_PARM4(ctx);
   }
@@ -167,10 +171,11 @@ int probe_ret_wolfSSL_write_ex(struct pt_regs* ctx) {
 
 static __inline int probe_entry_wolfSSL_read_impl(struct pt_regs* ctx, bool is_ex_call) {
   uint64_t id = bpf_get_current_pid_tgid();
+  uint64_t start_boottime = get_task_start_boottime();
 
-  // Guard against nested wrapper calls (e.g. wolfSSL_recv -> wolfSSL_read).
+  // Guard against nested wrapper calls (e.g. wolfSSL_recv -> wolfSSL_read) on the same task.
   struct data_args_t* existing = active_ssl_read_args_map.lookup(&id);
-  if (existing != NULL) {
+  if (existing != NULL && existing->start_boottime == start_boottime) {
     existing->ssl_call_depth += 1;
     return 0;
   }
@@ -183,7 +188,9 @@ static __inline int probe_entry_wolfSSL_read_impl(struct pt_regs* ctx, bool is_e
   }
 
   struct nested_syscall_fd_t nested_syscall_fd = {
+      .start_boottime = start_boottime,
       .fd = kInvalidFD,
+      .mismatched_fds = 0,
   };
   ssl_user_space_call_map.update(&id, &nested_syscall_fd);
 
@@ -193,6 +200,7 @@ static __inline int probe_entry_wolfSSL_read_impl(struct pt_regs* ctx, bool is_e
   read_args.buf = (const char*)PT_REGS_PARM2(ctx);
   read_args.ssl_ptr = ssl;
   read_args.ssl_call_depth = 1;
+  read_args.start_boottime = start_boottime;
   if (is_ex_call) {
     read_args.ssl_ex_len = (size_t*)PT_REGS_PARM4(ctx);
   }

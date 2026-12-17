@@ -214,7 +214,7 @@ DEFINE_int32(stirling_conn_stats_unattributed_max,
              "The most conn_stats keys held at once (see stirling_conn_stats_unattributed_hold_s). "
              "Past it, the stats of another unknown process are dropped at once and counted.");
 
-DEFINE_uint32(stirling_bpf_loop_limit, 41,
+DEFINE_uint32(stirling_bpf_loop_limit, 34,
               "The maximum number of iovecs to capture for syscalls. "
               "Set conservatively for older kernels by default to keep the instruction count below "
               "BPF's limit for version 4 kernels (4096 per probe).");
@@ -720,7 +720,8 @@ std::string BPFMapsInfo(bpf_tools::BCCWrapper* bcc) {
   out += BPFMapInfo<uint64_t, struct data_args_t>(bcc, "active_ssl_write_args_map");
   out += BPFMapInfo<uint32_t, struct go_tls_symaddrs_t>(bcc, "go_tls_symaddrs_map");
   out += BPFMapInfo<uint32_t, struct go_http2_symaddrs_t>(bcc, "http2_symaddrs_map");
-  out += BPFMapInfo<void*, struct go_grpc_event_attr_t>(bcc, "active_write_headers_frame_map");
+  out += BPFMapInfo<struct tgid_ptr_key_t, struct go_grpc_event_attr_t>(
+      bcc, "active_write_headers_frame_map");
   out += BPFMapInfo<uint64_t, struct conn_info_t>(bcc, "conn_info_map");
   out += BPFMapInfo<uint64_t, uint64_t>(bcc, "conn_disabled_map");
   out += BPFMapInfo<uint64_t, struct accept_args_t>(bcc, "active_accept_args_map");

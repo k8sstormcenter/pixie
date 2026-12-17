@@ -331,6 +331,14 @@ struct data_args_t {
   size_t* ssl_ex_len;
 };
 
+// Tracks an active SSL_read/SSL_write call across nested socket syscalls on the same thread.
+// Ordered without unnamed padding holes so Linux 4.14 BPF stack verification always succeeds.
+struct nested_syscall_fd_t {
+  uint64_t start_boottime;
+  int32_t fd;
+  uint32_t mismatched_fds;
+};
+
 struct close_args_t {
   int32_t fd;
 };

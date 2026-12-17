@@ -319,10 +319,9 @@ static __inline enum message_type_t infer_mysql_message(const char* buf, size_t 
   // Convert 3-byte length to uint32_t. But since the 4th byte is supposed to be \x00, directly
   // casting 4-bytes is correct.
   // NOLINTNEXTLINE: readability/casting
-  uint32_t len = use_prev_buf ? *((uint32_t*)conn_info->prev_buf) : *((uint32_t*)buf);
-  len = len & 0x00ffffff;
-
-  uint8_t seq = use_prev_buf ? conn_info->prev_buf[3] : buf[3];
+  uint32_t hdr = use_prev_buf ? *((uint32_t*)conn_info->prev_buf) : *((uint32_t*)buf);
+  uint32_t len = hdr & 0x00ffffff;
+  uint8_t seq = hdr >> 24;
   uint8_t com = use_prev_buf ? buf[0] : buf[4];
 
   // The packet number of a request should always be 0.

@@ -238,6 +238,29 @@
       "new_files": [
         "src/stirling/source_connectors/socket_tracer/uprobe_manager_test.cc"
       ]
+    },
+    {
+      "id": "bcc-memory-and-perf-buffers",
+      "upstream_pr": null,
+      "title": "Right-size Stirling perf buffers and BPF stack maps and gate disabled mmap probe",
+      "branch": "perf/bcc-memory-and-perf-buffers",
+      "modified_files": [
+        "src/stirling/source_connectors/perf_profiler/perf_profile_connector.cc",
+        "src/stirling/source_connectors/perf_profiler/perf_profile_connector.h",
+        "src/stirling/source_connectors/proc_exit/proc_exit_connector.cc",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/socket_trace.c",
+        "src/stirling/source_connectors/socket_tracer/dyn_lib_trace_bpf_test.cc",
+        "src/stirling/source_connectors/socket_tracer/socket_trace_connector.cc",
+        "src/stirling/source_connectors/socket_tracer/socket_trace_connector.h",
+        "src/stirling/source_connectors/socket_tracer/socket_trace_connector_test.cc",
+        "src/stirling/source_connectors/socket_tracer/testing/socket_trace_connector_friend.h",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager.cc",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager.h"
+      ],
+      "new_files": [
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager_test.cc",
+        "src/stirling/source_connectors/socket_tracer/wolfssl_trace_bpf_test.cc"
+      ]
     }
   ]
 }

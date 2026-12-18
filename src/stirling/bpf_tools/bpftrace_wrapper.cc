@@ -36,6 +36,7 @@
 #include <utility>
 
 #include "src/common/base/base.h"
+#include "src/common/perf/tcmalloc.h"
 #include "src/common/system/config.h"
 #include "src/stirling/utils/linux_headers.h"
 
@@ -45,7 +46,6 @@ namespace bpf_tools {
 
 using ::bpftrace::Driver;
 using ::bpftrace::ast::Printer;
-
 
 std::string DumpDriver(const Driver& driver) {
   std::ostringstream oss;
@@ -248,6 +248,7 @@ Status BPFTraceWrapper::Compile(std::string_view script, const std::vector<std::
   compiled_ = true;
 
 #undef ERR_MSG
+  px::ReleaseFreeMemory();
   return Status::OK();
 }
 
@@ -279,6 +280,7 @@ Status BPFTraceWrapper::Deploy(const PrintfCallback& printf_callback) {
   if (err != 0) {
     return error::Internal("Failed to run BPF code: $0", err_msg);
   }
+  px::ReleaseFreeMemory();
   return Status::OK();
 }
 
@@ -286,9 +288,7 @@ void BPFTraceWrapper::PollPerfBuffers(int timeout_ms) {
   bpftrace_.poll_perf_events(/* drain */ false, timeout_ms);
 }
 
-void BPFTraceWrapper::Stop() {
-  bpftrace_.attached_probes_.clear();
-}
+void BPFTraceWrapper::Stop() { bpftrace_.attached_probes_.clear(); }
 
 Status BPFTraceWrapper::CheckPrintfs() const {
   if (bpftrace_.resources.printf_args.empty()) {

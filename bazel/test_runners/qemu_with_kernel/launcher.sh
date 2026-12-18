@@ -124,9 +124,12 @@ if [[ "${INTERACTIVE_MODE}" != "true" ]]; then
   cp -afL "${testlogs_dir}/" "${tmpdir_for_sandbox}/${qemu_testlogs_dir}/"
 fi
 
-# Create test tmp dir.
+# Create test tmp dir and undeclared outputs dir.
 if [[ -n "${TEST_TMPDIR}" ]]; then
   mkdir -p "$(path_qemu_sandbox "${TEST_TMPDIR}")"
+fi
+if [[ -n "${TEST_UNDECLARED_OUTPUTS_DIR}" ]]; then
+  mkdir -p "$(path_qemu_sandbox "${TEST_UNDECLARED_OUTPUTS_DIR}")"
 fi
 
 # Copy the test cmd into the sandbox.
@@ -225,7 +228,7 @@ if [[ "${INTERACTIVE_MODE}" != "true" ]]; then
   testlogs_dir="${TEST_WARNINGS_OUTPUT_FILE%%/testlogs/*}/testlogs/"
   qemu_warnings_file=$(strip_pwd_from_path "${TEST_WARNINGS_OUTPUT_FILE}")
   qemu_testlogs_dir="${qemu_warnings_file/${qemu_warnings_file##*/testlogs/}}"
-  cp -afL "${tmpdir_for_sandbox}/${qemu_testlogs_dir}/" "${testlogs_dir}/"
+  cp -afL "${tmpdir_for_sandbox}/${qemu_testlogs_dir}/." "${testlogs_dir}/"
 fi
 
 exit "${retval}"

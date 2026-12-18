@@ -230,6 +230,7 @@ jobs:
           results.txt
           bazel-testlogs/**/test.log
           bazel-testlogs/**/test.xml
+          bazel-testlogs/**/test.outputs/**
         if-no-files-found: ignore
     - name: Buildbuddy URL
       if: always()

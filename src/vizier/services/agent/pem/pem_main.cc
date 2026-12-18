@@ -23,6 +23,7 @@
 #include "src/vizier/services/agent/shared/base/lifecycle.h"
 
 #include "src/common/base/base.h"
+#include "src/common/perf/perf.h"
 #include "src/common/signal/signal.h"
 #include "src/common/system/kernel_version.h"
 #include "src/common/system/linux_headers_utils.h"
@@ -49,6 +50,17 @@ using ::px::vizier::agent::TerminationHandler;
 
 int main(int argc, char** argv) {
   px::EnvironmentGuard env_guard(&argc, argv);
+
+  if (!FLAGS_pem_heap_profile_prefix.empty() && FLAGS_pem_heap_profile_include_init) {
+    if (px::profiler::Heap::ProfilerAvailable()) {
+      LOG(INFO) << "Enabling PEM heap profiler (pre-init) with prefix: "
+                << FLAGS_pem_heap_profile_prefix;
+      px::profiler::Heap::StartProfiler(FLAGS_pem_heap_profile_prefix);
+    } else {
+      LOG(WARNING) << "PEM heap profiler requested (--pem_heap_profile_prefix), but not available "
+                      "in this build.";
+    }
+  }
 
   DefaultDeathHandler err_handler;
 

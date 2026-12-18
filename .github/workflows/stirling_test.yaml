@@ -1,0 +1,241 @@
+---
+name: stirling-test
+run-name: ${{ inputs.config || 'clang' }} ${{ inputs.ref || github.ref_name }}
+on:
+  push:
+    branches:
+    - 'ci/pem-compat-and-perf-workflows'
+    paths:
+    - '.github/workflows/stirling_test.yaml'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit to test"
+        required: true
+        type: string
+      targets:
+        description: "Space separated list of bazel test targets"
+        required: true
+        type: string
+      config:
+        description: "Bazel toolchain / sanitizer / BPF config to test with"
+        required: true
+        type: choice
+        default: clang
+        options:
+        - clang
+        - clang-dbg
+        - clang-libstdc++
+        - gcc
+        - x86_64_sysroot
+        - aarch64_sysroot
+        - asan
+        - tsan
+        - msan
+        - go_race
+        - qemu-bpf
+        - bpf
+        - qemu-bpf-asan
+        - qemu-bpf-tsan
+      kernel:
+        description: "Kernel version for qemu-bpf configs"
+        required: false
+        default: '6.8.12'
+        type: string
+      args:
+        description: "Extra bazel flags"
+        required: false
+        default: ''
+        type: string
+  workflow_call:
+    inputs:
+      ref:
+        required: false
+        default: ''
+        type: string
+      targets:
+        required: true
+        type: string
+      config:
+        required: true
+        type: string
+      kernel:
+        required: false
+        default: '6.8.12'
+        type: string
+      args:
+        required: false
+        default: ''
+        type: string
+      label:
+        description: "Suffix that keeps artifact names unique within one run"
+        required: false
+        default: ''
+        type: string
+permissions:
+  contents: read
+jobs:
+  register:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+    - run: echo "Registered stirling-test workflow on ${GITHUB_REF_NAME}"
+
+  get-dev-image:
+    if: github.event_name != 'push'
+    uses: ./.github/workflows/get_image.yaml
+    with:
+      image-base-name: "dev_image_with_extras"
+      ref: ${{ inputs.ref }}
+
+  test:
+    if: github.event_name != 'push'
+    runs-on: oracle-vm-16cpu-64gb-x86-64
+    needs: get-dev-image
+    timeout-minutes: 240
+    container:
+      image: ${{ needs.get-dev-image.outputs.image-with-tag }}
+      options: --privileged
+    env:
+      CONFIG: ${{ inputs.config || 'clang' }}
+      KERNEL: ${{ inputs.kernel || '6.8.12' }}
+      TARGETS: >-
+        ${{ inputs.targets
+        || '//src/stirling/source_connectors/socket_tracer/protocols/kafka:parse_test' }}
+      EXTRA_ARGS: ${{ inputs.args }}
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      with:
+        ref: ${{ inputs.ref }}
+    - name: Add pwd to git safe dir
+      run: git config --global --add safe.directory `pwd`
+    - name: get bazel config
+      uses: ./.github/actions/bazelrc
+      with:
+        dev: 'false'
+        BB_API_KEY: ${{ secrets.BB_IO_API_KEY }}
+    - name: Tune Bazel resources for 16-CPU runner
+      shell: bash
+      run: |
+        cat <<'EOF' >> github.bazelrc
+        build --experimental_remote_cache_eviction_retries=3
+        test --experimental_remote_cache_eviction_retries=3
+        build --local_ram_resources=32000
+        test --local_ram_resources=32000
+        build --local_cpu_resources=16
+        test --local_cpu_resources=16
+        build --jobs=16
+        test --jobs=16
+        build:qemu-bpf --local_cpu_resources=16
+        test:qemu-bpf --local_cpu_resources=16
+        build:qemu-bpf --jobs=16
+        test:qemu-bpf --jobs=16
+        EOF
+    - name: Test
+      shell: bash
+      run: |
+        sysctl -w net.ipv6.conf.lo.disable_ipv6=0
+
+        bazel_args=("--local_ram_resources=28000" "--test_output=errors")
+        case "${CONFIG}" in
+          clang-dbg)
+            bazel_args+=("--config=clang" "--compilation_mode=dbg")
+            ;;
+          asan|tsan|msan)
+            bazel_args+=("--config=${CONFIG}" "--compilation_mode=dbg")
+            ;;
+          qemu-bpf)
+            sysctl -w kernel.unprivileged_userns_clone=1
+            sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bazel_args+=(
+              "--config=qemu-bpf"
+              "--compilation_mode=opt"
+              "--//bazel/test_runners/qemu_with_kernel:kernel_version=${KERNEL}"
+            )
+            ;;
+          qemu-bpf-asan)
+            sysctl -w kernel.unprivileged_userns_clone=1
+            sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bazel_args+=(
+              "--config=asan"
+              "--config=qemu-bpf"
+              "--compilation_mode=opt"
+              "--build_tag_filters=requires_bpf,requires_root,-no_qemu,-no_libcpp,-no_asan"
+              "--test_tag_filters=requires_bpf,requires_root,-no_qemu,-no_libcpp,-no_asan,-disabled"
+              "--//bazel/test_runners/qemu_with_kernel:kernel_version=${KERNEL}"
+            )
+            ;;
+          qemu-bpf-tsan)
+            sysctl -w kernel.unprivileged_userns_clone=1
+            sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bazel_args+=(
+              "--config=tsan"
+              "--config=qemu-bpf"
+              "--compilation_mode=opt"
+              "--build_tag_filters=requires_bpf,requires_root,-no_qemu,-no_libcpp,-no_tsan"
+              "--test_tag_filters=requires_bpf,requires_root,-no_qemu,-no_libcpp,-no_tsan,-disabled"
+              "--//bazel/test_runners/qemu_with_kernel:kernel_version=${KERNEL}"
+            )
+            ;;
+          aarch64_sysroot|x86_64_sysroot)
+            sysctl -w kernel.unprivileged_userns_clone=1
+            sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            bazel_args+=("--config=${CONFIG}" "--compilation_mode=opt")
+            ;;
+          *)
+            bazel_args+=("--config=${CONFIG}" "--compilation_mode=opt")
+            ;;
+        esac
+
+        read -r -a extra_args <<< "${EXTRA_ARGS}"
+        read -r -a targets <<< "${TARGETS}"
+        retval=0
+        ./scripts/bazel_ignore_codes.sh test "${bazel_args[@]}" "${extra_args[@]}" -- "${targets[@]}" \
+          > bazel_output 2> >(tee bazel_stderr) || retval="$?"
+        if [[ "${retval}" == 39 ]]; then
+          echo "Retrying after exit code 39 (remote cache eviction) with --remote_download_outputs=all..."
+          retval=0
+          ./scripts/bazel_ignore_codes.sh test --remote_download_outputs=all \
+            "${bazel_args[@]}" "${extra_args[@]}" -- "${targets[@]}" \
+            > bazel_output 2> >(tee -a bazel_stderr) || retval="$?"
+        fi
+        cat bazel_output
+        exit "${retval}"
+    - name: Results
+      if: always()
+      shell: bash
+      run: |
+        touch bazel_output
+        tag_kernel="${KERNEL}"
+        if [[ "${CONFIG}" != qemu-bpf* ]]; then
+          tag_kernel="host"
+        fi
+        sed 's/\x1b\[[0-9;]*m//g' bazel_output \
+          | grep -aE '^//[^ ]+ .*(PASSED|FAILED|FLAKY|TIMEOUT|NO STATUS)' \
+          | sed "s|^|${CONFIG} ${tag_kernel} |" > results.txt || true
+        if [[ ! -s results.txt ]]; then
+          if grep -q "Bazel returned code 4" bazel_stderr 2>/dev/null; then
+            echo "${CONFIG} ${tag_kernel} ${TARGETS} SKIPPED (filtered)" > results.txt
+          else
+            echo "${CONFIG} ${tag_kernel} ${TARGETS} NO RESULT" > results.txt
+          fi
+        fi
+        tee -a "${GITHUB_STEP_SUMMARY}" < results.txt
+    - name: Upload test logs
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+      with:
+        name: testlogs${{ inputs.label && format('-{0}', inputs.label) || '' }}
+        path: |
+          results.txt
+          bazel-testlogs/**/test.log
+          bazel-testlogs/**/test.xml
+          bazel-testlogs/**/test.outputs/**
+        if-no-files-found: ignore
+    - name: Buildbuddy URL
+      if: always()
+      run: |
+        [[ -f bazel_stderr ]] || (echo "Error before bazel ran" && exit 1)
+        bb_url="$(cat bazel_stderr | grep -Po "(?<=Streaming build results to: ).*" | tail -n 1 || true)"
+        echo "${bb_url}"
+      shell: bash

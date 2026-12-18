@@ -10,7 +10,12 @@ configs:
   args: "--config=clang --compilation_mode=dbg"
   buildables: bazel_buildables_clang_dbg
   tests: bazel_tests_clang_dbg
-- name: ASAN
+- name: Clang libstdc++ opt
+  runner: nokvm
+  args: "--config=clang-libstdc++ --compilation_mode=opt"
+  buildables: bazel_buildables_clang_dbg
+  tests: bazel_tests_clang_dbg
+- name: ASAN + UBSAN
   runner: nokvm
   args: "--config=asan --compilation_mode=dbg"
   buildables: bazel_buildables_sanitizer

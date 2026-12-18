@@ -24,7 +24,7 @@ if [[ $# -lt 1 ]]; then
   exit 1
 fi
 event_name="$1"
-commit_message="$(git log "$(git merge-base origin/main HEAD)"..HEAD --format="%B")"
+commit_message="$(git log "$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse HEAD~1)"..HEAD --format="%B")"
 
 nightly_regression_test_iterations="${NIGHTLY_REGRESSION_TEST_ITERATIONS:-5}"
 
@@ -40,6 +40,7 @@ all_kernel_versions=(
 default_kernel_versions=(
   "4.14.254"
   "6.1.106"
+  "6.8.12"
 )
 kernel_versions=( "${default_kernel_versions[@]}" )
 
@@ -59,6 +60,17 @@ elif [[ "${event_name}" == "schedule" ]]; then
   build_deps_flags+=("-a" "-b")
   extra_bazel_args+=("--runs_per_test=${nightly_regression_test_iterations}")
   kernel_versions=( "${all_kernel_versions[@]}" )
+elif [[ "${event_name}" == "workflow_dispatch" ]]; then
+  echo "Manual workflow_dispatch run." >&2
+  if [[ "${RUN_ALL_TARGETS}" == "true" ]]; then
+    build_deps_flags+=("-a")
+  fi
+  if [[ "${RUN_BPF_TARGETS:-true}" == "true" ]]; then
+    build_deps_flags+=("-b")
+  fi
+  if [[ "${RUN_ALL_KERNELS}" == "true" ]]; then
+    kernel_versions=( "${all_kernel_versions[@]}" )
+  fi
 elif [[ "${event_name}" == "pull_request_target" ]] || [[ "${event_name}" == "pull_request" ]]; then
   # Ignore bazel dependency tracking and run all targets if #ci:ignore-deps is in the commit message.
   if check_tag '#ci:ignore-deps'; then
@@ -103,8 +115,12 @@ remove_targetless_configs() {
 }
 
 remove_disabled_configs() {
-  yq -i e 'del(.configs[] | select(.disabled))' "$1"
-  yq -i e 'del(.configs[].disabled)' "$1"
+  if [[ "${INCLUDE_BPF_SANITIZERS}" == "true" ]]; then
+    yq -i e 'del(.configs[].disabled)' "$1"
+  else
+    yq -i e 'del(.configs[] | select(.disabled))' "$1"
+    yq -i e 'del(.configs[].disabled)' "$1"
+  fi
 }
 
 merge_yamls() {
@@ -152,7 +168,7 @@ process_matrix() {
 
   cp "${in}" "${out}"
   remove_disabled_configs "${out}"
-  remove_targetless_configs  "${out}"
+  remove_targetless_configs "${out}"
   add_extra_bazel_args "${out}"
   extend_with_kernel_versions "${out}"
 }

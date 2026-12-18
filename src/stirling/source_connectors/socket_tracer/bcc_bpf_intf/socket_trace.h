@@ -294,6 +294,25 @@ struct data_args_t {
 
   // For SSL_write_ex and SSL_read_ex
   size_t* ssl_ex_len;
+
+  // Opaque TLS session pointer (e.g. WOLFSSL*) and re-entrancy depth for nested wrappers
+  // (e.g. wolfSSL_send -> wolfSSL_write).
+  const void* ssl_ptr;
+  uint32_t ssl_call_depth;
+  uint64_t start_boottime;
+};
+
+// Tracks an active SSL_read/SSL_write call across nested socket syscalls on the same thread.
+// Ordered without unnamed padding holes so Linux 4.14 BPF stack verification always succeeds.
+struct nested_syscall_fd_t {
+  uint64_t start_boottime;
+  int32_t fd;
+  uint32_t mismatched_fds;
+};
+
+struct wolfssl_fd_key_t {
+  uint64_t tgid;
+  uint64_t ssl_ptr;
 };
 
 struct close_args_t {

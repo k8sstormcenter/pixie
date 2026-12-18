@@ -38,6 +38,8 @@ pl_cc_bpf_test(
     timeout = "moderate",
     srcs = ["bpf_map_leak_bpf_test.cc"],
     data = [
+        "//src/stirling/source_connectors/socket_tracer/testing/containers/ssl:certs",
+        "//src/stirling/source_connectors/socket_tracer/testing/wolfssl:wolfssl_static_app",
         "//src/stirling/testing/demo_apps/leaky_http_server:server",
         "//src/stirling/testing/demo_apps/leaky_http_unix_socket_server:server",
     ],
@@ -47,10 +49,14 @@ pl_cc_bpf_test(
         "requires_bpf",
     ],
     deps = [
+        "//src/common/exec:cc_library",
+        "//src/common/fs:cc_library",
         "//src/common/testing/test_utils:cc_library",
         "//src/stirling:cc_library",
         "//src/stirling/source_connectors/socket_tracer/testing:cc_library",
         "//src/stirling/testing:cc_library",
+        "@boringssl//:crypto",
+        "@boringssl//:ssl",
     ],
 )
 
@@ -153,12 +159,17 @@ pl_sh_bpf_test(
 
 pl_sh_bpf_test(
     name = "stirling_perf_bpf_test",
+    timeout = "moderate",
     srcs = ["stirling_perf_bpf_test.sh"],
     args = [
         "$(location //src/stirling/binaries:stirling_wrapper)",
+        "$(location //src/stirling/testing/demo_apps/go_http/go_http_server:go_http_server)",
+        "$(location //src/stirling/testing/demo_apps/go_http/go_http_client:go_http_client)",
     ],
     data = [
         "//src/stirling/binaries:stirling_wrapper",
+        "//src/stirling/testing/demo_apps/go_http/go_http_client",
+        "//src/stirling/testing/demo_apps/go_http/go_http_server",
     ],
     flaky = True,
     tags = [

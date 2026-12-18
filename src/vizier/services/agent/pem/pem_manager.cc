@@ -18,10 +18,19 @@
 
 #include "src/vizier/services/agent/pem/pem_manager.h"
 
+#include <csignal>
+
+#include <atomic>
+#include <string>
+#include <string_view>
+
+#include <absl/strings/match.h>
+#include <absl/strings/str_cat.h>
 #include <absl/strings/substitute.h>
 
 #include "src/carnot/funcs/funcs.h"
 #include "src/carnot/udf/registry.h"
+#include "src/common/perf/perf.h"
 #include "src/common/system/config.h"
 #include "src/vizier/services/agent/shared/manager/exec.h"
 #include "src/vizier/services/agent/shared/manager/manager.h"
@@ -84,13 +93,84 @@ DEFINE_int32(table_store_proc_exit_events_limit_bytes,
              gflags::Int32FromEnv("PL_TABLE_STORE_PROC_EXIT_EVENTS_LIMIT_BYTES", 10 * 1024 * 1024),
              "The maximum amount of data to store in the proc_exit_events table.");
 
+DEFINE_string(pem_cpu_profile_prefix, gflags::StringFromEnv("PL_PEM_CPU_PROFILE_PREFIX", ""),
+              "If non-empty, starts gperftools CPU profiling to <prefix>[.prof] AFTER Stirling "
+              "initialization (avoiding SIGPROF/EAGAIN during AttachKProbes) and stops/flushes on "
+              "shutdown or SIGUSR2.");
+
+DEFINE_string(pem_heap_profile_prefix, gflags::StringFromEnv("PL_PEM_HEAP_PROFILE_PREFIX", ""),
+              "If non-empty, writes gperftools heap profile snapshots to <prefix>.* at post-init, "
+              "on SIGUSR2, and on shutdown.");
+
+DEFINE_bool(pem_heap_profile_include_init,
+            gflags::BoolFromEnv("PL_PEM_HEAP_PROFILE_INCLUDE_INIT", false),
+            "If true, start PEM gperftools heap profiler before PEMManager::Create() instead of "
+            "post-Init.");
+
 namespace px {
 namespace vizier {
 namespace agent {
 
+namespace {
+
+constexpr auto kProfilerSignalPollPeriod = std::chrono::seconds(1);
+std::atomic<bool> g_pem_profile_flush_requested{false};
+struct sigaction g_prev_sigusr2_action = {};
+bool g_has_prev_sigusr2_action = false;
+
+std::string ResolvePEMCPUProfilePath(std::string_view prefix) {
+  if (absl::EndsWith(prefix, ".prof")) {
+    return std::string(prefix);
+  }
+  return absl::StrCat(prefix, ".prof");
+}
+
+void PEMProfilerSignalHandler(int signum, siginfo_t* info, void* context) {
+  // Forward sigqueue()-based debug commands (from stirling_ctrl) to Stirling's USR2 handler.
+  if (info != nullptr && info->si_code == SI_QUEUE && info->si_int != 0) {
+    if (g_has_prev_sigusr2_action && (g_prev_sigusr2_action.sa_flags & SA_SIGINFO) != 0 &&
+        g_prev_sigusr2_action.sa_sigaction != nullptr &&
+        g_prev_sigusr2_action.sa_sigaction != PEMProfilerSignalHandler) {
+      g_prev_sigusr2_action.sa_sigaction(signum, info, context);
+    }
+    return;
+  }
+  // Plain `kill -USR2 <pem_pid>` requests an async-signal-safe flush on the dispatcher loop.
+  g_pem_profile_flush_requested.store(true, std::memory_order_relaxed);
+}
+
+void InstallPEMProfilerSignalHandler() {
+  struct sigaction action = {};
+  action.sa_sigaction = PEMProfilerSignalHandler;
+  action.sa_flags = SA_SIGINFO | SA_RESTART;
+  sigemptyset(&action.sa_mask);
+
+  struct sigaction prev = {};
+  if (sigaction(SIGUSR2, &action, &prev) == 0) {
+    if (prev.sa_sigaction != PEMProfilerSignalHandler) {
+      g_prev_sigusr2_action = prev;
+      g_has_prev_sigusr2_action = true;
+    }
+  }
+}
+
+void FlushPEMProfilersOnDemand() {
+  if (px::profiler::CPU::IsProfilerStarted()) {
+    LOG(INFO) << "SIGUSR2 received: stopping and flushing PEM CPU profiler.";
+    px::profiler::CPU::StopProfiler();
+  }
+  if (px::profiler::Heap::IsProfilerStarted()) {
+    LOG(INFO) << "SIGUSR2 received: dumping PEM heap profile snapshot.";
+    px::profiler::Heap::Dump("sigusr2");
+  }
+}
+
+}  // namespace
+
 Status PEMManager::InitImpl() {
   PX_RETURN_IF_ERROR(InitClockConverters());
   StartNodeMemoryCollector();
+  MaybeStartProfilers();
   return Status::OK();
 }
 
@@ -98,9 +178,14 @@ Status PEMManager::PostRegisterHookImpl() {
   stirling_->RegisterDataPushCallback(std::bind(&table_store::TableStore::AppendData, table_store(),
                                                 std::placeholders::_1, std::placeholders::_2,
                                                 std::placeholders::_3));
+  stirling_->RegisterTableReadyCallback(
+      [ts = table_store()](uint64_t table_id) { return ts->HasTable(table_id); });
 
   // Enable use of USR1/USR2 for controlling Stirling debug.
   stirling_->RegisterUserDebugSignalHandlers();
+  if (!FLAGS_pem_cpu_profile_prefix.empty() || !FLAGS_pem_heap_profile_prefix.empty()) {
+    InstallPEMProfilerSignalHandler();
+  }
 
   // Register the metadata callback for Stirling.
   stirling_->RegisterAgentMetadataCallback(
@@ -261,6 +346,7 @@ void PEMManager::StopDirectQueryServer() {
 }
 
 Status PEMManager::StopImpl(std::chrono::milliseconds) {
+  StopProfilers();
   StopDirectQueryServer();
   stirling_->Stop();
   stirling_.reset();
@@ -375,6 +461,68 @@ void PEMManager::StartNodeMemoryCollector() {
     }
   });
   node_memory_timer_->EnableTimer(kNodeMemoryCollectionPeriod);
+}
+
+void PEMManager::MaybeStartProfilers() {
+  const bool want_cpu = !FLAGS_pem_cpu_profile_prefix.empty();
+  const bool want_heap = !FLAGS_pem_heap_profile_prefix.empty();
+  if (!want_cpu && !want_heap) {
+    return;
+  }
+
+  if (want_heap) {
+    if (px::profiler::Heap::IsProfilerStarted()) {
+      px::profiler::Heap::Dump("post_init");
+    } else if (px::profiler::Heap::ProfilerAvailable()) {
+      LOG(INFO) << "Starting PEM heap profiler (post-init) with prefix: "
+                << FLAGS_pem_heap_profile_prefix;
+      px::profiler::Heap::StartProfiler(FLAGS_pem_heap_profile_prefix);
+      px::profiler::Heap::Dump("post_init");
+    } else {
+      LOG(WARNING) << "PEM heap profiler requested (--pem_heap_profile_prefix), but not available "
+                      "in this build.";
+    }
+  }
+
+  if (want_cpu) {
+    const std::string cpu_path = ResolvePEMCPUProfilePath(FLAGS_pem_cpu_profile_prefix);
+    if (px::profiler::CPU::ProfilerAvailable()) {
+      LOG(INFO) << "Starting PEM CPU profiler (post-init): " << cpu_path;
+      if (!px::profiler::CPU::StartProfiler(cpu_path)) {
+        LOG(ERROR) << "Failed to start PEM CPU profiler at " << cpu_path;
+      }
+    } else {
+      LOG(WARNING) << "PEM CPU profiler requested (--pem_cpu_profile_prefix), but not available "
+                      "in this build.";
+    }
+  }
+
+  InstallPEMProfilerSignalHandler();
+  profiler_signal_timer_ = dispatcher()->CreateTimer([this]() {
+    if (g_pem_profile_flush_requested.exchange(false, std::memory_order_relaxed)) {
+      FlushPEMProfilersOnDemand();
+    }
+    if (profiler_signal_timer_) {
+      profiler_signal_timer_->EnableTimer(kProfilerSignalPollPeriod);
+    }
+  });
+  profiler_signal_timer_->EnableTimer(kProfilerSignalPollPeriod);
+}
+
+void PEMManager::StopProfilers() {
+  if (profiler_signal_timer_) {
+    profiler_signal_timer_->DisableTimer();
+    profiler_signal_timer_.reset();
+  }
+  if (px::profiler::CPU::IsProfilerStarted()) {
+    LOG(INFO) << "Stopping PEM CPU profiler before Stirling shutdown.";
+    px::profiler::CPU::StopProfiler();
+  }
+  if (px::profiler::Heap::IsProfilerStarted()) {
+    LOG(INFO) << "Dumping pre-stop snapshot and stopping PEM heap profiler.";
+    px::profiler::Heap::Dump("pre_stop");
+    px::profiler::Heap::StopProfiler();
+  }
 }
 
 }  // namespace agent

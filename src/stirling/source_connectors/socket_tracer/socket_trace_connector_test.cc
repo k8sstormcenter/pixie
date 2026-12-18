@@ -19,6 +19,7 @@
 #include "src/stirling/source_connectors/socket_tracer/socket_trace_connector.h"
 
 #include <memory>
+#include <string_view>
 
 #include <absl/functional/bind_front.h>
 #include <gmock/gmock.h>
@@ -933,6 +934,227 @@ TEST_F(SocketTraceConnectorTest, UntrackedUPIDDoesNotTransferData) {
 
   // Should not transfer any data anymore.
   ASSERT_TRUE(http_table_->ConsumeRecords().empty());
+}
+
+TEST_F(SocketTraceConnectorTest, MySQLServerSplitHeaderInference) {
+  using std::string_view_literals::operator""sv;
+  constexpr std::string_view kReqHeader = "\x0b\x00\x00\x00"sv;
+  constexpr std::string_view kReq1Body = "\x03SET @x = 1"sv;
+  constexpr std::string_view kReq2Body = "\x03SET @x = 2"sv;
+  constexpr std::string_view kOKResp = "\x07\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00"sv;
+  static_assert(kReqHeader.size() == 4);
+  static_assert(kReq1Body.size() == 0x0b);
+  static_assert(kReq2Body.size() == 0x0b);
+
+  source_->AcceptControlEvent(event_gen_.InitConn(kRoleServer));
+
+  // Packet 1: 4-byte header read advances stream pos to 4 before protocol inference, then the body
+  // read infers MySQL with prepend_length_header=true.
+  auto unsubmitted_hdr = event_gen_.InitRecvEvent<kProtocolUnknown, kRoleServer>(kReqHeader);
+  PX_UNUSED(unsubmitted_hdr);
+  auto req1_body = event_gen_.InitRecvEvent<kProtocolMySQL, kRoleServer>(kReq1Body);
+  auto req1_raw = std::make_unique<socket_data_event_t>();
+  req1_raw->attr = req1_body->attr;
+  req1_raw->attr.prepend_length_header = true;
+  memcpy(&req1_raw->attr.length_header, kReqHeader.data(), kReqHeader.size());
+  memcpy(req1_raw->msg, kReq1Body.data(), kReq1Body.size());
+  source_->HandleDataEvent(req1_raw.get(), sizeof(req1_raw->attr) + kReq1Body.size());
+  source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolMySQL, kRoleServer>(kOKResp));
+
+  // Packet 2: protocol is already kProtocolMySQL, so both split reads arrive as normal events.
+  source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolMySQL, kRoleServer>(kReqHeader));
+  source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolMySQL, kRoleServer>(kReq2Body));
+  source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolMySQL, kRoleServer>(kOKResp));
+
+  source_->AcceptControlEvent(event_gen_.InitClose());
+  connector_->TransferData(ctx_.get());
+
+  DataTable* mysql_table = data_tables_[SocketTraceConnector::kMySQLTableNum];
+  std::vector<TaggedRecordBatch> tablets = mysql_table->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+
+  ASSERT_THAT(records, RecordBatchSizeIs(2));
+  EXPECT_THAT(ToStringVector(records[kMySQLReqBodyIdx]), ElementsAre("SET @x = 1", "SET @x = 2"));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kMySQLTable.ColIndex("trace_role")]),
+              ElementsAre(kRoleServer, kRoleServer));
+}
+
+TEST_F(SocketTraceConnectorTest, ResizePerfBufferSpecsProportionalScaling) {
+  using bpf_tools::PerfBufferSizeCategory;
+  using bpf_tools::PerfBufferSpec;
+
+  constexpr size_t k12CPUs = 12;
+  constexpr size_t kMaxTotalDataBytes = 256ULL * 1024 * 1024;
+  constexpr int k9MiB = 9 * 1024 * 1024;
+
+  const std::map<PerfBufferSizeCategory, size_t> category_maximums = {
+      {PerfBufferSizeCategory::kData, kMaxTotalDataBytes},
+      {PerfBufferSizeCategory::kControl, 16ULL * 1024 * 1024},
+  };
+
+  // With 5 kData buffers at 9 MiB/CPU on 12 CPUs, raw sum (45 MiB) exceeds max_per_cpu (~21.33 MiB)
+  // so ResizePerfBufferSpecs scales each buffer proportionally while keeping total raw size <= max.
+  {
+    std::vector<PerfBufferSpec> specs(5);
+    for (int i = 0; i < 5; ++i) {
+      specs[i].name = absl::StrCat("data_", i);
+      specs[i].size_bytes = k9MiB;
+      specs[i].size_category = PerfBufferSizeCategory::kData;
+    }
+
+    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, category_maximums, k12CPUs);
+
+    size_t raw_total = 0;
+    for (const auto& spec : specs) {
+      EXPECT_GT(spec.size_bytes, 4 * 1024 * 1024);
+      EXPECT_LT(spec.size_bytes, k9MiB);
+      raw_total += static_cast<size_t>(spec.size_bytes) * k12CPUs;
+    }
+    EXPECT_LE(raw_total, kMaxTotalDataBytes);
+  }
+
+  // With 2 kData buffers at 9 MiB/CPU on 12 CPUs, raw sum (18 MiB) <= max_per_cpu (~21.33 MiB), so
+  // each buffer keeps its full unscaled target size.
+  {
+    std::vector<PerfBufferSpec> specs(2);
+    for (int i = 0; i < 2; ++i) {
+      specs[i].name = absl::StrCat("data_", i);
+      specs[i].size_bytes = k9MiB;
+      specs[i].size_category = PerfBufferSizeCategory::kData;
+    }
+
+    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, category_maximums, k12CPUs);
+
+    for (const auto& spec : specs) {
+      EXPECT_EQ(spec.size_bytes, k9MiB);
+    }
+  }
+
+  // Verify positive size_bytes floor even when max_total < ncpus.
+  {
+    std::vector<PerfBufferSpec> specs = {
+        {"ctrl_0", nullptr, nullptr, nullptr, 0, PerfBufferSizeCategory::kControl},
+        {"ctrl_1", nullptr, nullptr, nullptr, 64 * 1024, PerfBufferSizeCategory::kControl},
+    };
+    const std::map<PerfBufferSizeCategory, size_t> tiny_maximums = {
+        {PerfBufferSizeCategory::kControl, 1},
+    };
+
+    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, tiny_maximums, k12CPUs);
+
+    for (const auto& spec : specs) {
+      EXPECT_GE(spec.size_bytes, 1);
+    }
+  }
+}
+
+TEST_F(SocketTraceConnectorTest, DefaultPerfBufferSizesAcrossCPUs) {
+  constexpr size_t kPageSize = 4096;
+  auto allocated_bytes_per_cpu = [](int size_bytes) -> size_t {
+    const size_t pages =
+        IntRoundUpToPow2(IntRoundUpDivide(static_cast<size_t>(size_bytes), kPageSize));
+    return pages * kPageSize;
+  };
+  auto find_spec = [](const std::vector<bpf_tools::PerfBufferSpec>& specs,
+                      std::string_view name) -> const bpf_tools::PerfBufferSpec* {
+    for (const auto& spec : specs) {
+      if (spec.name == name) {
+        return &spec;
+      }
+    }
+    return nullptr;
+  };
+
+  struct ExpectedCase {
+    size_t ncpus;
+    size_t expected_control_bytes;
+    size_t expected_data_bytes;
+  };
+  const std::vector<ExpectedCase> kCases = {
+      {2, 1024 * 1024, 32 * 1024 * 1024}, {8, 1024 * 1024, 16 * 1024 * 1024},
+      {16, 512 * 1024, 8 * 1024 * 1024},  {32, 256 * 1024, 4 * 1024 * 1024},
+      {64, 128 * 1024, 2 * 1024 * 1024},
+  };
+
+  PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, false);
+  PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, false);
+
+  for (const auto& tc : kCases) {
+    const auto specs = source_->InitPerfBufferSpecs(tc.ncpus);
+    const auto* ctrl = find_spec(specs, "socket_control_events");
+    const auto* stats = find_spec(specs, "conn_stats_events");
+    const auto* data = find_spec(specs, "socket_data_events");
+    const auto* go_grpc = find_spec(specs, "go_grpc_events");
+    ASSERT_NE(ctrl, nullptr);
+    ASSERT_NE(stats, nullptr);
+    ASSERT_NE(data, nullptr);
+    ASSERT_NE(go_grpc, nullptr);
+
+    EXPECT_EQ(allocated_bytes_per_cpu(ctrl->size_bytes), tc.expected_control_bytes)
+        << "ncpus=" << tc.ncpus;
+    EXPECT_EQ(allocated_bytes_per_cpu(stats->size_bytes), tc.expected_control_bytes)
+        << "ncpus=" << tc.ncpus;
+    EXPECT_EQ(allocated_bytes_per_cpu(data->size_bytes), tc.expected_data_bytes)
+        << "ncpus=" << tc.ncpus;
+    EXPECT_EQ(allocated_bytes_per_cpu(go_grpc->size_bytes), tc.expected_data_bytes)
+        << "ncpus=" << tc.ncpus;
+  }
+
+  // With gRPC-C tracing enabled at 2 CPUs, active data buffers retain their full 32 MiB/CPU size.
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, true);
+    const auto specs = source_->InitPerfBufferSpecs(/*ncpus*/ 2);
+    const auto* data = find_spec(specs, "socket_data_events");
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(allocated_bytes_per_cpu(data->size_bytes), 32ULL * 1024 * 1024);
+  }
+}
+
+TEST_F(SocketTraceConnectorTest, InitSpecsGateDisabledGrpcCAndMMap) {
+  auto spec_names = [](const std::vector<bpf_tools::PerfBufferSpec>& specs) {
+    std::vector<std::string> names;
+    names.reserve(specs.size());
+    for (const auto& spec : specs) {
+      names.push_back(spec.name);
+    }
+    return names;
+  };
+  auto has_mmap_kprobe = [](const std::vector<bpf_tools::KProbeSpec>& kprobes) {
+    return std::any_of(kprobes.begin(), kprobes.end(), [](const bpf_tools::KProbeSpec& kp) {
+      return kp.probe_fn == "syscall__probe_entry_mmap";
+    });
+  };
+
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, false);
+    PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, false);
+
+    EXPECT_THAT(spec_names(source_->InitPerfBufferSpecs()),
+                ::testing::ElementsAre("socket_data_events", "socket_control_events",
+                                       "conn_stats_events", "go_grpc_events"));
+    EXPECT_FALSE(has_mmap_kprobe(SocketTraceConnectorFriend::InitKProbeSpecs()));
+  }
+
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, true);
+    PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, false);
+
+    EXPECT_THAT(spec_names(source_->InitPerfBufferSpecs()),
+                ::testing::ElementsAre("socket_data_events", "socket_control_events",
+                                       "conn_stats_events", "go_grpc_events", "grpc_c_events",
+                                       "grpc_c_header_events", "grpc_c_close_events"));
+    EXPECT_FALSE(has_mmap_kprobe(SocketTraceConnectorFriend::InitKProbeSpecs()));
+  }
+
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, false);
+    PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, true);
+
+    EXPECT_THAT(spec_names(source_->InitPerfBufferSpecs()),
+                ::testing::ElementsAre("socket_data_events", "socket_control_events",
+                                       "conn_stats_events", "mmap_events", "go_grpc_events"));
+    EXPECT_TRUE(has_mmap_kprobe(SocketTraceConnectorFriend::InitKProbeSpecs()));
+  }
 }
 
 }  // namespace stirling

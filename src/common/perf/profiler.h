@@ -38,6 +38,12 @@ class CPU {
    */
   static bool ProfilerAvailable();
 
+  /**
+   * Check to see if the CPU profiler is currently active.
+   * @return bool true if profiler is started.
+   */
+  static bool IsProfilerStarted();
+
   /*
    * Start profiler and store in the passed in path.
    * @return bool whether the call to start the profiler succeeded.
@@ -80,6 +86,7 @@ class Heap {
    * @return bool whether the call to dump succeeded.
    */
   static bool Dump();
+  static bool Dump(const std::string& reason);
 
   /**
    * Dump the results and stop the profiler.

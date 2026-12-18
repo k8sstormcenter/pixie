@@ -142,10 +142,11 @@ REPOSITORY_LOCATIONS = dict(
         ],
     ),
     com_github_iovisor_bpftrace = dict(
-        sha256 = "92138b530a222efbe7506b337b91694f994d2bee1723263cb740766297be2156",
-        strip_prefix = "bpftrace-460adf093c226a3013ff389cf9a2d84834018b9b",
+        sha256 = "21157403094d6ac32be97b8779718f1a5403ce4f4a8ac0520c796cd1ccd691a8",
+        strip_prefix = "bpftrace-fb1f977358eaaaf4b9a920c7ba03ab2130d4ad02",
         urls = [
-            "https://github.com/pixie-io/bpftrace/archive/460adf093c226a3013ff389cf9a2d84834018b9b.tar.gz",
+            "https://github.com/pixie-io/bpftrace/archive/fb1f977358eaaaf4b9a920c7ba03ab2130d4ad02.tar.gz",
+            "https://github.com/entlein/bpftrace/archive/fb1f977358eaaaf4b9a920c7ba03ab2130d4ad02.tar.gz",
         ],
     ),
     com_github_jupp0r_prometheus_cpp = dict(
@@ -190,9 +191,12 @@ REPOSITORY_LOCATIONS = dict(
         sha256 = "c069c0d96137cf005d34411fa67dd3b6f1f8c64af1e7fb2fe0089a41c425acd7",
     ),
     com_github_packetzero_dnsparser = dict(
-        sha256 = "bdf6c7f56f33725c1c32e672a4779576fb639dd2df565115778eb6be48296431",
-        strip_prefix = "dnsparser-77398ffc200765db1cea9000d9f550ea99a29f7b",
-        urls = ["https://github.com/pixie-io/dnsparser/archive/77398ffc200765db1cea9000d9f550ea99a29f7b.tar.gz"],
+        sha256 = "dc04bdf932bac2bb62cd7de0142ce53382e0d9428bf1353a4e17721033c0121f",
+        strip_prefix = "dnsparser-cfaf96debd0090a6a299789f4eeba77b7b085e99",
+        urls = [
+            "https://github.com/pixie-io/dnsparser/archive/cfaf96debd0090a6a299789f4eeba77b7b085e99.tar.gz",
+            "https://github.com/entlein/dnsparser/archive/cfaf96debd0090a6a299789f4eeba77b7b085e99.tar.gz",
+        ],
     ),
     com_github_pgcodekeeper_pgcodekeeper = dict(
         urls = ["https://github.com/pgcodekeeper/pgcodekeeper/archive/refs/tags/v5.11.3.tar.gz"],
@@ -230,9 +234,9 @@ REPOSITORY_LOCATIONS = dict(
         sha256 = "65ea6ddda98f4274f5c10fb3e07b2269ccdd1e5cbb227be6a2fd78b8f382c976",
     ),
     com_github_uriparser_uriparser = dict(
-        urls = ["https://github.com/uriparser/uriparser/releases/download/uriparser-0.9.6/uriparser-0.9.6.tar.gz"],
-        sha256 = "10e6f90d359c1087c45f907f95e527a8aca84422251081d1533231e031a084ff",
-        strip_prefix = "uriparser-0.9.6",
+        urls = ["https://github.com/uriparser/uriparser/releases/download/uriparser-0.9.9/uriparser-0.9.9.tar.gz"],
+        sha256 = "f83c1bacf030b333bfdd8e931ddc9735bdb266328b50b960a4e50f1ed6432a38",
+        strip_prefix = "uriparser-0.9.9",
     ),
     com_github_vinzenz_libpypa = dict(
         sha256 = "a2425b4336d4dea21124b87ce51fa6f67c212f4b5b1496af4fae7cba73724efc",
@@ -456,7 +460,11 @@ REPOSITORY_LOCATIONS = dict(
     org_libc_musl = dict(
         sha256 = "7d5b0b6062521e4627e099e4c9dc8248d32a30285e959b7eecaa780cf8cfd4a4",
         strip_prefix = "musl-1.2.3",
-        urls = ["http://musl.libc.org/releases/musl-1.2.3.tar.gz"],
+        urls = [
+            "https://musl.libc.org/releases/musl-1.2.3.tar.gz",
+            "https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.3.orig.tar.gz",
+            "http://musl.libc.org/releases/musl-1.2.3.tar.gz",
+        ],
         manual_license_name = "libc/musl",
     ),
     rules_cc = dict(

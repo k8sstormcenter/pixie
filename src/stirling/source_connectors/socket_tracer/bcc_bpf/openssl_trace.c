@@ -53,12 +53,15 @@ static __inline void process_openssl_data(struct pt_regs* ctx, uint64_t id,
   // Succinctly, DO NOT MODIFY THE DATATYPE for bytes_count.
   int bytes_count = PT_REGS_RC(ctx);
 
-  // SSL_write_ex and SSL_read_ex will return 1 on success, which means that
-  // all requested application data bytes have been written to the SSL connection.
-  // The number of bytes read or written will be contained in the pointer passed
-  // as the fourth argument to the function.
-  if (bytes_count == 1 && args->ssl_ex_len != NULL) {
-    size_t ex_bytes;
+  // SSL_write_ex and SSL_read_ex (and WolfSSL equivalents) return 1 on success.
+  // The number of bytes read or written is stored in the pointer passed as the
+  // fourth argument; if that pointer is NULL, the actual byte count cannot be
+  // determined safely.
+  if (is_ex_call) {
+    if (bytes_count != 1 || args->ssl_ex_len == NULL) {
+      return;
+    }
+    size_t ex_bytes = 0;
     BPF_PROBE_READ_VAR(ex_bytes, args->ssl_ex_len);
     bytes_count = ex_bytes;
   }
@@ -85,11 +88,14 @@ static int get_fd_symaddrs(uint32_t tgid, void* ssl) {
   REQUIRE_SYMADDR(symaddrs->RBIO_num_offset, kInvalidFD);
 
   // Extract FD via ssl->rbio->num.
-  const void** rbio_ptr_addr = ssl + symaddrs->SSL_rbio_offset;
-  const void* rbio_ptr = *rbio_ptr_addr;
-  const int* rbio_num_addr = rbio_ptr + symaddrs->RBIO_num_offset;
-  const int rbio_num = *rbio_num_addr;
+  const void* rbio_ptr = NULL;
+  BPF_PROBE_READ_VAR(rbio_ptr, ssl + symaddrs->SSL_rbio_offset);
+  if (rbio_ptr == NULL) {
+    return kInvalidFD;
+  }
 
+  int rbio_num = kInvalidFD;
+  BPF_PROBE_READ_VAR(rbio_num, rbio_ptr + symaddrs->RBIO_num_offset);
   return rbio_num;
 }
 
@@ -116,8 +122,8 @@ static int get_fd(uint32_t tgid, void* ssl) {
  * BPF probe function entry-points
  ***********************************************************/
 
-BPF_HASH(active_ssl_read_args_map, uint64_t, struct data_args_t);
-BPF_HASH(active_ssl_write_args_map, uint64_t, struct data_args_t);
+BPF_TABLE("lru_hash", uint64_t, struct data_args_t, active_ssl_read_args_map, 10240);
+BPF_TABLE("lru_hash", uint64_t, struct data_args_t, active_ssl_write_args_map, 10240);
 
 static __inline int get_fd_and_eval_nested_syscall_detection(uint64_t pid_tgid) {
   struct nested_syscall_fd_t* nested_syscall_fd_ptr = ssl_user_space_call_map.lookup(&pid_tgid);
@@ -128,7 +134,12 @@ static __inline int get_fd_and_eval_nested_syscall_detection(uint64_t pid_tgid) 
     return kInvalidFD;
   }
 
-  bool mismatched_fds = nested_syscall_fd_ptr->mismatched_fds;
+  if (nested_syscall_fd_ptr->start_boottime != get_task_start_boottime()) {
+    ssl_user_space_call_map.delete(&pid_tgid);
+    return kInvalidFD;
+  }
+
+  bool mismatched_fds = nested_syscall_fd_ptr->mismatched_fds != 0;
 
   if (ENABLE_TLS_DEBUG_SOURCES || mismatched_fds) {
     int error_status_idx = kOpenSSLTraceStatusIdx;
@@ -141,7 +152,9 @@ static __inline int get_fd_and_eval_nested_syscall_detection(uint64_t pid_tgid) 
     debug.ssl_source = ssl_source;
     debug.mismatched_fd = mismatched_fds;
 
-    struct conn_info_t* conn_info = get_or_create_conn_info(tgid, nested_syscall_fd_ptr->fd);
+    struct conn_info_t* conn_info = nested_syscall_fd_ptr->fd != kInvalidFD
+                                        ? get_or_create_conn_info(tgid, nested_syscall_fd_ptr->fd)
+                                        : NULL;
     debug.protocol = conn_info != NULL ? conn_info->protocol : kProtocolUnknown;
 
     openssl_trace_state.update(&error_status_idx, &status_code);
@@ -154,9 +167,7 @@ static __inline int get_fd_and_eval_nested_syscall_detection(uint64_t pid_tgid) 
   return fd;
 }
 
-// Function signature being probed:
-// int SSL_write(SSL *ssl, const void *buf, int num);
-int probe_entry_SSL_write(struct pt_regs* ctx) {
+static __inline int probe_entry_SSL_write_agnostic(struct pt_regs* ctx, bool is_ex_call) {
   uint64_t id = bpf_get_current_pid_tgid();
   uint32_t tgid = id >> 32;
 
@@ -174,6 +185,9 @@ int probe_entry_SSL_write(struct pt_regs* ctx) {
   write_args.source_fn = kSSLWrite;
   write_args.fd = fd;
   write_args.buf = buf;
+  if (is_ex_call) {
+    write_args.ssl_ex_len = (size_t*)PT_REGS_PARM4(ctx);
+  }
   active_ssl_write_args_map.update(&id, &write_args);
 
   // Mark connection as SSL right away, so encrypted traffic does not get traced.
@@ -182,21 +196,35 @@ int probe_entry_SSL_write(struct pt_regs* ctx) {
   return 0;
 }
 
-int probe_ret_SSL_write(struct pt_regs* ctx) {
+// Function signature being probed:
+// int SSL_write(SSL *ssl, const void *buf, int num);
+int probe_entry_SSL_write(struct pt_regs* ctx) {
+  return probe_entry_SSL_write_agnostic(ctx, false);
+}
+
+// Function signature being probed:
+// int SSL_write_ex(SSL *ssl, const void *buf, size_t num, size_t *written);
+int probe_entry_SSL_write_ex(struct pt_regs* ctx) {
+  return probe_entry_SSL_write_agnostic(ctx, true);
+}
+
+static __inline int probe_ret_SSL_write_agnostic(struct pt_regs* ctx, bool is_ex_call) {
   uint64_t id = bpf_get_current_pid_tgid();
 
   const struct data_args_t* write_args = active_ssl_write_args_map.lookup(&id);
   if (write_args != NULL) {
-    process_openssl_data(ctx, id, kEgress, write_args, false);
+    process_openssl_data(ctx, id, kEgress, write_args, is_ex_call);
   }
 
   active_ssl_write_args_map.delete(&id);
   return 0;
 }
 
-// Function signature being probed:
-// int SSL_read(SSL *s, void *buf, int num)
-int probe_entry_SSL_read(struct pt_regs* ctx) {
+int probe_ret_SSL_write(struct pt_regs* ctx) { return probe_ret_SSL_write_agnostic(ctx, false); }
+
+int probe_ret_SSL_write_ex(struct pt_regs* ctx) { return probe_ret_SSL_write_agnostic(ctx, true); }
+
+static __inline int probe_entry_SSL_read_agnostic(struct pt_regs* ctx, bool is_ex_call) {
   uint64_t id = bpf_get_current_pid_tgid();
   uint32_t tgid = id >> 32;
 
@@ -214,6 +242,9 @@ int probe_entry_SSL_read(struct pt_regs* ctx) {
   read_args.source_fn = kSSLRead;
   read_args.fd = fd;
   read_args.buf = buf;
+  if (is_ex_call) {
+    read_args.ssl_ex_len = (size_t*)PT_REGS_PARM4(ctx);
+  }
   active_ssl_read_args_map.update(&id, &read_args);
 
   // Mark connection as SSL right away, so encrypted traffic does not get traced.
@@ -222,17 +253,31 @@ int probe_entry_SSL_read(struct pt_regs* ctx) {
   return 0;
 }
 
-int probe_ret_SSL_read(struct pt_regs* ctx) {
+// Function signature being probed:
+// int SSL_read(SSL *s, void *buf, int num)
+int probe_entry_SSL_read(struct pt_regs* ctx) { return probe_entry_SSL_read_agnostic(ctx, false); }
+
+// Function signature being probed:
+// int SSL_read_ex(SSL *ssl, void *buf, size_t num, size_t *readbytes);
+int probe_entry_SSL_read_ex(struct pt_regs* ctx) {
+  return probe_entry_SSL_read_agnostic(ctx, true);
+}
+
+static __inline int probe_ret_SSL_read_agnostic(struct pt_regs* ctx, bool is_ex_call) {
   uint64_t id = bpf_get_current_pid_tgid();
 
   const struct data_args_t* read_args = active_ssl_read_args_map.lookup(&id);
   if (read_args != NULL) {
-    process_openssl_data(ctx, id, kIngress, read_args, false);
+    process_openssl_data(ctx, id, kIngress, read_args, is_ex_call);
   }
 
   active_ssl_read_args_map.delete(&id);
   return 0;
 }
+
+int probe_ret_SSL_read(struct pt_regs* ctx) { return probe_ret_SSL_read_agnostic(ctx, false); }
+
+int probe_ret_SSL_read_ex(struct pt_regs* ctx) { return probe_ret_SSL_read_agnostic(ctx, true); }
 
 static int probe_entry_SSL_write_syscall_fd_access_agnostic(struct pt_regs* ctx, bool is_ex_call) {
   uint64_t id = bpf_get_current_pid_tgid();
@@ -241,7 +286,9 @@ static int probe_entry_SSL_write_syscall_fd_access_agnostic(struct pt_regs* ctx,
   void* ssl = (void*)PT_REGS_PARM1(ctx);
 
   struct nested_syscall_fd_t nested_syscall_fd = {
+      .start_boottime = get_task_start_boottime(),
       .fd = kInvalidFD,
+      .mismatched_fds = 0,
   };
   ssl_user_space_call_map.update(&id, &nested_syscall_fd);
 
@@ -279,6 +326,7 @@ static int probe_ret_SSL_write_syscall_fd_access_agnostic(struct pt_regs* ctx, b
 
   int fd = get_fd_and_eval_nested_syscall_detection(id);
   if (fd == kInvalidFD) {
+    active_ssl_write_args_map.delete(&id);
     return 0;
   }
 
@@ -308,7 +356,9 @@ static int probe_entry_SSL_read_syscall_fd_access_agnostic(struct pt_regs* ctx, 
   void* ssl = (void*)PT_REGS_PARM1(ctx);
 
   struct nested_syscall_fd_t nested_syscall_fd = {
+      .start_boottime = get_task_start_boottime(),
       .fd = kInvalidFD,
+      .mismatched_fds = 0,
   };
   ssl_user_space_call_map.update(&id, &nested_syscall_fd);
 
@@ -346,6 +396,7 @@ static int probe_ret_SSL_read_syscall_fd_access_agnostic(struct pt_regs* ctx, bo
 
   int fd = get_fd_and_eval_nested_syscall_detection(id);
   if (fd == kInvalidFD) {
+    active_ssl_read_args_map.delete(&id);
     return 0;
   }
 
@@ -365,4 +416,19 @@ int probe_ret_SSL_read_ex_syscall_fd_access(struct pt_regs* ctx) {
 
 int probe_ret_SSL_read_syscall_fd_access(struct pt_regs* ctx) {
   return probe_ret_SSL_read_syscall_fd_access_agnostic(ctx, false);
+}
+
+// Function signature being probed:
+// void SSL_free(SSL *ssl);
+int probe_entry_SSL_free(struct pt_regs* ctx) {
+  const void* ssl = (const void*)PT_REGS_PARM1(ctx);
+  if (ssl == NULL) {
+    return 0;
+  }
+  struct tgid_ptr_key_t key = {};
+  key.tgid = bpf_get_current_pid_tgid() >> 32;
+  key.pad = 0;
+  key.ptr = ssl;
+  node_ssl_tls_wrap_map.delete(&key);
+  return 0;
 }

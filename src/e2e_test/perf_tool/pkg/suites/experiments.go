@@ -409,6 +409,66 @@ func ClickHouseExportExperiment(
 	return e
 }
 
+// ProcessStormExperiment runs an HTTP loadtest alongside a process-storm workload
+// that generates high fork/exit churn to measure PEM event loss and table store churn.
+func ProcessStormExperiment(
+	numWorkers int,
+	numConnections int,
+	targetRPS int,
+	metricPeriod time.Duration,
+	predeployDur time.Duration,
+	dur time.Duration,
+) *experimentpb.ExperimentSpec {
+	e := &experimentpb.ExperimentSpec{
+		VizierSpec: VizierWorkload(),
+		WorkloadSpecs: []*experimentpb.WorkloadSpec{
+			HTTPLoadTestWorkload(numConnections, targetRPS, true),
+			ProcessStormWorkload(numWorkers),
+		},
+		MetricSpecs: []*experimentpb.MetricSpec{
+			ProcessStatsMetrics(metricPeriod),
+			// Stagger queries slightly because of query stability issues.
+			HeapMetrics(metricPeriod + (2 * time.Second)),
+			TableStoreMetrics(metricPeriod + (4 * time.Second)),
+			HTTPDataLossMetric(metricPeriod),
+			PEMStormPromMetrics(metricPeriod),
+		},
+		RunSpec: &experimentpb.RunSpec{
+			Actions: []*experimentpb.ActionSpec{
+				{
+					Type: experimentpb.START_VIZIER,
+				},
+				{
+					Type: experimentpb.START_METRIC_RECORDERS,
+				},
+				{
+					Type:     experimentpb.BURNIN,
+					Duration: types.DurationProto(predeployDur),
+				},
+				{
+					Type: experimentpb.START_WORKLOADS,
+				},
+				{
+					Type:     experimentpb.RUN,
+					Duration: types.DurationProto(dur),
+				},
+				{
+					// Make sure metric recorders are stopped before vizier/workloads.
+					Type: experimentpb.STOP_METRIC_RECORDERS,
+				},
+			},
+		},
+		ClusterSpec: DefaultCluster,
+	}
+	e = addTags(e,
+		"workload/process-storm",
+		fmt.Sprintf("parameter/num_workers/%d", numWorkers),
+		fmt.Sprintf("parameter/num_conns/%d", numConnections),
+		fmt.Sprintf("parameter/target_rps/%d", targetRPS),
+	)
+	return e
+}
+
 func addTags(e *experimentpb.ExperimentSpec, tags ...string) *experimentpb.ExperimentSpec {
 	if e.Tags == nil {
 		e.Tags = []string{}

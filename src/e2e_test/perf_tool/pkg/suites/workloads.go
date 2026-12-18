@@ -239,6 +239,57 @@ func KafkaWorkload() *pb.WorkloadSpec {
 	}
 }
 
+const processStormConfigMapPatch = `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: process-storm-config
+  namespace: px-process-storm
+data:
+  NUM_WORKERS: "%d"
+`
+
+// ProcessStormWorkload returns the WorkloadSpec to deploy the process-storm workload,
+// which spawns numWorkers tight fork/exec loops to stress process lifecycle tracking.
+func ProcessStormWorkload(numWorkers int) *pb.WorkloadSpec {
+	if numWorkers <= 0 {
+		numWorkers = 16
+	}
+	return &pb.WorkloadSpec{
+		Name: "process-storm",
+		DeploySteps: []*pb.DeployStep{
+			{
+				DeployType: &pb.DeployStep_Prerendered{
+					Prerendered: &pb.PrerenderedDeploy{
+						YAMLPaths: []string{
+							"src/e2e_test/perf_tool/pkg/suites/manifests/process_storm.yaml",
+						},
+						Patches: []*pb.PatchSpec{
+							{
+								YAML: fmt.Sprintf(processStormConfigMapPatch, numWorkers),
+								Target: &pb.PatchTarget{
+									Kind:      "ConfigMap",
+									Name:      "process-storm-config",
+									Namespace: "px-process-storm",
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Healthchecks: []*pb.HealthCheck{
+			{
+				CheckType: &pb.HealthCheck_K8S{
+					K8S: &pb.K8SPodsReadyCheck{
+						Namespace: "px-process-storm",
+					},
+				},
+			},
+		},
+	}
+}
+
 //go:embed scripts/healthcheck/vizier.pxl
 var vizierHealthCheckScript string
 

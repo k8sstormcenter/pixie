@@ -20,16 +20,21 @@ package metrics
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
+	"github.com/gogo/protobuf/proto"
 	"github.com/gogo/protobuf/types"
+	"github.com/nats-io/nats.go"
 	io_prometheus_client "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	log "github.com/sirupsen/logrus"
@@ -42,19 +47,43 @@ import (
 	"px.dev/pixie/src/e2e_test/perf_tool/pkg/cluster"
 )
 
+const (
+	pemNATSMetricsRecorderName = "pem-nats-metrics"
+	pemNATSMetricsTopic        = "Metrics"
+	pemNATSTLSServerName       = "pl-nats"
+	pemNATSTLSSecretName       = "service-tls-certs"
+	natsRetryInitialDelay      = 2 * time.Second
+	natsRetryMaxDelay          = 15 * time.Second
+)
+
 type prometheusRecorderImpl struct {
-	clusterCtx    *cluster.Context
+	clusterCtx     *cluster.Context
 	ownsClusterCtx bool
-	spec          *experimentpb.PrometheusScrapeSpec
-	eg            *errgroup.Group
-	resultCh      chan<- *ResultRow
+	spec           *experimentpb.PrometheusScrapeSpec
+	eg             *errgroup.Group
+	resultCh       chan<- *ResultRow
 
 	wg     sync.WaitGroup
 	stopCh chan struct{}
 	fws    []*forwarder
 }
 
+func (r *prometheusRecorderImpl) isPEMNATSMetrics() bool {
+	return r.spec != nil && r.spec.Name == pemNATSMetricsRecorderName
+}
+
 func (r *prometheusRecorderImpl) Start(ctx context.Context) error {
+	if r.isPEMNATSMetrics() {
+		r.stopCh = make(chan struct{})
+		r.wg.Add(1)
+		r.eg.Go(func() error {
+			defer r.wg.Done()
+			r.runNATSMetrics()
+			return nil
+		})
+		return nil
+	}
+
 	if err := r.startPortForward(ctx); err != nil {
 		return err
 	}
@@ -118,36 +147,17 @@ func (r *prometheusRecorderImpl) scrapeFunc(fw *forwarder) func() error {
 		if err != nil {
 			return err
 		}
+		defer resp.Body.Close()
 		ts := time.Now()
-		metrics, err := (&expfmt.TextParser{}).TextToMetricFamilies(resp.Body)
+		rows, err := parsePromMetrics(resp.Body, fw.podName, r.spec.MetricNames, ts)
 		if err != nil {
 			return backoff.Permanent(err)
 		}
-		for _, mf := range metrics {
-			name, ok := r.spec.MetricNames[mf.GetName()]
-			if !ok {
-				// Only collect metrics named in the spec.
-				continue
-			}
-			// Only collect counters and gauges for now.
-			if mf.GetType() != io_prometheus_client.MetricType_COUNTER && mf.GetType() != io_prometheus_client.MetricType_GAUGE {
-				continue
-			}
-			for _, m := range mf.GetMetric() {
-				row := newResultRow()
-				row.Name = name
-				row.Timestamp = ts
-				for _, lp := range m.GetLabel() {
-					row.Tags[lp.GetName()] = lp.GetValue()
-				}
-				row.Tags["pod"] = fw.podName
-				switch mf.GetType() {
-				case io_prometheus_client.MetricType_COUNTER:
-					row.Value = m.GetCounter().GetValue()
-				case io_prometheus_client.MetricType_GAUGE:
-					row.Value = m.GetGauge().GetValue()
-				}
-				r.resultCh <- row
+		for _, row := range rows {
+			select {
+			case <-r.stopCh:
+				return nil
+			case r.resultCh <- row:
 			}
 		}
 
@@ -157,6 +167,242 @@ func (r *prometheusRecorderImpl) scrapeFunc(fw *forwarder) func() error {
 	bo.MaxElapsedTime = 20 * time.Second
 
 	return func() error { return backoff.Retry(op, bo) }
+}
+
+func parsePromMetrics(
+	reader io.Reader,
+	podName string,
+	metricNames map[string]string,
+	fallbackTS time.Time,
+) ([]*ResultRow, error) {
+	metrics, err := (&expfmt.TextParser{}).TextToMetricFamilies(reader)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]*ResultRow, 0)
+	for _, mf := range metrics {
+		name, ok := metricNames[mf.GetName()]
+		if !ok {
+			// Only collect metrics named in the spec.
+			continue
+		}
+		// Only collect counters, gauges, and untyped numeric metrics.
+		mType := mf.GetType()
+		if mType != io_prometheus_client.MetricType_COUNTER &&
+			mType != io_prometheus_client.MetricType_GAUGE &&
+			mType != io_prometheus_client.MetricType_UNTYPED {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			row := newResultRow()
+			row.Name = name
+			row.Timestamp = fallbackTS
+			if m.GetTimestampMs() > 0 {
+				row.Timestamp = time.Unix(0, m.GetTimestampMs()*int64(time.Millisecond)).UTC()
+			}
+			for _, lp := range m.GetLabel() {
+				row.Tags[lp.GetName()] = lp.GetValue()
+			}
+			if podName != "" {
+				row.Tags["pod"] = podName
+			}
+			switch mType {
+			case io_prometheus_client.MetricType_COUNTER:
+				row.Value = m.GetCounter().GetValue()
+			case io_prometheus_client.MetricType_GAUGE:
+				row.Value = m.GetGauge().GetValue()
+			case io_prometheus_client.MetricType_UNTYPED:
+				row.Value = m.GetUntyped().GetValue()
+			}
+			rows = append(rows, row)
+		}
+	}
+	return rows, nil
+}
+
+type natsMetricsMessage struct {
+	PromMetricsText string `protobuf:"bytes,1,opt,name=prom_metrics_text,proto3"`
+	PodName         string `protobuf:"bytes,2,opt,name=pod_name,proto3"`
+}
+
+func (m *natsMetricsMessage) Reset()         { *m = natsMetricsMessage{} }
+func (m *natsMetricsMessage) String() string { return proto.CompactTextString(m) }
+func (*natsMetricsMessage) ProtoMessage()    {}
+
+func parseNATSMetricsMessage(
+	data []byte,
+	metricNames map[string]string,
+	fallbackTS time.Time,
+) ([]*ResultRow, error) {
+	metricsMsg := &natsMetricsMessage{}
+	if err := proto.Unmarshal(data, metricsMsg); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal MetricsMessage: %w", err)
+	}
+	return parsePromMetrics(strings.NewReader(metricsMsg.PromMetricsText), metricsMsg.PodName, metricNames, fallbackTS)
+}
+
+func buildNATSTLSConfig(secretData map[string][]byte) (*tls.Config, error) {
+	caPEM := secretData["ca.crt"]
+	clientCertPEM := secretData["client.crt"]
+	clientKeyPEM := secretData["client.key"]
+	if len(caPEM) == 0 || len(clientCertPEM) == 0 || len(clientKeyPEM) == 0 {
+		return nil, errors.New("service-tls-certs secret missing ca.crt, client.crt, or client.key")
+	}
+	cert, err := tls.X509KeyPair(clientCertPEM, clientKeyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load NATS client key pair: %w", err)
+	}
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(caPEM) {
+		return nil, errors.New("failed to parse ca.crt PEM from service-tls-certs")
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+		RootCAs:      caPool,
+		ServerName:   pemNATSTLSServerName,
+	}, nil
+}
+
+func (r *prometheusRecorderImpl) runNATSMetrics() {
+	retryDelay := natsRetryInitialDelay
+	for {
+		select {
+		case <-r.stopCh:
+			return
+		default:
+		}
+
+		err := r.subscribeAndConsumeNATSMetrics()
+		if err == nil {
+			return
+		}
+		log.WithError(err).Warn("PEM NATS metrics subscription interrupted; retrying")
+
+		select {
+		case <-r.stopCh:
+			return
+		case <-time.After(retryDelay):
+		}
+		retryDelay *= 2
+		if retryDelay > natsRetryMaxDelay {
+			retryDelay = natsRetryMaxDelay
+		}
+	}
+}
+
+func (r *prometheusRecorderImpl) findNATSPodName(ctx context.Context) (string, error) {
+	if r.clusterCtx == nil || r.clusterCtx.Clientset() == nil {
+		return "", errors.New("cluster clientset is not initialized")
+	}
+	selectors := []map[string]string{
+		{r.spec.MatchLabelKey: r.spec.MatchLabelValue},
+	}
+	if r.spec.MatchLabelKey != "name" || r.spec.MatchLabelValue != "pl-nats" {
+		selectors = append(selectors, map[string]string{"name": "pl-nats"})
+	}
+	for _, matchLabels := range selectors {
+		pl, err := r.clusterCtx.Clientset().CoreV1().Pods(r.spec.Namespace).List(ctx, metav1.ListOptions{
+			LabelSelector: metav1.FormatLabelSelector(&metav1.LabelSelector{
+				MatchLabels: matchLabels,
+			}),
+		})
+		if err != nil {
+			return "", err
+		}
+		if len(pl.Items) > 0 {
+			return pl.Items[0].Name, nil
+		}
+	}
+	return "", fmt.Errorf("no NATS pods found in namespace %q", r.spec.Namespace)
+}
+
+func (r *prometheusRecorderImpl) subscribeAndConsumeNATSMetrics() error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	podName, err := r.findNATSPodName(ctx)
+	if err != nil {
+		return err
+	}
+
+	secret, err := r.clusterCtx.Clientset().CoreV1().Secrets(r.spec.Namespace).Get(
+		ctx,
+		pemNATSTLSSecretName,
+		metav1.GetOptions{},
+	)
+	if err != nil {
+		return fmt.Errorf("failed to get secret %s/%s: %w", r.spec.Namespace, pemNATSTLSSecretName, err)
+	}
+	tlsCfg, err := buildNATSTLSConfig(secret.Data)
+	if err != nil {
+		return err
+	}
+
+	fw, err := newForwarder(ctx, r.clusterCtx, r.spec.Namespace, podName, uint16(r.spec.Port))
+	if err != nil {
+		return err
+	}
+	if err := fw.Start(); err != nil {
+		return err
+	}
+	defer fw.Close()
+
+	connClosedCh := make(chan struct{})
+	var closeOnce sync.Once
+	markClosed := func(*nats.Conn) {
+		closeOnce.Do(func() {
+			close(connClosedCh)
+		})
+	}
+
+	natsURL := fmt.Sprintf("tls://127.0.0.1:%d", fw.localPort)
+	nc, err := nats.Connect(
+		natsURL,
+		nats.Secure(tlsCfg),
+		nats.NoReconnect(),
+		nats.ClosedHandler(markClosed),
+	)
+	if err != nil {
+		return fmt.Errorf("failed to connect to NATS at %s: %w", natsURL, err)
+	}
+	defer nc.Close()
+
+	msgCh := make(chan *nats.Msg, 64)
+	sub, err := nc.ChanSubscribe(pemNATSMetricsTopic, msgCh)
+	if err != nil {
+		return fmt.Errorf("failed to subscribe to NATS subject %q: %w", pemNATSMetricsTopic, err)
+	}
+	defer func() {
+		_ = sub.Unsubscribe()
+	}()
+
+	for {
+		select {
+		case <-r.stopCh:
+			return nil
+		case <-connClosedCh:
+			return errors.New("NATS connection closed")
+		case fwErr, ok := <-fw.errCh:
+			if ok && fwErr != nil {
+				return fmt.Errorf("NATS port-forward error: %w", fwErr)
+			}
+			return errors.New("NATS port-forward closed")
+		case msg := <-msgCh:
+			rows, err := parseNATSMetricsMessage(msg.Data, r.spec.MetricNames, time.Now())
+			if err != nil {
+				log.WithError(err).Warn("failed to parse PEM NATS MetricsMessage")
+				continue
+			}
+			for _, row := range rows {
+				select {
+				case <-r.stopCh:
+					return nil
+				case r.resultCh <- row:
+				}
+			}
+		}
+	}
 }
 
 func (r *prometheusRecorderImpl) startPortForward(ctx context.Context) error {

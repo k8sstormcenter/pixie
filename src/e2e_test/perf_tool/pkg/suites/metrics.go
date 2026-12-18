@@ -40,10 +40,17 @@ var httpDataLossScript string
 //go:embed scripts/clickhouse_export.pxl
 var clickhouseExportScript string
 
+//go:embed scripts/table_store_stats.pxl
+var tableStoreStatsScript string
+
 // ClickHouseOperatorPromRecorderName is the canonical name used by the CLI's
 // --prom_recorder_override flag to retarget the ClickHouse operator scraper at
 // a different cluster (kubeconfig/kube_context).
 const ClickHouseOperatorPromRecorderName = "clickhouse-operator"
+
+// PEMNATSMetricsRecorderName identifies the metric recorder that subscribes to PEM
+// MetricsMessage payloads published on pl-nats:4222 subject "Metrics".
+const PEMNATSMetricsRecorderName = "pem-nats-metrics"
 
 // ProcessStatsMetrics adds a metric spec that collects process stats such as rss,vsize, and cpu_usage.
 func ProcessStatsMetrics(period time.Duration) *pb.MetricSpec {
@@ -205,6 +212,66 @@ func ClickHouseOperatorMetrics(scrapePeriod time.Duration) *pb.MetricSpec {
 					// Per-table gauges: storage-side pressure.
 					"chi_clickhouse_table_parts_rows":  "clickhouse_table_parts_rows",
 					"chi_clickhouse_table_parts_bytes": "clickhouse_table_parts_bytes",
+				},
+			},
+		},
+	}
+}
+
+// TableStoreMetrics collects per-table expiration and ingestion counters from the PEM table store.
+func TableStoreMetrics(period time.Duration) *pb.MetricSpec {
+	tagCols := []string{"node_name", "pod", "table_name"}
+	singleMetric := func(valueCol string, metricName string) *pb.PxLScriptOutputSpec {
+		return &pb.PxLScriptOutputSpec{
+			OutputSpec: &pb.PxLScriptOutputSpec_SingleMetric{
+				SingleMetric: &pb.SingleMetricPxLOutput{
+					TimestampCol: "timestamp",
+					MetricName:   metricName,
+					ValueCol:     valueCol,
+					TagCols:      tagCols,
+				},
+			},
+		}
+	}
+	return &pb.MetricSpec{
+		MetricType: &pb.MetricSpec_PxL{
+			PxL: &pb.PxLScriptSpec{
+				Script:           tableStoreStatsScript,
+				Streaming:        false,
+				CollectionPeriod: types.DurationProto(period),
+				TableOutputs: map[string]*pb.PxLScriptOutputList{
+					"*": {
+						Outputs: []*pb.PxLScriptOutputSpec{
+							singleMetric("batches_expired", "table_batches_expired"),
+							singleMetric("batches_added", "table_batches_added"),
+							singleMetric("bytes_added", "table_bytes_added"),
+							singleMetric("max_table_size", "table_max_size_bytes"),
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// PEMStormPromMetrics scrapes PEM event-loss, throttling, and expiration metrics via NATS.
+func PEMStormPromMetrics(scrapePeriod time.Duration) *pb.MetricSpec {
+	return &pb.MetricSpec{
+		MetricType: &pb.MetricSpec_Prom{
+			Prom: &pb.PrometheusScrapeSpec{
+				Name:            PEMNATSMetricsRecorderName,
+				Namespace:       "pl",
+				MatchLabelKey:   "name",
+				MatchLabelValue: "pl-nats",
+				Port:            4222,
+				ScrapePeriod:    types.DurationProto(scrapePeriod),
+				MetricNames: map[string]string{
+					"proc_fork_events_lost":      "proc_fork_events_lost",
+					"proc_exit_events_lost":      "proc_exit_events_lost",
+					"cgroup_events_lost":         "cgroup_events_lost",
+					"proc_exit_cgroup_throttled": "proc_exit_cgroup_throttled",
+					"proc_fork_cgroup_throttled": "proc_fork_cgroup_throttled",
+					"table_batches_expired":      "pem_prom_table_batches_expired",
 				},
 			},
 		},

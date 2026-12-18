@@ -56,6 +56,7 @@ jobs:
                 "app-overhead/http-loadtest/100/3000",
             ],
             "clickhouse-exec": ["clickhouse-export"],
+            "process-storm": ["process-storm/16w"],
             "k8ssandra": ["px-k8ssandra"],
             "http-grid": [
                 f"http-loadtest/{c}/{r}"

@@ -857,5 +857,27 @@ TEST_F(AgentMetadataStateTest, dead_pid_retention_flags_and_cap) {
   EXPECT_EQ(1U, metadata_state_.NumStoppedPIDs());
 }
 
+TEST_F(AgentMetadataStateTest, prunes_cids_by_cgroup_id_when_container_expires) {
+  moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>> updates;
+  GenerateTestUpdateEvents(&updates);
+  ASSERT_OK(ApplyK8sUpdates(2000 /*ts*/, &metadata_state_, &md_filter_, &updates));
+
+  metadata_state_.SetContainerCgroupID("container_id1", 77);
+  metadata_state_.SetContainerCgroupID("orphan_cid", 88);
+  EXPECT_EQ(2U, metadata_state_.NumTrackedCgroups());
+
+  metadata_state_.CleanupExpiredPIDs(/*now*/ 3000, /*retention_time_ns*/ 10);
+  EXPECT_EQ(1U, metadata_state_.NumTrackedCgroups());
+
+  auto* cinfo = metadata_state_.k8s_metadata_state()->ContainerInfoByID("container_id1");
+  ASSERT_NE(nullptr, cinfo);
+  cinfo->set_stop_time_ns(2500);
+
+  ASSERT_OK(metadata_state_.k8s_metadata_state()->CleanupExpiredMetadata(/*now*/ 3000,
+                                                                         /*retention_time_ns*/ 10));
+  metadata_state_.CleanupExpiredPIDs(/*now*/ 3000, /*retention_time_ns*/ 10);
+  EXPECT_EQ(0U, metadata_state_.NumTrackedCgroups());
+}
+
 }  // namespace md
 }  // namespace px

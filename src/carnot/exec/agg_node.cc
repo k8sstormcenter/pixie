@@ -178,6 +178,9 @@ Status AggNode::ClearAggState(ExecState* exec_state) {
     PX_RETURN_IF_ERROR(CreateUDAInfoValues(&udas_no_groups_, exec_state));
   }
   agg_hash_map_.clear();
+  group_args_chunk_.clear();
+  group_args_pool_.Clear();
+  udas_pool_.Clear();
   return Status::OK();
 }
 

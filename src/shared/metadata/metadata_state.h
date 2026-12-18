@@ -428,6 +428,8 @@ class AgentMetadataState : NotCopyable {
 
   void CleanupExpiredPIDs(int64_t now, int64_t retention_time_ns, size_t max_stopped_pids = 0);
 
+  size_t NumTrackedCgroups() const { return cids_by_cgroup_id_.size(); }
+
   const absl::flat_hash_map<UPID, PIDInfoUPtr>& pids_by_upid() const { return pids_by_upid_; }
 
   const absl::flat_hash_set<md::UPID>& upids() const { return upids_; }

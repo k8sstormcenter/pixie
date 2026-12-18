@@ -46,6 +46,11 @@ using udf::FunctionContext;
 // TODO(zasgar): move these all to a common file.
 class MinSumUDA : public udf::UDA {
  public:
+  static inline int live_instances = 0;
+
+  MinSumUDA() { ++live_instances; }
+  ~MinSumUDA() override { --live_instances; }
+
   void Update(udf::FunctionContext*, types::Int64Value arg1, types::Int64Value arg2) {
     sum_ = sum_.val + std::min(arg1.val, arg2.val);
   }
@@ -980,6 +985,50 @@ TEST_F(AggNodeTest, multiple_groups_partial_finalize) {
                           .get(),
                       false)
       .Close();
+}
+
+TEST_F(AggNodeTest, windowed_single_group_releases_pools_on_eow) {
+  MinSumUDA::live_instances = 0;
+  auto plan_node = PlanNodeFromPbtxt(kWindowedSingleGroupAgg);
+  RowDescriptor input_rd({types::DataType::INT64, types::DataType::INT64});
+  RowDescriptor output_rd({types::DataType::INT64, types::DataType::INT64});
+
+  auto tester = exec::ExecNodeTester<AggNode, plan::AggregateOperator>(
+      *plan_node, output_rd, {input_rd}, exec_state_.get());
+
+  tester.ConsumeNext(RowBatchBuilder(input_rd, 4, /*eow*/ false, /*eos*/ false)
+                         .AddColumn<types::Int64Value>({1, 1, 2, 2})
+                         .AddColumn<types::Int64Value>({2, 3, 3, 1})
+                         .get(),
+                     0, 0);
+  EXPECT_EQ(2, MinSumUDA::live_instances);
+
+  tester
+      .ConsumeNext(RowBatchBuilder(input_rd, 2, /*eow*/ true, /*eos*/ false)
+                       .AddColumn<types::Int64Value>({1, 3})
+                       .AddColumn<types::Int64Value>({5, 4})
+                       .get(),
+                   0)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 3, /*eow*/ true, /*eos*/ false)
+                          .AddColumn<types::Int64Value>({1, 2, 3})
+                          .AddColumn<types::Int64Value>({3, 3, 3})
+                          .get(),
+                      false);
+  EXPECT_EQ(0, MinSumUDA::live_instances);
+
+  tester
+      .ConsumeNext(RowBatchBuilder(input_rd, 2, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::Int64Value>({4, 4})
+                       .AddColumn<types::Int64Value>({2, 5})
+                       .get(),
+                   0)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 1, /*eow*/ true, /*eos*/ true)
+                          .AddColumn<types::Int64Value>({4})
+                          .AddColumn<types::Int64Value>({6})
+                          .get(),
+                      false)
+      .Close();
+  EXPECT_EQ(0, MinSumUDA::live_instances);
 }
 
 }  // namespace exec

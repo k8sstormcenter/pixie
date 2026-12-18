@@ -863,6 +863,16 @@ TEST_F(DirectQueryServerTest, ToggleContract_DocumentBothLevels) {
                "no openssl/rapidjson includes). See DIRECT_QUERY_SECURITY.md.";
 }
 
+TEST_F(DirectQueryServerExecTest, ReleasesSinkBufferAfterExecuteScript) {
+  auto out = RunPxL(
+      "import px\n"
+      "px.display(px.DataFrame('http_events'), 'http_events')\n"
+      "px.display(px.DataFrame('dns_events'), 'dns_events')\n");
+  EXPECT_EQ(::grpc::StatusCode::OK, out.status.error_code()) << out.status.error_message();
+  EXPECT_GE(out.response_count, 2);
+  EXPECT_TRUE(result_server_->raw_query_results().empty());
+}
+
 #endif  // PX_PEM_DIRECT_QUERY_DISABLED
 
 // ===========================================================================

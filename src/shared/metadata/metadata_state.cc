@@ -616,6 +616,17 @@ void AgentMetadataState::CleanupExpiredPIDs(int64_t now, int64_t retention_time_
       }
     }
   }
+
+  if (k8s_metadata_state_ != nullptr) {
+    const auto& live_containers = k8s_metadata_state_->containers_by_id();
+    for (auto iter = cids_by_cgroup_id_.begin(); iter != cids_by_cgroup_id_.end();) {
+      if (live_containers.contains(iter->second)) {
+        ++iter;
+        continue;
+      }
+      cids_by_cgroup_id_.erase(iter++);
+    }
+  }
 }
 
 std::shared_ptr<AgentMetadataState> AgentMetadataState::CloneToShared() const {

@@ -192,6 +192,70 @@ TEST(ProcExitConnectorUnitTest, CgroupStormMetricsDeltasLabelsAndLRUWrap) {
   EXPECT_FALSE(fork_metrics.contains("303"));
 }
 
+namespace {
+
+class RecordingCgroupContext : public StandaloneContext {
+ public:
+  RecordingCgroupContext() : StandaloneContext({md::UPID{0, 1, 1}}) {}
+
+  void AddProcessCgroup(md::UPID /*upid*/, uint64_t cgroup_id,
+                        std::string_view cgroup_path) override {
+    seen_paths_[cgroup_id] = std::string(cgroup_path);
+  }
+
+  std::string PathFor(uint64_t cgroup_id) const {
+    auto it = seen_paths_.find(cgroup_id);
+    return it == seen_paths_.end() ? "" : it->second;
+  }
+
+ private:
+  absl::flat_hash_map<uint64_t, std::string> seen_paths_;
+};
+
+}  // namespace
+
+TEST(ProcExitConnectorUnitTest, TrackedCgroupPathsBoundedWhenRmdirMissed) {
+  TestOnlyResetMetricsRegistry();
+
+  auto connector = ProcExitConnector::Create("test_proc_exit_cgroup_cap");
+  ASSERT_NE(nullptr, connector);
+  auto* proc_connector = static_cast<ProcExitConnector*>(connector.get());
+
+  RecordingCgroupContext context;
+  DataTables data_tables{ProcExitConnector::kTables};
+  connector->set_data_tables(data_tables.tables());
+
+  const size_t total = ProcExitConnector::kMaxTrackedCgroups + 128;
+  for (size_t i = 1; i <= total; ++i) {
+    cgroup_event_t cg_event{};
+    cg_event.cgroup_id = i;
+    cg_event.removed = false;
+    const std::string path = absl::StrCat("/kubepods/pod-", i);
+    std::strncpy(cg_event.path, path.c_str(), sizeof(cg_event.path) - 1);
+    proc_connector->AcceptCgroupEvent(cg_event);
+  }
+
+  proc_exit_event_t evicted_exit{};
+  evicted_exit.timestamp_ns = 1000;
+  evicted_exit.upid.pid = 5001;
+  evicted_exit.upid.start_time_ticks = 10;
+  evicted_exit.cgroup_id = 1;
+  proc_connector->AcceptProcExitEvent(evicted_exit);
+
+  proc_exit_event_t retained_exit{};
+  retained_exit.timestamp_ns = 1001;
+  retained_exit.upid.pid = 5002;
+  retained_exit.upid.start_time_ticks = 11;
+  retained_exit.cgroup_id = total;
+  proc_connector->AcceptProcExitEvent(retained_exit);
+
+  connector->TransferData(&context);
+
+  EXPECT_EQ(ProcExitConnector::kMaxTrackedCgroups, proc_connector->NumTrackedCgroups());
+  EXPECT_EQ("", context.PathFor(1));
+  EXPECT_EQ(absl::StrCat("/kubepods/pod-", total), context.PathFor(total));
+}
+
 }  // namespace proc_exit_tracer
 }  // namespace stirling
 }  // namespace px

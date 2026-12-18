@@ -61,10 +61,10 @@ class DynamicTraceConnector : public BCCSourceConnector {
 
   Status StopImpl() override { return Status::OK(); }
 
- private:
   Status AppendRecord(const ::px::stirling::dynamic_tracing::ir::physical::Struct& st,
                       uint32_t asid, std::string_view buf, DataTable* data_table);
 
+ private:
   // Describes the output table column types.
   std::unique_ptr<DynamicDataTableSchema> table_schema_;
 

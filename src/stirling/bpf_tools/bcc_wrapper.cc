@@ -30,16 +30,12 @@
 #include <sys/mount.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <iterator>
 #include <string>
-#include <thread>
 #include <utility>
 
-#include <absl/strings/ascii.h>
-#include <absl/strings/match.h>
 #include <magic_enum/magic_enum.hpp>
 
 #include "src/common/base/base.h"
@@ -346,38 +342,17 @@ Status BCCWrapperImpl::DetachAttachedUProbe(const AttachedUProbe& attached) {
   VLOG(1) << "Detaching uprobe " << probe.ToString();
 
   const auto attach_type = static_cast<bpf_probe_attach_type>(probe.attach_type);
-  ebpf::StatusTuple res(0);
   if (fs::Exists(probe.binary_path) || attached.offset == 0) {
-    res =
-        bpf_.detach_uprobe(probe.binary_path, probe.symbol, probe.address, attach_type, probe.pid);
+    PX_RETURN_IF_ERROR(
+        bpf_.detach_uprobe(probe.binary_path, probe.symbol, probe.address, attach_type, probe.pid));
   } else {
     // When probe.binary_path (e.g. /proc/<exited_pid>/root/...) no longer exists on disk,
     // passing an empty symbol with the physical file offset resolved at attach time allows
     // BCC's BPF::detach_uprobe() to look up and close the open perf_event_fd and remove the
     // tracefs uprobe_events entry without opening the missing file.
-    res = bpf_.detach_uprobe(probe.binary_path, /*symbol*/ "", attached.offset, attach_type,
-                             probe.pid);
+    PX_RETURN_IF_ERROR(bpf_.detach_uprobe(probe.binary_path, /*symbol*/ "", attached.offset,
+                                          attach_type, probe.pid));
   }
-  constexpr std::string_view kDetachErrPrefix = "Unable to detach uprobe ";
-  if (!res.ok() && absl::StartsWith(res.msg(), kDetachErrPrefix)) {
-    // BPF::detach_uprobe_event() already closed perf_event_fd and unloaded the BPF program before
-    // bpf_detach_uprobe() wrote "-:<event>" to tracefs uprobe_events. On older kernels (e.g. 4.14),
-    // tracefs can transiently return EBUSY while perf event RCU teardown completes; retry
-    // bpf_detach_uprobe() directly rather than calling bpf_.detach_uprobe() (whose map entry is
-    // already erased).
-    const std::string event(absl::StripTrailingAsciiWhitespace(
-        std::string_view(res.msg()).substr(kDetachErrPrefix.size())));
-    if (!event.empty()) {
-      for (int delay_ms : {2, 10, 50}) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
-        if (bpf_detach_uprobe(event.c_str()) == 0) {
-          res = ebpf::StatusTuple(0);
-          break;
-        }
-      }
-    }
-  }
-  PX_RETURN_IF_ERROR(res);
   if (num_attached_uprobes_ > 0) {
     --num_attached_uprobes_;
   }

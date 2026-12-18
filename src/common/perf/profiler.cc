@@ -30,6 +30,8 @@ namespace profiler {
 
 bool CPU::ProfilerAvailable() { return ProfilingIsEnabledForAllThreads() == 0; }
 
+bool CPU::IsProfilerStarted() { return ProfilingIsEnabledForAllThreads() != 0; }
+
 bool CPU::StartProfiler(const std::string& output_path) {
   return ProfilerStart(output_path.c_str()) != 0;
 }
@@ -45,11 +47,13 @@ bool Heap::StartProfiler(const std::string& output_path) {
   return true;
 }
 
-bool Heap::Dump() {
+bool Heap::Dump() { return Dump("dump"); }
+
+bool Heap::Dump(const std::string& reason) {
   if (IsHeapProfilerRunning() == 0) {
     return false;
   }
-  HeapProfilerDump("dump");
+  HeapProfilerDump(reason.c_str());
   return true;
 }
 
@@ -78,12 +82,15 @@ namespace px {
 namespace profiler {
 
 bool CPU::ProfilerAvailable() { return false; }
+bool CPU::IsProfilerStarted() { return false; }
 bool CPU::StartProfiler(const std::string& /*output_path*/) { return false; }
 void CPU::StopProfiler() {}
 
 bool Heap::ProfilerAvailable() { return false; }
 bool Heap::IsProfilerStarted() { return false; }
 bool Heap::StartProfiler(const std::string& /*output_path*/) { return false; }
+bool Heap::Dump() { return false; }
+bool Heap::Dump(const std::string& /*reason*/) { return false; }
 bool Heap::StopProfiler() { return false; }
 
 }  // namespace profiler

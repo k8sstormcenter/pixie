@@ -699,10 +699,8 @@ std::string ProbeFuncForSocketAccessMethod(std::string_view probe_fn,
 
 // Return error if something unexpected occurs.
 // Return 0 if nothing unexpected, but there is nothing to deploy (e.g. no OpenSSL detected).
-StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(uint32_t pid, bool* matched_lib) {
-  std::vector<system::ProcParser::MapEntry> map_entries;
-  PX_RETURN_IF_ERROR(proc_parser_->ParseProcPIDMaps(pid, &map_entries));
-
+StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(
+    uint32_t pid, const std::vector<system::ProcParser::MapEntry>& map_entries, bool* matched_lib) {
   int uprobe_count = 0;
   for (auto ssl_library_match : kLibSSLMatchers) {
     const auto libssl = ssl_library_match.libssl;
@@ -771,10 +769,10 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(uint32_t pid, bool
   return uprobe_count;
 }
 
-StatusOr<int> UProbeManager::AttachWolfSSLUProbesOnDynamicLib(uint32_t pid, bool* matched_lib) {
-  PX_ASSIGN_OR_RETURN(const std::vector<ResolvedPIDLib> resolved_libs,
-                      FindHostLibsForPID({kLibWolfSSL}, pid, proc_parser_.get(),
-                                         HostPathForPIDPathSearchType::kSearchTypeContains));
+StatusOr<int> UProbeManager::AttachWolfSSLUProbesOnDynamicLib(
+    uint32_t pid, const std::vector<system::ProcParser::MapEntry>& map_entries, bool* matched_lib) {
+  const std::vector<ResolvedPIDLib> resolved_libs = MatchPIDLibsFromMaps(
+      {kLibWolfSSL}, pid, map_entries, HostPathForPIDPathSearchType::kSearchTypeContains);
 
   const std::filesystem::path& container_libwolfssl = resolved_libs[0].host_path;
   if (container_libwolfssl.empty()) {
@@ -1112,32 +1110,45 @@ int UProbeManager::DeployOpenSSLUProbes(const absl::flat_hash_set<md::UPID>& pid
     }
 
     bool matched_dynamic_lib = false;
-    auto dyn_count_or = AttachOpenSSLUProbesOnDynamicLib(pid.pid(), &matched_dynamic_lib);
-    if (dyn_count_or.ok()) {
-      uprobe_count += dyn_count_or.ValueOrDie();
-      VLOG(1) << absl::Substitute(
-          "Attaching OpenSSL uprobes on dynamic library succeeded for PID $0: $1 probes", pid.pid(),
-          dyn_count_or.ValueOrDie());
+    StatusOr<int> dyn_count_or = 0;
+    StatusOr<int> wolfssl_count_or = 0;
+    std::vector<system::ProcParser::MapEntry> map_entries;
+    Status maps_status = proc_parser_->ParseProcPIDMaps(pid.pid(), &map_entries);
+    if (!maps_status.ok()) {
+      dyn_count_or = maps_status;
+      wolfssl_count_or = maps_status;
+      monitor_.AppendSourceStatusRecord("socket_tracer", maps_status, "ParseProcPIDMaps");
+      VLOG(1) << absl::Substitute("Reading /proc/$0/maps failed: $1", pid.pid(),
+                                  maps_status.ToString());
     } else {
-      monitor_.AppendSourceStatusRecord("socket_tracer", dyn_count_or.status(),
-                                        "AttachOpenSSLUprobesOnDynamicLib");
-      VLOG(1) << absl::Substitute(
-          "Attaching OpenSSL uprobes on dynamic library failed for PID $0: $1", pid.pid(),
-          dyn_count_or.ToString());
-    }
+      dyn_count_or = AttachOpenSSLUProbesOnDynamicLib(pid.pid(), map_entries, &matched_dynamic_lib);
+      if (dyn_count_or.ok()) {
+        uprobe_count += dyn_count_or.ValueOrDie();
+        VLOG(1) << absl::Substitute(
+            "Attaching OpenSSL uprobes on dynamic library succeeded for PID $0: $1 probes",
+            pid.pid(), dyn_count_or.ValueOrDie());
+      } else {
+        monitor_.AppendSourceStatusRecord("socket_tracer", dyn_count_or.status(),
+                                          "AttachOpenSSLUprobesOnDynamicLib");
+        VLOG(1) << absl::Substitute(
+            "Attaching OpenSSL uprobes on dynamic library failed for PID $0: $1", pid.pid(),
+            dyn_count_or.ToString());
+      }
 
-    auto wolfssl_count_or = AttachWolfSSLUProbesOnDynamicLib(pid.pid(), &matched_dynamic_lib);
-    if (wolfssl_count_or.ok()) {
-      uprobe_count += wolfssl_count_or.ValueOrDie();
-      VLOG(1) << absl::Substitute(
-          "Attaching WolfSSL uprobes on dynamic library succeeded for PID $0: $1 probes", pid.pid(),
-          wolfssl_count_or.ValueOrDie());
-    } else {
-      monitor_.AppendSourceStatusRecord("socket_tracer", wolfssl_count_or.status(),
-                                        "AttachWolfSSLUprobesOnDynamicLib");
-      VLOG(1) << absl::Substitute(
-          "Attaching WolfSSL uprobes on dynamic library failed for PID $0: $1", pid.pid(),
-          wolfssl_count_or.ToString());
+      wolfssl_count_or =
+          AttachWolfSSLUProbesOnDynamicLib(pid.pid(), map_entries, &matched_dynamic_lib);
+      if (wolfssl_count_or.ok()) {
+        uprobe_count += wolfssl_count_or.ValueOrDie();
+        VLOG(1) << absl::Substitute(
+            "Attaching WolfSSL uprobes on dynamic library succeeded for PID $0: $1 probes",
+            pid.pid(), wolfssl_count_or.ValueOrDie());
+      } else {
+        monitor_.AppendSourceStatusRecord("socket_tracer", wolfssl_count_or.status(),
+                                          "AttachWolfSSLUprobesOnDynamicLib");
+        VLOG(1) << absl::Substitute(
+            "Attaching WolfSSL uprobes on dynamic library failed for PID $0: $1", pid.pid(),
+            wolfssl_count_or.ToString());
+      }
     }
 
     bool matched_nodejs = false;
@@ -1193,31 +1204,28 @@ StatusOr<std::string> UProbeManager::MD5onFile(const std::string& file) {
     return error::Internal(absl::Substitute(
         "Failed to get the MD5 hash of file $0 because of open failure. errno $1.", file, errno));
   }
+  DEFER(close(file_descript));
 
   struct stat statbuf;
-  if (-1 == fstat(file_descript, &statbuf)) {
-    close(file_descript);  // Ignore if close fails, we already exit the function with an error on
-                           // the file.
+  if (-1 == fstat(file_descript, &statbuf) || statbuf.st_size < 0) {
     return error::Internal(absl::Substitute(
         "Failed to get the MD5 hash of file $0 because of stat failure. errno $1.", file, errno));
   }
-  uint64_t file_size = statbuf.st_size;
+  const uint64_t file_size = static_cast<uint64_t>(statbuf.st_size);
 
-  void* mapped_file_buffer =
-      mmap(/*addr*/ 0, file_size, PROT_READ, MAP_SHARED, file_descript, /*offset*/ 0);
-  if (MAP_FAILED == mapped_file_buffer) {
-    return error::Internal(absl::Substitute(
-        "Failed to map area to store file $0 that needs hashing. errno $1.", file, errno));
-  }
-  if (-1 == close(file_descript)) {
-    return error::Internal(
-        absl::Substitute("Failed to close file $0 that needs hashing. errno $1.", file, errno));
-  }
-  // This can't fail, it always returns the pointer to the hash value (3rd argument).
-  MD5((unsigned char*)mapped_file_buffer, file_size, md5_hash);
-  if (0 != munmap(mapped_file_buffer, file_size)) {
-    return error::Internal(
-        absl::Substitute("Failed to unmap file $0 that needs hashing. errno $1.", file, errno));
+  if (file_size == 0) {
+    MD5(nullptr, 0, md5_hash);
+  } else {
+    void* mapped_file_buffer =
+        mmap(/*addr*/ nullptr, file_size, PROT_READ, MAP_SHARED, file_descript, /*offset*/ 0);
+    if (MAP_FAILED == mapped_file_buffer) {
+      return error::Internal(absl::Substitute(
+          "Failed to map area to store file $0 that needs hashing. errno $1.", file, errno));
+    }
+    DEFER(munmap(mapped_file_buffer, file_size));
+
+    // This can't fail, it always returns the pointer to the hash value (3rd argument).
+    MD5(static_cast<const unsigned char*>(mapped_file_buffer), file_size, md5_hash);
   }
 
   std::basic_string_view<char> md5_hash_str_view{reinterpret_cast<char*>(md5_hash),

@@ -39,6 +39,8 @@
 #include "src/stirling/upid/upid.h"
 #include "src/stirling/utils/stat_counter.h"
 
+DECLARE_uint32(stirling_profiler_max_stack_traces);
+
 namespace px {
 namespace stirling {
 

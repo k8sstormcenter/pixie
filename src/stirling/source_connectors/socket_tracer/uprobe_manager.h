@@ -653,17 +653,22 @@ class UProbeManager {
    *
    * @param pid The PID of the process whose mount namespace is examined for OpenSSL dynamic library
    * files.
+   * @param map_entries Parsed /proc/<pid>/maps entries for pid.
    * @param matched_lib Optional output set to true if a dynamic OpenSSL-compatible library matched
    *                    for pid (even if its inode already had uprobes attached).
    * @return The number of uprobes deployed. It is not an error if the binary
    *         does not use OpenSSL; instead the return value will be zero.
    */
-  StatusOr<int> AttachOpenSSLUProbesOnDynamicLib(uint32_t pid, bool* matched_lib = nullptr);
+  StatusOr<int> AttachOpenSSLUProbesOnDynamicLib(
+      uint32_t pid, const std::vector<system::ProcParser::MapEntry>& map_entries,
+      bool* matched_lib = nullptr);
 
   /**
    * Attaches the required probes for WolfSSL tracing to the specified PID, if it maps libwolfssl.
    */
-  StatusOr<int> AttachWolfSSLUProbesOnDynamicLib(uint32_t pid, bool* matched_lib = nullptr);
+  StatusOr<int> AttachWolfSSLUProbesOnDynamicLib(
+      uint32_t pid, const std::vector<system::ProcParser::MapEntry>& map_entries,
+      bool* matched_lib = nullptr);
 
   /**
    * Attaches the required probes for OpenSSL tracing the executable of the specified PID.

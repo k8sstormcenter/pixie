@@ -430,91 +430,52 @@ std::vector<bpf_tools::KProbeSpec> SocketTraceConnector::InitKProbeSpecs() {
 
 void SocketTraceConnector::ResizePerfBufferSpecs(
     std::vector<bpf_tools::PerfBufferSpec>* perf_buffer_specs,
-    const std::map<PerfBufferSizeCategory, size_t>& category_maximums, size_t ncpus,
-    size_t page_size) {
+    const std::map<PerfBufferSizeCategory, size_t>& category_maximums, size_t ncpus) {
   DCHECK_GT(ncpus, 0U);
-  DCHECK_GT(page_size, 0U);
-  const size_t min_page_size = IntRoundUpToPow2(page_size);
 
-  auto pow2_per_cpu_bytes = [min_page_size](size_t bytes) -> size_t {
-    const size_t clamped = std::max(bytes, min_page_size);
-    const size_t pages = IntRoundUpDivide(clamped, min_page_size);
-    return IntRoundUpToPow2(pages) * min_page_size;
-  };
-
-  std::map<PerfBufferSizeCategory, size_t> raw_category_sizes;
+  std::map<PerfBufferSizeCategory, size_t> category_sizes;
   for (const auto& spec : *perf_buffer_specs) {
-    raw_category_sizes[spec.size_category] +=
-        std::max<size_t>(static_cast<size_t>(std::max(spec.size_bytes, 0)), min_page_size);
+    category_sizes[spec.size_category] += static_cast<size_t>(std::max(spec.size_bytes, 1));
   }
 
   // Factor to multiply on both sides of division, to avoid float/double division.
   constexpr size_t kDivisorFactor = 100;
   std::map<PerfBufferSizeCategory, size_t> category_divisor;
-  for (const auto& [category, size] : raw_category_sizes) {
+  for (const auto& [category, size] : category_sizes) {
     auto max_it = category_maximums.find(category);
     DCHECK(max_it != category_maximums.end());
 
     const size_t max_per_cpu = max_it->second / ncpus;
-    if (max_per_cpu > 0 && size > max_per_cpu) {
-      category_divisor[category] = IntRoundUpDivide(size * kDivisorFactor, max_per_cpu);
+    if (size <= max_per_cpu) {
+      category_divisor[category] = kDivisorFactor;
     } else if (max_per_cpu == 0) {
       category_divisor[category] = size * kDivisorFactor;
     } else {
-      category_divisor[category] = kDivisorFactor;
+      category_divisor[category] = IntRoundUpDivide(size * kDivisorFactor, max_per_cpu);
     }
   }
 
+  // Clear category sizes so we can print out the total buffer sizes at the end.
+  category_sizes.clear();
   for (auto& spec : *perf_buffer_specs) {
     auto divisor_it = category_divisor.find(spec.size_category);
     DCHECK(divisor_it != category_divisor.end());
-    const size_t raw_bytes =
-        std::max<size_t>(static_cast<size_t>(std::max(spec.size_bytes, 0)), min_page_size);
-    const size_t scaled_bytes = IntRoundUpDivide(raw_bytes * kDivisorFactor, divisor_it->second);
-    spec.size_bytes = static_cast<int>(pow2_per_cpu_bytes(scaled_bytes));
+    const size_t raw_bytes = static_cast<size_t>(std::max(spec.size_bytes, 1));
+    spec.size_bytes = static_cast<int>(
+        std::max<size_t>(1, IntRoundUpDivide(raw_bytes * kDivisorFactor, divisor_it->second)));
+    category_sizes[spec.size_category] += static_cast<size_t>(spec.size_bytes);
   }
-
-  // Step down power-of-2 page-rounded sizes until each category's actual per-CPU allocation across
-  // all CPUs fits within category_maximums (down to a minimum of 1 page per buffer).
-  for (const auto& [category, max_total] : category_maximums) {
-    while (true) {
-      size_t actual_per_cpu_sum = 0;
-      size_t max_spec_bytes = 0;
-      for (const auto& spec : *perf_buffer_specs) {
-        if (spec.size_category != category) {
-          continue;
-        }
-        const size_t spec_bytes = static_cast<size_t>(spec.size_bytes);
-        actual_per_cpu_sum += spec_bytes;
-        max_spec_bytes = std::max(max_spec_bytes, spec_bytes);
-      }
-
-      if (actual_per_cpu_sum * ncpus <= max_total || max_spec_bytes <= min_page_size) {
-        break;
-      }
-
-      for (auto& spec : *perf_buffer_specs) {
-        if (spec.size_category == category &&
-            static_cast<size_t>(spec.size_bytes) == max_spec_bytes) {
-          spec.size_bytes = static_cast<int>(max_spec_bytes / 2);
-        }
-      }
-    }
-  }
-
-  std::map<PerfBufferSizeCategory, size_t> actual_category_sizes;
-  for (const auto& spec : *perf_buffer_specs) {
-    actual_category_sizes[spec.size_category] += static_cast<size_t>(spec.size_bytes);
-  }
-  for (const auto& [category, size] : actual_category_sizes) {
+  for (const auto& [category, size] : category_sizes) {
     LOG(INFO) << absl::Substitute("Total perf buffer usage for $0 buffers across all cpus: $1",
                                   magic_enum::enum_name(category), size * ncpus);
   }
 }
 
 std::vector<bpf_tools::PerfBufferSpec> SocketTraceConnector::InitPerfBufferSpecs() {
-  const size_t ncpus = get_nprocs_conf();
+  return InitPerfBufferSpecs(get_nprocs_conf());
+}
 
+std::vector<bpf_tools::PerfBufferSpec> SocketTraceConnector::InitPerfBufferSpecs(size_t ncpus) {
   double cpu_scaling_factor = (1 + FLAGS_stirling_socket_tracer_percpu_bw_scaling_factor) /
                               (ncpus + FLAGS_stirling_socket_tracer_percpu_bw_scaling_factor);
   LOG(INFO) << absl::Substitute("Initializing perf buffers with ncpus=$0 and scaling_factor=$1",
@@ -563,7 +524,7 @@ std::vector<bpf_tools::PerfBufferSpec> SocketTraceConnector::InitPerfBufferSpecs
                      kTargetDataBufferSize, PerfBufferSizeCategory::kData});
   }
 
-  ResizePerfBufferSpecs(&specs, category_maximums, ncpus, sysconfig_.PageSizeBytes());
+  ResizePerfBufferSpecs(&specs, category_maximums, ncpus);
   return specs;
 }
 

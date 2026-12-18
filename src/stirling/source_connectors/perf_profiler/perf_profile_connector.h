@@ -61,6 +61,15 @@ class PerfProfileConnector : public BCCSourceConnector {
     return std::unique_ptr<PerfProfileConnector>(new PerfProfileConnector(name));
   }
 
+  struct StackTraceMapParams {
+    uint32_t provisioned_stack_traces = 0;
+    int32_t overrun_threshold = 0;
+  };
+
+  static StackTraceMapParams ComputeStackTraceMapParams(int32_t expected_stack_traces,
+                                                        double overprovision_factor,
+                                                        uint32_t max_stack_traces);
+
   Status InitImpl() override;
   Status StopImpl() override;
   void TransferDataImpl(ConnectorContext* ctx) override;

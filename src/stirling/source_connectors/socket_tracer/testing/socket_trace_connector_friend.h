@@ -58,10 +58,8 @@ class SocketTraceConnectorFriend : public SocketTraceConnector {
 
   static void ResizePerfBufferSpecs(
       std::vector<bpf_tools::PerfBufferSpec>* perf_buffer_specs,
-      const std::map<bpf_tools::PerfBufferSizeCategory, size_t>& category_maximums, size_t ncpus,
-      size_t page_size) {
-    SocketTraceConnector::ResizePerfBufferSpecs(perf_buffer_specs, category_maximums, ncpus,
-                                                page_size);
+      const std::map<bpf_tools::PerfBufferSizeCategory, size_t>& category_maximums, size_t ncpus) {
+    SocketTraceConnector::ResizePerfBufferSpecs(perf_buffer_specs, category_maximums, ncpus);
   }
 
   static std::vector<bpf_tools::KProbeSpec> InitKProbeSpecs() {
@@ -70,6 +68,10 @@ class SocketTraceConnectorFriend : public SocketTraceConnector {
 
   std::vector<bpf_tools::PerfBufferSpec> InitPerfBufferSpecs() {
     return SocketTraceConnector::InitPerfBufferSpecs();
+  }
+
+  std::vector<bpf_tools::PerfBufferSpec> InitPerfBufferSpecs(size_t ncpus) {
+    return SocketTraceConnector::InitPerfBufferSpecs(ncpus);
   }
 
   void AcceptDataEvent(std::unique_ptr<SocketDataEvent> event) {

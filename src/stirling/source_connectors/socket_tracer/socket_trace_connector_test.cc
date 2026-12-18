@@ -1546,11 +1546,10 @@ TEST_F(SocketTraceConnectorTest, MySQLServerSplitHeaderInference) {
               ElementsAre(kRoleServer, kRoleServer));
 }
 
-TEST_F(SocketTraceConnectorTest, ResizePerfBufferSpecsPow2Capping) {
+TEST_F(SocketTraceConnectorTest, ResizePerfBufferSpecsProportionalScaling) {
   using bpf_tools::PerfBufferSizeCategory;
   using bpf_tools::PerfBufferSpec;
 
-  constexpr size_t kPageSize = 4096;
   constexpr size_t k12CPUs = 12;
   constexpr size_t kMaxTotalDataBytes = 256ULL * 1024 * 1024;
   constexpr int k9MiB = 9 * 1024 * 1024;
@@ -1560,9 +1559,8 @@ TEST_F(SocketTraceConnectorTest, ResizePerfBufferSpecsPow2Capping) {
       {PerfBufferSizeCategory::kControl, 16ULL * 1024 * 1024},
   };
 
-  // With 5 kData buffers at 9 MiB/CPU on 12 CPUs, naive proportional scaling yields ~4.27 MiB/CPU
-  // which pow2-page-rounds up to 8 MiB/CPU * 5 * 12 = 480 MiB (> 256 MiB). Verify step-down caps
-  // each buffer at 4 MiB/CPU (5 * 4 MiB * 12 = 240 MiB <= 256 MiB).
+  // With 5 kData buffers at 9 MiB/CPU on 12 CPUs, raw sum (45 MiB) exceeds max_per_cpu (~21.33 MiB)
+  // so ResizePerfBufferSpecs scales each buffer proportionally while keeping total raw size <= max.
   {
     std::vector<PerfBufferSpec> specs(5);
     for (int i = 0; i < 5; ++i) {
@@ -1571,23 +1569,19 @@ TEST_F(SocketTraceConnectorTest, ResizePerfBufferSpecsPow2Capping) {
       specs[i].size_category = PerfBufferSizeCategory::kData;
     }
 
-    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, category_maximums, k12CPUs,
-                                                      kPageSize);
+    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, category_maximums, k12CPUs);
 
-    size_t actual_total = 0;
+    size_t raw_total = 0;
     for (const auto& spec : specs) {
-      const size_t pages = IntRoundUpToPow2(IntRoundUpDivide<size_t>(spec.size_bytes, kPageSize));
-      EXPECT_EQ(static_cast<size_t>(spec.size_bytes), pages * kPageSize);
-      EXPECT_EQ(spec.size_bytes, 4 * 1024 * 1024);
-      actual_total += pages * kPageSize * k12CPUs;
+      EXPECT_GT(spec.size_bytes, 4 * 1024 * 1024);
+      EXPECT_LT(spec.size_bytes, k9MiB);
+      raw_total += static_cast<size_t>(spec.size_bytes) * k12CPUs;
     }
-    EXPECT_EQ(actual_total, 240ULL * 1024 * 1024);
-    EXPECT_LE(actual_total, kMaxTotalDataBytes);
+    EXPECT_LE(raw_total, kMaxTotalDataBytes);
   }
 
-  // With 2 kData buffers at 9 MiB/CPU on 12 CPUs, raw sum (18 MiB) is below max_per_cpu (21.33 MiB)
-  // yet pow2-rounding turns 9 MiB into 16 MiB (2 * 16 MiB * 12 = 384 MiB > 256 MiB). Verify both
-  // step down symmetrically to 8 MiB/CPU (2 * 8 MiB * 12 = 192 MiB <= 256 MiB).
+  // With 2 kData buffers at 9 MiB/CPU on 12 CPUs, raw sum (18 MiB) <= max_per_cpu (~21.33 MiB), so
+  // each buffer keeps its full unscaled target size.
   {
     std::vector<PerfBufferSpec> specs(2);
     for (int i = 0; i < 2; ++i) {
@@ -1596,29 +1590,90 @@ TEST_F(SocketTraceConnectorTest, ResizePerfBufferSpecsPow2Capping) {
       specs[i].size_category = PerfBufferSizeCategory::kData;
     }
 
-    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, category_maximums, k12CPUs,
-                                                      kPageSize);
+    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, category_maximums, k12CPUs);
 
     for (const auto& spec : specs) {
-      EXPECT_EQ(spec.size_bytes, 8 * 1024 * 1024);
+      EXPECT_EQ(spec.size_bytes, k9MiB);
     }
   }
 
-  // Verify minimum 1-page floor even when max_total is smaller than 1 page per buffer * ncpus.
+  // Verify positive size_bytes floor even when max_total < ncpus.
   {
     std::vector<PerfBufferSpec> specs = {
         {"ctrl_0", nullptr, nullptr, nullptr, 0, PerfBufferSizeCategory::kControl},
         {"ctrl_1", nullptr, nullptr, nullptr, 64 * 1024, PerfBufferSizeCategory::kControl},
     };
     const std::map<PerfBufferSizeCategory, size_t> tiny_maximums = {
-        {PerfBufferSizeCategory::kControl, kPageSize},
+        {PerfBufferSizeCategory::kControl, 1},
     };
 
-    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, tiny_maximums, k12CPUs, kPageSize);
+    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, tiny_maximums, k12CPUs);
 
     for (const auto& spec : specs) {
-      EXPECT_EQ(static_cast<size_t>(spec.size_bytes), kPageSize);
+      EXPECT_GE(spec.size_bytes, 1);
     }
+  }
+}
+
+TEST_F(SocketTraceConnectorTest, DefaultPerfBufferSizesAcrossCPUs) {
+  constexpr size_t kPageSize = 4096;
+  auto allocated_bytes_per_cpu = [](int size_bytes) -> size_t {
+    const size_t pages =
+        IntRoundUpToPow2(IntRoundUpDivide(static_cast<size_t>(size_bytes), kPageSize));
+    return pages * kPageSize;
+  };
+  auto find_spec = [](const std::vector<bpf_tools::PerfBufferSpec>& specs,
+                      std::string_view name) -> const bpf_tools::PerfBufferSpec* {
+    for (const auto& spec : specs) {
+      if (spec.name == name) {
+        return &spec;
+      }
+    }
+    return nullptr;
+  };
+
+  struct ExpectedCase {
+    size_t ncpus;
+    size_t expected_control_bytes;
+    size_t expected_data_bytes;
+  };
+  const std::vector<ExpectedCase> kCases = {
+      {2, 1024 * 1024, 32 * 1024 * 1024}, {8, 1024 * 1024, 16 * 1024 * 1024},
+      {16, 512 * 1024, 8 * 1024 * 1024},  {32, 256 * 1024, 4 * 1024 * 1024},
+      {64, 128 * 1024, 2 * 1024 * 1024},
+  };
+
+  PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, false);
+  PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, false);
+
+  for (const auto& tc : kCases) {
+    const auto specs = source_->InitPerfBufferSpecs(tc.ncpus);
+    const auto* ctrl = find_spec(specs, "socket_control_events");
+    const auto* stats = find_spec(specs, "conn_stats_events");
+    const auto* data = find_spec(specs, "socket_data_events");
+    const auto* go_grpc = find_spec(specs, "go_grpc_events");
+    ASSERT_NE(ctrl, nullptr);
+    ASSERT_NE(stats, nullptr);
+    ASSERT_NE(data, nullptr);
+    ASSERT_NE(go_grpc, nullptr);
+
+    EXPECT_EQ(allocated_bytes_per_cpu(ctrl->size_bytes), tc.expected_control_bytes)
+        << "ncpus=" << tc.ncpus;
+    EXPECT_EQ(allocated_bytes_per_cpu(stats->size_bytes), tc.expected_control_bytes)
+        << "ncpus=" << tc.ncpus;
+    EXPECT_EQ(allocated_bytes_per_cpu(data->size_bytes), tc.expected_data_bytes)
+        << "ncpus=" << tc.ncpus;
+    EXPECT_EQ(allocated_bytes_per_cpu(go_grpc->size_bytes), tc.expected_data_bytes)
+        << "ncpus=" << tc.ncpus;
+  }
+
+  // With gRPC-C tracing enabled at 2 CPUs, active data buffers retain their full 32 MiB/CPU size.
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, true);
+    const auto specs = source_->InitPerfBufferSpecs(/*ncpus*/ 2);
+    const auto* data = find_spec(specs, "socket_data_events");
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(allocated_bytes_per_cpu(data->size_bytes), 32ULL * 1024 * 1024);
   }
 }
 

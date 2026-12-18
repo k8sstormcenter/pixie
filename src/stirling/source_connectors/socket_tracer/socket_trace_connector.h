@@ -199,10 +199,10 @@ class SocketTraceConnector : public BCCSourceConnector {
 
   static void ResizePerfBufferSpecs(
       std::vector<bpf_tools::PerfBufferSpec>* perf_buffer_specs,
-      const std::map<bpf_tools::PerfBufferSizeCategory, size_t>& category_maximums, size_t ncpus,
-      size_t page_size);
+      const std::map<bpf_tools::PerfBufferSizeCategory, size_t>& category_maximums, size_t ncpus);
   static std::vector<bpf_tools::KProbeSpec> InitKProbeSpecs();
   std::vector<bpf_tools::PerfBufferSpec> InitPerfBufferSpecs();
+  std::vector<bpf_tools::PerfBufferSpec> InitPerfBufferSpecs(size_t ncpus);
   Status InitBPF();
   void InitProtocolTransferSpecs();
 

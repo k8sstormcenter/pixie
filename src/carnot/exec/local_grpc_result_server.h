@@ -20,8 +20,10 @@
 
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <queue>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/carnot/carnotpb/carnot.grpc.pb.h"
@@ -47,6 +49,13 @@ class LocalResultSinkServer final : public carnotpb::ResultSinkService::Service 
     return query_results_;
   }
 
+  std::vector<carnotpb::TransferResultChunkRequest> ConsumeQueryResults() {
+    const std::lock_guard<std::mutex> lock(result_mutex_);
+    std::vector<carnotpb::TransferResultChunkRequest> results;
+    results.swap(query_results_);
+    return results;
+  }
+
   // Implements the TransferResultChunkAPI of ResultSinkService.
   ::grpc::Status TransferResultChunk(
       ::grpc::ServerContext*,
@@ -64,7 +73,10 @@ class LocalResultSinkServer final : public carnotpb::ResultSinkService::Service 
     return ::grpc::Status::OK;
   }
 
-  void ResetQueryResults() { query_results_.clear(); }
+  void ResetQueryResults() {
+    const std::lock_guard<std::mutex> lock(result_mutex_);
+    std::vector<carnotpb::TransferResultChunkRequest>().swap(query_results_);
+  }
 
  private:
   // List of the query results received.
@@ -92,6 +104,10 @@ class LocalGRPCResultSinkServer {
 
   std::vector<carnotpb::TransferResultChunkRequest> raw_query_results() {
     return result_sink_server_.query_results();
+  }
+
+  std::vector<carnotpb::TransferResultChunkRequest> ConsumeQueryResults() {
+    return result_sink_server_.ConsumeQueryResults();
   }
 
   void ResetQueryResults() { result_sink_server_.ResetQueryResults(); }

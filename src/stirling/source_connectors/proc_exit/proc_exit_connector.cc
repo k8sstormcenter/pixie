@@ -187,17 +187,48 @@ void ProcExitConnector::TransferDataImpl(ConnectorContext* ctx) {
   }
   removed_cgroups_.clear();
 
+  while (!cgroup_path_order_.empty()) {
+    const auto& [oldest_id, oldest_seq] = cgroup_path_order_.front();
+    auto it = cgroup_paths_.find(oldest_id);
+    if (it != cgroup_paths_.end() && it->second.seq == oldest_seq) {
+      break;
+    }
+    cgroup_path_order_.pop_front();
+  }
+
   bcc_->PollPerfBuffers();
 
   for (const auto& event : cgroup_events_) {
     if (event.removed) {
       removed_cgroups_.push_back(event.cgroup_id);
     } else {
+      const uint64_t seq = ++next_cgroup_seq_;
       cgroup_paths_[event.cgroup_id] =
-          std::string(event.path, strnlen(event.path, sizeof(event.path)));
+          TrackedCgroupPath{std::string(event.path, strnlen(event.path, sizeof(event.path))), seq};
+      cgroup_path_order_.emplace_back(event.cgroup_id, seq);
+      while (cgroup_paths_.size() > kMaxTrackedCgroups && !cgroup_path_order_.empty()) {
+        const auto [evict_id, evict_seq] = cgroup_path_order_.front();
+        cgroup_path_order_.pop_front();
+        auto it = cgroup_paths_.find(evict_id);
+        if (it != cgroup_paths_.end() && it->second.seq == evict_seq) {
+          cgroup_paths_.erase(it);
+        }
+      }
     }
   }
   cgroup_events_.clear();
+
+  if (cgroup_path_order_.size() > 2 * kMaxTrackedCgroups) {
+    std::deque<std::pair<uint64_t, uint64_t>> live_order;
+    for (const auto& [id, seq] : cgroup_path_order_) {
+      auto it = cgroup_paths_.find(id);
+      if (it != cgroup_paths_.end() && it->second.seq == seq) {
+        live_order.emplace_back(id, seq);
+      }
+    }
+    live_order.shrink_to_fit();
+    cgroup_path_order_.swap(live_order);
+  }
 
   for (const auto& event : fork_events_) {
     ctx->AddProcessParent(event.upid.ToMetadataUPID(ctx->GetASID()),
@@ -213,7 +244,7 @@ void ProcExitConnector::TransferDataImpl(ConnectorContext* ctx) {
     md::UPID upid(ctx->GetASID(), event.upid.pid, event.upid.start_time_ticks);
     auto cgroup_path_it = cgroup_paths_.find(event.cgroup_id);
     ctx->AddProcessCgroup(upid, event.cgroup_id,
-                          cgroup_path_it == cgroup_paths_.end() ? "" : cgroup_path_it->second);
+                          cgroup_path_it == cgroup_paths_.end() ? "" : cgroup_path_it->second.path);
     r.Append<proc_exit_tracer::kUPIDIdx>(upid.value());
     // Exit code and signals are encoded in the exit_code field of the task_struct of the process.
     // See the description below:

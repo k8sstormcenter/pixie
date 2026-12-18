@@ -373,7 +373,9 @@ void emitSchemaResponses(const ::px::carnot::planpb::Plan& plan, const std::stri
 void drainSinkAndStream(::px::carnot::exec::LocalGRPCResultSinkServer* result_server,
                         const std::string& query_id,
                         ::grpc::ServerWriter<::px::api::vizierpb::ExecuteScriptResponse>* writer) {
-  for (const auto& chunk : result_server->raw_query_results()) {
+  auto chunks = result_server->ConsumeQueryResults();
+  for (auto& chunk : chunks) {
+    DEFER(chunk.Clear());
     ::px::api::vizierpb::ExecuteScriptResponse resp;
     resp.set_query_id(query_id);
     bool has_payload = false;
@@ -470,6 +472,7 @@ void drainSinkAndStream(::px::carnot::exec::LocalGRPCResultSinkServer* result_se
   // the contract under N parallel callers. CodeRabbit r3364645000.
   absl::MutexLock lk(&exec_mu_);
   result_server_->ResetQueryResults();
+  DEFER(result_server_->ResetQueryResults());
   auto exec_s = carnot_->ExecuteQuery(request->query_str(), query_id, ::px::CurrentTimeNS());
   if (!exec_s.ok()) {
     auto msg = absl::Substitute("direct-query: PxL execute failed ($0)", exec_s.msg());

@@ -20,8 +20,12 @@
 
 #include <prometheus/counter.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
@@ -48,6 +52,7 @@ class ProcExitConnector : public BCCSourceConnector {
   static constexpr auto kPushPeriod = std::chrono::milliseconds{1000};
 
   static constexpr auto kTables = MakeArray(kProcExitEventsTable);
+  static constexpr size_t kMaxTrackedCgroups = 16384;
 
   static std::unique_ptr<SourceConnector> Create(std::string_view name) {
     return std::unique_ptr<SourceConnector>(new ProcExitConnector(name));
@@ -64,6 +69,7 @@ class ProcExitConnector : public BCCSourceConnector {
   void AcceptProcForkEventLoss(uint64_t lost);
   void AcceptCgroupEventLoss(uint64_t lost);
   double CgroupEventLossCount() const { return cgroup_event_loss_counter_.Value(); }
+  size_t NumTrackedCgroups() const { return cgroup_paths_.size(); }
 
  protected:
   explicit ProcExitConnector(std::string_view name);
@@ -73,10 +79,16 @@ class ProcExitConnector : public BCCSourceConnector {
   Status StopImpl() override { return Status::OK(); }
 
  private:
+  struct TrackedCgroupPath {
+    std::string path;
+    uint64_t seq = 0;
+  };
   std::vector<struct proc_exit_event_t> events_;
   std::vector<struct proc_fork_event_t> fork_events_;
   std::vector<struct cgroup_event_t> cgroup_events_;
-  absl::flat_hash_map<uint64_t, std::string> cgroup_paths_;
+  absl::flat_hash_map<uint64_t, TrackedCgroupPath> cgroup_paths_;
+  std::deque<std::pair<uint64_t, uint64_t>> cgroup_path_order_;
+  uint64_t next_cgroup_seq_ = 0;
   std::vector<uint64_t> removed_cgroups_;
 
  private:

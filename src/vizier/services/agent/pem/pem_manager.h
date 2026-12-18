@@ -36,6 +36,9 @@
 #include "src/vizier/services/agent/shared/manager/manager.h"
 
 DECLARE_uint32(stirling_profiler_stack_trace_sample_period_ms);
+DECLARE_string(pem_cpu_profile_prefix);
+DECLARE_string(pem_heap_profile_prefix);
+DECLARE_bool(pem_heap_profile_include_init);
 
 namespace px {
 namespace vizier {
@@ -93,6 +96,11 @@ class PEMManager : public Manager {
   Status InitSchemas();
   Status InitClockConverters();
   void StartNodeMemoryCollector();
+  void MaybeStartProfilers();
+  void StopProfilers();
+
+  // Timer for polling async-signal-safe SIGUSR2 profiler flush requests when profiling is enabled.
+  px::event::TimerUPtr profiler_signal_timer_;
   static services::shared::agent::AgentCapabilities Capabilities() {
     services::shared::agent::AgentCapabilities capabilities;
     capabilities.set_collects_data(true);

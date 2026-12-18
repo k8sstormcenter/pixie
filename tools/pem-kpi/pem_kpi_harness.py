@@ -33,10 +33,13 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
@@ -47,10 +50,51 @@ DEFAULT_KG_URL = ""
 DEFAULT_KG_TOKEN = ""
 DEFAULT_REPO = "k8sstormcenter/pixie"
 VOCAB = "https://kg.agents.local/vocab/"
+QUERY_VOCAB = "https://core.kg.ebrains.eu/vocab/query/"
+RESPONSE_VOCAB = "https://kg.agents.local/q/"
 INST_PREFIX = "https://kg.agents.local/api/instances/"
 UUID_NS = uuid.UUID("6f1d4b2e-0000-4000-8000-000000000001")
 
 VALID_SUITES = ("clang", "qemu-bpf", "kernel-matrix", "perf-loss", "k3s-live", "uprobe-stress")
+SYNC_WORKFLOW_NAMES = frozenset({"pem-kpi", "perf-eval", "stirling-kernel-matrix", "stirling-test"})
+SYNC_WORKFLOW_FILES = frozenset(
+    {"pem_kpi.yaml", "perf.yaml", "stirling_kernel_matrix.yaml", "stirling_test.yaml"}
+)
+DISPATCH_TITLE_KEYWORDS = frozenset(
+    {
+        "smoke",
+        "uprobe-stress",
+        "full-matrix",
+        "perf-loss",
+        "k3s-live",
+        "kernel-matrix",
+        "probes",
+        "go",
+        "socket_tracer",
+        "stirling",
+        "e2e",
+        "custom",
+        "clang",
+        "clang-dbg",
+        "clang-libstdc++",
+        "gcc",
+        "x86_64_sysroot",
+        "aarch64_sysroot",
+        "asan",
+        "tsan",
+        "msan",
+        "go_race",
+        "qemu-bpf",
+        "bpf",
+        "qemu-bpf-asan",
+        "qemu-bpf-tsan",
+        "pem-kpi",
+        "perf-eval",
+        "stirling-test",
+        "stirling-kernel-matrix",
+        "nightly",
+    }
+)
 
 RESULTS_RE = re.compile(
     r"^(?P<config>\S+)\s+(?P<kernel>\S+)\s+(?P<target>//\S+)\s+"
@@ -94,6 +138,12 @@ PARSE_ERR_LINE_RE = re.compile(
 )
 CPU_USAGE_RE = re.compile(
     r"CPU usage:\s*[0-9.]+%\s*user,\s*[0-9.]+%\s*system,\s*([0-9.]+)%\s*total"
+)
+INIT_COMPILE_CPU_RE = re.compile(
+    r"Stirling Init BCC/LLVM compile CPU time:\s*([0-9.]+)s", re.IGNORECASE
+)
+PERF_BUF_USAGE_RE = re.compile(
+    r"Total perf buffer usage for (\S+) buffers across all cpus:\s*(\d+)"
 )
 RSS_MIB_RE = re.compile(r"\b(?:pem_rss_mib|rss_mib|RSS)\s*[:=]\s*([0-9.]+)\s*(?:MiB)?", re.IGNORECASE)
 RSS_KB_RE = re.compile(r"Maximum resident set size \(kbytes\):\s*(\d+)")
@@ -213,8 +263,17 @@ def parse_log_metrics(text: str) -> dict[str, Any]:
     events_lost = 0
     parse_errors = 0
     map_leaks = 0
-    cpu_samples: list[float] = []
+    legacy_cpu_samples: list[float] = []
+    kpi_cpu_samples: list[float] = []
+    init_compile_cpu_samples: list[float] = []
     rss_samples: list[float] = []
+    hwm_samples: list[float] = []
+    pss_samples: list[float] = []
+    heap_alloc_samples: list[float] = []
+    pageheap_free_samples: list[float] = []
+    bpf_map_mib_samples: list[float] = []
+    perf_buf_mib_samples: list[float] = []
+    perf_buf_bytes_by_cat: dict[str, int] = {}
     kv_overrides: dict[str, float | int] = {}
 
     for line in text.splitlines():
@@ -266,7 +325,17 @@ def parse_log_metrics(text: str) -> dict[str, Any]:
 
         m_cpu = CPU_USAGE_RE.search(line)
         if m_cpu:
-            cpu_samples.append(float(m_cpu.group(1)))
+            legacy_cpu_samples.append(float(m_cpu.group(1)))
+
+        m_init_cpu = INIT_COMPILE_CPU_RE.search(line)
+        if m_init_cpu:
+            init_compile_cpu_samples.append(float(m_init_cpu.group(1)))
+
+        m_perf_buf = PERF_BUF_USAGE_RE.search(line)
+        if m_perf_buf:
+            cat_name = m_perf_buf.group(1)
+            cat_bytes = int(m_perf_buf.group(2))
+            perf_buf_bytes_by_cat[cat_name] = max(perf_buf_bytes_by_cat.get(cat_name, 0), cat_bytes)
 
         m_rss = RSS_MIB_RE.search(line)
         if m_rss:
@@ -316,6 +385,31 @@ def parse_log_metrics(text: str) -> dict[str, Any]:
                     split_header_queries_kv.append(int(num_val))
                 elif k in ("go_symaddr_warnings", "goSymaddrWarnings"):
                     go_symaddr_kv += int(num_val)
+                elif k in ("pem_cpu_pct", "pemCpuPct"):
+                    kpi_cpu_samples.append(float(num_val))
+                elif k in ("init_compile_cpu_sec", "initCompileCpuSec"):
+                    init_compile_cpu_samples.append(float(num_val))
+                elif k in ("pem_rss_mib", "rss_mib", "pemRssMib"):
+                    rss_samples.append(float(num_val))
+                elif k in ("rss_hwm_mib", "pem_hwm_mib", "pemHwmMib", "rssHwmMib"):
+                    hwm_samples.append(float(num_val))
+                elif k in ("pss_mib", "pem_pss_mib", "pemPssMib", "pssMib"):
+                    pss_samples.append(float(num_val))
+                elif k in ("heap_alloc_mib", "heapAllocMib"):
+                    heap_alloc_samples.append(float(num_val))
+                elif k in ("heap_free_mib", "pageheap_free_mib", "pageheapFreeMib", "heapFreeMib"):
+                    pageheap_free_samples.append(float(num_val))
+                elif k in ("bpf_map_bytes_mib", "bpf_map_memlock_mib", "bpfMapBytesMib"):
+                    bpf_map_mib_samples.append(float(num_val))
+                elif k in ("perf_buffer_bytes_mib", "perf_buffer_mmap_mib", "perfBufferBytesMib"):
+                    perf_buf_mib_samples.append(float(num_val))
+
+    if perf_buf_bytes_by_cat:
+        perf_buf_mib_samples.append(
+            round(sum(perf_buf_bytes_by_cat.values()) / (1024.0 * 1024.0), 2)
+        )
+
+    effective_cpu_samples = kpi_cpu_samples if kpi_cpu_samples else legacy_cpu_samples
 
     return {
         "probesAttached": probes_attached,
@@ -338,8 +432,16 @@ def parse_log_metrics(text: str) -> dict[str, Any]:
         "eventsLost": events_lost,
         "parseErrors": parse_errors,
         "leakedBpfMaps": map_leaks,
-        "pemCpuPct": max(cpu_samples) if cpu_samples else None,
+        "pemCpuPct": max(effective_cpu_samples) if effective_cpu_samples else None,
+        "pemCpuPctFromKpi": bool(kpi_cpu_samples),
+        "initCompileCpuSec": max(init_compile_cpu_samples) if init_compile_cpu_samples else None,
         "pemRssMib": max(rss_samples) if rss_samples else None,
+        "pemHwmMib": max(hwm_samples) if hwm_samples else None,
+        "pemPssMib": max(pss_samples) if pss_samples else None,
+        "heapAllocMib": max(heap_alloc_samples) if heap_alloc_samples else None,
+        "pageheapFreeMib": max(pageheap_free_samples) if pageheap_free_samples else None,
+        "bpfMapBytesMib": max(bpf_map_mib_samples) if bpf_map_mib_samples else None,
+        "perfBufferBytesMib": max(perf_buf_mib_samples) if perf_buf_mib_samples else None,
         "kv": kv_overrides,
     }
 
@@ -430,7 +532,6 @@ def score_artifact_dir(
     max_open_fds_delta: int | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     ts = normalize_timestamp(measured_at)
-    sha12 = (git_sha or "000000000000")[:12]
 
     telemetry: dict[str, Any] = {}
     cand_telemetry = [telemetry_path] if telemetry_path else [
@@ -441,6 +542,23 @@ def score_artifact_dir(
         if tp and tp.is_file():
             telemetry = json.loads(tp.read_text(encoding="utf-8"))
             break
+
+    perf_summary: dict[str, Any] = {}
+    direct_perf_summary = artifact_dir / "perf_eval_summary.json"
+    perf_summary_files = (
+        [direct_perf_summary]
+        if direct_perf_summary.is_file()
+        else sorted(artifact_dir.rglob("perf_eval_summary.json"))
+    )
+    if perf_summary_files:
+        try:
+            perf_summary = json.loads(perf_summary_files[0].read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            perf_summary = {}
+
+    if (not git_sha or git_sha == "000000000000") and perf_summary.get("commit_sha"):
+        git_sha = str(perf_summary["commit_sha"])
+    sha12 = (git_sha or "000000000000")[:12]
 
     target_entries: dict[tuple[str, str], dict[str, Any]] = {}
     configs_seen: set[str] = set()
@@ -528,7 +646,7 @@ def score_artifact_dir(
                 rec["logs"].append(lf.read_text(encoding="utf-8", errors="replace"))
 
     wrapper_logs: list[Path] = []
-    for pat in ("stirling_wrapper*.log", "s.log"):
+    for pat in ("stirling_wrapper*.log", "stirling_perf_bpf_test.log", "s.log"):
         for p in sorted(artifact_dir.rglob(pat)):
             if "bazel-testlogs" not in p.parts:
                 wrapper_logs.append(p)
@@ -541,6 +659,8 @@ def score_artifact_dir(
         run_kernel = f"matrix-{len(sorted_kernels)}x"
     elif len(sorted_kernels) == 1:
         run_kernel = sorted_kernels[0]
+    elif perf_summary:
+        run_kernel = "6.8.12" if perf_summary.get("bpf_status") not in (None, "skipped") else "host"
     elif suite == "k3s-live" or telemetry.get("suite") == "k3s-live":
         run_kernel = "k3s"
     else:
@@ -550,6 +670,8 @@ def score_artifact_dir(
         run_suite = suite
     elif telemetry.get("suite") in VALID_SUITES:
         run_suite = str(telemetry["suite"])
+    elif perf_summary:
+        run_suite = "perf-loss"
     elif telemetry and not target_entries and not wrapper_logs:
         run_suite = "k3s-live"
     elif wrapper_logs and not target_entries:
@@ -562,9 +684,12 @@ def score_artifact_dir(
         run_suite = "qemu-bpf"
 
     if not run_id:
-        prefix = f"gh-{workflow_run_id}" if workflow_run_id != "local" else f"local-{sha12[:8]}"
         kern_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", run_kernel)
-        run_id = f"{prefix}-{kern_slug}"
+        if workflow_run_id != "local":
+            run_id = f"gh-{workflow_run_id}-{kern_slug}"
+        else:
+            compact_ts = re.sub(r"[^0-9TZ]", "", ts)
+            run_id = f"local-{sha12[:8]}-{kern_slug}-{compact_ts}"
 
     target_Overrides = telemetry.get("targets") or {}
     target_metrics: list[dict[str, Any]] = []
@@ -584,8 +709,16 @@ def score_artifact_dir(
     fd_delta_values: list[int] = []
     rss_delta_values: list[float] = []
     split_header_values: list[int] = []
-    cpu_values: list[float] = []
+    kpi_cpu_values: list[float] = []
+    legacy_cpu_values: list[float] = []
+    init_compile_cpu_values: list[float] = []
     rss_values: list[float] = []
+    hwm_values: list[float] = []
+    pss_values: list[float] = []
+    heap_alloc_values: list[float] = []
+    pageheap_free_values: list[float] = []
+    bpf_map_mib_values: list[float] = []
+    perf_buf_mib_values: list[float] = []
     run_kv: dict[str, float | int] = {}
 
     def accumulate_parsed(parsed_obj: dict[str, Any]) -> None:
@@ -613,9 +746,26 @@ def score_artifact_dir(
         if parsed_obj["splitHeaderQueriesCaptured"] is not None:
             split_header_values.append(int(parsed_obj["splitHeaderQueriesCaptured"]))
         if parsed_obj["pemCpuPct"] is not None:
-            cpu_values.append(parsed_obj["pemCpuPct"])
+            if parsed_obj.get("pemCpuPctFromKpi"):
+                kpi_cpu_values.append(float(parsed_obj["pemCpuPct"]))
+            else:
+                legacy_cpu_values.append(float(parsed_obj["pemCpuPct"]))
+        if parsed_obj.get("initCompileCpuSec") is not None:
+            init_compile_cpu_values.append(float(parsed_obj["initCompileCpuSec"]))
         if parsed_obj["pemRssMib"] is not None:
-            rss_values.append(parsed_obj["pemRssMib"])
+            rss_values.append(float(parsed_obj["pemRssMib"]))
+        if parsed_obj.get("pemHwmMib") is not None:
+            hwm_values.append(float(parsed_obj["pemHwmMib"]))
+        if parsed_obj.get("pemPssMib") is not None:
+            pss_values.append(float(parsed_obj["pemPssMib"]))
+        if parsed_obj.get("heapAllocMib") is not None:
+            heap_alloc_values.append(float(parsed_obj["heapAllocMib"]))
+        if parsed_obj.get("pageheapFreeMib") is not None:
+            pageheap_free_values.append(float(parsed_obj["pageheapFreeMib"]))
+        if parsed_obj.get("bpfMapBytesMib") is not None:
+            bpf_map_mib_values.append(float(parsed_obj["bpfMapBytesMib"]))
+        if parsed_obj.get("perfBufferBytesMib") is not None:
+            perf_buf_mib_values.append(float(parsed_obj["perfBufferBytesMib"]))
 
     for (kern, tgt), rec in sorted(target_entries.items()):
         combined_log = "\n".join(rec["logs"])
@@ -670,8 +820,20 @@ def score_artifact_dir(
         total_map_leaks += w_parsed["leakedBpfMaps"]
         run_kv.update(w_parsed["kv"])
         if not target_entries:
-            label = f"//stirling/wrapper:{wl.parent.name if wl.parent != artifact_dir else wl.stem}"
-            st = "FAILED" if (w_parsed["eventsLost"] > max_events_lost or w_parsed["probesSkipped"] > 0) else "PASSED"
+            if wl.name == "stirling_perf_bpf_test.log":
+                label = "//src/stirling/e2e_tests:stirling_perf_bpf_test"
+            else:
+                label = f"//stirling/wrapper:{wl.parent.name if wl.parent != artifact_dir else wl.stem}"
+            bpf_failed = perf_summary.get("bpf_status") == "failed"
+            st = (
+                "FAILED"
+                if (
+                    bpf_failed
+                    or w_parsed["eventsLost"] > max_events_lost
+                    or w_parsed["probesSkipped"] > 0
+                )
+                else "PASSED"
+            )
             target_metrics.append(
                 {
                     "runId": run_id,
@@ -686,6 +848,65 @@ def score_artifact_dir(
                     "probesSkipped": int(w_parsed["probesSkipped"]),
                     "eventsLost": int(w_parsed["eventsLost"]),
                     "parseErrors": int(w_parsed["parseErrors"]),
+                    "capturePct": None,
+                    "podAttributionPct": None,
+                    "tlsEncryptedRows": None,
+                    "clientSideRows": None,
+                    "serverSideRows": None,
+                }
+            )
+
+    if perf_summary:
+        if (
+            perf_summary.get("bpf_status") in ("passed", "failed")
+            and not target_entries
+            and not wrapper_logs
+        ):
+            target_metrics.append(
+                {
+                    "runId": run_id,
+                    "measuredAt": ts,
+                    "gitSha": sha12,
+                    "branch": branch,
+                    "kernel": run_kernel,
+                    "target": "//src/stirling/e2e_tests:stirling_perf_bpf_test",
+                    "protocol": "http",
+                    "status": "FAILED" if perf_summary.get("bpf_status") == "failed" else "PASSED",
+                    "durationSec": 0.0,
+                    "probesSkipped": 0,
+                    "eventsLost": 0,
+                    "parseErrors": 0,
+                    "capturePct": None,
+                    "podAttributionPct": None,
+                    "tlsEncryptedRows": None,
+                    "clientSideRows": None,
+                    "serverSideRows": None,
+                }
+            )
+
+        bench_rows = perf_summary.get("benchmarks") or []
+        bench_by_bin: dict[str, list[dict[str, Any]]] = {}
+        for brow in bench_rows:
+            bname = str(brow.get("binary") or "").strip()
+            if bname:
+                bench_by_bin.setdefault(bname, []).append(brow)
+        bench_st = "FAILED" if perf_summary.get("bench_status") == "failed" else "PASSED"
+        for bname in sorted(bench_by_bin):
+            btarget = bname if bname.startswith("//") else f"//bench:{bname}"
+            target_metrics.append(
+                {
+                    "runId": run_id,
+                    "measuredAt": ts,
+                    "gitSha": sha12,
+                    "branch": branch,
+                    "kernel": "host",
+                    "target": btarget,
+                    "protocol": classify_protocol(bname),
+                    "status": bench_st,
+                    "durationSec": 0.0,
+                    "probesSkipped": 0,
+                    "eventsLost": 0,
+                    "parseErrors": 0,
                     "capturePct": None,
                     "podAttributionPct": None,
                     "tlsEncryptedRows": None,
@@ -809,19 +1030,81 @@ def score_artifact_dir(
     if "kernelsPassed" in telemetry:
         kernels_passed = int(telemetry["kernelsPassed"])
 
+    chosen_cpu_values = kpi_cpu_values if kpi_cpu_values else legacy_cpu_values
+    if (
+        not chosen_cpu_values
+        and perf_summary.get("stirling_cpu_pct") is not None
+    ):
+        chosen_cpu_values = [float(perf_summary["stirling_cpu_pct"])]
+
     pem_cpu_pct = (
         float(telemetry["pemCpuPct"])
         if telemetry.get("pemCpuPct") is not None
-        else (max(cpu_values) if cpu_values else None)
+        else (max(chosen_cpu_values) if chosen_cpu_values else None)
     )
-    pem_rss_mib = (
-        float(telemetry["pemRssMib"])
-        if telemetry.get("pemRssMib") is not None
-        else (max(rss_values) if rss_values else None)
+    init_compile_cpu_sec = (
+        float(telemetry["initCompileCpuSec"])
+        if telemetry.get("initCompileCpuSec") is not None
+        else (
+            max(init_compile_cpu_values)
+            if init_compile_cpu_values
+            else (
+                float(perf_summary["init_compile_cpu_sec"])
+                if perf_summary.get("init_compile_cpu_sec") is not None
+                else None
+            )
+        )
     )
+
+    def pick_mem(
+        telemetry_key: str,
+        samples: list[float],
+        perf_keys: tuple[str, ...],
+    ) -> float | None:
+        if telemetry.get(telemetry_key) is not None:
+            return round(float(telemetry[telemetry_key]), 2)
+        if samples:
+            return round(max(samples), 2)
+        for pk in perf_keys:
+            if perf_summary.get(pk) is not None:
+                return round(float(perf_summary[pk]), 2)
+        return None
+
+    pem_rss_mib = pick_mem("pemRssMib", rss_values, ("pem_rss_mib", "pemRssMib"))
+    pem_hwm_mib = pick_mem("pemHwmMib", hwm_values, ("pem_hwm_mib", "rss_hwm_mib", "pemHwmMib"))
+    pem_pss_mib = pick_mem("pemPssMib", pss_values, ("pem_pss_mib", "pss_mib", "pemPssMib"))
+    heap_alloc_mib = pick_mem("heapAllocMib", heap_alloc_values, ("heap_alloc_mib", "heapAllocMib"))
+    pageheap_free_mib = pick_mem(
+        "pageheapFreeMib",
+        pageheap_free_values,
+        ("pageheap_free_mib", "heap_free_mib", "pageheapFreeMib"),
+    )
+    bpf_map_bytes_mib = pick_mem(
+        "bpfMapBytesMib",
+        bpf_map_mib_values,
+        ("bpf_map_bytes_mib", "bpf_map_memlock_mib", "bpfMapBytesMib"),
+    )
+    perf_buffer_bytes_mib = pick_mem(
+        "perfBufferBytesMib",
+        perf_buf_mib_values,
+        ("perf_buffer_bytes_mib", "perf_buffer_mmap_mib", "perfBufferBytesMib"),
+    )
+
+    benchmark_count: int | None = None
+    if telemetry.get("benchmarkCount") is not None:
+        benchmark_count = int(telemetry["benchmarkCount"])
+    elif perf_summary:
+        if perf_summary.get("benchmark_count") is not None:
+            benchmark_count = int(perf_summary["benchmark_count"])
+        elif isinstance(perf_summary.get("benchmarks"), list):
+            benchmark_count = len(perf_summary["benchmarks"])
+
     protocol_loss_pct = telemetry.get("protocolLossPct", run_kv.get("protocol_loss_pct"))
     pod_attr_pct = telemetry.get("podAttributionPct", run_kv.get("pod_attribution_pct"))
     tls_enc_rows = telemetry.get("tlsEncryptedRows", run_kv.get("tls_encrypted_rows"))
+
+    if workflow_conclusion is None and perf_summary.get("status") == "failure":
+        workflow_conclusion = "failure"
 
     pem_run: dict[str, Any] = {
         "runId": run_id,
@@ -856,7 +1139,17 @@ def score_artifact_dir(
         "splitHeaderQueriesCaptured": split_header_queries,
         "ringbufEventsLost": total_events_lost,
         "pemCpuPct": round(float(pem_cpu_pct), 2) if pem_cpu_pct is not None else None,
-        "pemRssMib": round(float(pem_rss_mib), 2) if pem_rss_mib is not None else None,
+        "initCompileCpuSec": (
+            round(float(init_compile_cpu_sec), 2) if init_compile_cpu_sec is not None else None
+        ),
+        "pemRssMib": pem_rss_mib,
+        "pemHwmMib": pem_hwm_mib,
+        "pemPssMib": pem_pss_mib,
+        "heapAllocMib": heap_alloc_mib,
+        "pageheapFreeMib": pageheap_free_mib,
+        "bpfMapBytesMib": bpf_map_bytes_mib,
+        "perfBufferBytesMib": perf_buffer_bytes_mib,
+        "benchmarkCount": benchmark_count,
         "protocolLossPct": round(float(protocol_loss_pct), 2) if protocol_loss_pct is not None else None,
         "podAttributionPct": round(float(pod_attr_pct), 2) if pod_attr_pct is not None else None,
         "tlsEncryptedRows": int(tls_enc_rows) if tls_enc_rows is not None else None,
@@ -957,6 +1250,40 @@ def gh_api_bytes(endpoint: str) -> bytes:
     return proc.stdout
 
 
+def resolve_tested_ref_and_sha(
+    repo: str,
+    display_title: str,
+    default_branch: str,
+    default_sha: str,
+) -> tuple[str, str, bool]:
+    for tok in display_title.split():
+        if HEX_SHA_RE.match(tok):
+            return default_branch, tok, True
+
+    tokens = display_title.split()
+    if len(tokens) >= 2:
+        cand_ref = tokens[-1].strip()
+        is_candidate = bool(cand_ref) and (
+            "/" in cand_ref
+            or (
+                cand_ref != default_branch
+                and cand_ref.lower() not in DISPATCH_TITLE_KEYWORDS
+            )
+        )
+        if is_candidate:
+            encoded_ref = urllib.parse.quote(cand_ref, safe="")
+            try:
+                commit_raw = gh_api_bytes(f"repos/{repo}/commits/{encoded_ref}")
+                commit_obj = json.loads(commit_raw.decode("utf-8"))
+                resolved_sha = str(commit_obj.get("sha") or "")
+                if resolved_sha:
+                    return cand_ref, resolved_sha, True
+            except Exception:
+                return cand_ref, default_sha, False
+
+    return default_branch, default_sha, False
+
+
 def score_from_gh_run(
     gh_run_id: str,
     *,
@@ -970,23 +1297,34 @@ def score_from_gh_run(
     min_churn_cycles: int = 0,
     max_map_delta: int = 0,
     max_open_fds_delta: int | None = None,
+    run_meta: dict[str, Any] | None = None,
+    artifacts_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    meta = json.loads(gh_api_bytes(f"repos/{repo}/actions/runs/{gh_run_id}").decode("utf-8"))
+    meta = (
+        run_meta
+        if run_meta is not None
+        else json.loads(gh_api_bytes(f"repos/{repo}/actions/runs/{gh_run_id}").decode("utf-8"))
+    )
     jobs_meta = json.loads(
         gh_api_bytes(f"repos/{repo}/actions/runs/{gh_run_id}/jobs?per_page=100").decode("utf-8")
     )
-    arts_meta = json.loads(
-        gh_api_bytes(f"repos/{repo}/actions/runs/{gh_run_id}/artifacts?per_page=100").decode("utf-8")
+    arts_meta = (
+        artifacts_meta
+        if artifacts_meta is not None
+        else json.loads(
+            gh_api_bytes(f"repos/{repo}/actions/runs/{gh_run_id}/artifacts?per_page=100").decode(
+                "utf-8"
+            )
+        )
     )
 
-    head_sha = str(meta.get("head_sha") or "000000000000")
+    raw_sha = str(meta.get("head_sha") or "000000000000")
+    raw_branch = str(meta.get("head_branch") or "unknown")
     display_title = str(meta.get("display_title") or "")
-    for tok in display_title.split():
-        if HEX_SHA_RE.match(tok):
-            head_sha = tok
-            break
+    head_branch, head_sha, resolved_explicit_sha = resolve_tested_ref_and_sha(
+        repo, display_title, raw_branch, raw_sha
+    )
 
-    head_branch = str(meta.get("head_branch") or "unknown")
     created_at = str(meta.get("created_at") or "")
     wf_name = str(meta.get("name") or "").lower()
     conclusion = str(meta.get("conclusion") or "")
@@ -1012,8 +1350,12 @@ def score_from_gh_run(
             break
 
     live_arts = [a for a in (arts_meta.get("artifacts") or []) if not a.get("expired")]
-    testlog_arts = [a for a in live_arts if str(a.get("name") or "").startswith("testlogs")]
-    chosen_arts = testlog_arts if testlog_arts else live_arts
+    relevant_arts = [
+        a
+        for a in live_arts
+        if str(a.get("name") or "").startswith(("testlogs", "perf-details-"))
+    ]
+    chosen_arts = relevant_arts if relevant_arts else live_arts
 
     with tempfile.TemporaryDirectory(prefix=f"pem-kpi-{gh_run_id}-") as tmp:
         tmp_path = Path(tmp)
@@ -1026,11 +1368,22 @@ def score_from_gh_run(
             with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
                 zf.extractall(dest)
 
+        effective_sha = head_sha
+        if not resolved_explicit_sha:
+            perf_files = sorted(tmp_path.rglob("perf_eval_summary.json"))
+            if perf_files:
+                try:
+                    p_obj = json.loads(perf_files[0].read_text(encoding="utf-8"))
+                    if p_obj.get("commit_sha"):
+                        effective_sha = str(p_obj["commit_sha"])
+                except Exception:
+                    pass
+
         return score_artifact_dir(
             tmp_path,
             run_id=run_id,
             measured_at=created_at,
-            git_sha=head_sha,
+            git_sha=effective_sha,
             branch=head_branch,
             workflow_run_id=str(gh_run_id),
             suite=inferred_suite,
@@ -1046,7 +1399,9 @@ def score_from_gh_run(
         )
 
 
-def build_kg_instance(kind: str, key: str, props: dict[str, Any], token: str) -> tuple[str, dict[str, Any]]:
+def build_kg_instance(
+    kind: str, key: str, props: dict[str, Any], token: str
+) -> tuple[str, dict[str, Any]]:
     iid = str(uuid.uuid5(UUID_NS, f"{kind}:{key}"))
     doc: dict[str, Any] = {
         "@type": [VOCAB + kind],
@@ -1059,33 +1414,130 @@ def build_kg_instance(kind: str, key: str, props: dict[str, Any], token: str) ->
     return iid, doc
 
 
+def build_kg_query(
+    kind: str,
+    fields: list[str],
+    eq_filters: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    structure: list[dict[str, Any]] = []
+    for f in fields:
+        spec: dict[str, Any] = {
+            "propertyName": f,
+            "path": VOCAB + f,
+        }
+        if eq_filters and f in eq_filters:
+            spec["filter"] = {"op": "EQUALS", "value": eq_filters[f]}
+        structure.append(spec)
+    return {
+        "@context": {
+            "@vocab": QUERY_VOCAB,
+            "propertyName": {"@id": "propertyName", "@type": "@id"},
+            "path": {"@id": "path", "@type": "@id"},
+        },
+        "meta": {
+            "type": VOCAB + kind,
+            "responseVocab": RESPONSE_VOCAB,
+        },
+        "structure": structure,
+    }
+
+
+def extract_kg_row_field(row: dict[str, Any], field: str) -> Any:
+    if field in row:
+        return row[field]
+    if (RESPONSE_VOCAB + field) in row:
+        return row[RESPONSE_VOCAB + field]
+    return row.get(VOCAB + field)
+
+
 class MetricsSinkClient:
-    def __init__(self, kg_url: str = DEFAULT_KG_URL, token: str = DEFAULT_KG_TOKEN, space: str | None = None):
+    RETRY_BACKOFF_SECS: tuple[float, ...] = (0.5, 1.5, 3.0)
+    VERIFY_BACKOFF_SECS: tuple[float, ...] = (0.5, 1.0, 2.0)
+
+    def __init__(
+        self,
+        kg_url: str = DEFAULT_KG_URL,
+        token: str = DEFAULT_KG_TOKEN,
+        space: str | None = None,
+    ):
         self.kg_url = kg_url.rstrip("/")
         self.token = token
         self.space = space or f"agent-{token}"
 
-    def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> tuple[int, str]:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[int, str]:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        req = urllib.request.Request(self.kg_url + path, data=data, method=method)
-        req.add_header("Authorization", f"Bearer {self.token}")
-        req.add_header("Accept", "application/json")
-        if data is not None:
-            req.add_header("Content-Type", "application/json")
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.status, resp.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            return exc.code, exc.read().decode("utf-8", errors="replace")[:400]
+        last_status = 0
+        last_body = ""
+        max_attempts = 1 + len(self.RETRY_BACKOFF_SECS)
+
+        for attempt in range(max_attempts):
+            req = urllib.request.Request(self.kg_url + path, data=data, method=method)
+            req.add_header("Authorization", f"Bearer {self.token}")
+            req.add_header("Accept", "application/json")
+            if data is not None:
+                req.add_header("Content-Type", "application/json")
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    status = int(resp.status)
+                    body = resp.read().decode("utf-8", errors="replace")
+                    if (status == 429 or status >= 500) and attempt < len(self.RETRY_BACKOFF_SECS):
+                        last_status, last_body = status, body[:400]
+                        time.sleep(self.RETRY_BACKOFF_SECS[attempt])
+                        continue
+                    return status, body
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                if (exc.code == 429 or exc.code >= 500) and attempt < len(self.RETRY_BACKOFF_SECS):
+                    last_status, last_body = exc.code, err_body
+                    time.sleep(self.RETRY_BACKOFF_SECS[attempt])
+                    continue
+                return exc.code, err_body
+            except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+                last_status, last_body = 0, str(exc)[:400]
+                if attempt < len(self.RETRY_BACKOFF_SECS):
+                    time.sleep(self.RETRY_BACKOFF_SECS[attempt])
+                    continue
+                return last_status, last_body
+
+        return last_status, last_body
 
     def upsert(self, kind: str, key: str, props: dict[str, Any]) -> tuple[str, int, str]:
         iid, doc = build_kg_instance(kind, key, props, self.token)
-        st, body = self._request("POST", f"/v3/instances/{iid}?space={self.space}&returnPayload=false", doc)
+        st, body = self._request(
+            "POST", f"/v3/instances/{iid}?space={self.space}&returnPayload=false", doc
+        )
         if st == 409:
             st, body = self._request("PUT", f"/v3/instances/{iid}?returnPayload=false", doc)
         return iid, st, body
 
-    def push_all(self, pem_run: dict[str, Any], target_metrics: list[dict[str, Any]]) -> tuple[int, int]:
+    def query_instances(
+        self,
+        kind: str,
+        fields: list[str],
+        *,
+        eq_filters: dict[str, str] | None = None,
+        stage: str = "IN_PROGRESS",
+        size: int = 500,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        q_doc = build_kg_query(kind, fields, eq_filters=eq_filters)
+        st, body = self._request("POST", f"/v3/queries?stage={stage}&size={size}", q_doc)
+        if st != 200:
+            return st, []
+        try:
+            parsed = json.loads(body)
+        except json.JSONDecodeError:
+            return 0, []
+        rows = parsed.get("data")
+        return 200, (rows if isinstance(rows, list) else [])
+
+    def push_all(
+        self, pem_run: dict[str, Any], target_metrics: list[dict[str, Any]]
+    ) -> tuple[int, int]:
         tasks: list[tuple[str, str, dict[str, Any]]] = [("PemRun", pem_run["runId"], pem_run)]
         for tm in target_metrics:
             tkey = f"{tm['runId']}/{tm['kernel']}/{tm['target']}"
@@ -1104,12 +1556,195 @@ class MetricsSinkClient:
                     print(f"kg error {kind} {key}: HTTP {st} {body}", file=sys.stderr)
         return ok, bad
 
+    def verify_pushed(
+        self, pem_run: dict[str, Any], target_metrics: list[dict[str, Any]]
+    ) -> bool:
+        run_id = str(pem_run["runId"])
+        expected_sha = str(pem_run["gitSha"])
+        expected_targets = len(target_metrics)
+        query_size = max(500, expected_targets + 50)
+        max_attempts = 1 + len(self.VERIFY_BACKOFF_SECS)
+
+        last_err = ""
+        for attempt in range(max_attempts):
+            st_run, run_rows = self.query_instances(
+                "PemRun",
+                ["runId", "gitSha"],
+                eq_filters={"runId": run_id},
+                stage="IN_PROGRESS",
+                size=500,
+            )
+            st_tm, tm_rows = self.query_instances(
+                "PemTargetMetric",
+                ["runId", "target"],
+                eq_filters={"runId": run_id},
+                stage="IN_PROGRESS",
+                size=query_size,
+            )
+            matched_runs = [
+                r
+                for r in run_rows
+                if str(extract_kg_row_field(r, "runId") or "") == run_id
+            ]
+            matched_tms = [
+                r
+                for r in tm_rows
+                if str(extract_kg_row_field(r, "runId") or "") == run_id
+            ]
+            if st_run == 200 and st_tm == 200 and matched_runs:
+                actual_sha = str(extract_kg_row_field(matched_runs[0], "gitSha") or "")
+                if actual_sha == expected_sha and len(matched_tms) == expected_targets:
+                    print(
+                        f"kg verified: PemRun={run_id} "
+                        f"targets={len(matched_tms)}/{expected_targets} in stage=IN_PROGRESS"
+                    )
+                    return True
+                last_err = (
+                    f"gitSha={actual_sha!r} (expected {expected_sha!r}), "
+                    f"targets={len(matched_tms)}/{expected_targets}"
+                )
+            else:
+                last_err = (
+                    f"st_run={st_run} runs={len(matched_runs)}, "
+                    f"st_tm={st_tm} targets={len(matched_tms)}/{expected_targets}"
+                )
+
+            if attempt < len(self.VERIFY_BACKOFF_SECS):
+                time.sleep(self.VERIFY_BACKOFF_SECS[attempt])
+
+        print(
+            f"kg verification failed for PemRun={run_id}: {last_err}",
+            file=sys.stderr,
+        )
+        return False
+
+
+def is_pem_workflow_run(run_obj: dict[str, Any]) -> bool:
+    wf_name = str(run_obj.get("name") or "").strip().lower()
+    if wf_name in SYNC_WORKFLOW_NAMES:
+        return True
+    wf_path = str(run_obj.get("path") or "").strip()
+    if wf_path and Path(wf_path).name in SYNC_WORKFLOW_FILES:
+        return True
+    return False
+
+
+def sync_recent_gh_runs(
+    limit: int,
+    *,
+    client: MetricsSinkClient,
+    repo: str = DEFAULT_REPO,
+    max_events_lost: int = 0,
+    max_cpu_pct: float = 10.0,
+    max_rss_mib: float | None = None,
+    min_kernels_passed: int = 0,
+    min_churn_cycles: int = 0,
+    max_map_delta: int = 0,
+    max_open_fds_delta: int | None = None,
+) -> tuple[int, int, int, int]:
+    st, existing_rows = client.query_instances(
+        "PemRun",
+        ["runId", "workflowRunId"],
+        stage="IN_PROGRESS",
+        size=5000,
+    )
+    if st != 200:
+        print(
+            f"error: failed to query existing PemRun rows from metrics sink (HTTP {st})",
+            file=sys.stderr,
+        )
+        print("synced=0 already_present=0 skipped_no_artifacts=0 failed=1")
+        return 0, 0, 0, 1
+
+    existing_wf_ids = {
+        str(extract_kg_row_field(r, "workflowRunId"))
+        for r in existing_rows
+        if extract_kg_row_field(r, "workflowRunId") is not None
+    }
+
+    per_page = max(1, min(int(limit), 100))
+    runs_payload = json.loads(
+        gh_api_bytes(f"repos/{repo}/actions/runs?status=completed&per_page={per_page}").decode(
+            "utf-8"
+        )
+    )
+    wf_runs = (runs_payload.get("workflow_runs") or [])[: max(0, int(limit))]
+
+    synced = 0
+    already_present = 0
+    skipped_no_artifacts = 0
+    failed = 0
+
+    for run_obj in wf_runs:
+        if not is_pem_workflow_run(run_obj):
+            continue
+        wf_id = str(run_obj.get("id") or "")
+        if not wf_id:
+            continue
+        if wf_id in existing_wf_ids:
+            already_present += 1
+            continue
+
+        try:
+            arts_meta = json.loads(
+                gh_api_bytes(f"repos/{repo}/actions/runs/{wf_id}/artifacts?per_page=100").decode(
+                    "utf-8"
+                )
+            )
+        except Exception as exc:
+            print(f"sync error fetching artifacts for run {wf_id}: {exc}", file=sys.stderr)
+            failed += 1
+            continue
+
+        relevant_arts = [
+            a
+            for a in (arts_meta.get("artifacts") or [])
+            if not a.get("expired")
+            and str(a.get("name") or "").startswith(("testlogs", "perf-details-"))
+        ]
+        if not relevant_arts:
+            skipped_no_artifacts += 1
+            continue
+
+        try:
+            pem_run, target_metrics = score_from_gh_run(
+                wf_id,
+                repo=repo,
+                max_events_lost=max_events_lost,
+                max_cpu_pct=max_cpu_pct,
+                max_rss_mib=max_rss_mib,
+                min_kernels_passed=min_kernels_passed,
+                min_churn_cycles=min_churn_cycles,
+                max_map_delta=max_map_delta,
+                max_open_fds_delta=max_open_fds_delta,
+                run_meta=run_obj,
+                artifacts_meta=arts_meta,
+            )
+            ok, bad = client.push_all(pem_run, target_metrics)
+            print(f"kg: pushed {ok}/{ok + bad} instances for run {wf_id} to {client.space}")
+            if bad > 0 or not client.verify_pushed(pem_run, target_metrics):
+                failed += 1
+            else:
+                synced += 1
+                existing_wf_ids.add(wf_id)
+        except Exception as exc:
+            print(f"sync error scoring/pushing run {wf_id}: {exc}", file=sys.stderr)
+            failed += 1
+
+    print(
+        f"synced={synced} already_present={already_present} "
+        f"skipped_no_artifacts={skipped_no_artifacts} failed={failed}"
+    )
+    return synced, already_present, skipped_no_artifacts, failed
+
 
 def render_markdown_summary(pem_run: dict[str, Any], target_metrics: list[dict[str, Any]]) -> str:
     def fmt(v: Any, suf: str = "") -> str:
         return "-" if v is None else f"{v}{suf}"
 
-    targets_val = f"`{pem_run['targetsPassed']} / {pem_run['targetsTotal']}` (`{pem_run['passRatePct']}%`)"
+    targets_val = (
+        f"`{pem_run['targetsPassed']} / {pem_run['targetsTotal']}` (`{pem_run['passRatePct']}%`)"
+    )
     kernels_val = f"`{pem_run.get('kernelsPassed', 0)} / {pem_run.get('kernelsTested', 0)}`"
     probes_val = f"`{pem_run['probesAttached']}` / `{pem_run['probesSkipped']}`"
     leaks_val = (
@@ -1127,7 +1762,16 @@ def render_markdown_summary(pem_run: dict[str, Any], target_metrics: list[dict[s
         f"`{pem_run.get('openFdsDelta', 0)}`"
     )
     cpu_rss_val = f"`{fmt(pem_run['pemCpuPct'], '%')}` / `{fmt(pem_run['pemRssMib'], ' MiB')}`"
-    pod_tls_val = f"`{fmt(pem_run['podAttributionPct'], '%')}` / `{fmt(pem_run['tlsEncryptedRows'])}`"
+    mem_decomp_val = (
+        f"`{fmt(pem_run.get('pemPssMib'), ' MiB')}` / "
+        f"`{fmt(pem_run.get('heapAllocMib'), ' MiB')}` / "
+        f"`{fmt(pem_run.get('pageheapFreeMib'), ' MiB')}` / "
+        f"`{fmt(pem_run.get('bpfMapBytesMib'), ' MiB')}` / "
+        f"`{fmt(pem_run.get('perfBufferBytesMib'), ' MiB')}`"
+    )
+    pod_tls_val = (
+        f"`{fmt(pem_run['podAttributionPct'], '%')}` / `{fmt(pem_run['tlsEncryptedRows'])}`"
+    )
     err_warn_val = f"`{pem_run['probeErrors']}` / `{pem_run.get('goSymaddrWarnings', 0)}`"
     lines = [
         f"## PEM KPI Gate: **{pem_run['gateStatus']}** (`{pem_run['runId']}`)",
@@ -1145,6 +1789,7 @@ def render_markdown_summary(pem_run: dict[str, Any], target_metrics: list[dict[s
         f"| Churn Cycles / Map Delta / Open FDs Delta | {churn_delta_val} | `churn & delta gates` |",
         f"| Ringbuf Events Lost | `{pem_run['ringbufEventsLost']}` | `<= max_events_lost` |",
         f"| PEM CPU % / RSS MiB | {cpu_rss_val} | `CPU & RSS caps` |",
+        f"| PSS / Heap Alloc / Free / BPF Maps / PerfBuf | {mem_decomp_val} | telemetry |",
         f"| Pod Attribution % (`#80`) / TLS Rows | {pod_tls_val} | correlation |",
         f"| Gate Fail Reason | `{pem_run['failReason']}` | - |",
         "",
@@ -1161,7 +1806,8 @@ def render_markdown_summary(pem_run: dict[str, Any], target_metrics: list[dict[s
         for tm in target_metrics:
             lines.append(
                 f"| `{tm['kernel']}` | `{tm['protocol']}` | `{tm['target']}` | **{tm['status']}** | "
-                f"{tm['durationSec']:.1f} | {tm['probesSkipped']} | {tm['eventsLost']} | {tm['parseErrors']} |"
+                f"{tm['durationSec']:.1f} | {tm['probesSkipped']} | {tm['eventsLost']} | "
+                f"{tm['parseErrors']} |"
             )
         lines.append("")
     return "\n".join(lines)
@@ -1170,8 +1816,17 @@ def render_markdown_summary(pem_run: dict[str, Any], target_metrics: list[dict[s
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Pixie PEM Performance & Bug KPI Harness")
     p.add_argument("artifact_dir", nargs="?", help="Local CI artifact directory to score")
-    p.add_argument("--artifact-dir", dest="artifact_dir_flag", help="Local CI artifact directory to score")
+    p.add_argument(
+        "--artifact-dir", dest="artifact_dir_flag", help="Local CI artifact directory to score"
+    )
     p.add_argument("--from-gh-run", help="GitHub Actions workflow run ID to fetch and score")
+    p.add_argument(
+        "--sync-recent-gh-runs",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Poll recent completed GitHub Actions runs and ingest missing PEM runs into sink",
+    )
     p.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub repo (default: {DEFAULT_REPO})")
     p.add_argument("--run-id", help="Explicit PemRun runId override")
     p.add_argument("--measured-at", help="ISO-8601 UTC timestamp override")
@@ -1179,14 +1834,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--branch", default=os.environ.get("GITHUB_REF_NAME", "local"))
     p.add_argument("--workflow-run-id", default=os.environ.get("GITHUB_RUN_ID", "local"))
     p.add_argument("--suite", choices=VALID_SUITES, help="Explicit suite name")
-    p.add_argument("--kernel", default="6.8.12", help="Default kernel version when not in results.txt")
+    p.add_argument(
+        "--kernel", default="6.8.12", help="Default kernel version when not in results.txt"
+    )
     p.add_argument("--telemetry-json", help="Optional cluster JSON telemetry path")
-    p.add_argument("--max-events-lost", type=int, default=0, help="Max allowed ringbuf events lost (default: 0)")
-    p.add_argument("--max-cpu-pct", type=float, default=10.0, help="Max allowed PEM CPU %% (default: 10.0)")
+    p.add_argument(
+        "--max-events-lost", type=int, default=0, help="Max allowed ringbuf events lost (default: 0)"
+    )
+    p.add_argument(
+        "--max-cpu-pct", type=float, default=10.0, help="Max allowed PEM CPU %% (default: 10.0)"
+    )
     p.add_argument("--max-rss-mib", type=float, default=None, help="Optional max allowed PEM RSS MiB")
-    p.add_argument("--min-kernels-passed", type=int, default=0, help="Min required passed kernels (default: 0)")
-    p.add_argument("--min-churn-cycles", type=int, default=0, help="Min required process churn cycles (default: 0)")
-    p.add_argument("--max-map-delta", type=int, default=0, help="Max allowed BPF map entries delta (default: 0)")
+    p.add_argument(
+        "--min-kernels-passed", type=int, default=0, help="Min required passed kernels (default: 0)"
+    )
+    p.add_argument(
+        "--min-churn-cycles",
+        type=int,
+        default=0,
+        help="Min required process churn cycles (default: 0)",
+    )
+    p.add_argument(
+        "--max-map-delta", type=int, default=0, help="Max allowed BPF map entries delta (default: 0)"
+    )
     p.add_argument(
         "--max-open-fds-delta",
         type=int,
@@ -1194,8 +1864,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Max allowed open FDs delta (default: 0 when reported)",
     )
     p.add_argument("--json-out", help="Write scored summary JSON to file")
-    p.add_argument("--markdown-out", help="Write Markdown table summary to file (e.g. $GITHUB_STEP_SUMMARY)")
-    p.add_argument("--push-kg", action="store_true", help="Push PemRun and PemTargetMetric to PEM metrics sink")
+    p.add_argument(
+        "--markdown-out", help="Write Markdown table summary to file (e.g. $GITHUB_STEP_SUMMARY)"
+    )
+    p.add_argument(
+        "--push-kg", action="store_true", help="Push PemRun and PemTargetMetric to PEM metrics sink"
+    )
     p.add_argument(
         "--kg-url",
         default=os.environ.get("PEM_METRICS_URL") or os.environ.get("KG_URL", DEFAULT_KG_URL),
@@ -1208,13 +1882,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--kg-space",
         default=os.environ.get("PEM_METRICS_DATASET") or os.environ.get("KG_SPACE"),
     )
-    p.add_argument("--enforce-gates", action="store_true", help="Exit non-zero if regression gates FAIL")
+    p.add_argument(
+        "--enforce-gates", action="store_true", help="Exit non-zero if regression gates FAIL"
+    )
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     art_dir = args.artifact_dir_flag or args.artifact_dir
+    clean_kg_url = (args.kg_url or "").strip()
+
+    if (args.push_kg or args.sync_recent_gh_runs is not None) and not clean_kg_url:
+        print(
+            "error: --kg-url (or PEM_METRICS_URL) is required when --push-kg or "
+            "--sync-recent-gh-runs is specified",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.sync_recent_gh_runs is not None:
+        client = MetricsSinkClient(kg_url=clean_kg_url, token=args.kg_token, space=args.kg_space)
+        _, _, _, failed = sync_recent_gh_runs(
+            args.sync_recent_gh_runs,
+            client=client,
+            repo=args.repo,
+            max_events_lost=args.max_events_lost,
+            max_cpu_pct=args.max_cpu_pct,
+            max_rss_mib=args.max_rss_mib,
+            min_kernels_passed=args.min_kernels_passed,
+            min_churn_cycles=args.min_churn_cycles,
+            max_map_delta=args.max_map_delta,
+            max_open_fds_delta=args.max_open_fds_delta,
+        )
+        return 1 if failed > 0 else 0
 
     if args.from_gh_run:
         pem_run, target_metrics = score_from_gh_run(
@@ -1250,7 +1951,11 @@ def main(argv: list[str] | None = None) -> int:
             max_open_fds_delta=args.max_open_fds_delta,
         )
     else:
-        print("error: specify either an artifact directory or --from-gh-run <run_id>", file=sys.stderr)
+        print(
+            "error: specify either an artifact directory, --from-gh-run <run_id>, "
+            "or --sync-recent-gh-runs <N>",
+            file=sys.stderr,
+        )
         return 2
 
     summary = {"run": pem_run, "targets": target_metrics}
@@ -1268,11 +1973,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(md)
 
-    if args.push_kg and args.kg_url:
-        client = MetricsSinkClient(kg_url=args.kg_url, token=args.kg_token, space=args.kg_space)
+    if args.push_kg:
+        client = MetricsSinkClient(kg_url=clean_kg_url, token=args.kg_token, space=args.kg_space)
         ok, bad = client.push_all(pem_run, target_metrics)
         print(f"kg: pushed {ok}/{ok + bad} instances to {client.space}")
-        if bad > 0:
+        if bad > 0 or not client.verify_pushed(pem_run, target_metrics):
             return 1
 
     if args.enforce_gates and pem_run["gateStatus"] != "PASS":

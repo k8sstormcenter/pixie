@@ -48,6 +48,7 @@ PENDING_UPSTREAM_IGNORED = [
     "src/stirling/source_connectors/dynamic_tracer/dynamic_trace_connector_test.cc",
     "src/stirling/source_connectors/perf_profiler/perf_profile_connector.cc",
     "src/stirling/source_connectors/perf_profiler/perf_profile_connector.h",
+    "src/stirling/source_connectors/perf_profiler/stack_trace_id_cache_test.cc",
     "src/stirling/source_connectors/proc_exit/proc_exit_connector.cc",
     "src/stirling/source_connectors/socket_tracer/BUILD.bazel",
     "src/stirling/source_connectors/socket_tracer/bcc_bpf/BUILD.bazel",

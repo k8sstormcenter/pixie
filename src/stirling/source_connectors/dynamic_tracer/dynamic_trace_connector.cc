@@ -205,15 +205,15 @@ StatusOr<std::string> ParseStructBlobToJSON(const StructSpec& struct_spec, std::
     }
     const size_t offset = static_cast<size_t>(entry.offset());
 
-#define CASE(type)                                                        \
-  {                                                                       \
-    if (offset > bytes.size() || bytes.size() - offset < sizeof(type)) {  \
-      return error::ResourceUnavailable("Insufficient number of bytes."); \
-    }                                                                     \
-    const void* ptr = bytes.data() + offset;                              \
-    type tmp = MemCpy<type>(ptr);                                         \
-    rapidjson::Pointer(entry.path().c_str()).Set(d, tmp);                 \
-    break;                                                                \
+#define CASE(type)                                                       \
+  {                                                                      \
+    if (offset > bytes.size() || bytes.size() - offset < sizeof(type)) { \
+      break;                                                             \
+    }                                                                    \
+    const void* ptr = bytes.data() + offset;                             \
+    type tmp = MemCpy<type>(ptr);                                        \
+    rapidjson::Pointer(entry.path().c_str()).Set(d, tmp);                \
+    break;                                                               \
   }
     switch (entry.type()) {
       case ScalarType::BOOL:
@@ -328,8 +328,10 @@ StatusOr<std::string> StructDecoder::ExtractStructBlobAsJSON(
   buf_.remove_prefix(kRemainingBytes);
 
   if (idx < 0 || idx >= struct_specs.size()) {
-    return error::Internal("Invalid struct decoder index: $0 (num specs: $1)", idx,
-                           struct_specs.size());
+    // BPF sets decoder_idx < 0 when the concrete interface implementation type could not be
+    // resolved, and generated C currently stores decoder_idx as int8_t (so indices >= 128 wrap
+    // negative or out of range). Fall back to raw hex bytes rather than dropping the record.
+    return absl::Substitute(R"({"bytes": "$0"})", BytesToString<bytes_format::Hex>(bytes));
   }
 
   return ParseStructBlobToJSON(struct_specs.Get(idx), bytes);

@@ -36,6 +36,7 @@ pl_cc_binary(
     deps = [
         "//src/carnot/planner/probes:tracepoint_generator_lib",
         "//src/common/signal:cc_library",
+        "//src/common/system:cc_library",
         "//src/shared/tracepoint_translation:cc_library",
         "//src/stirling:cc_library",
     ],
@@ -48,6 +49,7 @@ pl_cc_binary(
     srcs = ["stirling_wrapper.cc"],
     deps = [
         "//src/common/signal:cc_library",
+        "//src/common/system:cc_library",
         "//src/stirling:cc_library",
     ],
 )

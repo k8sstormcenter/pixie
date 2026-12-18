@@ -21,6 +21,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import unittest
@@ -808,6 +809,409 @@ class TestPemKpiHarness(unittest.TestCase):
             "Uprobes to /app/go_server: Internal : perf_event_open failed\n"
         )
         self.assertEqual(pkh.parse_log_metrics(real_err)["probeErrors"], 1)
+
+    def test_25_steady_state_pem_cpu_pct_preferred_over_compile_cpu_and_decomposed_memory(
+        self,
+    ) -> None:
+        log = (
+            "I1218 09:00:01 socket_trace_connector.cc:424] Total perf buffer usage for kData "
+            "buffers across all cpus: 176160768\n"
+            "I1218 09:00:01 socket_trace_connector.cc:424] Total perf buffer usage for kControl "
+            "buffers across all cpus: 16547840\n"
+            "PEM_KPI: pem_cpu_pct=3.85 init_compile_cpu_sec=65.30 pem_rss_mib=184.50 "
+            "rss_hwm_mib=190.12 pss_mib=152.30 heap_alloc_mib=64.20 heap_free_mib=12.40 "
+            "bpf_map_bytes_mib=8.50 perf_buffer_bytes_mib=32.00\n"
+            "CPU usage: 55.9% user, 10.1% system, 66.0% total\n"
+        )
+        parsed = pkh.parse_log_metrics(log)
+        self.assertEqual(parsed["pemCpuPct"], 3.85)
+        self.assertTrue(parsed["pemCpuPctFromKpi"])
+        self.assertEqual(parsed["initCompileCpuSec"], 65.3)
+        self.assertEqual(parsed["pemRssMib"], 184.5)
+        self.assertEqual(parsed["pemHwmMib"], 190.12)
+        self.assertEqual(parsed["pemPssMib"], 152.3)
+        self.assertEqual(parsed["heapAllocMib"], 64.2)
+        self.assertEqual(parsed["pageheapFreeMib"], 12.4)
+        self.assertEqual(parsed["bpfMapBytesMib"], 8.5)
+        # 176160768 + 16547840 = 192708608 bytes = 183.78 MiB > 32.00 MiB
+        self.assertEqual(parsed["perfBufferBytesMib"], 183.78)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "stirling_wrapper_1.log").write_text(log, encoding="utf-8")
+            pem_run, _ = pkh.score_artifact_dir(root, max_cpu_pct=10.0)
+            self.assertEqual(pem_run["pemCpuPct"], 3.85)
+            self.assertEqual(pem_run["initCompileCpuSec"], 65.3)
+            self.assertEqual(pem_run["pemRssMib"], 184.5)
+            self.assertEqual(pem_run["pemHwmMib"], 190.12)
+            self.assertEqual(pem_run["pemPssMib"], 152.3)
+            self.assertEqual(pem_run["heapAllocMib"], 64.2)
+            self.assertEqual(pem_run["pageheapFreeMib"], 12.4)
+            self.assertEqual(pem_run["bpfMapBytesMib"], 8.5)
+            self.assertEqual(pem_run["perfBufferBytesMib"], 183.78)
+            self.assertEqual(pem_run["gateStatus"], "PASS")
+
+            _, kg_doc = pkh.build_kg_instance("PemRun", pem_run["runId"], pem_run, "ci-bot")
+            self.assertEqual(kg_doc[pkh.VOCAB + "pemCpuPct"], 3.85)
+            self.assertEqual(kg_doc[pkh.VOCAB + "pemRssMib"], 184.5)
+            self.assertEqual(kg_doc[pkh.VOCAB + "pemPssMib"], 152.3)
+            self.assertEqual(kg_doc[pkh.VOCAB + "heapAllocMib"], 64.2)
+            self.assertEqual(kg_doc[pkh.VOCAB + "pageheapFreeMib"], 12.4)
+            self.assertEqual(kg_doc[pkh.VOCAB + "perfBufferBytesMib"], 183.78)
+
+    def test_26_collision_free_local_run_ids_with_utc_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "results.txt").write_text(
+                "clang 6.8.12 //src/stirling:http_test PASSED in 1.0s\n",
+                encoding="utf-8",
+            )
+            r1, _ = pkh.score_artifact_dir(
+                root,
+                git_sha="abcdef1234567890",
+                measured_at="2026-12-18T09:00:00Z",
+            )
+            r2, _ = pkh.score_artifact_dir(
+                root,
+                git_sha="abcdef1234567890",
+                measured_at="2026-12-18T09:00:05Z",
+            )
+            self.assertEqual(r1["runId"], "local-abcdef12-6.8.12-20261218T090000Z")
+            self.assertEqual(r2["runId"], "local-abcdef12-6.8.12-20261218T090005Z")
+            self.assertNotEqual(r1["runId"], r2["runId"])
+
+    def test_27_fail_closed_missing_kg_url_on_push_and_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "results.txt").write_text(
+                "clang 6.8.12 //src/stirling:http_test PASSED in 1.0s\n",
+                encoding="utf-8",
+            )
+            err_buf = io.StringIO()
+            with mock.patch.dict("os.environ", {"PEM_METRICS_URL": "", "KG_URL": ""}, clear=False):
+                with mock.patch("sys.stderr", err_buf):
+                    rc_push = pkh.main([str(root), "--push-kg", "--kg-url", ""])
+                    rc_sync = pkh.main(["--sync-recent-gh-runs", "5", "--kg-url", ""])
+            self.assertEqual(rc_push, 2)
+            self.assertEqual(rc_sync, 2)
+            self.assertIn("--kg-url", err_buf.getvalue())
+
+    def test_28_resilient_http_retry_backoff_and_verify_pushed_readback(self) -> None:
+        class FakeResp:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self._body = body
+
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._body
+
+        sleep_calls: list[float] = []
+        attempt_counter = {"n": 0}
+
+        def flaky_urlopen(req: object, timeout: int = 30) -> FakeResp:
+            attempt_counter["n"] += 1
+            n = attempt_counter["n"]
+            if n == 1:
+                raise urllib.error.URLError("temporary reset")
+            if n == 2:
+                raise socket.timeout("timed out")
+            if n == 3:
+                url = req.full_url  # type: ignore[attr-defined]
+                raise urllib.error.HTTPError(
+                    url, 503, "Service Unavailable", {}, io.BytesIO(b"busy")  # type: ignore[arg-type]
+                )
+            return FakeResp(201, b'{"ok":true}')
+
+        client = pkh.MetricsSinkClient(kg_url="http://kg.local", token="tok")
+        with mock.patch("urllib.request.urlopen", side_effect=flaky_urlopen), mock.patch(
+            "time.sleep", side_effect=sleep_calls.append
+        ):
+            st, _ = client._request("POST", "/v3/instances/123", {"a": 1})
+        self.assertEqual(st, 201)
+        self.assertEqual(sleep_calls, [0.5, 1.5, 3.0])
+
+        # Verify read-back with 1 eventual-consistency retry followed by exact match
+        query_calls = {"n": 0}
+
+        def verify_urlopen(req: object, timeout: int = 30) -> FakeResp:
+            url = req.full_url  # type: ignore[attr-defined]
+            raw = req.data.decode("utf-8") if req.data else "{}"  # type: ignore[attr-defined]
+            body_obj = json.loads(raw)
+            if "/v3/instances/" in url:
+                return FakeResp(201, b"{}")
+            query_calls["n"] += 1
+            q_type = body_obj.get("meta", {}).get("type", "")
+            # First pair of queries returns empty while indexing catches up
+            if query_calls["n"] <= 2:
+                return FakeResp(200, b'{"data":[]}')
+            if q_type.endswith("/PemRun"):
+                return FakeResp(
+                    200,
+                    json.dumps({"data": [{"runId": "r-verify", "gitSha": "112233445566"}]}).encode(
+                        "utf-8"
+                    ),
+                )
+            return FakeResp(
+                200,
+                json.dumps(
+                    {
+                        "data": [
+                            {"runId": "r-verify", "target": "//src/stirling:t1"},
+                            {"runId": "r-verify", "target": "//src/stirling:t2"},
+                        ]
+                    }
+                ).encode("utf-8"),
+            )
+
+        pem_run = {"runId": "r-verify", "gitSha": "112233445566"}
+        targets = [
+            {"runId": "r-verify", "kernel": "6.8.12", "target": "//src/stirling:t1"},
+            {"runId": "r-verify", "kernel": "6.8.12", "target": "//src/stirling:t2"},
+        ]
+        out_buf = io.StringIO()
+        with mock.patch("urllib.request.urlopen", side_effect=verify_urlopen), mock.patch(
+            "time.sleep"
+        ), mock.patch("sys.stdout", out_buf):
+            ok, bad = client.push_all(pem_run, targets)
+            verified = client.verify_pushed(pem_run, targets)
+        self.assertEqual((ok, bad), (3, 0))
+        self.assertTrue(verified)
+        self.assertIn(
+            "kg verified: PemRun=r-verify targets=2/2 in stage=IN_PROGRESS", out_buf.getvalue()
+        )
+
+        # Mismatched target count fails closed
+        with mock.patch("urllib.request.urlopen", side_effect=verify_urlopen), mock.patch(
+            "time.sleep"
+        ), mock.patch("sys.stderr", io.StringIO()):
+            self.assertFalse(client.verify_pushed(pem_run, targets[:1]))
+
+    def test_29_perf_eval_summary_json_and_perf_details_ingestion(self) -> None:
+        perf_json = {
+            "suite": "pem-perf",
+            "experiment_name": "stirling-bpf-cpu-and-benchmarks",
+            "commit_sha": "99887766554433221100aabbccddeeff00112233",
+            "status": "success",
+            "bpf_status": "passed",
+            "bench_status": "passed",
+            "stirling_cpu_pct": 4.25,
+            "init_compile_cpu_sec": 61.4,
+            "pem_rss_mib": 178.0,
+            "pem_hwm_mib": 182.5,
+            "pem_pss_mib": 144.0,
+            "heap_alloc_mib": 58.2,
+            "pageheap_free_mib": 9.1,
+            "bpf_map_bytes_mib": 7.5,
+            "perf_buffer_bytes_mib": 183.78,
+            "benchmark_count": 3,
+            "benchmarks": [
+                {
+                    "binary": "src_stirling_benchmarks_str_replace_benchmark",
+                    "name": "BM_StrReplace/1",
+                    "cpu_time_ns": 15.2,
+                },
+                {
+                    "binary": "src_stirling_benchmarks_str_replace_benchmark",
+                    "name": "BM_StrReplace/2",
+                    "cpu_time_ns": 30.4,
+                },
+                {
+                    "binary": "src_carnot_blocking_agg_benchmark",
+                    "name": "BM_BlockingAgg",
+                    "cpu_time_ns": 120.0,
+                },
+            ],
+        }
+        zip_bytes = _make_zip_bytes({"perf_eval_summary.json": json.dumps(perf_json)})
+
+        def fake_gh_api(endpoint: str) -> bytes:
+            if endpoint.endswith("/actions/runs/555"):
+                return json.dumps(
+                    {
+                        "head_sha": "ffffffffffffffffffffffffffffffffffffffff",
+                        "display_title": "perf-eval",
+                        "head_branch": "channel/beta",
+                        "created_at": "2026-12-18T08:00:00Z",
+                        "name": "perf-eval",
+                        "conclusion": "success",
+                    }
+                ).encode("utf-8")
+            if "/jobs" in endpoint:
+                return json.dumps({"jobs": [{"name": "run-perf-eval (pem-perf)"}]}).encode("utf-8")
+            if "/artifacts?" in endpoint:
+                return json.dumps(
+                    {
+                        "artifacts": [
+                            {"id": 7, "name": "perf-output-pem-perf", "expired": False},
+                            {"id": 8, "name": "perf-details-pem-perf", "expired": False},
+                        ]
+                    }
+                ).encode("utf-8")
+            if endpoint.endswith("/artifacts/8/zip"):
+                return zip_bytes
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        with mock.patch.object(pkh, "gh_api_bytes", side_effect=fake_gh_api):
+            pem_run, targets = pkh.score_from_gh_run("555", repo="org/repo")
+
+        self.assertEqual(pem_run["suite"], "perf-loss")
+        self.assertEqual(pem_run["gitSha"], "998877665544")
+        self.assertEqual(pem_run["pemCpuPct"], 4.25)
+        self.assertEqual(pem_run["initCompileCpuSec"], 61.4)
+        self.assertEqual(pem_run["pemRssMib"], 178.0)
+        self.assertEqual(pem_run["pemHwmMib"], 182.5)
+        self.assertEqual(pem_run["pemPssMib"], 144.0)
+        self.assertEqual(pem_run["heapAllocMib"], 58.2)
+        self.assertEqual(pem_run["pageheapFreeMib"], 9.1)
+        self.assertEqual(pem_run["bpfMapBytesMib"], 7.5)
+        self.assertEqual(pem_run["perfBufferBytesMib"], 183.78)
+        self.assertEqual(pem_run["benchmarkCount"], 3)
+        self.assertEqual(pem_run["gateStatus"], "PASS")
+        # 1 BPF perf target + 2 distinct benchmark binaries = 3 target metrics
+        self.assertEqual(len(targets), 3)
+        by_tgt = {t["target"]: t for t in targets}
+        self.assertIn("//src/stirling/e2e_tests:stirling_perf_bpf_test", by_tgt)
+        self.assertEqual(
+            by_tgt["//bench:src_carnot_blocking_agg_benchmark"]["protocol"], "carnot_chtls"
+        )
+
+    def test_30_workflow_dispatch_tested_ref_and_sha_resolution(self) -> None:
+        zip_bytes = _make_zip_bytes(
+            {"results.txt": "qemu-bpf 6.8.12 //src/stirling:http_test PASSED in 1.0s\n"}
+        )
+
+        def fake_gh_api(endpoint: str) -> bytes:
+            if endpoint.endswith("/actions/runs/777"):
+                return json.dumps(
+                    {
+                        "head_sha": "f61159c7d445d5bf71baf748a0d1ac8377d44d83",
+                        "display_title": "custom rel/anc10-bpf-lru-inflight-maps",
+                        "head_branch": "channel/beta",
+                        "created_at": "2026-12-18T08:30:00Z",
+                        "name": "stirling-kernel-matrix",
+                        "conclusion": "success",
+                    }
+                ).encode("utf-8")
+            if endpoint.endswith("/commits/rel%2Fanc10-bpf-lru-inflight-maps"):
+                return json.dumps(
+                    {"sha": "6e52030aa111222333444555666777888999000a"}
+                ).encode("utf-8")
+            if "/jobs" in endpoint:
+                return json.dumps({"jobs": [{"name": "test (6.8.12)"}]}).encode("utf-8")
+            if "/artifacts?" in endpoint:
+                return json.dumps(
+                    {"artifacts": [{"id": 91, "name": "testlogs-6.8.12-0", "expired": False}]}
+                ).encode("utf-8")
+            if endpoint.endswith("/artifacts/91/zip"):
+                return zip_bytes
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        with mock.patch.object(pkh, "gh_api_bytes", side_effect=fake_gh_api):
+            pem_run, targets = pkh.score_from_gh_run("777", repo="org/repo")
+
+        self.assertEqual(pem_run["branch"], "rel/anc10-bpf-lru-inflight-maps")
+        self.assertEqual(pem_run["gitSha"], "6e52030aa111")
+        self.assertEqual(targets[0]["branch"], "rel/anc10-bpf-lru-inflight-maps")
+        self.assertEqual(targets[0]["gitSha"], "6e52030aa111")
+
+        # Fallback on 404 keeps tested branch name and falls back to head_sha cleanly
+        def fake_gh_api_404(endpoint: str) -> bytes:
+            if "/commits/" in endpoint:
+                raise RuntimeError("HTTP 404")
+            return fake_gh_api(endpoint)
+
+        with mock.patch.object(pkh, "gh_api_bytes", side_effect=fake_gh_api_404):
+            fallback_run, _ = pkh.score_from_gh_run("777", repo="org/repo")
+        self.assertEqual(fallback_run["branch"], "rel/anc10-bpf-lru-inflight-maps")
+        self.assertEqual(fallback_run["gitSha"], "f61159c7d445")
+
+    def test_31_sync_recent_gh_runs_dedup_skip_register_and_ingest_failed_gate(self) -> None:
+        fail_zip = _make_zip_bytes(
+            {"results.txt": "qemu-bpf 6.8.12 //src/stirling:http_test FAILED in 1.5s\n"}
+        )
+
+        def fake_gh_api(endpoint: str) -> bytes:
+            if "actions/runs?status=completed" in endpoint:
+                return json.dumps(
+                    {
+                        "workflow_runs": [
+                            {"id": 1001, "name": "pem-kpi", "head_branch": "main"},
+                            {"id": 1002, "name": "pem-kpi", "head_branch": "ci/register"},
+                            {"id": 1003, "name": "docs-lint", "head_branch": "main"},
+                            {
+                                "id": 1004,
+                                "name": "stirling-test",
+                                "display_title": "qemu-bpf aabbccddeeff0011",
+                                "head_sha": "aabbccddeeff00112233445566778899aabbccdd",
+                                "head_branch": "feat/x",
+                                "created_at": "2026-12-18T09:00:00Z",
+                                "conclusion": "failure",
+                            },
+                        ]
+                    }
+                ).encode("utf-8")
+            if endpoint.endswith("/runs/1002/artifacts?per_page=100"):
+                return json.dumps({"artifacts": []}).encode("utf-8")
+            if endpoint.endswith("/runs/1004/artifacts?per_page=100"):
+                return json.dumps(
+                    {"artifacts": [{"id": 501, "name": "testlogs-6.8.12", "expired": False}]}
+                ).encode("utf-8")
+            if endpoint.endswith("/runs/1004/jobs?per_page=100"):
+                return json.dumps({"jobs": [{"name": "test (6.8.12)"}]}).encode("utf-8")
+            if endpoint.endswith("/artifacts/501/zip"):
+                return fail_zip
+            raise AssertionError(f"unexpected gh endpoint: {endpoint}")
+
+        client = pkh.MetricsSinkClient(kg_url="http://kg.local", token="tok")
+        pushed_runs: list[dict[str, object]] = []
+        pushed_tms: list[dict[str, object]] = []
+
+        def fake_query(
+            kind: str,
+            fields: list[str],
+            *,
+            eq_filters: dict[str, str] | None = None,
+            stage: str = "IN_PROGRESS",
+            size: int = 500,
+        ) -> tuple[int, list[dict[str, object]]]:
+            if kind == "PemRun" and not eq_filters:
+                return 200, [{"runId": "gh-1001-6.8.12", "workflowRunId": "1001"}]
+            if kind == "PemRun" and eq_filters:
+                return 200, [r for r in pushed_runs if r.get("runId") == eq_filters.get("runId")]
+            if kind == "PemTargetMetric" and eq_filters:
+                return 200, [t for t in pushed_tms if t.get("runId") == eq_filters.get("runId")]
+            return 200, []
+
+        def fake_push_all(
+            pem_run: dict[str, object], tms: list[dict[str, object]]
+        ) -> tuple[int, int]:
+            pushed_runs.append(pem_run)
+            pushed_tms.extend(tms)
+            return 1 + len(tms), 0
+
+        out_buf = io.StringIO()
+        with mock.patch.object(pkh, "gh_api_bytes", side_effect=fake_gh_api), mock.patch.object(
+            client, "query_instances", side_effect=fake_query
+        ), mock.patch.object(client, "push_all", side_effect=fake_push_all), mock.patch(
+            "sys.stdout", out_buf
+        ):
+            synced, present, skipped, failed = pkh.sync_recent_gh_runs(
+                10, client=client, repo="org/repo"
+            )
+
+        self.assertEqual((synced, present, skipped, failed), (1, 1, 1, 0))
+        self.assertEqual(len(pushed_runs), 1)
+        self.assertEqual(pushed_runs[0]["workflowRunId"], "1004")
+        self.assertEqual(pushed_runs[0]["gateStatus"], "FAIL")
+        self.assertIn(
+            "synced=1 already_present=1 skipped_no_artifacts=1 failed=0", out_buf.getvalue()
+        )
 
 
 if __name__ == "__main__":

@@ -92,7 +92,12 @@ jobs:
             clang_targets+=" ${st}:uprobe_manager_test ${st}:uprobe_symaddrs_test"
             bpf_targets="${stress_bpf}"
             bpf_targets+=" ${st}:openssl_trace_bpf_test ${st}:go_tls_trace_bpf_test"
-            bpf_targets+=" ${st}:http2_trace_bpf_test ${st}:grpc_trace_bpf_test"
+            bpf_targets+=" ${st}:wolfssl_trace_bpf_test ${st}:http2_trace_bpf_test"
+            bpf_targets+=" ${st}:grpc_trace_bpf_test ${st}:mysql_trace_bpf_test"
+            bpf_targets+=" ${st}:mongodb_trace_bpf_test ${st}:pgsql_trace_bpf_test"
+            bpf_targets+=" ${st}:amqp_trace_bpf_test ${st}:mux_trace_bpf_test"
+            bpf_targets+=" //src/stirling/source_connectors/proc_exit:proc_exit_trace_bpf_test"
+            bpf_targets+=" //src/stirling/source_connectors/perf_profiler:stringifier_bpf_test"
             kernels_raw="${KERNELS}"
             suite_kind="kernel-matrix"
             ;;
@@ -187,6 +192,9 @@ jobs:
         extra_flags=()
         if [[ "${KERNEL_COUNT:-0}" -gt 1 ]]; then
           extra_flags+=("--min-kernels-passed" "${KERNEL_COUNT}")
+        fi
+        if [[ "${SUITE_KIND}" == "perf-loss" ]]; then
+          extra_flags+=("--max-cpu-pct" "100")
         fi
         if [[ "${PUSH_KG}" == "true" && -n "${PEM_METRICS_URL}" ]]; then
           kg_spaces="${PEM_METRICS_URL}/v3/spaces?stage=RELEASED"

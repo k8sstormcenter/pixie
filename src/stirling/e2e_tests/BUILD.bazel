@@ -159,12 +159,17 @@ pl_sh_bpf_test(
 
 pl_sh_bpf_test(
     name = "stirling_perf_bpf_test",
+    timeout = "moderate",
     srcs = ["stirling_perf_bpf_test.sh"],
     args = [
         "$(location //src/stirling/binaries:stirling_wrapper)",
+        "$(location //src/stirling/testing/demo_apps/go_http/go_http_server:go_http_server)",
+        "$(location //src/stirling/testing/demo_apps/go_http/go_http_client:go_http_client)",
     ],
     data = [
         "//src/stirling/binaries:stirling_wrapper",
+        "//src/stirling/testing/demo_apps/go_http/go_http_client",
+        "//src/stirling/testing/demo_apps/go_http/go_http_server",
     ],
     flaky = True,
     tags = [

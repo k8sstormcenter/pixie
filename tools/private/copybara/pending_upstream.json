@@ -261,6 +261,56 @@
         "src/stirling/source_connectors/socket_tracer/uprobe_manager_test.cc",
         "src/stirling/source_connectors/socket_tracer/wolfssl_trace_bpf_test.cc"
       ]
+    },
+    {
+      "id": "protocol-parser-crash-hardening",
+      "upstream_pr": null,
+      "title": "Harden protocol parsers and dynamic tracer struct decoding",
+      "branch": "fix/protocol-parser-crash-hardening",
+      "modified_files": [
+        "src/stirling/source_connectors/dynamic_tracer/dynamic_trace_connector.cc",
+        "src/stirling/source_connectors/dynamic_tracer/dynamic_trace_connector.h",
+        "src/stirling/source_connectors/dynamic_tracer/dynamic_trace_connector_test.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/amqp/amqp_code_generator/gen_templates/decode.cc.jinja_template",
+        "src/stirling/source_connectors/socket_tracer/protocols/amqp/decode.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/amqp/parse.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/amqp/parse_test.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/http/body_decoder.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/http/body_decoder_test.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/http2/BUILD.bazel",
+        "src/stirling/source_connectors/socket_tracer/protocols/http2/http2_streams_container.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/mux/parse.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/mux/parse_test.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/pgsql/parse.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/pgsql/parse_test.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/tls/parse.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/tls/parse_test.cc"
+      ],
+      "new_files": [
+        "src/stirling/source_connectors/socket_tracer/protocols/http2/http2_streams_container_test.cc"
+      ]
+    },
+    {
+      "id": "anc10-review-findings",
+      "upstream_pr": null,
+      "title": "Address Stirling code review findings in dynamic tracer, perf sizing, mux, and BCC",
+      "branch": "fix/anc10-review-findings",
+      "modified_files": [
+        "src/stirling/bpf_tools/bcc_wrapper.cc",
+        "src/stirling/source_connectors/dynamic_tracer/dynamic_trace_connector.cc",
+        "src/stirling/source_connectors/dynamic_tracer/dynamic_trace_connector.h",
+        "src/stirling/source_connectors/dynamic_tracer/dynamic_trace_connector_test.cc",
+        "src/stirling/source_connectors/perf_profiler/perf_profile_connector.cc",
+        "src/stirling/source_connectors/perf_profiler/perf_profile_connector.h",
+        "src/stirling/source_connectors/perf_profiler/stack_trace_id_cache_test.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/mux/parse.cc",
+        "src/stirling/source_connectors/socket_tracer/protocols/mux/parse_test.cc",
+        "src/stirling/source_connectors/socket_tracer/socket_trace_connector.cc",
+        "src/stirling/source_connectors/socket_tracer/socket_trace_connector.h",
+        "src/stirling/source_connectors/socket_tracer/socket_trace_connector_test.cc",
+        "src/stirling/source_connectors/socket_tracer/testing/socket_trace_connector_friend.h"
+      ],
+      "new_files": []
     }
   ]
 }

@@ -23,6 +23,7 @@ PENDING_UPSTREAM_IGNORED = [
     "bazel/test_runners/qemu_with_kernel/launcher.sh",
     "src/common/perf/profiler.cc",
     "src/common/perf/profiler.h",
+    "src/common/perf/tcmalloc.h",
     "src/common/system/proc_parser.cc",
     "src/common/system/proc_parser.h",
     "src/stirling/binaries/BUILD.bazel",

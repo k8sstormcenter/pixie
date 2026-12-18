@@ -208,6 +208,36 @@
         "src/vizier/services/agent/pem/pem_manager.h"
       ],
       "new_files": []
+    },
+    {
+      "id": "release-bcc-compiler-memory",
+      "upstream_pr": null,
+      "title": "Release BCC LLVM compiler arenas and tcmalloc free memory after BPF compilation",
+      "branch": "perf/release-bcc-compiler-memory",
+      "modified_files": [
+        "src/common/perf/tcmalloc.h",
+        "src/stirling/bpf_tools/bcc_wrapper.cc",
+        "src/stirling/bpf_tools/bcc_wrapper.h",
+        "src/stirling/bpf_tools/bcc_wrapper_bpf_test.cc",
+        "src/stirling/bpf_tools/bpftrace_wrapper.cc",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager.cc"
+      ],
+      "new_files": []
+    },
+    {
+      "id": "openssl-uprobe-bpf-functions",
+      "upstream_pr": null,
+      "title": "Fix OpenSSL uprobe BPF entry points, NodeJS SSL_new scoping, and tracefs detach retry",
+      "branch": "fix/openssl-uprobe-bpf-functions",
+      "modified_files": [
+        "src/stirling/bpf_tools/bcc_wrapper.cc",
+        "src/stirling/source_connectors/socket_tracer/bcc_bpf/openssl_trace.c",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager.cc",
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager.h"
+      ],
+      "new_files": [
+        "src/stirling/source_connectors/socket_tracer/uprobe_manager_test.cc"
+      ]
     }
   ]
 }

@@ -188,6 +188,26 @@
         "src/stirling/source_connectors/socket_tracer/testing/containers/mongodb/client.py"
       ],
       "new_files": []
+    },
+    {
+      "id": "pem-pprof-and-rss-benchmark",
+      "upstream_pr": null,
+      "title": "Add PEM pprof CPU/heap benchmark harness and decomposed memory telemetry",
+      "branch": "perf/pem-pprof-and-rss-benchmark",
+      "modified_files": [
+        ".github/workflows/perf_common.yaml",
+        "bazel/test_runners/qemu_with_kernel/launcher.sh",
+        "src/common/perf/profiler.cc",
+        "src/common/perf/profiler.h",
+        "src/stirling/binaries/BUILD.bazel",
+        "src/stirling/binaries/stirling_wrapper.cc",
+        "src/stirling/e2e_tests/BUILD.bazel",
+        "src/stirling/e2e_tests/stirling_perf_bpf_test.sh",
+        "src/vizier/services/agent/pem/pem_main.cc",
+        "src/vizier/services/agent/pem/pem_manager.cc",
+        "src/vizier/services/agent/pem/pem_manager.h"
+      ],
+      "new_files": []
     }
   ]
 }

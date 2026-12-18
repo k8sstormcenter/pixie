@@ -34,6 +34,7 @@
 
 #include <absl/container/flat_hash_map.h>
 #include <absl/strings/match.h>
+#include <absl/strings/str_cat.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <elfio/elfio.hpp>
@@ -43,6 +44,9 @@
 #include "src/common/system/proc_parser.h"
 #include "src/common/system/proc_pid_path.h"
 #include "src/common/testing/testing.h"
+#include "src/stirling/bpf_tools/macros.h"
+
+OBJ_STRVIEW(socket_trace_bcc_script, socket_trace);
 
 namespace px {
 namespace stirling {
@@ -359,6 +363,36 @@ class UProbeManagerTest : public ::testing::Test {
   }
 
   size_t ExpectedOpenSSLUProbeCount() const { return UProbeManager::kOpenSSLUProbes.size(); }
+  static std::vector<std::string> AllConfiguredUProbeFunctions() {
+    std::vector<std::string> fns;
+    for (const auto& spec : UProbeManager::kOpenSSLUProbes) {
+      fns.push_back(spec.probe_fn);
+      fns.push_back(absl::StrCat(spec.probe_fn, "_syscall_fd_access"));
+    }
+    fns.push_back(UProbeManager::kNodeOpenSSLNewUProbe.probe_fn);
+    for (const auto& spec : UProbeManager::kWolfSSLUProbes) {
+      fns.push_back(spec.probe_fn);
+    }
+    for (const auto& spec : UProbeManager::kGrpcCUProbes) {
+      fns.push_back(spec.probe_fn);
+    }
+    for (const auto& spec : UProbeManager::kGrpcCDataParserParseUProbes) {
+      fns.push_back(spec.probe_fn);
+    }
+    for (const auto& tmpl : UProbeManager::kHTTP2ProbeTmpls) {
+      fns.emplace_back(tmpl.probe_fn);
+    }
+    for (const auto& tmpl : UProbeManager::kGoTLSUProbeTmpls) {
+      fns.emplace_back(tmpl.probe_fn);
+    }
+    for (const auto& tmpl : UProbeManager::kNodeOpenSSLUProbeTmplsV12_3_1) {
+      fns.emplace_back(tmpl.probe_fn);
+    }
+    for (const auto& tmpl : UProbeManager::kNodeOpenSSLUProbeTmplsV15_0_0) {
+      fns.emplace_back(tmpl.probe_fn);
+    }
+    return fns;
+  }
   size_t OpenSSLProbedBinariesSize() const { return uprobe_mgr_->openssl_probed_binaries_.size(); }
   size_t GoTLSProbedBinariesSize() const { return uprobe_mgr_->go_tls_probed_binaries_.size(); }
   size_t StaticTLSBinariesSize() const { return uprobe_mgr_->static_tls_binaries_.size(); }
@@ -623,9 +657,9 @@ TEST_F(UProbeManagerTest,
 }
 
 TEST_F(UProbeManagerTest, PartialAttachFailureRollsBackAsymmetricProbesAndAllowsRetry) {
-  // 1. Dynamic OpenSSL batch rollback: fail on probe_ret_SSL_new (last probe in kOpenSSLUProbes)
-  // after probe_entry_SSL_write / probe_ret_SSL_write / probe_entry_SSL_read / probe_ret_SSL_read
-  // have already attached.
+  // 1. Dynamic OpenSSL batch rollback: fail on probe_ret_SSL_read_syscall_fd_access (last mandatory
+  // probe in kOpenSSLUProbes) after probe_entry_SSL_write / probe_ret_SSL_write /
+  // probe_entry_SSL_read have already attached.
   InitManager(/*disable_go_tls_tracing*/ false, /*enable_http2_tracing*/ false);
 
   const std::filesystem::path bin_dir = rootfs_dir_ / "usr" / "bin";
@@ -640,7 +674,7 @@ TEST_F(UProbeManagerTest, PartialAttachFailureRollsBackAsymmetricProbesAndAllows
   WriteMinimalELF64(lib_dir / "libcrypto.so.3", ELFIO::SHT_DYNSYM, "OPENSSL_init_crypto",
                     /*sym_addr*/ 0x401000, /*sym_size*/ 32, /*defined_in_text*/ true);
 
-  bcc_.FailOnProbeFn("probe_ret_SSL_new_syscall_fd_access");
+  bcc_.FailOnProbeFn("probe_ret_SSL_read_syscall_fd_access");
 
   const std::vector<std::string> libs = {"/usr/lib/libssl.so.3", "/usr/lib/libcrypto.so.3"};
   const md::UPID upid1 = CreateFakeProcess(5001, 100, "/usr/bin/client", libs);
@@ -648,7 +682,7 @@ TEST_F(UProbeManagerTest, PartialAttachFailureRollsBackAsymmetricProbesAndAllows
 
   // Zero probes remain attached after rollback, and libssl.so.3 is not cached as probed.
   EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
-  EXPECT_THAT(bcc_.detached_probes(), SizeIs(ExpectedOpenSSLUProbeCount() - 1));
+  EXPECT_THAT(bcc_.detached_probes(), SizeIs(3));
   EXPECT_EQ(OpenSSLProbedBinariesSize(), 0U);
 
   // Clear failure injection: a new PID mapping the same libssl.so.3 cleanly attaches all probes.
@@ -700,6 +734,16 @@ TEST_F(UProbeManagerTest, CleanupPIDMapsRemovesGrpcCVersionsMapEntryOnExit) {
 
   EXPECT_FALSE(grpc_c_versions_.contains(6001));
   EXPECT_TRUE(grpc_c_versions_.contains(6002));
+}
+
+TEST_F(UProbeManagerTest, AllConfiguredSocketTracerUProbeFunctionsExistInBPFScript) {
+  ASSERT_FALSE(socket_trace_bcc_script.empty());
+  const std::vector<std::string> probe_fns = AllConfiguredUProbeFunctions();
+  ASSERT_THAT(probe_fns, Not(IsEmpty()));
+  for (const std::string& fn_name : probe_fns) {
+    EXPECT_TRUE(absl::StrContains(socket_trace_bcc_script, absl::StrCat("int ", fn_name, "(")))
+        << "Missing BPF uprobe entry-point definition in socket_trace_bcc_script: " << fn_name;
+  }
 }
 
 namespace {

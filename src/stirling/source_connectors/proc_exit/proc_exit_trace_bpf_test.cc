@@ -22,8 +22,11 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
+#include <cstring>
+#include <ctime>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
@@ -102,6 +105,34 @@ TEST(ProcExitConnectorTest, TransferData) {
   // So here 0 means it's not set, instead of that it succeeded.
   EXPECT_EQ(result[proc_exit_tracer::kExitCodeIdx]->Get<types::Int64Value>(0), 0);
   EXPECT_EQ(result[proc_exit_tracer::kCommIdx]->Get<types::StringValue>(0), "sleep");
+
+  auto* proc_connector = static_cast<ProcExitConnector*>(connector.get());
+  const double initial_exit_loss = proc_connector->ProcExitEventLossCount();
+  proc_connector->AcceptProcExitEventLoss(7);
+  EXPECT_DOUBLE_EQ(initial_exit_loss + 7.0, proc_connector->ProcExitEventLossCount());
+
+  const double initial_cgroup_loss = proc_connector->CgroupEventLossCount();
+  proc_connector->AcceptCgroupEventLoss(5);
+  EXPECT_DOUBLE_EQ(initial_cgroup_loss + 5.0, proc_connector->CgroupEventLossCount());
+
+  proc_exit_event_t unterminated_event{};
+  struct timespec ts {};
+  ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &ts), 0);
+  unterminated_event.timestamp_ns =
+      static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(ts.tv_nsec);
+  unterminated_event.upid.pid = 999999;
+  unterminated_event.upid.start_time_ticks = 12345;
+  unterminated_event.exit_code = 9;
+  std::memset(unterminated_event.comm, 'Z', sizeof(unterminated_event.comm));
+  proc_connector->AcceptProcExitEvent(unterminated_event);
+  std::this_thread::sleep_for(ProcExitConnector::kSamplingPeriod + std::chrono::milliseconds{10});
+  connector->TransferData(&context);
+
+  types::ColumnWrapperRecordBatch synthetic_result = testing::ExtractRecordsMatchingPID(
+      data_table, kProcExitEventsTable.ColIndex("upid"), unterminated_event.upid.pid);
+  ASSERT_THAT(synthetic_result, RecordBatchSizeIs(1));
+  EXPECT_EQ(synthetic_result[proc_exit_tracer::kCommIdx]->Get<types::StringValue>(0),
+            std::string(sizeof(unterminated_event.comm), 'Z'));
 }
 
 TEST(ProcExitConnectorTest, ReportsParentOfNewProcess) {

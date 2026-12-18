@@ -73,10 +73,14 @@ void HandleCgroupEvent(void* cb_cookie, void* data, int /*data_size*/) {
   connector->AcceptCgroupEvent(*event);
 }
 
-void HandleCgroupEventLoss(void* /*cb_cookie*/, uint64_t /*lost*/) {}
+void HandleCgroupEventLoss(void* cb_cookie, uint64_t lost) {
+  DCHECK(cb_cookie != nullptr);
+  static_cast<ProcExitConnector*>(cb_cookie)->AcceptCgroupEventLoss(lost);
+}
 
-void HandleProcExitEventLoss(void* /*cb_cookie*/, uint64_t /*lost*/) {
-  // TODO(yzhao): Add stats counter.
+void HandleProcExitEventLoss(void* cb_cookie, uint64_t lost) {
+  DCHECK(cb_cookie != nullptr);
+  static_cast<ProcExitConnector*>(cb_cookie)->AcceptProcExitEventLoss(lost);
 }
 
 void HandleProcForkEventLoss(void* cb_cookie, uint64_t lost) {
@@ -88,7 +92,9 @@ void HandleProcForkEventLoss(void* cb_cookie, uint64_t lost) {
 constexpr char kJavaProcCrashedCounter[] = "java_proc_crashed";
 constexpr char kJavaProcCrashedWithProfilerCounter[] = "java_proc_crashed_with_profiler";
 constexpr char kJavaProcCrashedWithoutProfilerCounter[] = "java_proc_crashed_without_profiler";
+constexpr char kProcExitEventLossCounter[] = "proc_exit_events_lost";
 constexpr char kProcForkEventsLostCounter[] = "proc_fork_events_lost";
+constexpr char kCgroupEventLossCounter[] = "cgroup_events_lost";
 
 ProcExitConnector::ProcExitConnector(std::string_view name)
     : BCCSourceConnector(name, kTables),
@@ -100,8 +106,12 @@ ProcExitConnector::ProcExitConnector(std::string_view name)
       java_proc_crashed_without_profiler_counter_(
           BuildCounter(kJavaProcCrashedWithoutProfilerCounter,
                        "Count of the crashed Java processes that hadn't attached profiler agent")),
+      proc_exit_event_loss_counter_(BuildCounter(
+          kProcExitEventLossCounter, "Count of kernel perf buffer lost proc_exit events")),
       proc_fork_events_lost_counter_(
-          BuildCounter(kProcForkEventsLostCounter, "Count of the lost process creation events")) {}
+          BuildCounter(kProcForkEventsLostCounter, "Count of the lost process creation events")),
+      cgroup_event_loss_counter_(BuildCounter(kCgroupEventLossCounter,
+                                              "Count of kernel perf buffer lost cgroup events")) {}
 
 void ProcExitConnector::AcceptProcExitEvent(const struct proc_exit_event_t& event) {
   events_.push_back(event);
@@ -115,8 +125,16 @@ void ProcExitConnector::AcceptCgroupEvent(const struct cgroup_event_t& event) {
   cgroup_events_.push_back(event);
 }
 
+void ProcExitConnector::AcceptProcExitEventLoss(uint64_t lost) {
+  proc_exit_event_loss_counter_.Increment(static_cast<double>(lost));
+}
+
 void ProcExitConnector::AcceptProcForkEventLoss(uint64_t lost) {
   proc_fork_events_lost_counter_.Increment(lost);
+}
+
+void ProcExitConnector::AcceptCgroupEventLoss(uint64_t lost) {
+  cgroup_event_loss_counter_.Increment(static_cast<double>(lost));
 }
 
 Status ProcExitConnector::InitImpl() {
@@ -202,7 +220,8 @@ void ProcExitConnector::TransferDataImpl(ConnectorContext* ctx) {
     // https://unix.stackexchange.com/questions/99112/default-exit-code-when-process-is-terminated
     r.Append<proc_exit_tracer::kExitCodeIdx>(event.exit_code >> 8);
     r.Append<proc_exit_tracer::kSignalIdx>(GetExitSignal(event.exit_code));
-    r.Append<proc_exit_tracer::kCommIdx>(std::move(event.comm));
+    r.Append<proc_exit_tracer::kCommIdx>(
+        std::string(event.comm, strnlen(event.comm, sizeof(event.comm))));
 
     UpdateCrashedJavaProcCounters(ctx->GetASID(), event, ctx->GetPIDInfoMap());
   }

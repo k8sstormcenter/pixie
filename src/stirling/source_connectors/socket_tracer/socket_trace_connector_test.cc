@@ -979,5 +979,128 @@ TEST_F(SocketTraceConnectorTest, MySQLServerSplitHeaderInference) {
               ElementsAre(kRoleServer, kRoleServer));
 }
 
+TEST_F(SocketTraceConnectorTest, ResizePerfBufferSpecsPow2Capping) {
+  using bpf_tools::PerfBufferSizeCategory;
+  using bpf_tools::PerfBufferSpec;
+
+  constexpr size_t kPageSize = 4096;
+  constexpr size_t k12CPUs = 12;
+  constexpr size_t kMaxTotalDataBytes = 256ULL * 1024 * 1024;
+  constexpr int k9MiB = 9 * 1024 * 1024;
+
+  const std::map<PerfBufferSizeCategory, size_t> category_maximums = {
+      {PerfBufferSizeCategory::kData, kMaxTotalDataBytes},
+      {PerfBufferSizeCategory::kControl, 16ULL * 1024 * 1024},
+  };
+
+  // With 5 kData buffers at 9 MiB/CPU on 12 CPUs, naive proportional scaling yields ~4.27 MiB/CPU
+  // which pow2-page-rounds up to 8 MiB/CPU * 5 * 12 = 480 MiB (> 256 MiB). Verify step-down caps
+  // each buffer at 4 MiB/CPU (5 * 4 MiB * 12 = 240 MiB <= 256 MiB).
+  {
+    std::vector<PerfBufferSpec> specs(5);
+    for (int i = 0; i < 5; ++i) {
+      specs[i].name = absl::StrCat("data_", i);
+      specs[i].size_bytes = k9MiB;
+      specs[i].size_category = PerfBufferSizeCategory::kData;
+    }
+
+    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, category_maximums, k12CPUs,
+                                                      kPageSize);
+
+    size_t actual_total = 0;
+    for (const auto& spec : specs) {
+      const size_t pages = IntRoundUpToPow2(IntRoundUpDivide<size_t>(spec.size_bytes, kPageSize));
+      EXPECT_EQ(static_cast<size_t>(spec.size_bytes), pages * kPageSize);
+      EXPECT_EQ(spec.size_bytes, 4 * 1024 * 1024);
+      actual_total += pages * kPageSize * k12CPUs;
+    }
+    EXPECT_EQ(actual_total, 240ULL * 1024 * 1024);
+    EXPECT_LE(actual_total, kMaxTotalDataBytes);
+  }
+
+  // With 2 kData buffers at 9 MiB/CPU on 12 CPUs, raw sum (18 MiB) is below max_per_cpu (21.33 MiB)
+  // yet pow2-rounding turns 9 MiB into 16 MiB (2 * 16 MiB * 12 = 384 MiB > 256 MiB). Verify both
+  // step down symmetrically to 8 MiB/CPU (2 * 8 MiB * 12 = 192 MiB <= 256 MiB).
+  {
+    std::vector<PerfBufferSpec> specs(2);
+    for (int i = 0; i < 2; ++i) {
+      specs[i].name = absl::StrCat("data_", i);
+      specs[i].size_bytes = k9MiB;
+      specs[i].size_category = PerfBufferSizeCategory::kData;
+    }
+
+    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, category_maximums, k12CPUs,
+                                                      kPageSize);
+
+    for (const auto& spec : specs) {
+      EXPECT_EQ(spec.size_bytes, 8 * 1024 * 1024);
+    }
+  }
+
+  // Verify minimum 1-page floor even when max_total is smaller than 1 page per buffer * ncpus.
+  {
+    std::vector<PerfBufferSpec> specs = {
+        {"ctrl_0", nullptr, nullptr, nullptr, 0, PerfBufferSizeCategory::kControl},
+        {"ctrl_1", nullptr, nullptr, nullptr, 64 * 1024, PerfBufferSizeCategory::kControl},
+    };
+    const std::map<PerfBufferSizeCategory, size_t> tiny_maximums = {
+        {PerfBufferSizeCategory::kControl, kPageSize},
+    };
+
+    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, tiny_maximums, k12CPUs, kPageSize);
+
+    for (const auto& spec : specs) {
+      EXPECT_EQ(static_cast<size_t>(spec.size_bytes), kPageSize);
+    }
+  }
+}
+
+TEST_F(SocketTraceConnectorTest, InitSpecsGateDisabledGrpcCAndMMap) {
+  auto spec_names = [](const std::vector<bpf_tools::PerfBufferSpec>& specs) {
+    std::vector<std::string> names;
+    names.reserve(specs.size());
+    for (const auto& spec : specs) {
+      names.push_back(spec.name);
+    }
+    return names;
+  };
+  auto has_mmap_kprobe = [](const std::vector<bpf_tools::KProbeSpec>& kprobes) {
+    return std::any_of(kprobes.begin(), kprobes.end(), [](const bpf_tools::KProbeSpec& kp) {
+      return kp.probe_fn == "syscall__probe_entry_mmap";
+    });
+  };
+
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, false);
+    PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, false);
+
+    EXPECT_THAT(spec_names(source_->InitPerfBufferSpecs()),
+                ::testing::ElementsAre("socket_data_events", "socket_control_events",
+                                       "conn_stats_events", "go_grpc_events"));
+    EXPECT_FALSE(has_mmap_kprobe(SocketTraceConnectorFriend::InitKProbeSpecs()));
+  }
+
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, true);
+    PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, false);
+
+    EXPECT_THAT(spec_names(source_->InitPerfBufferSpecs()),
+                ::testing::ElementsAre("socket_data_events", "socket_control_events",
+                                       "conn_stats_events", "go_grpc_events", "grpc_c_events",
+                                       "grpc_c_header_events", "grpc_c_close_events"));
+    EXPECT_FALSE(has_mmap_kprobe(SocketTraceConnectorFriend::InitKProbeSpecs()));
+  }
+
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, false);
+    PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, true);
+
+    EXPECT_THAT(spec_names(source_->InitPerfBufferSpecs()),
+                ::testing::ElementsAre("socket_data_events", "socket_control_events",
+                                       "conn_stats_events", "mmap_events", "go_grpc_events"));
+    EXPECT_TRUE(has_mmap_kprobe(SocketTraceConnectorFriend::InitKProbeSpecs()));
+  }
+}
+
 }  // namespace stirling
 }  // namespace px

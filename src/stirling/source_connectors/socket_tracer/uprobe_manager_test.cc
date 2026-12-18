@@ -426,6 +426,7 @@ class UProbeManagerTest : public ::testing::Test {
   void SeedGrpcCVersion(uint32_t pid, uint64_t ver) {
     PX_CHECK_OK(uprobe_mgr_->grpc_c_versions_map_->SetValue(pid, ver));
   }
+  StatusOr<std::string> MD5onFile(const std::string& path) { return uprobe_mgr_->MD5onFile(path); }
 
   std::string orig_proc_path_;
   bool orig_trace_static_tls_ = true;
@@ -800,6 +801,38 @@ TEST_F(UProbeManagerTest, EphemeralGoProcessExitingBeforeAttachRecoversOnSubsequ
   EXPECT_TRUE(go_common_symaddrs_.contains(4003));
   EXPECT_TRUE(go_tls_symaddrs_.contains(4003));
   EXPECT_TRUE(go_http2_symaddrs_.contains(4003));
+}
+
+TEST_F(UProbeManagerTest, MD5onFileHandlesEmptyAndUnmappableFilesWithoutLeakingFDs) {
+  InitManager(/*disable_go_tls_tracing*/ true, /*enable_http2_tracing*/ false);
+
+  auto count_open_fds = []() {
+    size_t count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+      PX_UNUSED(entry);
+      ++count;
+    }
+    return count;
+  };
+
+  const std::filesystem::path empty_file = tmp_dir_.path() / "empty.bin";
+  { std::ofstream ofs(empty_file, std::ios::binary); }
+
+  const std::filesystem::path hello_file = tmp_dir_.path() / "hello.bin";
+  { std::ofstream(hello_file, std::ios::binary) << "abc"; }
+
+  const size_t baseline_fds = count_open_fds();
+
+  ASSERT_OK_AND_ASSIGN(const std::string empty_md5, MD5onFile(empty_file.string()));
+  EXPECT_EQ(empty_md5, "d41d8cd98f00b204e9800998ecf8427e");
+
+  ASSERT_OK_AND_ASSIGN(const std::string hello_md5, MD5onFile(hello_file.string()));
+  EXPECT_EQ(hello_md5, "900150983cd24fb0d6963f7d28e17f72");
+
+  // Opening a directory succeeds with O_RDONLY, while mmap() fails with MAP_FAILED (ENODEV/EINVAL).
+  EXPECT_NOT_OK(MD5onFile(tmp_dir_.path().string()));
+
+  EXPECT_EQ(count_open_fds(), baseline_fds);
 }
 
 }  // namespace stirling

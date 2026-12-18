@@ -16,8 +16,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+#include <map>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "src/stirling/core/connector_context.h"
 #include "src/stirling/source_connectors/socket_tracer/socket_trace_connector.h"
@@ -53,6 +55,22 @@ class SocketTraceConnectorFriend : public SocketTraceConnector {
     return stats_.Get(StatKey::kConnStatsUnattributedOverCap);
   }
   size_t NumUnattributedConnStats() const { return num_unattributed_conn_stats_; }
+
+  static void ResizePerfBufferSpecs(
+      std::vector<bpf_tools::PerfBufferSpec>* perf_buffer_specs,
+      const std::map<bpf_tools::PerfBufferSizeCategory, size_t>& category_maximums, size_t ncpus,
+      size_t page_size) {
+    SocketTraceConnector::ResizePerfBufferSpecs(perf_buffer_specs, category_maximums, ncpus,
+                                                page_size);
+  }
+
+  static std::vector<bpf_tools::KProbeSpec> InitKProbeSpecs() {
+    return SocketTraceConnector::InitKProbeSpecs();
+  }
+
+  std::vector<bpf_tools::PerfBufferSpec> InitPerfBufferSpecs() {
+    return SocketTraceConnector::InitPerfBufferSpecs();
+  }
 
   void AcceptDataEvent(std::unique_ptr<SocketDataEvent> event) {
     SocketTraceConnector::AcceptDataEvent(std::move(event));

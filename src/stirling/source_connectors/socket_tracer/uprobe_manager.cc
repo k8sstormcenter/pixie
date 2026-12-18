@@ -964,6 +964,9 @@ StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const uint32_t pid,
     spec.binary_path = host_proc_exe.string();
     PX_RETURN_IF_ERROR(openssl_batch.Attach(spec));
   }
+  auto ssl_new_spec = kNodeOpenSSLNewUProbe;
+  ssl_new_spec.binary_path = host_proc_exe.string();
+  PX_RETURN_IF_ERROR(openssl_batch.Attach(ssl_new_spec));
 
   // These are node-specific probes.
   PX_ASSIGN_OR_RETURN(auto uprobe_tmpls, GetNodeOpensslUProbeTmpls(ver));

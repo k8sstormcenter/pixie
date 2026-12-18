@@ -310,10 +310,28 @@ TEST_F(WolfSSLTraceBPFTest, StaticBinaryExVariantsAndNoDoubleProbing) {
   EXPECT_THAT(records.encrypted, Each(IsTrue()));
 }
 
-TEST_F(WolfSSLTraceBPFTest, DlopenRescanAndProcessExitMapCleanup) {
-  PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, true);
-  PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_exp_backoff_factor, 1.0);
+class WolfSSLDlopenTraceBPFTest : public WolfSSLTraceBPFTest {
+ protected:
+  void SetUp() override {
+    orig_rescan_for_dlopen_ = FLAGS_stirling_rescan_for_dlopen;
+    orig_backoff_factor_ = FLAGS_stirling_rescan_exp_backoff_factor;
+    FLAGS_stirling_rescan_for_dlopen = true;
+    FLAGS_stirling_rescan_exp_backoff_factor = 1.0;
+    WolfSSLTraceBPFTest::SetUp();
+  }
 
+  void TearDown() override {
+    WolfSSLTraceBPFTest::TearDown();
+    FLAGS_stirling_rescan_for_dlopen = orig_rescan_for_dlopen_;
+    FLAGS_stirling_rescan_exp_backoff_factor = orig_backoff_factor_;
+  }
+
+ private:
+  bool orig_rescan_for_dlopen_ = false;
+  double orig_backoff_factor_ = 2.0;
+};
+
+TEST_F(WolfSSLDlopenTraceBPFTest, DlopenRescanAndProcessExitMapCleanup) {
   StartTransferDataThread();
 
   // Start server that delays dlopen(libwolfssl.so) until after Stirling initially scans the PID,

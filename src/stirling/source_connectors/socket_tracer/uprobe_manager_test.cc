@@ -34,12 +34,18 @@
 
 #include <absl/container/flat_hash_map.h>
 #include <absl/strings/match.h>
+#include <absl/strings/str_cat.h>
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include <elfio/elfio.hpp>
 
 #include "src/common/fs/fs_wrapper.h"
 #include "src/common/system/proc_pid_path.h"
 #include "src/common/testing/temp_dir.h"
 #include "src/common/testing/testing.h"
+#include "src/stirling/bpf_tools/macros.h"
+
+OBJ_STRVIEW(socket_trace_bcc_script, socket_trace);
 
 DECLARE_string(offsetgen_filepath);
 
@@ -381,6 +387,36 @@ class UProbeManagerTest : public ::testing::Test {
   size_t ExpectedOpenSSLUProbeCount() const {
     return UProbeManager::kOpenSSLUProbes.size() + UProbeManager::kOpenSSLFDUProbes.size();
   }
+  static std::vector<std::string> AllConfiguredUProbeFunctions() {
+    std::vector<std::string> fns;
+    for (const auto& spec : UProbeManager::kOpenSSLUProbes) {
+      fns.push_back(spec.probe_fn);
+      fns.push_back(absl::StrCat(spec.probe_fn, "_syscall_fd_access"));
+    }
+    for (const auto& spec : UProbeManager::kOpenSSLFDUProbes) {
+      fns.push_back(spec.probe_fn);
+    }
+    fns.push_back(UProbeManager::kNodeSSLNewUProbe.probe_fn);
+    for (const auto& spec : UProbeManager::kGrpcCUProbes) {
+      fns.push_back(spec.probe_fn);
+    }
+    for (const auto& spec : UProbeManager::kGrpcCDataParserParseUProbes) {
+      fns.push_back(spec.probe_fn);
+    }
+    for (const auto& tmpl : UProbeManager::kHTTP2ProbeTmpls) {
+      fns.emplace_back(tmpl.probe_fn);
+    }
+    for (const auto& tmpl : UProbeManager::kGoTLSUProbeTmpls) {
+      fns.emplace_back(tmpl.probe_fn);
+    }
+    for (const auto& tmpl : UProbeManager::kNodeOpenSSLUProbeTmplsV12_3_1) {
+      fns.emplace_back(tmpl.probe_fn);
+    }
+    for (const auto& tmpl : UProbeManager::kNodeOpenSSLUProbeTmplsV15_0_0) {
+      fns.emplace_back(tmpl.probe_fn);
+    }
+    return fns;
+  }
   size_t OpenSSLProbedBinariesSize() const { return uprobe_mgr_->openssl_probed_binaries_.size(); }
   size_t GoTLSProbedBinariesSize() const { return uprobe_mgr_->go_tls_probed_binaries_.size(); }
   size_t StaticTLSBinariesSize() const { return uprobe_mgr_->static_tls_binaries_.size(); }
@@ -703,6 +739,16 @@ TEST_F(UProbeManagerTest, CleanupPIDMapsRemovesGrpcCVersionsMapEntryOnExit) {
 
   EXPECT_FALSE(grpc_c_versions_.contains(6001));
   EXPECT_TRUE(grpc_c_versions_.contains(6002));
+}
+
+TEST_F(UProbeManagerTest, AllConfiguredSocketTracerUProbeFunctionsExistInBPFScript) {
+  ASSERT_FALSE(socket_trace_bcc_script.empty());
+  const std::vector<std::string> probe_fns = AllConfiguredUProbeFunctions();
+  ASSERT_THAT(probe_fns, Not(IsEmpty()));
+  for (const std::string& fn_name : probe_fns) {
+    EXPECT_TRUE(absl::StrContains(socket_trace_bcc_script, absl::StrCat("int ", fn_name, "(")))
+        << "Missing BPF uprobe entry-point definition in socket_trace_bcc_script: " << fn_name;
+  }
 }
 
 TEST_F(UProbeManagerTest, EphemeralGoProcessExitingBeforeAttachRecoversOnSubsequentSpawn) {

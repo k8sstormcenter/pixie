@@ -570,7 +570,7 @@ class UProbeManager {
 
   // Used by node tracing to record the mapping from SSL object to TLSWrap object.
   inline static const bpf_tools::UProbeSpec kNodeSSLNewUProbe{
-      .binary_path = "/usr/lib/x86_64-linux-gnu/libssl.so.1.1",
+      .binary_path = "",
       .symbol = "SSL_new",
       .attach_type = bpf_tools::BPFProbeAttachType::kReturn,
       .probe_fn = "probe_ret_SSL_new",

@@ -1469,9 +1469,7 @@ std::set<std::string> UProbeManager::ProbeFuncs() {
     add(kGrpcCDataParserParseUProbes);
   }
   for (const auto& spec : kOpenSSLUProbes) {
-    if (!spec.is_optional) {
-      probe_fns.emplace(spec.probe_fn);
-    }
+    probe_fns.emplace(spec.probe_fn);
     probe_fns.insert(
         ProbeFuncForSocketAccessMethod(spec.probe_fn, SSLSocketFDAccess::kNestedSyscall));
   }

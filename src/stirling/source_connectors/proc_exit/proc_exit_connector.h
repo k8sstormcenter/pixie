@@ -19,9 +19,11 @@
 #pragma once
 
 #include <prometheus/counter.h>
+#include <prometheus/family.h>
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
@@ -31,6 +33,11 @@
 #include "src/stirling/source_connectors/proc_exit/bcc_bpf_intf/proc_exit.h"
 #include "src/stirling/source_connectors/proc_exit/proc_exit_events_table.h"
 #include "src/stirling/utils/monitor.h"
+
+DECLARE_bool(stirling_proc_storm_breaker_enabled);
+DECLARE_uint64(stirling_proc_storm_two_factor_per_min);
+DECLARE_uint64(stirling_proc_storm_hard_cap_per_min);
+DECLARE_uint64(stirling_proc_storm_sample_modulo);
 
 namespace px {
 namespace stirling {
@@ -65,6 +72,13 @@ class ProcExitConnector : public BCCSourceConnector {
   void AcceptCgroupEventLoss(uint64_t lost);
   double CgroupEventLossCount() const { return cgroup_event_loss_counter_.Value(); }
 
+  void SyncCgroupStormMetrics();
+  void UpdateCgroupStormMetrics(
+      const std::vector<std::pair<uint64_t, struct cgroup_storm_state_t>>& entries);
+  uint64_t ThrottledExitCountForCgroup(uint64_t cgroup_id) const;
+  uint64_t ThrottledForkCountForCgroup(uint64_t cgroup_id) const;
+  std::string CgroupLabel(uint64_t cgroup_id) const;
+
  protected:
   explicit ProcExitConnector(std::string_view name);
 
@@ -73,11 +87,24 @@ class ProcExitConnector : public BCCSourceConnector {
   Status StopImpl() override { return Status::OK(); }
 
  private:
+  struct CgroupStormTracking {
+    uint64_t last_bpf_throttled_exits = 0;
+    uint64_t last_bpf_throttled_forks = 0;
+    uint64_t total_throttled_exits = 0;
+    uint64_t total_throttled_forks = 0;
+    std::string label;
+  };
+
+  static constexpr size_t kMaxTrackedStormCgroups = 4096;
+
   std::vector<struct proc_exit_event_t> events_;
   std::vector<struct proc_fork_event_t> fork_events_;
   std::vector<struct cgroup_event_t> cgroup_events_;
   absl::flat_hash_map<uint64_t, std::string> cgroup_paths_;
   std::vector<uint64_t> removed_cgroups_;
+  std::unique_ptr<bpf_tools::WrappedBCCMap<uint64_t, struct cgroup_storm_state_t>>
+      cgroup_storm_map_;
+  absl::flat_hash_map<uint64_t, CgroupStormTracking> cgroup_storm_tracking_;
 
  private:
   // Update counters related to java process.
@@ -91,6 +118,8 @@ class ProcExitConnector : public BCCSourceConnector {
   prometheus::Counter& proc_exit_event_loss_counter_;
   prometheus::Counter& proc_fork_events_lost_counter_;
   prometheus::Counter& cgroup_event_loss_counter_;
+  prometheus::Family<prometheus::Counter>& proc_exit_cgroup_throttled_family_;
+  prometheus::Family<prometheus::Counter>& proc_fork_cgroup_throttled_family_;
   StirlingMonitor& monitor_ = *StirlingMonitor::GetInstance();
 };
 

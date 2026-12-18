@@ -54,10 +54,39 @@ struct cgroup_event_t {
   char path[MAX_CGROUP_PATH_SIZE];
 };
 
+#define PROC_STORM_WINDOW_NS 60000000000ULL
+#define PROC_STORM_MAX_TRACKED_BINS 4
+#define PROC_STORM_DEFAULT_TWO_FACTOR_PER_MIN 10000ULL
+#define PROC_STORM_DEFAULT_HARD_CAP_PER_MIN 50000ULL
+#define PROC_STORM_DEFAULT_SAMPLE_MODULO 64ULL
+
+// Per-cgroup sliding 2-bucket (60s) fork+exec rate and distinct-binary tracker.
+// Maintained in BPF_LRU_HASH(cgroup_storm_map) to throttle process storms in-kernel
+// before perf_submit while preserving a 1-in-N sampled stream and neighbour isolation.
+struct cgroup_storm_state_t {
+  uint64_t window_start_ns;
+  uint64_t curr_fork_exec;
+  uint64_t prev_fork_exec;
+  uint64_t distinct_bins[PROC_STORM_MAX_TRACKED_BINS];
+  uint32_t curr_num_bins;
+  uint32_t prev_num_bins;
+  uint32_t curr_has_exec;
+  uint32_t pad0;
+  uint64_t throttled_exit_seq;
+  uint64_t throttled_exits;
+  uint64_t throttled_fork_seq;
+  uint64_t throttled_forks;
+};
+
 // Specifies the corresponding indexes of the entries of a per-cpu array.
 enum proc_exit_trace_control_value_index_t {
   TASK_STRUCT_EXIT_CODE_OFFSET_INDEX,
+  PROC_STORM_BREAKER_ENABLED_INDEX,
+  PROC_STORM_TWO_FACTOR_THRESHOLD_INDEX,
+  PROC_STORM_HARD_CAP_THRESHOLD_INDEX,
+  PROC_STORM_SAMPLE_MODULO_INDEX,
   NUM_CONTROL_VALUES,
 };
 
 const char kProcExitControlValuesArrayName[] = "control_values";
+const char kCgroupStormMapName[] = "cgroup_storm_map";

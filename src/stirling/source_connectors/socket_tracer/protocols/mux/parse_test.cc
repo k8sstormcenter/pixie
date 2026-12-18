@@ -216,6 +216,33 @@ TEST_F(MuxParserTest, ParseFrameTdispatch) {
                                    Pair("com.twitter.finagle.Retries", retries)));
 }
 
+TEST_F(MuxParserTest, ParseFrameSubHeaderOrNegativeLengthIsInvalid) {
+  for (std::string_view raw : {CreateStringView<char>("\x00\x00\x00\x00\xbf\x00\x00\x01"),
+                               CreateStringView<char>("\x00\x00\x00\x03\xbf\x00\x00\x01"),
+                               CreateStringView<char>("\xff\xff\xff\xff\xbf\x00\x00\x01")}) {
+    std::string heap_buf(raw);
+    std::string_view frame_view(heap_buf);
+    mux::Frame frame;
+    EXPECT_EQ(ParseFrame(message_type_t::kRequest, &frame_view, &frame), ParseState::kInvalid);
+  }
+}
+
+TEST_F(MuxParserTest, ParseFrameBufferShorterThanLengthPlusHeaderNeedsMoreData) {
+  // frame.length = 8 (total wire size = 12 bytes), but buffer only has 8 bytes.
+  std::string heap_buf(CreateStringView<char>("\x00\x00\x00\x08\xbf\x00\x00\x01"));
+  std::string_view frame_view(heap_buf);
+  mux::Frame frame;
+  EXPECT_EQ(ParseFrame(message_type_t::kRequest, &frame_view, &frame), ParseState::kNeedsMoreData);
+  EXPECT_EQ(frame_view.size(), 8U);
+}
+
+TEST_F(MuxParserTest, ParseFrameNegativeContextCountIsInvalid) {
+  std::string heap_buf(CreateStringView<char>("\x00\x00\x00\x06\x02\x00\x00\x01\xff\xff"));
+  std::string_view frame_view(heap_buf);
+  mux::Frame frame;
+  EXPECT_EQ(ParseFrame(message_type_t::kRequest, &frame_view, &frame), ParseState::kInvalid);
+}
+
 namespace mux {}  // namespace mux
 }  // namespace protocols
 }  // namespace stirling

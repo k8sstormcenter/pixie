@@ -18,12 +18,14 @@
 
 #pragma once
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/carnot/udf/registry.h"
 #include "src/carnot/udf/udf.h"
 #include "src/carnot/udfspb/udfs.pb.h"
 #include "src/common/base/base.h"
+#include "src/common/metrics/metrics.h"
 #include "src/common/perf/tcmalloc.h"
 #include "src/common/system/proc_parser.h"
 #include "src/shared/types/typespb/types.pb.h"
@@ -488,6 +490,124 @@ class HeapStatsNumericUDTF final : public HeapUDTFWithAsidFilter<HeapStatsNumeri
 #endif
     return false;
   }
+};
+
+class PrometheusMetricsUDTF final : public carnot::udf::UDTF<PrometheusMetricsUDTF> {
+ public:
+  using UDTFArg = carnot::udf::UDTFArg;
+
+  static constexpr auto Executor() { return carnot::udfspb::UDTFSourceExecutor::UDTF_ALL_AGENTS; }
+
+  static constexpr auto InitArgs() {
+    return MakeArray(UDTFArg::Make<types::INT64>(
+        "asid", "Whether to filter the result set for a specific asid", -1));
+  }
+
+  static constexpr auto OutputRelation() {
+    return MakeArray(ColInfo("asid", types::DataType::INT64, types::PatternType::GENERAL,
+                             "The short ID of the agent", types::SemanticType::ST_ASID),
+                     ColInfo("name", types::DataType::STRING, types::PatternType::GENERAL,
+                             "Prometheus metric name"),
+                     ColInfo("labels", types::DataType::STRING, types::PatternType::GENERAL,
+                             "Formatted Prometheus metric labels"),
+                     ColInfo("value", types::DataType::FLOAT64, types::PatternType::METRIC_GAUGE,
+                             "Current Prometheus metric sample value"));
+  }
+
+  Status Init(FunctionContext* ctx, types::Int64Value asid) {
+    agent_asid_ = (ctx != nullptr && ctx->metadata_state() != nullptr)
+                      ? static_cast<int64_t>(ctx->metadata_state()->asid())
+                      : 0;
+    if (asid.val != -1 && agent_asid_ != asid.val) {
+      return Status::OK();
+    }
+
+    for (const auto& family : GetMetricsRegistry().Collect()) {
+      for (const auto& metric : family.metric) {
+        std::string labels = FormatLabels(metric.label);
+        switch (family.type) {
+          case prometheus::MetricType::Counter:
+            rows_.push_back({family.name, std::move(labels), metric.counter.value});
+            break;
+          case prometheus::MetricType::Gauge:
+            rows_.push_back({family.name, std::move(labels), metric.gauge.value});
+            break;
+          case prometheus::MetricType::Untyped:
+            rows_.push_back({family.name, std::move(labels), metric.untyped.value});
+            break;
+          case prometheus::MetricType::Info:
+            rows_.push_back({family.name, std::move(labels), metric.info.value});
+            break;
+          case prometheus::MetricType::Summary:
+            rows_.push_back(
+                {family.name + "_count", labels, static_cast<double>(metric.summary.sample_count)});
+            rows_.push_back({family.name + "_sum", std::move(labels), metric.summary.sample_sum});
+            break;
+          case prometheus::MetricType::Histogram:
+            rows_.push_back({family.name + "_count", labels,
+                             static_cast<double>(metric.histogram.sample_count)});
+            rows_.push_back({family.name + "_sum", std::move(labels), metric.histogram.sample_sum});
+            break;
+        }
+      }
+    }
+    return Status::OK();
+  }
+
+  bool NextRecord(FunctionContext*, RecordWriter* rw) {
+    if (idx_ >= rows_.size()) {
+      return false;
+    }
+    const auto& row = rows_[idx_];
+    rw->Append<IndexOf("asid")>(agent_asid_);
+    rw->Append<IndexOf("name")>(row.name);
+    rw->Append<IndexOf("labels")>(row.labels);
+    rw->Append<IndexOf("value")>(row.value);
+    ++idx_;
+    return idx_ < rows_.size();
+  }
+
+ private:
+  struct MetricRow {
+    std::string name;
+    std::string labels;
+    double value = 0.0;
+  };
+
+  static std::string EscapeLabelValue(const std::string& val) {
+    std::string out;
+    out.reserve(val.size());
+    for (char c : val) {
+      if (c == '\\') {
+        out += "\\\\";
+      } else if (c == '"') {
+        out += "\\\"";
+      } else if (c == '\n') {
+        out += "\\n";
+      } else {
+        out.push_back(c);
+      }
+    }
+    return out;
+  }
+
+  static std::string FormatLabels(const std::vector<prometheus::ClientMetric::Label>& labels) {
+    std::string out;
+    for (size_t i = 0; i < labels.size(); ++i) {
+      if (i > 0) {
+        out.push_back(',');
+      }
+      out += labels[i].name;
+      out += "=\"";
+      out += EscapeLabelValue(labels[i].value);
+      out.push_back('"');
+    }
+    return out;
+  }
+
+  int64_t agent_asid_ = 0;
+  size_t idx_ = 0;
+  std::vector<MetricRow> rows_;
 };
 
 }  // namespace funcs

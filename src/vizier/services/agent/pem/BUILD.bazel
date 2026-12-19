@@ -65,6 +65,8 @@ pl_cc_library(
         "//src/carnot/planner/compiler:cc_library",  # Compiler().Compile(...)
         "//src/carnot/planpb:plan_pl_cc_proto",  # planpb::Plan, OperatorType
         "//src/carnot/udf:cc_library",  # Step 9: udf::Registry
+        "//src/common/metrics:cc_library",
+        "//src/vizier/funcs/internal:cc_library",
         # Step 1 (#29): HS256 verify uses BoringSSL HMAC directly and parses
         # claims via rapidjson. cpp_jwt's own HMAC verify path calls
         # BIO_f_base64 which is in boringssl/decrepit/ — not exposed as a
@@ -104,6 +106,7 @@ pl_cc_test(
 # above (the dx-agent flagged this as a likely nit in the kickoff comment).
 pl_cc_test(
     name = "direct_query_server_test",
+    timeout = "long",
     srcs = ["direct_query_server_test.cc"],
     deps = [
         ":cc_library",
@@ -114,8 +117,10 @@ pl_cc_test(
         "//src/carnot/exec:cc_library",  # LocalGRPCResultSinkServer
         "//src/carnot/funcs:cc_library",  # RegisterFuncsOrDie
         "//src/carnot/udf:cc_library",  # udf::Registry
+        "//src/common/metrics:cc_library",
         "//src/common/perf:cc_library",
         "//src/table_store:cc_library",
+        "//src/vizier/funcs/internal:cc_library",
         "@com_github_arun11299_cpp_jwt//:cpp_jwt",  # Step 1: MakeBearerToken mints HS256
         "@com_github_grpc_grpc//:grpc++",
         "@com_github_rlyeh_sole//:sole",

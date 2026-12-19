@@ -19,12 +19,17 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <absl/container/flat_hash_set.h>
+#include <grpcpp/grpcpp.h>
 
 #include "src/carnot/carnotpb/carnot.grpc.pb.h"
 #include "src/carnot/carnotpb/carnot.pb.h"
@@ -99,9 +104,15 @@ class LocalGRPCResultSinkServer {
     builder.RegisterService(&result_sink_server_);
     grpc_server_ = builder.BuildAndStart();
     CHECK(grpc_server_ != nullptr);
+
+    grpc::ChannelArguments args;
+    inproc_channel_ = grpc_server_->InProcessChannel(args);
+    CHECK(inproc_channel_ != nullptr);
+    inproc_channels_created_.fetch_add(1, std::memory_order_relaxed);
   }
 
   ~LocalGRPCResultSinkServer() {
+    inproc_channel_.reset();
     if (grpc_server_) {
       grpc_server_->Shutdown();
     }
@@ -169,12 +180,17 @@ class LocalGRPCResultSinkServer {
 
   std::unique_ptr<carnotpb::ResultSinkService::StubInterface> StubGenerator(
       const std::string&) const {
-    grpc::ChannelArguments args;
-    return px::carnotpb::ResultSinkService::NewStub(grpc_server_->InProcessChannel(args));
+    return px::carnotpb::ResultSinkService::NewStub(inproc_channel_);
+  }
+
+  uint64_t inproc_channels_created() const {
+    return inproc_channels_created_.load(std::memory_order_relaxed);
   }
 
  private:
   std::unique_ptr<grpc::Server> grpc_server_;
+  std::shared_ptr<grpc::Channel> inproc_channel_;
+  std::atomic<uint64_t> inproc_channels_created_{0};
   LocalResultSinkServer result_sink_server_;
 };
 

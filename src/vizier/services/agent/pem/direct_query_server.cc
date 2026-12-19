@@ -425,9 +425,52 @@ void drainSinkAndStream(::px::carnot::exec::LocalGRPCResultSinkServer* result_se
 
 }  // namespace
 
+DirectQueryServer::DirectQueryServer(carnot::Carnot* carnot, carnot::EngineState* engine_state,
+                                     carnot::exec::LocalGRPCResultSinkServer* result_server,
+                                     std::string jwt_signing_key)
+    : carnot_(carnot),
+      engine_state_(engine_state),
+      result_server_(result_server),
+      jwt_signing_key_(std::move(jwt_signing_key)),
+      requests_total_(prometheus::BuildCounter()
+                          .Name("pem_direct_query_requests_total")
+                          .Help("Total number of direct-query ExecuteScript RPCs received by PEM.")
+                          .Register(GetMetricsRegistry())
+                          .Add({})),
+      active_rpcs_(prometheus::BuildGauge()
+                       .Name("pem_direct_query_active_rpcs")
+                       .Help("Number of direct-query ExecuteScript RPCs currently in flight.")
+                       .Register(GetMetricsRegistry())
+                       .Add({})),
+      inproc_channels_created_total_(
+          prometheus::BuildCounter()
+              .Name("pem_direct_query_inproc_channels_created_total")
+              .Help("Total number of in-process ResultSink channels created for direct-query.")
+              .Register(GetMetricsRegistry())
+              .Add({})) {
+  SyncInprocChannelMetric();
+}
+
+void DirectQueryServer::SyncInprocChannelMetric() {
+  if (result_server_ == nullptr) {
+    return;
+  }
+  const uint64_t current = result_server_->inproc_channels_created();
+  if (current > last_synced_inproc_channels_) {
+    inproc_channels_created_total_.Increment(
+        static_cast<double>(current - last_synced_inproc_channels_));
+    last_synced_inproc_channels_ = current;
+  }
+}
+
 ::grpc::Status DirectQueryServer::ExecuteScript(
     ::grpc::ServerContext* context, const ::px::api::vizierpb::ExecuteScriptRequest* request,
     ::grpc::ServerWriter<::px::api::vizierpb::ExecuteScriptResponse>* writer) {
+  requests_total_.Increment();
+  active_rpcs_.Increment();
+  DEFER(active_rpcs_.Decrement());
+  SyncInprocChannelMetric();
+
   if (auto s = AuthenticateRequest(context, jwt_signing_key_); !s.ok()) {
     return s;
   }
@@ -498,6 +541,32 @@ namespace px {
 namespace vizier {
 namespace agent {
 
+DirectQueryServer::DirectQueryServer(carnot::Carnot* carnot, carnot::EngineState* engine_state,
+                                     carnot::exec::LocalGRPCResultSinkServer* result_server,
+                                     std::string jwt_signing_key)
+    : carnot_(carnot),
+      engine_state_(engine_state),
+      result_server_(result_server),
+      jwt_signing_key_(std::move(jwt_signing_key)),
+      requests_total_(prometheus::BuildCounter()
+                          .Name("pem_direct_query_requests_total")
+                          .Help("Total number of direct-query ExecuteScript RPCs received by PEM.")
+                          .Register(GetMetricsRegistry())
+                          .Add({})),
+      active_rpcs_(prometheus::BuildGauge()
+                       .Name("pem_direct_query_active_rpcs")
+                       .Help("Number of direct-query ExecuteScript RPCs currently in flight.")
+                       .Register(GetMetricsRegistry())
+                       .Add({})),
+      inproc_channels_created_total_(
+          prometheus::BuildCounter()
+              .Name("pem_direct_query_inproc_channels_created_total")
+              .Help("Total number of in-process ResultSink channels created for direct-query.")
+              .Register(GetMetricsRegistry())
+              .Add({})) {}
+
+void DirectQueryServer::SyncInprocChannelMetric() {}
+
 ::grpc::Status AuthenticateRequest(::grpc::ServerContext*, const std::string&) {
   return ::grpc::Status(::grpc::StatusCode::UNAUTHENTICATED,
                         "direct-query: compiled out of this build "
@@ -515,6 +584,11 @@ namespace agent {
   (void)engine_state_;
   (void)result_server_;
   (void)jwt_signing_key_;
+  (void)requests_total_;
+  (void)active_rpcs_;
+  (void)inproc_channels_created_total_;
+  (void)last_synced_inproc_channels_;
+  SyncInprocChannelMetric();
   return ::grpc::Status(::grpc::StatusCode::UNIMPLEMENTED,
                         "direct-query: compiled out of this build "
                         "(PX_PEM_DIRECT_QUERY_DISABLED)");

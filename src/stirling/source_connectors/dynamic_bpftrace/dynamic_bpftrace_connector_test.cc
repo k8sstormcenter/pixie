@@ -133,5 +133,53 @@ TEST(DynamicBPFTraceConnectorRateCapTest, ThrottlesExcessEventsPerMinuteAndReset
   EXPECT_EQ(50U, records_w2[0].records[0]->Size());
 }
 
+TEST(DynamicBPFTraceConnectorRateCapTest, DisabledByDefaultDoesNotThrottleHighVolumeStream) {
+  EXPECT_EQ(0, FLAGS_stirling_dynamic_bpftrace_max_events_per_min);
+
+  BackedDataElements cols(2);
+  cols.emplace_back("time_", "", types::DataType::TIME64NS);
+  cols.emplace_back("comm", "", types::DataType::STRING);
+
+  const std::string kTableName = "dyn_bpftrace_rate_cap_default_test";
+  auto dyn_schema =
+      DynamicDataTableSchema::Create(kTableName, "test dynamic table", std::move(cols));
+  DataTable data_table(/*id*/ 0, dyn_schema->Get());
+
+  bpftrace::Field time_field;
+  time_field.name = "time_";
+  time_field.type = bpftrace::CreateUInt64();
+  time_field.offset = offsetof(PackedTestEvent, time_ns);
+  time_field.is_bitfield = false;
+
+  bpftrace::Field comm_field;
+  comm_field.name = "comm";
+  comm_field.type = bpftrace::CreateString(sizeof(PackedTestEvent::comm));
+  comm_field.offset = offsetof(PackedTestEvent, comm);
+  comm_field.is_bitfield = false;
+
+  TestableDynamicBPFTraceConnector connector("dt_rate_cap_default", std::move(dyn_schema),
+                                             {time_field, comm_field});
+  connector.set_data_table_for_testing(&data_table);
+
+  const double baseline_throttled = GetThrottledMetricForTable(kTableName);
+
+  PackedTestEvent ev{};
+  std::snprintf(ev.comm, sizeof(ev.comm), "true");
+
+  constexpr uint64_t kWindowStartNS = 20'000'000'000ULL;
+  constexpr int kNumEvents = 250;
+  for (int i = 0; i < kNumEvents; ++i) {
+    ev.time_ns = 1000 + static_cast<uint64_t>(i);
+    connector.HandleEventAt(reinterpret_cast<uint8_t*>(&ev), kWindowStartNS + i * 1000ULL);
+  }
+
+  EXPECT_EQ(0U, connector.throttled_events_total());
+  EXPECT_DOUBLE_EQ(baseline_throttled, GetThrottledMetricForTable(kTableName));
+
+  auto records = data_table.ConsumeRecords();
+  ASSERT_EQ(1U, records.size());
+  EXPECT_EQ(static_cast<size_t>(kNumEvents), records[0].records[0]->Size());
+}
+
 }  // namespace stirling
 }  // namespace px

@@ -31,9 +31,10 @@
 #include "src/shared/types/typespb/wrapper/types_pb_wrapper.h"
 
 DEFINE_int64(stirling_dynamic_bpftrace_max_events_per_min,
-             gflags::Int64FromEnv("PL_STIRLING_DYNAMIC_BPFTRACE_MAX_EVENTS_PER_MIN", 100000),
+             gflags::Int64FromEnv("PL_STIRLING_DYNAMIC_BPFTRACE_MAX_EVENTS_PER_MIN", 0),
              "Maximum events per 60-second window accepted by a single DynamicBPFTraceConnector "
-             "(<= 0 disables rate cap).");
+             "(<= 0 disables rate cap; default 0 so high-rate probes like dentry_cache rely on "
+             "TableStore ring aging unless explicitly capped).");
 
 namespace px {
 namespace stirling {

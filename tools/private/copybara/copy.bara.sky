@@ -59,6 +59,7 @@ ignored_dirs = [
     "bazel/repository_locations.bzl",  # to be upstreamed
     "bazel/container_images.bzl",  # to be upstreamed
     "bazel/external/clickhouse_cpp.BUILD",  # to be upstreamd
+    "bazel/test_runners/qemu_with_kernel/runner.bzl",  # fail closed when test sysroot toolchain is absent
     "src/carnot/BUILD.bazel",  # To be upstreamed
     "src/carnot/carnot.cc",  # To be upstreamed
     "src/carnot/carnot_executable.cc",  # To be upstreamed or removed after equivalent test coverage is upstreamed

@@ -75,9 +75,32 @@ func main() {
 		},
 	})
 
-	_, _ = od.DeleteByLabel(vzNameLabelSelector)
+	nsKinds := []string{
+		"deployments",
+		"statefulsets",
+		"daemonsets",
+		"jobs",
+		"cronjobs",
+		"services",
+		"configmaps",
+		"secrets",
+		"persistentvolumeclaims",
+		"poddisruptionbudgets",
+		"pods",
+		"rolebindings",
+		"roles",
+		"serviceaccounts",
+	}
 
-	// Delete clusterrole objects.
+	clusterKinds := []string{
+		"clusterrolebindings",
+		"clusterroles",
+	}
+
+	if _, err := od.DeleteByLabel(vzNameLabelSelector, nsKinds...); err != nil {
+		log.WithError(err).Error("Failed to delete non-bootstrap Vizier resources")
+	}
+
 	labelSelector := metav1.FormatLabelSelector(&metav1.LabelSelector{
 		MatchExpressions: []metav1.LabelSelectorRequirement{
 			{
@@ -88,5 +111,10 @@ func main() {
 		},
 	})
 
-	_, _ = od.DeleteByLabel(labelSelector)
+	if _, err := od.DeleteByLabel(labelSelector, nsKinds...); err != nil {
+		log.WithError(err).Error("Failed to delete bootstrap Vizier resources")
+	}
+	if _, err := od.DeleteByLabel(labelSelector, clusterKinds...); err != nil {
+		log.WithError(err).Error("Failed to delete Vizier cluster RBAC resources")
+	}
 }

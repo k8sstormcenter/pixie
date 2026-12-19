@@ -76,7 +76,7 @@ pl_go_test(
         "//src/utils/shared/k8s",
         "@com_github_gogo_protobuf//types",
         "@com_github_golang_mock//gomock",
-        "@com_github_stretchr/testify//assert",
+        "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
         "@io_k8s_api//apps/v1:apps",
         "@io_k8s_api//core/v1:core",

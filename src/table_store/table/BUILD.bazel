@@ -43,6 +43,7 @@ pl_cc_test(
     srcs = ["table_test.cc"],
     deps = [
         ":cc_library",
+        "//src/common/perf:cc_library",
         "@com_github_apache_arrow//:arrow",
     ],
 )

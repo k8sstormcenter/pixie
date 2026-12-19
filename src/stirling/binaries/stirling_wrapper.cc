@@ -164,6 +164,8 @@ struct MemorySnapshot {
   int64_t table_store_total_bytes = 0;
   int64_t table_store_hot_bytes = 0;
   int64_t table_store_cold_bytes = 0;
+  int64_t table_store_batches_expired = 0;
+  int64_t arrow_pool_bytes = 0;
   uint64_t bpf_map_memlock_bytes = 0;
   uint64_t perf_buffer_mmap_bytes = 0;
   int64_t bpf_map_fds = 0;
@@ -233,7 +235,7 @@ void DumpAndCopyLabeledHeapSnapshot(const std::string& label) {
 void InitWrapperTableStore(const Publish& publication) {
   g_table_store = std::make_unique<px::table_store::TableStore>();
   auto relation_info_vec = px::ConvertPublishPBToRelationInfo(publication);
-  const int64_t memory_limit = std::max<int64_t>(16, FLAGS_table_store_limit_mb) * 1024 * 1024;
+  const int64_t memory_limit = std::max<int64_t>(1, FLAGS_table_store_limit_mb) * 1024 * 1024;
   const int64_t num_tables = static_cast<int64_t>(relation_info_vec.size());
   const int64_t http_table_size = (40 * memory_limit) / 100;
   const int64_t stirling_error_table_size = std::min<int64_t>(1024 * 1024, memory_limit / 32);
@@ -270,8 +272,10 @@ void InitWrapperTableStore(const Publish& publication) {
   for (const auto& rel : relation_info_vec) {
     std::shared_ptr<px::table_store::Table> table_ptr;
     if (rel.name == "http_events") {
+      const size_t http_cold_batch_size = static_cast<size_t>(
+          std::min<int64_t>(256 * 1024, std::max<int64_t>(16 * 1024, http_table_size / 16)));
       table_ptr = std::make_shared<px::table_store::Table>(rel.name, rel.relation, http_table_size,
-                                                           256 * 1024);
+                                                           http_cold_batch_size);
     } else if (rel.name == "stirling_error") {
       table_ptr = std::make_shared<px::table_store::Table>(rel.name, rel.relation,
                                                            stirling_error_table_size);
@@ -291,6 +295,7 @@ void InitWrapperTableStore(const Publish& publication) {
 }
 
 void PopulateTableStoreStats(MemorySnapshot* snap) {
+  snap->arrow_pool_bytes = arrow::default_memory_pool()->bytes_allocated();
   if (g_table_store == nullptr) {
     return;
   }
@@ -307,6 +312,7 @@ void PopulateTableStoreStats(MemorySnapshot* snap) {
     snap->table_store_total_bytes += stats.bytes;
     snap->table_store_hot_bytes += stats.hot_bytes;
     snap->table_store_cold_bytes += stats.cold_bytes;
+    snap->table_store_batches_expired += stats.batches_expired;
   }
 }
 #endif
@@ -513,11 +519,13 @@ void PrintMemoryStats(std::string_view stage, const MemorySnapshot& snap,
   const double non_ts_rss_mib = std::max(0.0, vm_rss_mib - ts_total_mib);
   LOG(INFO) << absl::StrFormat(
       "[rss_split] stage=%s elapsed_s=%d vm_rss_mib=%0.2f table_store_total_mib=%0.2f "
-      "table_store_hot_mib=%0.2f table_store_cold_mib=%0.2f non_table_store_rss_mib=%0.2f "
+      "table_store_hot_mib=%0.2f table_store_cold_mib=%0.2f table_store_batches_expired=%d "
+      "arrow_pool_mib=%0.2f non_table_store_rss_mib=%0.2f "
       "tcmalloc_allocated_mib=%0.2f tcmalloc_pageheap_free_mib=%0.2f "
       "tcmalloc_pageheap_unmapped_mib=%0.2f bpf_map_memlock_mib=%0.2f perf_buffer_mmap_mib=%0.2f",
       stage, elapsed_secs, vm_rss_mib, ts_total_mib, BytesToMiB(snap.table_store_hot_bytes),
-      BytesToMiB(snap.table_store_cold_bytes), non_ts_rss_mib,
+      BytesToMiB(snap.table_store_cold_bytes), snap.table_store_batches_expired,
+      BytesToMiB(snap.arrow_pool_bytes), non_ts_rss_mib,
       BytesToMiB(static_cast<uint64_t>(snap.tcmalloc_allocated_bytes)),
       BytesToMiB(static_cast<uint64_t>(snap.tcmalloc_pageheap_free_bytes)),
       BytesToMiB(static_cast<uint64_t>(snap.tcmalloc_pageheap_unmapped_bytes)),
@@ -541,6 +549,13 @@ void FinalizeProfilingAndStats() {
   }
 
   if (FLAGS_print_memory_stats) {
+#ifdef PXL_SUPPORT
+    if (g_table_store != nullptr) {
+      auto comp_s = g_table_store->RunCompaction(arrow::default_memory_pool());
+      LOG_IF(WARNING, !comp_s.ok()) << "TableStore compaction warning: " << comp_s.msg();
+      px::ReleaseFreeMemory();
+    }
+#endif
     const double cpu_pct = ComputeSteadyStateCPUPct();
     int64_t elapsed_secs = 0;
     if (g_steady_stats_started.load()) {
@@ -943,9 +958,11 @@ int main(int argc, char** argv) {
     int64_t next_mem_stats_s = (FLAGS_print_memory_stats && FLAGS_periodic_memory_stats_secs > 0)
                                    ? FLAGS_periodic_memory_stats_secs
                                    : (static_cast<int64_t>(FLAGS_timeout_secs) + 1);
+#ifdef PXL_SUPPORT
     int64_t next_compaction_s = FLAGS_table_store_compaction_secs > 0
                                     ? FLAGS_table_store_compaction_secs
                                     : (static_cast<int64_t>(FLAGS_timeout_secs) + 1);
+#endif
 
     while (std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::seconds(1));

@@ -244,6 +244,36 @@ pl_sh_bpf_test(
 )
 
 pl_sh_bpf_test(
+    name = "stirling_tablestore_aging_bpf_test",
+    timeout = "long",
+    srcs = ["stirling_leak_soak_bpf_test.sh"],
+    args = [
+        "tablestore_aging",
+        "$(location //src/stirling/binaries:stirling_wrapper)",
+        "$(location //src/stirling/testing/demo_apps/go_http/go_http_server:go_http_server)",
+        "$(location //src/stirling/testing/demo_apps/go_http/go_http_client:go_http_client)",
+        "$(location //src/stirling/source_connectors/socket_tracer/protocols/http2/testing/go_grpc_server:golang_1_24_grpc_server_with_certs)",
+        "$(location //src/stirling/source_connectors/socket_tracer/protocols/http2/testing/go_grpc_client:golang_1_24_grpc_client)",
+    ],
+    data = [
+        "symbolize_heap_diff.py",
+        "//src/stirling/binaries:stirling_wrapper",
+        "//src/stirling/source_connectors/socket_tracer/protocols/http2/testing/go_grpc_client:golang_1_24_grpc_client",
+        "//src/stirling/source_connectors/socket_tracer/protocols/http2/testing/go_grpc_server:golang_1_24_grpc_server_with_certs",
+        "//src/stirling/testing/demo_apps/go_http/go_http_client",
+        "//src/stirling/testing/demo_apps/go_http/go_http_server",
+    ],
+    tags = [
+        "cpu:16",
+        "manual",
+        "no_asan",
+        "no_tsan",
+        "requires_bpf",
+    ],
+    deps = ["//src/stirling/scripts:sh_library"],
+)
+
+pl_sh_bpf_test(
     name = "stirling_wrapper_jvm_stats_bpf_test",
     srcs = ["stirling_wrapper_jvm_stats_bpf_test.sh"],
     args = [

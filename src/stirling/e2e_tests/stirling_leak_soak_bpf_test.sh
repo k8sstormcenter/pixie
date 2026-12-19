@@ -58,34 +58,6 @@ http_port=""
 grpc_port=""
 load_supervisor_pid=""
 
-start_servers() {
-  if [[ -n "${http_server}" && -x "${http_server}" ]]; then
-    "${http_server}" -port=0 > "${work_dir}/http_port" 2> "${work_dir}/http_server.err" &
-    bg_pids+=("$!")
-    for _ in $(seq 1 50); do
-      if [[ -s "${work_dir}/http_port" ]]; then
-        http_port="$(cat "${work_dir}/http_port")"
-        break
-      fi
-      sleep 0.1
-    done
-    echo "Started Go HTTP server on 127.0.0.1:${http_port}"
-  fi
-
-  if [[ -n "${grpc_tls_server}" && -x "${grpc_tls_server}" ]]; then
-    "${grpc_tls_server}" > "${work_dir}/grpc_port" 2> "${work_dir}/grpc_server.err" &
-    bg_pids+=("$!")
-    for _ in $(seq 1 50); do
-      if [[ -s "${work_dir}/grpc_port" ]]; then
-        grpc_port="$(cat "${work_dir}/grpc_port")"
-        break
-      fi
-      sleep 0.1
-    done
-    echo "Started Go TLS gRPC server on 127.0.0.1:${grpc_port}"
-  fi
-}
-
 start_continuous_workload_after_init() {
   local log_file="$1"
   (
@@ -104,15 +76,55 @@ start_continuous_workload_after_init() {
       sleep 0.5
     done
 
-    if [[ -n "${http_port}" && -x "${http_client}" ]]; then
-      "${http_client}" \
-        -address="127.0.0.1:${http_port}" \
-        -reqType=get \
-        -name=PixieLeakSoak \
-        -count=0 \
-        -sleep=50 \
-        -quiet=true > /dev/null 2>&1 &
+    # Start servers AFTER Stirling attaches BPF socket probes so bind/listen/accept4
+    # on dual-stack sockets are tracked live with server endpoint role.
+    if [[ -n "${http_server}" && -x "${http_server}" ]]; then
+      "${http_server}" -port=0 > "${work_dir}/http_port" 2> "${work_dir}/http_server.err" &
       child_pids+=("$!")
+      for _ in $(seq 1 50); do
+        if [[ -s "${work_dir}/http_port" ]]; then
+          http_port="$(cat "${work_dir}/http_port")"
+          break
+        fi
+        sleep 0.1
+      done
+    fi
+
+    if [[ "${mode}" != "tablestore_aging" && -n "${grpc_tls_server}" && -x "${grpc_tls_server}" ]]; then
+      "${grpc_tls_server}" > "${work_dir}/grpc_port" 2> "${work_dir}/grpc_server.err" &
+      child_pids+=("$!")
+      for _ in $(seq 1 50); do
+        if [[ -s "${work_dir}/grpc_port" ]]; then
+          grpc_port="$(cat "${work_dir}/grpc_port")"
+          break
+        fi
+        sleep 0.1
+      done
+    fi
+
+    if [[ -n "${http_port}" && -x "${http_client}" ]]; then
+      if [[ "${mode}" == "tablestore_aging" ]]; then
+        aging_payload="$(awk 'BEGIN { for (i = 0; i < 900; i++) printf "A" }')"
+        for worker_idx in 1 2; do
+          "${http_client}" \
+            -address="localhost:${http_port}" \
+            -reqType=get \
+            -name="W${worker_idx}_${aging_payload}" \
+            -count=0 \
+            -sleep=10 \
+            -quiet=true > /dev/null 2>&1 &
+          child_pids+=("$!")
+        done
+      else
+        "${http_client}" \
+          -address="127.0.0.1:${http_port}" \
+          -reqType=get \
+          -name=PixieLeakSoak \
+          -count=0 \
+          -sleep=50 \
+          -quiet=true > /dev/null 2>&1 &
+        child_pids+=("$!")
+      fi
     fi
 
     if [[ -n "${grpc_port}" && -x "${grpc_tls_client}" ]]; then
@@ -161,8 +173,6 @@ stop_workload() {
   bg_pids=()
 }
 
-start_servers
-
 prof_dir="${work_dir}/profiles"
 mkdir -p "${prof_dir}"
 wrapper_log="${prof_dir}/stirling_wrapper.log"
@@ -184,6 +194,26 @@ if [[ "${mode}" == "asan" ]]; then
     "--print_memory_stats=true"
     "--periodic_memory_stats_secs=${stats_secs}"
   )
+elif [[ "${mode}" == "tablestore_aging" ]]; then
+  timeout_secs="${STIRLING_SOAK_TIMEOUT_SECS:-120}"
+  heap_dump_secs="${STIRLING_HEAP_DUMP_SECS:-60}"
+  stats_secs="${STIRLING_MEMORY_STATS_SECS:-15}"
+  export TCMALLOC_SAMPLE_PARAMETER="${TCMALLOC_SAMPLE_PARAMETER:-524288}"
+  wrapper_flags=(
+    "--timeout_secs=${timeout_secs}"
+    "--stirling_sources=kTracers"
+    "--stirling_disable_golang_tls_tracing=true"
+    "--print_record_batches="
+    "--color_output=false"
+    "--enable_table_store=true"
+    "--table_store_limit_mb=${STIRLING_TABLE_STORE_LIMIT_MB:-2}"
+    "--table_store_compaction_secs=${STIRLING_COMPACTION_SECS:-10}"
+    "--print_memory_stats=true"
+    "--periodic_memory_stats_secs=${stats_secs}"
+    "--enable_heap_profiler=true"
+    "--heap_profile_prefix=${heap_prefix}"
+    "--periodic_heap_dump_secs=${heap_dump_secs}"
+  )
 else
   timeout_secs="${STIRLING_SOAK_TIMEOUT_SECS:-1860}"
   heap_dump_secs="${STIRLING_HEAP_DUMP_SECS:-300}"
@@ -195,8 +225,8 @@ else
     "--print_record_batches="
     "--color_output=false"
     "--enable_table_store=true"
-    "--table_store_limit_mb=${STIRLING_TABLE_STORE_LIMIT_MB:-128}"
-    "--table_store_compaction_secs=60"
+    "--table_store_limit_mb=${STIRLING_TABLE_STORE_LIMIT_MB:-8}"
+    "--table_store_compaction_secs=${STIRLING_COMPACTION_SECS:-15}"
     "--print_memory_stats=true"
     "--periodic_memory_stats_secs=${stats_secs}"
     "--enable_heap_profiler=true"
@@ -258,4 +288,80 @@ grep -q "PEM_KPI:" "${wrapper_log}" || {
 }
 
 grep "PEM_KPI:" "${wrapper_log}" | tail -n 1
+
+if [[ "${mode}" == "tablestore_aging" ]]; then
+  awk '
+    function extract_val(line, key,    pat, idx, rest) {
+      pat = key "="
+      idx = index(line, pat)
+      if (idx == 0) return ""
+      rest = substr(line, idx + length(pat))
+      sub(/[[:space:]].*$/, "", rest)
+      return rest
+    }
+    {
+      st = extract_val($0, "stage")
+      el = extract_val($0, "elapsed_s")
+      ts = extract_val($0, "table_store_total_mib")
+      ex = extract_val($0, "table_store_batches_expired")
+      ar = extract_val($0, "arrow_pool_mib")
+      nt = extract_val($0, "non_table_store_rss_mib")
+      if (st != "" && el != "" && ts != "" && ex != "" && ar != "" && nt != "") {
+        n++
+        stage[n] = st
+        elapsed[n] = el + 0
+        ts_mib[n] = ts + 0.0
+        expired[n] = ex + 0
+        arrow_mib[n] = ar + 0.0
+        nonts_mib[n] = nt + 0.0
+        if (st == "post_init") {
+          post_init_idx = n
+        }
+        if ((el + 0) >= 30 && (ex + 0) > 0 && base_idx == 0) {
+          base_idx = n
+        }
+      }
+    }
+    END {
+      if (n < 4) {
+        printf("FAIL: insufficient [rss_split] rows (%d)\n", n) > "/dev/stderr"
+        exit 1
+      }
+      if (post_init_idx == 0) {
+        post_init_idx = 1
+      }
+      if (base_idx == 0 || base_idx >= n) {
+        printf("FAIL: Phase 2 aging-out did not reach steady expiration (n=%d, last_expired=%d, last_ts_mib=%.2f)\n",
+               n, expired[n], ts_mib[n]) > "/dev/stderr"
+        exit 1
+      }
+      end_idx = n
+      printf("AGING_SUMMARY: post_init_arrow_mib=%.2f phase2_base(t=%ds,exp=%d,ts=%.2f,arrow=%.2f,nonts=%.2f) -> phase2_end(t=%ds,exp=%d,ts=%.2f,arrow=%.2f,nonts=%.2f)\n",
+             arrow_mib[post_init_idx],
+             elapsed[base_idx], expired[base_idx], ts_mib[base_idx], arrow_mib[base_idx], nonts_mib[base_idx],
+             elapsed[end_idx], expired[end_idx], ts_mib[end_idx], arrow_mib[end_idx], nonts_mib[end_idx])
+
+      if (expired[end_idx] < 20 || expired[end_idx] <= expired[base_idx]) {
+        printf("FAIL: expected >= 20 expired batches and positive Phase 2 aging (base=%d, end=%d)\n",
+               expired[base_idx], expired[end_idx]) > "/dev/stderr"
+        exit 1
+      }
+      if (ts_mib[end_idx] > 6.5) {
+        printf("FAIL: table_store_total_mib=%.2f exceeded 4 MiB cap + hot slack\n", ts_mib[end_idx]) > "/dev/stderr"
+        exit 1
+      }
+      if (arrow_mib[end_idx] > arrow_mib[base_idx] + 3.0) {
+        printf("FAIL: arrow_pool_mib grew %.2f -> %.2f during Phase 2 aging-out\n",
+               arrow_mib[base_idx], arrow_mib[end_idx]) > "/dev/stderr"
+        exit 1
+      }
+      if (nonts_mib[end_idx] > nonts_mib[base_idx] + 20.0) {
+        printf("FAIL: non_table_store_rss_mib grew %.2f -> %.2f during Phase 2 aging-out\n",
+               nonts_mib[base_idx], nonts_mib[end_idx]) > "/dev/stderr"
+        exit 1
+      }
+    }
+  ' "${rss_split_file}"
+fi
+
 exit 0

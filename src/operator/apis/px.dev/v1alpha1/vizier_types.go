@@ -81,6 +81,8 @@ type VizierSpec struct {
 	Registry string `json:"registry,omitempty"`
 	// Autopilot should be set if running Pixie on GKE Autopilot.
 	Autopilot bool `json:"autopilot,omitempty"`
+	// DisableNATSAutoScale disables automatic scaling of NATS from 1 to 3 members on saturation.
+	DisableNATSAutoScale bool `json:"disableNATSAutoScale,omitempty"`
 }
 
 // DataAccessLevel defines the levels of data access that can be used when executing a script on a cluster.
@@ -134,6 +136,8 @@ type VizierStatus struct {
 	Checksum []byte `json:"checksum,omitempty"`
 	// OperatorVersion is the actual version of the Operator instance.
 	OperatorVersion string `json:"operatorVersion,omitempty"`
+	// Conditions reports notable lifecycle and auto-repair conditions such as NATSAutoScaled.
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // VizierPhase is a high-level summary of where the Vizier is in its lifecycle.

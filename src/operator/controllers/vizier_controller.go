@@ -732,6 +732,7 @@ func (r *VizierReconciler) deployNATSStatefulset(ctx context.Context, namespace 
 			return err
 		}
 	}
+	preserveScaledNATSState(ctx, r.Clientset, namespace, resources)
 	return retryDeploy(r.Clientset, r.RestConfig, namespace, resources, true)
 }
 

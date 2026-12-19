@@ -21,10 +21,10 @@
 #include <vector>
 
 #include <absl/functional/bind_front.h>
-#include <absl/strings/str_cat.h>
 
 #include "src/common/fs/fs_wrapper.h"
 #include "src/common/system/proc_parser.h"
+#include "src/common/system/proc_pid_path.h"
 #include "src/stirling/source_connectors/perf_profiler/symbolizers/caching_symbolizer.h"
 
 DEFINE_uint64(
@@ -54,8 +54,7 @@ bool DefaultUPIDLivenessCheck(const system::ProcParser& parser, const struct upi
     return true;
   }
   if (upid.start_time_ticks == 0) {
-    return fs::Exists(
-        absl::StrCat(system::Config::GetInstance().proc_path().string(), "/", upid.pid));
+    return fs::Exists(system::ProcPidPath(static_cast<pid_t>(upid.pid)));
   }
   auto start_or = parser.GetPIDStartTimeTicks(static_cast<int32_t>(upid.pid));
   return start_or.ok() && static_cast<uint64_t>(start_or.ValueOrDie()) == upid.start_time_ticks;

@@ -64,6 +64,7 @@ pl_cc_test(
         ":cc_library",
         "//src/common/exec:cc_library",
         "//src/common/fs:cc_library",
+        "//src/common/perf:cc_library",
         "//src/common/testing/test_utils:cc_library",
         "//src/stirling/source_connectors/perf_profiler/java:cc_library",
         "//src/stirling/source_connectors/perf_profiler/testing:cc_library",
@@ -76,5 +77,6 @@ pl_cc_test(
     srcs = ["symbolizer_release_test.cc"],
     deps = [
         ":cc_library",
+        "//src/common/perf:cc_library",
     ],
 )

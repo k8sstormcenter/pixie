@@ -66,6 +66,7 @@ pl_cc_test(
     deps = [
         ":cc_library",
         ":test_utils",
+        "//src/common/perf:cc_library",
         "//src/common/testing/event:cc_library",
     ],
 )

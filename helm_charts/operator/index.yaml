@@ -2,6 +2,16 @@ apiVersion: v1
 entries:
   pixie-operator-chart:
   - apiVersion: v2
+    appVersion: 0.2.0
+    created: "2026-12-19T20:16:47.492935963Z"
+    description: Helm chart for the Pixie Vizier Operator without OLM
+    digest: ed8a9e0e3b5efec409262618b1b57da3cfed511a11596681d43f8494d0ee8b5f
+    name: pixie-operator-chart
+    type: application
+    urls:
+    - https://github.com/k8sstormcenter/pixie/releases/download/release/operator/v0.2.0/pixie-operator-chart-0.2.0.tgz
+    version: 0.2.0
+  - apiVersion: v2
     created: "2026-04-12T19:06:56.374659241Z"
     digest: a797dd75580ab32412f0ff0a65cb0e32b00624c7de8eed9a43fb7866db463928
     name: pixie-operator-chart
@@ -682,4 +692,4 @@ entries:
     urls:
     - https://pixie-operator-charts.storage.googleapis.com/pixie-operator-helm2-chart-0.0.4.tgz
     version: 0.0.4
-generated: "2026-04-12T19:06:56.365013601Z"
+generated: "2026-12-19T20:16:47.491014686Z"

@@ -28,6 +28,8 @@ go_library(
         "//src/api/go/pxapi/errdefs",
         "//src/api/go/pxapi/types",
         "//src/shared/services/utils",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
     ],
 )
 
@@ -35,4 +37,13 @@ pl_go_test(
     name = "pixieapi_test",
     srcs = ["pixieapi_test.go"],
     embed = [":pixieapi"],
+    deps = [
+        "//src/api/go/pxapi",
+        "//src/api/proto/vizierpb:vizier_pl_go_proto",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//credentials",
+        "@org_golang_google_grpc//metadata",
+        "@org_golang_google_grpc//status",
+    ],
 )

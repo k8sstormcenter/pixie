@@ -19,6 +19,7 @@
 package pxapi
 
 import (
+	"context"
 	"os"
 	"testing"
 
@@ -54,4 +55,18 @@ func TestWithDisableTLSVerificationWithEnvVarSet(t *testing.T) {
 	if err := os.Unsetenv("PX_DISABLE_TLS"); err != nil {
 		t.Fatalf("failed to unset the `PX_DISABLE_TLS` environment variable: %v", err)
 	}
+}
+
+func TestClientClose(t *testing.T) {
+	var nilClient *Client
+	assert.NoError(t, nilClient.Close())
+
+	zeroClient := &Client{}
+	assert.NoError(t, zeroClient.Close())
+
+	c, err := NewClient(context.Background(), WithDirectAddr("127.0.0.1:0"), WithDirectCredsInsecure())
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	assert.NoError(t, c.Close())
 }

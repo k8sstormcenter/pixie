@@ -148,3 +148,11 @@ func (c *Client) NewVizierClient(ctx context.Context, vizierID string) (*VizierC
 
 	return vzClient, nil
 }
+
+// Close closes the underlying gRPC connection owned by the client.
+func (c *Client) Close() error {
+	if c == nil || c.grpcConn == nil {
+		return nil
+	}
+	return c.grpcConn.Close()
+}

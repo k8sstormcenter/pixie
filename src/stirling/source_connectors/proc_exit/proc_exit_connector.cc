@@ -314,13 +314,20 @@ uint8_t GetExitSignal(uint32_t exit_code) { return exit_code & 0x7F; }
 template <typename MapType>
 void CompactCgroupMapIfSparse(MapType* map) {
   if (map->empty()) {
-    if (map->bucket_count() > 0) {
-      map->rehash(0);
-    }
+    MapType().swap(*map);
     return;
   }
   if (map->bucket_count() > 64 && map->size() * 4 < map->bucket_count()) {
     map->rehash(map->size());
+  }
+}
+
+template <typename VecType>
+void ClearStagingVector(VecType* vec) {
+  if (vec->capacity() > 64) {
+    VecType().swap(*vec);
+  } else {
+    vec->clear();
   }
 }
 
@@ -449,7 +456,7 @@ void ProcExitConnector::TransferDataImpl(ConnectorContext* ctx) {
       cgroup_path_order_.emplace_back(event.cgroup_id, seq);
     }
   }
-  cgroup_events_.clear();
+  ClearStagingVector(&cgroup_events_);
 
   if (transfer_ticks_ % kCgroupExistenceSweepTicks == 0 ||
       (max_tracked_cgroups_ > 0 && cgroup_paths_.size() > max_tracked_cgroups_)) {
@@ -464,7 +471,7 @@ void ProcExitConnector::TransferDataImpl(ConnectorContext* ctx) {
     ctx->AddProcessParent(event.upid.ToMetadataUPID(ctx->GetASID()),
                           event.parent_upid.ToMetadataUPID(ctx->GetASID()));
   }
-  fork_events_.clear();
+  ClearStagingVector(&fork_events_);
 
   DataTable* data_table = data_tables_[0];
   for (auto& event : events_) {
@@ -486,7 +493,7 @@ void ProcExitConnector::TransferDataImpl(ConnectorContext* ctx) {
 
     UpdateCrashedJavaProcCounters(ctx->GetASID(), event, ctx->GetPIDInfoMap());
   }
-  events_.clear();
+  ClearStagingVector(&events_);
 }
 
 void ProcExitConnector::UpdateCrashedJavaProcCounters(

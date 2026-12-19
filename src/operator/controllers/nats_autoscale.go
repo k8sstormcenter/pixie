@@ -37,7 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/kubernetes"
 
-	pixiev1alpha1 "px.dev/pixie/src/operator/apis/px.dev/v1alpha1" //nolint:staticcheck
+	pixiev1alpha1 "px.dev/pixie/src/operator/apis/px.dev/v1alpha1"
 	"px.dev/pixie/src/utils/shared/k8s"
 )
 
@@ -409,9 +409,10 @@ func findTopLevelBlock(conf, keyword string) (int, int, bool) {
 							bString = true
 							continue
 						}
-						if c == '{' {
+						switch c {
+						case '{':
 							bDepth++
-						} else if c == '}' {
+						case '}':
 							bDepth--
 							if bDepth == 0 {
 								return i, k + 1, true
@@ -650,7 +651,7 @@ func waitForNATSPeersReady(ctx context.Context, clientset kubernetes.Interface, 
 // are started first via partition=currentReplicas and pl-nats-0 is rolled only
 // after the new members are Ready so clients fail over instead of suffering a
 // single-member outage.
-func scaleNATSCluster(ctx context.Context, clientset kubernetes.Interface, namespace string, waitTimeout, waitPoll time.Duration) (scaled bool, restartedZero bool, err error) {
+func scaleNATSCluster(ctx context.Context, clientset kubernetes.Interface, namespace string, waitTimeout, waitPoll time.Duration) (bool, bool, error) {
 	sts, err := clientset.AppsV1().StatefulSets(namespace).Get(ctx, natsStatefulSetName, metav1.GetOptions{})
 	if err != nil {
 		return false, false, err

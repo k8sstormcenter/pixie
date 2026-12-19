@@ -14,6 +14,7 @@
     "(^k8s/devinfra/prow/prow_setup_starter.yaml$)",
     "(^k8s/devinfra/prow/prowjob_customresourcedefinition.yaml$)",
     "(^k8s/operator/crd/base/px\\.dev_viziers\\.yaml$)",
+    "(^k8s/operator/chart/crds/vizier_crd\\.yaml$)",
     "(^private/users/)",
     "(^private\/credentials\/.*\\.sh)",
     "(^private\/credentials\/.*\\.sh)",
@@ -234,7 +235,8 @@
       ],
       "exclude": [
         "(^demos/)",
-        "(^k8s/operator/helm/)"
+        "(^k8s/operator/helm/)",
+        "(^k8s/operator/chart/)"
       ]
     }
   }

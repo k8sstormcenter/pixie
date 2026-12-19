@@ -39,32 +39,39 @@ gh_repo="${GH_REPO:?}"
 repo_path=$(pwd)
 # shellcheck source=ci/artifact_utils.sh
 . "${repo_path}/ci/artifact_utils.sh"
-helm_path="${repo_path}/k8s/operator/helm"
+helm_path="${repo_path}/k8s/operator/chart"
 
-# Create Chart.yaml for this release for Helm3.
-echo "apiVersion: v2
+cat > "${helm_path}/Chart.yaml" <<EOF
+apiVersion: v2
 name: pixie-operator-chart
+description: Helm chart for the Pixie Vizier Operator without OLM
 type: application
-version: ${VERSION}" > "${helm_path}/Chart.yaml"
+version: ${VERSION}
+appVersion: "${VERSION}"
+EOF
 
-# Add crds. Helm ensures that these crds are deployed before the templated YAMLs.
+mkdir -p "${helm_path}/crds"
 cp "${repo_path}/k8s/operator/crd/base/px.dev_viziers.yaml" "${helm_path}/crds/vizier_crd.yaml"
 
-# Updates templates with Helm-specific template functions.
-helm_tmpl_checks="$(cat "${repo_path}/k8s/operator/helm/olm_template_checks.tmpl")"
-find "${repo_path}/k8s/operator/helm/templates" -type f -exec sed -i "/HELM_DEPLOY_OLM_PLACEHOLDER/c\\${helm_tmpl_checks}" {} \;
-rm "${repo_path}/k8s/operator/helm/olm_template_checks.tmpl"
+faq -f yaml -o yaml --slurp \
+  '.[0].operator.image.tag = $version | .[0].deleter.image.tag = $version | .[0]' \
+  "${helm_path}/values.yaml" \
+  --kwargs version="${VERSION}" > "${tmp_dir}/values.yaml"
+mv "${tmp_dir}/values.yaml" "${helm_path}/values.yaml"
 
-# Generates tgz for the new release helm3 chart.
 helm package "${helm_path}" -d "${tmp_dir}/helm_chart"
 
-upload_artifact_to_mirrors "operator" "${VERSION}" "${tmp_dir}/helm_chart/pixie-operator-chart-${VERSION}.tgz" "pixie-operator-chart-${VERSION}.tgz"
+if [[ "${SKIP_UPLOAD:-0}" != "1" ]]; then
+  upload_artifact_to_mirrors "operator" "${VERSION}" "${tmp_dir}/helm_chart/pixie-operator-chart-${VERSION}.tgz" "pixie-operator-chart-${VERSION}.tgz"
+fi
 
-# Generate index file for GH.
+if [[ -n "${OUT_DIR:-}" ]]; then
+  mkdir -p "${OUT_DIR}"
+  cp "${tmp_dir}/helm_chart/pixie-operator-chart-${VERSION}.tgz" "${OUT_DIR}/pixie-operator-chart-${VERSION}.tgz"
+fi
+
 mkdir -p "${tmp_dir}/gh_helm_chart"
-helm package "${helm_path}" -d "${tmp_dir}/gh_helm_chart"
-# Pull index file.
-curl https://artifacts.px.dev/helm_charts/operator/index.yaml -o old_index.yaml
-# Update the index file.
-helm repo index "${tmp_dir}/gh_helm_chart" --merge old_index.yaml --url "https://github.com/${gh_repo}/releases/download/release%2Foperator%2Fv${VERSION}"
+cp "${tmp_dir}/helm_chart/pixie-operator-chart-${VERSION}.tgz" "${tmp_dir}/gh_helm_chart/pixie-operator-chart-${VERSION}.tgz"
+curl -fsSL "https://raw.githubusercontent.com/${gh_repo}/gh-pages/helm_charts/operator/index.yaml" -o "${tmp_dir}/old_index.yaml"
+helm repo index "${tmp_dir}/gh_helm_chart" --merge "${tmp_dir}/old_index.yaml" --url "https://github.com/${gh_repo}/releases/download/release/operator/v${VERSION}"
 mv "${tmp_dir}/gh_helm_chart/index.yaml" "${index_file}"

@@ -943,9 +943,11 @@ int main(int argc, char** argv) {
     int64_t next_mem_stats_s = (FLAGS_print_memory_stats && FLAGS_periodic_memory_stats_secs > 0)
                                    ? FLAGS_periodic_memory_stats_secs
                                    : (static_cast<int64_t>(FLAGS_timeout_secs) + 1);
+#ifdef PXL_SUPPORT
     int64_t next_compaction_s = FLAGS_table_store_compaction_secs > 0
                                     ? FLAGS_table_store_compaction_secs
                                     : (static_cast<int64_t>(FLAGS_timeout_secs) + 1);
+#endif
 
     while (std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::seconds(1));

@@ -11,7 +11,9 @@ on:
         required: true
         type: string
       suite:
-        description: 'Suite (pem-perf, benchmarks, stirling-bpf-perf, nightly, clickhouse-exec, or suite:exp)'
+        description: >-
+          Suite (pem-perf, benchmarks, stirling-bpf-perf, nightly,
+          clickhouse-exec, process-storm, or suite:exp)
         type: string
         required: true
       tags:

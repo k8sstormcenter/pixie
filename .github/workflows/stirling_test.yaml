@@ -159,6 +159,7 @@ jobs:
             bazel_args+=(
               "--config=asan"
               "--config=qemu-bpf"
+              "--//bazel/cc_toolchains:libc_version=glibc_host"
               "--compilation_mode=opt"
               "--build_tag_filters=requires_bpf,requires_root,-no_qemu,-no_libcpp,-no_asan"
               "--test_tag_filters=requires_bpf,requires_root,-no_qemu,-no_libcpp,-no_asan,-disabled"
@@ -171,6 +172,7 @@ jobs:
             bazel_args+=(
               "--config=tsan"
               "--config=qemu-bpf"
+              "--//bazel/cc_toolchains:libc_version=glibc_host"
               "--compilation_mode=opt"
               "--build_tag_filters=requires_bpf,requires_root,-no_qemu,-no_libcpp,-no_tsan"
               "--test_tag_filters=requires_bpf,requires_root,-no_qemu,-no_libcpp,-no_tsan,-disabled"

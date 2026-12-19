@@ -15,16 +15,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//bazel:pl_build_system.bzl", "pl_go_test")
 
 go_library(
     name = "suites",
     srcs = [
         "clusters.go",
         "experiments.go",
+        "kpis.go",
         "metrics.go",
         "suites.go",
         "workloads.go",
     ],
+    data = ["manifests/process_storm.yaml"],
     embedsrcs = [
         "scripts/clickhouse_export.pxl",
         "scripts/healthcheck/http_data_in_namespace.pxl",
@@ -32,6 +35,7 @@ go_library(
         "scripts/heap_size.pxl",
         "scripts/http_data_loss.pxl",
         "scripts/process_stats.pxl",
+        "scripts/table_store_stats.pxl",
     ],
     importpath = "px.dev/pixie/src/e2e_test/perf_tool/pkg/suites",
     visibility = ["//visibility:public"],
@@ -39,5 +43,16 @@ go_library(
         "//src/e2e_test/perf_tool/experimentpb:experiment_pl_go_proto",
         "@com_github_gogo_protobuf//types",
         "@com_github_sirupsen_logrus//:logrus",
+    ],
+)
+
+pl_go_test(
+    name = "suites_test",
+    srcs = ["suites_test.go"],
+    embed = [":suites"],
+    deps = [
+        "//src/e2e_test/perf_tool/experimentpb:experiment_pl_go_proto",
+        "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
     ],
 )

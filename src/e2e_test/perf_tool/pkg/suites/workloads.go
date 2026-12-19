@@ -239,6 +239,71 @@ func KafkaWorkload() *pb.WorkloadSpec {
 	}
 }
 
+const processStormConfigMapPatch = `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: process-storm-config
+  namespace: px-process-storm
+data:
+  NUM_WORKERS: "%d"
+  EXEC_RATE_PER_SEC: "%d"
+  WITHHELD_EXIT_PCT: "%d"
+`
+
+// ProcessStormWorkload returns the WorkloadSpec to deploy the process-storm workload,
+// which spawns numWorkers tight fork/exec loops to stress process lifecycle tracking.
+func ProcessStormWorkload(numWorkers int) *pb.WorkloadSpec {
+	return ProcessStormWorkloadWithOptions(numWorkers, 0, 0)
+}
+
+// ProcessStormWorkloadWithOptions configures worker count, aggregate target exec/s (0 = unthrottled),
+// and percentage of spawned processes whose exit is delayed/withheld (0..100).
+func ProcessStormWorkloadWithOptions(numWorkers int, execRatePerSec int, withheldExitPct int) *pb.WorkloadSpec {
+	if numWorkers <= 0 {
+		numWorkers = 16
+	}
+	if execRatePerSec < 0 {
+		execRatePerSec = 0
+	}
+	if withheldExitPct < 0 {
+		withheldExitPct = 0
+	}
+	return &pb.WorkloadSpec{
+		Name: "process-storm",
+		DeploySteps: []*pb.DeployStep{
+			{
+				DeployType: &pb.DeployStep_Prerendered{
+					Prerendered: &pb.PrerenderedDeploy{
+						YAMLPaths: []string{
+							"src/e2e_test/perf_tool/pkg/suites/manifests/process_storm.yaml",
+						},
+						Patches: []*pb.PatchSpec{
+							{
+								YAML: fmt.Sprintf(processStormConfigMapPatch, numWorkers, execRatePerSec, withheldExitPct),
+								Target: &pb.PatchTarget{
+									Kind:      "ConfigMap",
+									Name:      "process-storm-config",
+									Namespace: "px-process-storm",
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Healthchecks: []*pb.HealthCheck{
+			{
+				CheckType: &pb.HealthCheck_K8S{
+					K8S: &pb.K8SPodsReadyCheck{
+						Namespace: "px-process-storm",
+					},
+				},
+			},
+		},
+	}
+}
+
 //go:embed scripts/healthcheck/vizier.pxl
 var vizierHealthCheckScript string
 

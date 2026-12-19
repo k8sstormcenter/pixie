@@ -19,6 +19,7 @@ package config
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -178,9 +179,9 @@ func setUpConfig() error {
 		log.SetLevel(log.DebugLevel)
 	}
 
-	log.Debugf("Config from environment - ClickHouse DSN: %s", clickhouseDSN)
+	log.Debugf("Config from environment - ClickHouse DSN: %s", RedactURL(clickhouseDSN))
 	log.Debugf("Config from environment - Pixie Cluster ID: %s", pixieClusterID)
-	log.Debugf("Config from environment - Pixie API Key: %s", pixieAPIKey)
+	log.Debugf("Config from environment - Pixie API Key set: %t", pixieAPIKey != "")
 	log.Debugf("Config from environment - Cluster Name: %s", clusterName)
 	log.Debugf("Config from environment - Pixie Host: %s", pixieHost)
 
@@ -209,10 +210,10 @@ func setUpConfig() error {
 	}
 
 	log.Debugf("Final config - Pixie Cluster ID: %s", pixieClusterID)
-	log.Debugf("Final config - Pixie API Key: %s", pixieAPIKey)
+	log.Debugf("Final config - Pixie API Key set: %t", pixieAPIKey != "")
 	log.Debugf("Final config - Cluster Name: %s", clusterName)
 	log.Debugf("Final config - Pixie Host: %s", pixieHost)
-	log.Debugf("Final config - ClickHouse DSN: %s", clickhouseDSN)
+	log.Debugf("Final config - ClickHouse DSN: %s", RedactURL(clickhouseDSN))
 
 	collectInterval, err := getIntEnvWithDefault(envCollectInterval, defCollectInterval)
 	if err != nil {
@@ -287,6 +288,28 @@ func setUpConfig() error {
 		},
 	}
 	return instance.validate()
+}
+
+// RedactURL strips credentials, query parameters, and fragments from a URL or
+// ClickHouse DSN so it is safe to log without leaking secrets.
+func RedactURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	hasScheme := strings.Contains(raw, "://")
+	toParse := raw
+	if !hasScheme {
+		toParse = "clickhouse://" + raw
+	}
+	u, err := url.Parse(toParse)
+	if err != nil || u.Host == "" {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	if hasScheme {
+		return u.Scheme + "://" + u.Host + u.Path
+	}
+	return u.Host + u.Path
 }
 
 // parseDSN best-effort splits `user:pass@host:port/db`. Missing parts come back empty.
@@ -454,7 +477,7 @@ func (c *clickhouse) validate() error {
 			envClickHouseDSN, envClickHouseHost, envClickHousePort, envClickHouseUser, envClickHousePass, envClickHouseDB)
 	}
 	if c.host == "" || c.user == "" || c.database == "" {
-		return fmt.Errorf("ClickHouse host/user/database could not be derived from %s=%q", envClickHouseDSN, c.dsn)
+		return fmt.Errorf("ClickHouse host/user/database could not be derived from %s=%q", envClickHouseDSN, RedactURL(c.dsn))
 	}
 	return nil
 }

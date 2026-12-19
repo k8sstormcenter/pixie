@@ -28,6 +28,8 @@ jobs:
         version: 'v0.76.2'
         scan-type: 'fs'
         ignore-unfixed: true
+        severity: 'CRITICAL,HIGH'
+        skip-dirs: 'src/stirling/testing,src/e2e_test,third_party'
         format: 'sarif'
         output: 'trivy-results.sarif'
     - run: |

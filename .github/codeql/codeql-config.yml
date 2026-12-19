@@ -1,0 +1,25 @@
+---
+name: "Pixie Production Security"
+
+queries:
+- uses: security-default
+
+query-filters:
+- exclude:
+    problem.severity: recommendation
+
+paths-ignore:
+- "**/testing/**"
+- "**/demo_apps/**"
+- "**/testdata/**"
+- "**/mock/**"
+- "**/mocks/**"
+- "src/e2e_test/**"
+- "third_party/**"
+- "demos/**"
+- "examples/**"
+- "**/*.pb.go"
+- "**/*_test.go"
+- "**/*_test.py"
+- "**/*.test.ts"
+- "**/*.test.tsx"

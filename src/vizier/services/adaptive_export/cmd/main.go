@@ -306,7 +306,7 @@ func main() {
 			// surfaces via UI.
 			log.WithError(err).Warn("could not ensure ClickHouse plugin is enabled after retries — pixie tables will not be populated until you turn it on in the Pixie UI")
 		} else {
-			log.WithField("export_url", exportURL).Info("clickhouse retention plugin is enabled")
+			log.WithField("export_url", config.RedactURL(exportURL)).Info("clickhouse retention plugin is enabled")
 		}
 
 		// 3b. (optional) install Pixie's preset retention scripts so the

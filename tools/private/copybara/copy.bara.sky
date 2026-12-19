@@ -125,6 +125,7 @@ ignored_dirs = [
     "src/vizier/services/metadata/metadatapb/BUILD.bazel",
     "src/vizier/services/metadata/local/**",  # clickhouse testing changes, likely can be removed
     "src/api/go/pxapi/client.go",  # Close() gRPC connection teardown
+    "src/api/go/pxapi/opts.go",  # WithDirectTLSSkipVerify
     "src/api/go/pxapi/opts_test.go",  # TestClientClose
     "src/api/go/pxapi/vizier.go",  # mutation support
     "src/vizier/services/query_broker/**",  # mutation and clickhouse changes to upstream

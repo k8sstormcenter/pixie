@@ -34,6 +34,7 @@ var ExperimentSuiteRegistry = map[string]ExperimentSuite{
 	"http-grid":       httpGridSuite,
 	"k8ssandra":       k8ssandraExperimentSuite,
 	"clickhouse-exec": clickhouseExecSuite,
+	"process-storm":   processStormSuite,
 }
 
 func nightlyExperimentSuite() map[string]*pb.ExperimentSpec {
@@ -153,6 +154,32 @@ func httpGridSuite() map[string]*pb.ExperimentSpec {
 
 	for _, e := range exps {
 		addTags(e, "suite/http-grid")
+	}
+	return exps
+}
+
+func processStormSuite() map[string]*pb.ExperimentSpec {
+	defaultMetricPeriod := 30 * time.Second
+	preDur := 5 * time.Minute
+	dur := 5 * time.Minute
+	numWorkers := 16
+	httpNumConns := 100
+	httpTargetRPS := 1000
+
+	exps := map[string]*pb.ExperimentSpec{
+		"process-storm/16w": ProcessStormExperiment(
+			numWorkers, httpNumConns, httpTargetRPS, defaultMetricPeriod, preDur, dur,
+		),
+		"process-storm/soak-50m-withheld5pct": ProcessStormWithheldSoakExperiment(
+			numWorkers, 200, 5, httpNumConns, httpTargetRPS, defaultMetricPeriod, preDur, 50*time.Minute,
+		),
+		"process-storm/storm-5m-1000rps-settle-30m": ProcessStormBurstAndSettleExperiment(
+			numWorkers, 1000, httpNumConns, httpTargetRPS, defaultMetricPeriod,
+			preDur, 2*time.Minute, 5*time.Minute, 30*time.Minute,
+		),
+	}
+	for _, e := range exps {
+		addTags(e, "suite/process-storm")
 	}
 	return exps
 }

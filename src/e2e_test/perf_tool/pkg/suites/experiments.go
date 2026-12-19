@@ -409,6 +409,163 @@ func ClickHouseExportExperiment(
 	return e
 }
 
+// ProcessStormExperiment runs an HTTP loadtest alongside a process-storm workload
+// that generates high fork/exit churn to measure PEM event loss and table store churn.
+func ProcessStormExperiment(
+	numWorkers int,
+	numConnections int,
+	targetRPS int,
+	metricPeriod time.Duration,
+	predeployDur time.Duration,
+	dur time.Duration,
+) *experimentpb.ExperimentSpec {
+	e := &experimentpb.ExperimentSpec{
+		VizierSpec: VizierWorkload(),
+		WorkloadSpecs: []*experimentpb.WorkloadSpec{
+			HTTPLoadTestWorkload(numConnections, targetRPS, true),
+			ProcessStormWorkload(numWorkers),
+		},
+		MetricSpecs: []*experimentpb.MetricSpec{
+			ProcessStatsMetrics(metricPeriod),
+			// Stagger queries slightly because of query stability issues.
+			HeapMetrics(metricPeriod + (2 * time.Second)),
+			TableStoreMetrics(metricPeriod + (4 * time.Second)),
+			HTTPDataLossMetric(metricPeriod),
+			PEMStormPromMetrics(metricPeriod),
+		},
+		RunSpec: &experimentpb.RunSpec{
+			Actions: []*experimentpb.ActionSpec{
+				{
+					Type: experimentpb.START_VIZIER,
+				},
+				{
+					Type: experimentpb.START_METRIC_RECORDERS,
+				},
+				{
+					Type:     experimentpb.BURNIN,
+					Duration: types.DurationProto(predeployDur),
+				},
+				{
+					Type: experimentpb.START_WORKLOADS,
+				},
+				{
+					Type:     experimentpb.RUN,
+					Duration: types.DurationProto(dur),
+				},
+				{
+					// Make sure metric recorders are stopped before vizier/workloads.
+					Type: experimentpb.STOP_METRIC_RECORDERS,
+				},
+			},
+		},
+		ClusterSpec: DefaultCluster,
+	}
+	e = addTags(e,
+		"workload/process-storm",
+		fmt.Sprintf("parameter/num_workers/%d", numWorkers),
+		fmt.Sprintf("parameter/num_conns/%d", numConnections),
+		fmt.Sprintf("parameter/target_rps/%d", targetRPS),
+	)
+	return e
+}
+
+// ProcessStormWithheldSoakExperiment runs a sustained process-churn soak (e.g. 50 min) with a
+// configured withheld-exit percentage (e.g. 5%) to measure steady-state bytes/min heap/RSS slope,
+// live map entry counts, and cap-forced eviction counters.
+func ProcessStormWithheldSoakExperiment(
+	numWorkers int,
+	execRatePerSec int,
+	withheldExitPct int,
+	numConnections int,
+	targetRPS int,
+	metricPeriod time.Duration,
+	predeployDur time.Duration,
+	soakDur time.Duration,
+) *experimentpb.ExperimentSpec {
+	e := &experimentpb.ExperimentSpec{
+		VizierSpec: VizierWorkload(),
+		WorkloadSpecs: []*experimentpb.WorkloadSpec{
+			HTTPLoadTestWorkload(numConnections, targetRPS, true),
+			ProcessStormWorkloadWithOptions(numWorkers, execRatePerSec, withheldExitPct),
+		},
+		MetricSpecs: []*experimentpb.MetricSpec{
+			ProcessStatsMetrics(metricPeriod),
+			HeapMetrics(metricPeriod + (2 * time.Second)),
+			TableStoreMetrics(metricPeriod + (4 * time.Second)),
+			HTTPDataLossMetric(metricPeriod),
+			PEMStormPromMetrics(metricPeriod),
+		},
+		RunSpec: &experimentpb.RunSpec{
+			Actions: []*experimentpb.ActionSpec{
+				{Type: experimentpb.START_VIZIER},
+				{Type: experimentpb.START_METRIC_RECORDERS},
+				{Type: experimentpb.BURNIN, Duration: types.DurationProto(predeployDur)},
+				{Type: experimentpb.START_WORKLOADS},
+				{Type: experimentpb.RUN, Duration: types.DurationProto(soakDur)},
+				{Type: experimentpb.STOP_METRIC_RECORDERS},
+			},
+		},
+		ClusterSpec: DefaultCluster,
+	}
+	e = addTags(e,
+		"workload/process-storm-soak",
+		fmt.Sprintf("parameter/num_workers/%d", numWorkers),
+		fmt.Sprintf("parameter/exec_rate_per_sec/%d", execRatePerSec),
+		fmt.Sprintf("parameter/withheld_exit_pct/%d", withheldExitPct),
+	)
+	return e
+}
+
+// ProcessStormBurstAndSettleExperiment records pre-storm baseline RSS, drives a bounded process
+// storm (e.g. 5 min @ 1,000 exec/s), stops workloads, and records a post-storm settle window
+// (e.g. 30 min) so RSS(T_storm_end + 30m) - RSS(pre_storm) is measured directly.
+func ProcessStormBurstAndSettleExperiment(
+	numWorkers int,
+	execRatePerSec int,
+	numConnections int,
+	targetRPS int,
+	metricPeriod time.Duration,
+	predeployDur time.Duration,
+	baselineDur time.Duration,
+	stormDur time.Duration,
+	settleDur time.Duration,
+) *experimentpb.ExperimentSpec {
+	e := &experimentpb.ExperimentSpec{
+		VizierSpec: VizierWorkload(),
+		WorkloadSpecs: []*experimentpb.WorkloadSpec{
+			HTTPLoadTestWorkload(numConnections, targetRPS, true),
+			ProcessStormWorkloadWithOptions(numWorkers, execRatePerSec, 0),
+		},
+		MetricSpecs: []*experimentpb.MetricSpec{
+			ProcessStatsMetrics(metricPeriod),
+			HeapMetrics(metricPeriod + (2 * time.Second)),
+			TableStoreMetrics(metricPeriod + (4 * time.Second)),
+			HTTPDataLossMetric(metricPeriod),
+			PEMStormPromMetrics(metricPeriod),
+		},
+		RunSpec: &experimentpb.RunSpec{
+			Actions: []*experimentpb.ActionSpec{
+				{Type: experimentpb.START_VIZIER},
+				{Type: experimentpb.START_METRIC_RECORDERS},
+				{Type: experimentpb.BURNIN, Duration: types.DurationProto(predeployDur)},
+				{Type: experimentpb.RUN, Duration: types.DurationProto(baselineDur), Name: "pre_storm_baseline"},
+				{Type: experimentpb.START_WORKLOADS},
+				{Type: experimentpb.RUN, Duration: types.DurationProto(stormDur), Name: "storm_1000_exec_s"},
+				{Type: experimentpb.STOP_WORKLOADS},
+				{Type: experimentpb.RUN, Duration: types.DurationProto(settleDur), Name: "post_storm_settle_30m"},
+				{Type: experimentpb.STOP_METRIC_RECORDERS},
+			},
+		},
+		ClusterSpec: DefaultCluster,
+	}
+	e = addTags(e,
+		"workload/process-storm-settle",
+		fmt.Sprintf("parameter/num_workers/%d", numWorkers),
+		fmt.Sprintf("parameter/exec_rate_per_sec/%d", execRatePerSec),
+	)
+	return e
+}
+
 func addTags(e *experimentpb.ExperimentSpec, tags ...string) *experimentpb.ExperimentSpec {
 	if e.Tags == nil {
 		e.Tags = []string{}

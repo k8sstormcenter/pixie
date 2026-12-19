@@ -35,6 +35,8 @@ on:
         - go_race
         - qemu-bpf
         - bpf
+        - bpf_asan
+        - bpf_tsan
         - qemu-bpf-asan
         - qemu-bpf-tsan
       kernel:
@@ -153,30 +155,16 @@ jobs:
               "--//bazel/test_runners/qemu_with_kernel:kernel_version=${KERNEL}"
             )
             ;;
-          qemu-bpf-asan)
-            sysctl -w kernel.unprivileged_userns_clone=1
-            sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          qemu-bpf-asan|bpf_asan)
             bazel_args+=(
-              "--config=asan"
-              "--config=qemu-bpf"
-              "--//bazel/cc_toolchains:libc_version=glibc_host"
+              "--config=bpf_asan"
               "--compilation_mode=opt"
-              "--build_tag_filters=requires_bpf,requires_root,-no_qemu,-no_libcpp,-no_asan"
-              "--test_tag_filters=requires_bpf,requires_root,-no_qemu,-no_libcpp,-no_asan,-disabled"
-              "--//bazel/test_runners/qemu_with_kernel:kernel_version=${KERNEL}"
             )
             ;;
-          qemu-bpf-tsan)
-            sysctl -w kernel.unprivileged_userns_clone=1
-            sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          qemu-bpf-tsan|bpf_tsan)
             bazel_args+=(
-              "--config=tsan"
-              "--config=qemu-bpf"
-              "--//bazel/cc_toolchains:libc_version=glibc_host"
+              "--config=bpf_tsan"
               "--compilation_mode=opt"
-              "--build_tag_filters=requires_bpf,requires_root,-no_qemu,-no_libcpp,-no_tsan"
-              "--test_tag_filters=requires_bpf,requires_root,-no_qemu,-no_libcpp,-no_tsan,-disabled"
-              "--//bazel/test_runners/qemu_with_kernel:kernel_version=${KERNEL}"
             )
             ;;
           aarch64_sysroot|x86_64_sysroot)
@@ -209,7 +197,7 @@ jobs:
       run: |
         touch bazel_output
         tag_kernel="${KERNEL}"
-        if [[ "${CONFIG}" != qemu-bpf* ]]; then
+        if [[ "${CONFIG}" != "qemu-bpf" ]]; then
           tag_kernel="host"
         fi
         sed 's/\x1b\[[0-9;]*m//g' bazel_output \

@@ -26,6 +26,10 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"px.dev/pixie/src/api/go/pxapi"
 	"px.dev/pixie/src/api/go/pxapi/errdefs"
@@ -33,21 +37,74 @@ import (
 	jwtutils "px.dev/pixie/src/shared/services/utils"
 )
 
+const (
+	// directClientRefreshTTL rotates direct-mode pxapi.Clients 2 minutes
+	// before GenerateJWTForService's 10-minute JWT expiration window.
+	directClientRefreshTTL = 8 * time.Minute
+)
+
+var (
+	errAdapterClosed  = errors.New("pixieapi: adapter is closed")
+	errNilCloudClient = errors.New("pixieapi: nil cloud pxapi client")
+)
+
 // Row is a flat per-pixie-row map[col]any. Compatible with sink's
 // per-row JSONEachRow encoder.
 type Row map[string]any
+
+// clientLease refcounts a cached direct-mode pxapi.Client + VizierClient pair
+// so retired gRPC connections are closed immediately once all in-flight RPCs
+// using that client have completed.
+type clientLease struct {
+	client    *pxapi.Client
+	vz        *pxapi.VizierClient
+	refreshAt time.Time
+
+	mu     sync.Mutex
+	refs   int
+	closed bool
+}
+
+func (l *clientLease) retain() {
+	l.mu.Lock()
+	l.refs++
+	l.mu.Unlock()
+}
+
+func (l *clientLease) release() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	l.refs--
+	shouldClose := l.refs <= 0 && !l.closed
+	if shouldClose {
+		l.closed = true
+	}
+	l.mu.Unlock()
+	if shouldClose && l.client != nil {
+		return l.client.Close()
+	}
+	return nil
+}
 
 // Adapter executes PxL via pxapi and returns flat rows.
 type Adapter struct {
 	client    *pxapi.Client
 	clusterID string
-	// directOpts, when non-nil, makes Query rebuild a pxapi.Client per
-	// call with a freshly-minted service JWT in WithBearerAuth. Used
-	// for direct-mode (in-cluster vizier-query-broker), where the cloud
-	// passthrough proxy is bypassed entirely. JWTs are minted fresh
-	// because GenerateJWTForService produces 10-minute claims and we
-	// want each fan-out window to carry its own valid token.
+	// directOpts, when non-nil, makes Query reuse a mutex-guarded cached
+	// pxapi.Client + pxapi.VizierClient authenticated with a service JWT.
+	// Used for direct-mode (in-cluster vizier-pem or vizier-query-broker),
+	// refreshing before JWT expiry or on Unauthenticated errors and closing
+	// retired gRPC connections cleanly.
 	directOpts *DirectOptions
+
+	mu       sync.Mutex
+	closed   bool
+	cloudVz  *pxapi.VizierClient
+	lease    *clientLease
+	nowFn    func() time.Time
+	dialFunc func(ctx context.Context, jwt string) (*pxapi.Client, error)
 }
 
 // DirectOptions configures direct-mode connection to vizier in-cluster.
@@ -72,8 +129,9 @@ func New(client *pxapi.Client, clusterID string) *Adapter {
 }
 
 // NewDirect constructs an Adapter that bypasses the pixie cloud and
-// connects directly to the in-cluster vizier-query-broker. Each Query
-// call rebuilds the gRPC client with a fresh service JWT.
+// connects directly to the in-cluster vizier-pem or vizier-query-broker,
+// caching and reusing a single gRPC client across Query calls until JWT
+// refresh or Close.
 //
 // TLS: direct dial uses pxapi.WithDirectTLSSkipVerify() (added in
 // PR #49 b523ce362 for the same node-IP-dial scenario PEM
@@ -103,54 +161,155 @@ func NewDirectFromEnv(clusterID string) (*Adapter, error) {
 	if sk == "" {
 		return nil, errors.New("pixieapi: PL_JWT_SIGNING_KEY not set (mount pl-cluster-secrets/jwt-signing-key)")
 	}
-	// NewDirect re-checks the PX_DISABLE_TLS + cluster.local precondition
-	// so both entry points get the same compile-time guard against pxapi's
-	// log.Fatal at first Query.
 	return NewDirect(clusterID, DirectOptions{VizierAddr: addr, SigningKey: sk})
 }
 
-// Query executes pxl on the configured cluster and aggregates every
-// emitted record from every table into one []Row.
-func (a *Adapter) Query(ctx context.Context, pxl string) ([]Row, error) {
-	client := a.client
-	if a.directOpts != nil {
-		// Direct mode: build fresh client + fresh service JWT for each
-		// query. JWT is 10-min; fan-out is seconds, so this is safe.
-		jwt, err := jwtutils.SignJWTClaims(
-			jwtutils.GenerateJWTForService(a.directOpts.ServiceID, "vizier"),
-			a.directOpts.SigningKey,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("pixieapi: sign JWT: %w", err)
-		}
-		// pxapi.Client doesn't expose a Close — its grpc.ClientConn is
-		// unexported. We accept GC-time reclamation: a Query in direct
-		// mode runs once per anomaly window per refresh interval (≥30s
-		// in production), so the per-query connection-leak rate is
-		// bounded and matched by goroutine + JWT expiry every ~10min.
-		// If we ever build a high-throughput direct-mode path, swap to
-		// a long-lived client + JWT-refresh ticker instead.
-		//
-		// TODO(pem-direct, CR r-#68/pixieapi.go): track a follow-up to
-		// replace per-Query dial with a long-lived pxapi.Client +
-		// background JWT refresh once direct-mode throughput crosses
-		// 1 query/sec sustained. Existing tests in pixieapi_test.go
-		// pin the per-query JWT mint path; an upgrade has to preserve
-		// that without leaking connections.
-		c, err := pxapi.NewClient(ctx,
-			pxapi.WithCloudAddr(a.directOpts.VizierAddr),
-			pxapi.WithDirectTLSSkipVerify(),
-			pxapi.WithBearerAuth(jwt),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("pixieapi: direct dial: %w", err)
-		}
-		client = c
+func (a *Adapter) now() time.Time {
+	if a.nowFn != nil {
+		return a.nowFn()
 	}
-	vz, err := client.NewVizierClient(ctx, a.clusterID)
+	return time.Now()
+}
+
+func (a *Adapter) dialDirect(ctx context.Context, jwt string) (*pxapi.Client, error) {
+	if a.dialFunc != nil {
+		return a.dialFunc(ctx, jwt)
+	}
+	return pxapi.NewClient(ctx,
+		pxapi.WithCloudAddr(a.directOpts.VizierAddr),
+		pxapi.WithDirectTLSSkipVerify(),
+		pxapi.WithBearerAuth(jwt),
+	)
+}
+
+func (a *Adapter) acquireDirectLease(ctx context.Context) (*clientLease, error) {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, errAdapterClosed
+	}
+	now := a.now()
+	if a.lease != nil && now.Before(a.lease.refreshAt) {
+		l := a.lease
+		l.retain()
+		a.mu.Unlock()
+		return l, nil
+	}
+
+	jwt, err := jwtutils.SignJWTClaims(
+		jwtutils.GenerateJWTForService(a.directOpts.ServiceID, "vizier"),
+		a.directOpts.SigningKey,
+	)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("pixieapi: sign JWT: %w", err)
+	}
+	c, err := a.dialDirect(ctx, jwt)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("pixieapi: direct dial: %w", err)
+	}
+	vz, err := c.NewVizierClient(ctx, a.clusterID)
+	if err != nil {
+		_ = c.Close()
+		a.mu.Unlock()
+		return nil, fmt.Errorf("pixieapi: vizier dial: %w", err)
+	}
+
+	retired := a.lease
+	next := &clientLease{
+		client:    c,
+		vz:        vz,
+		refreshAt: a.now().Add(directClientRefreshTTL),
+		refs:      2, // 1 for cache ownership + 1 for active caller
+	}
+	a.lease = next
+	a.mu.Unlock()
+
+	if retired != nil {
+		_ = retired.release()
+	}
+	return next, nil
+}
+
+func (a *Adapter) retireDirectLease(target *clientLease) {
+	if target == nil {
+		return
+	}
+	var retired *clientLease
+	a.mu.Lock()
+	if a.lease == target {
+		retired = a.lease
+		a.lease = nil
+	}
+	a.mu.Unlock()
+	if retired != nil {
+		_ = retired.release()
+	}
+}
+
+func (a *Adapter) acquireCloudVizier(ctx context.Context) (*pxapi.VizierClient, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return nil, errAdapterClosed
+	}
+	if a.client == nil {
+		return nil, errNilCloudClient
+	}
+	if a.cloudVz != nil {
+		return a.cloudVz, nil
+	}
+	vz, err := a.client.NewVizierClient(ctx, a.clusterID)
 	if err != nil {
 		return nil, fmt.Errorf("pixieapi: vizier dial: %w", err)
 	}
+	a.cloudVz = vz
+	return vz, nil
+}
+
+// Close releases any cached gRPC client connections owned by the Adapter.
+func (a *Adapter) Close() error {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
+	a.closed = true
+	retired := a.lease
+	a.lease = nil
+	cloudClient := a.client
+	a.client = nil
+	a.cloudVz = nil
+	a.mu.Unlock()
+
+	var firstErr error
+	if retired != nil {
+		if err := retired.release(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if cloudClient != nil {
+		if err := cloudClient.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func isUnauthenticatedError(err error) bool {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if s, ok := status.FromError(cur); ok && s.Code() == codes.Unauthenticated {
+			return true
+		}
+	}
+	return false
+}
+
+func executeVizierQuery(ctx context.Context, vz *pxapi.VizierClient, pxl string) ([]Row, error) {
 	mux := newCollector()
 	rs, err := vz.ExecuteScript(ctx, pxl, mux)
 	if err != nil {
@@ -164,6 +323,36 @@ func (a *Adapter) Query(ctx context.Context, pxl string) ([]Row, error) {
 		return nil, fmt.Errorf("pixieapi: stream: %w", err)
 	}
 	return mux.rows(), nil
+}
+
+// Query executes pxl on the configured cluster and aggregates every
+// emitted record from every table into one []Row.
+func (a *Adapter) Query(ctx context.Context, pxl string) ([]Row, error) {
+	if a.directOpts == nil {
+		vz, err := a.acquireCloudVizier(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return executeVizierQuery(ctx, vz, pxl)
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		lease, err := a.acquireDirectLease(ctx)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := executeVizierQuery(ctx, lease.vz, pxl)
+		_ = lease.release()
+		if err == nil {
+			return rows, nil
+		}
+		if attempt == 0 && ctx.Err() == nil && isUnauthenticatedError(err) {
+			a.retireDirectLease(lease)
+			continue
+		}
+		return nil, err
+	}
+	return nil, errors.New("pixieapi: direct query retry exhausted")
 }
 
 type collector struct {

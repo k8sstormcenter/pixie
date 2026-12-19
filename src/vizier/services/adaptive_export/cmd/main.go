@@ -542,6 +542,11 @@ func main() {
 				}
 			}
 			deployDesiredTracepoints(ctx, mutAdapter)
+			if mutAdapter != adapter {
+				if err := mutAdapter.Close(); err != nil {
+					log.WithError(err).Warn("failed to close broker-direct mutation adapter")
+				}
+			}
 		}
 	}
 
@@ -750,6 +755,11 @@ func main() {
 		log.Info("clean shutdown")
 	case <-time.After(35 * time.Second):
 		log.Warn("shutdown deadline reached with goroutines still running; exiting")
+	}
+	if pixieAdapterInst != nil {
+		if err := pixieAdapterInst.Close(); err != nil {
+			log.WithError(err).Warn("failed to close pixie adapter")
+		}
 	}
 }
 

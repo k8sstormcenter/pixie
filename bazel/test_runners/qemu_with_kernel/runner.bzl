@@ -21,9 +21,20 @@ def _test_runner_impl(ctx):
 
     sysroot_toolchain = ctx.toolchains["//bazel/cc_toolchains/sysroots/test:toolchain_type"]
     if sysroot_toolchain == None:
-        # Since all branches of the test_runner_dep alias are evaluated, this rule has to return something, even if there's no sysroot toolchain.
-        ctx.actions.write(output_script, "", is_executable = True)
-        return DefaultInfo(executable = output_script)
+        # Since all branches of the test_runner_dep alias are evaluated, analysis/build must succeed
+        # even when no test sysroot toolchain is registered, but executing this runner must fail closed
+        # rather than silently reporting PASSED in 0.0s.
+        ctx.actions.write(
+            output_script,
+            "#!/usr/bin/env bash\n" +
+            "echo 'ERROR: qemu_with_kernel requires the glibc2_36 test sysroot toolchain (incompatible with host-libc sanitizer configs); use --config=bpf_asan or --config=bpf_tsan on a privileged host runner.' >&2\n" +
+            "exit 1\n",
+            is_executable = True,
+        )
+        return DefaultInfo(
+            files = depset([output_script]),
+            executable = output_script,
+        )
     sysroot_info = sysroot_toolchain.sysroot
 
     disk_image = ctx.actions.declare_file("disk_image.qcow2")

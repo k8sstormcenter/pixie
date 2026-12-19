@@ -202,9 +202,9 @@ class RecordingCgroupContext : public StandaloneContext {
  public:
   RecordingCgroupContext() : StandaloneContext({md::UPID{0, 1, 1}}) {}
 
-  void AddProcessCgroup(md::UPID /*upid*/, uint64_t cgroup_id,
-                        std::string_view cgroup_path) override {
-    seen_paths_[cgroup_id] = std::string(cgroup_path);
+  void AddProcessCgroup(const md::UPID& /*upid*/, uint64_t cgroup_id,
+                        const std::string& cgroup_path) override {
+    seen_paths_[cgroup_id] = cgroup_path;
   }
 
   std::string PathFor(uint64_t cgroup_id) const {

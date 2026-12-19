@@ -27,6 +27,7 @@ ignored_dirs = [
     # supporting ci/ scripts are now converged with upstream and flow
     # through copybara. The entries below are non-release .github and ci
     # files that are still fork-customized.
+    ".github/codeql/**",  # fork CodeQL production security config
     ".github/workflows/build_and_test.yaml",  # fork workflow_dispatch + 16-CPU tuning
     ".github/workflows/cacher.yaml",  # runner name
     ".github/workflows/codeql.yaml",  # runner names

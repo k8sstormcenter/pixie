@@ -34,8 +34,8 @@ bazel run -c opt //src/utils/artifacts/versions_gen:versions_gen -- \
       --repo_path "${repo_path}" --artifact_name operator --versions_file "${versions_file}"
 
 # Find the previous bundle version, which this release should replace.
-tags=$(git for-each-ref --sort='-*authordate' --format '%(refname:short)' refs/tags \
-    | grep "release/operator" | grep -v "\-" || true)
+tags=$(git for-each-ref --sort='-version:refname' --format '%(refname:short)' refs/tags \
+    | grep "^release/operator/v" | grep -v "\-" | grep -vx "${TAG_NAME}" || true)
 
 image_repo="${IMAGE_REPO:-ghcr.io/pixie-io}"
 image_paths=$(bazel run -c opt //k8s/operator:list_image_bundle \
@@ -46,16 +46,11 @@ deleter_image_path=$(echo "${image_paths}" | grep deleter)
 
 channel="stable"
 channels="stable,dev"
-# The previous version should be the 2nd item in the tags. Since this is a release build,
-# the first item in the tag is the current release.
-prev_tag=$(echo "$tags" | sed -n '2 p')
+prev_tag=$(echo "$tags" | sed -n '1 p')
 
 if [[ $release_tag == *"-"* ]]; then
   channel="dev"
   channels="dev"
-  # The previous version should be the 1st item in the tags. Since this is a non-release build,
-  # the first item in the tags is the previous release.
-  prev_tag=$(echo "$tags" | sed -n '1 p')
 fi
 
 push_all_multiarch_images "//k8s/operator:operator_images_push" "//k8s/operator:list_image_bundle" "${release_tag}" "${image_repo}"

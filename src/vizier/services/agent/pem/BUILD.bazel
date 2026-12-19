@@ -114,6 +114,7 @@ pl_cc_test(
         "//src/carnot/exec:cc_library",  # LocalGRPCResultSinkServer
         "//src/carnot/funcs:cc_library",  # RegisterFuncsOrDie
         "//src/carnot/udf:cc_library",  # udf::Registry
+        "//src/common/perf:cc_library",
         "//src/table_store:cc_library",
         "@com_github_arun11299_cpp_jwt//:cpp_jwt",  # Step 1: MakeBearerToken mints HS256
         "@com_github_grpc_grpc//:grpc++",

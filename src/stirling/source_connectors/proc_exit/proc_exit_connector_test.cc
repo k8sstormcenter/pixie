@@ -24,7 +24,6 @@
 #include <memory>
 #include <string>
 
-#include "src/common/fs/temp_dir.h"
 #include "src/common/metrics/metrics.h"
 #include "src/common/perf/tcmalloc.h"
 #include "src/common/testing/testing.h"
@@ -130,7 +129,7 @@ class RecordingCgroupContext : public StandaloneContext {
 TEST(ProcExitConnectorUnitTest, M5_CgroupPaths_ReleasesMapAndHeapWithAndWithoutRmdir) {
   TestOnlyResetMetricsRegistry();
 
-  fs::TempDir temp_cgroup_root;
+  ::px::testing::TempDir temp_cgroup_root;
   auto connector = ProcExitConnector::Create("test_proc_exit_m5_release");
   ASSERT_NE(nullptr, connector);
   auto* proc_connector = static_cast<ProcExitConnector*>(connector.get());
@@ -233,7 +232,7 @@ TEST(ProcExitConnectorUnitTest, M5_CgroupPaths_ReleasesMapAndHeapWithAndWithoutR
 TEST(ProcExitConnectorUnitTest, RulingC_LiveNonEmptyCgroupNeverPrunedPastTTLOrCap) {
   TestOnlyResetMetricsRegistry();
 
-  fs::TempDir temp_cgroup_root;
+  ::px::testing::TempDir temp_cgroup_root;
   auto connector = ProcExitConnector::Create("test_proc_exit_ruling_c_negative");
   ASSERT_NE(nullptr, connector);
   auto* proc_connector = static_cast<ProcExitConnector*>(connector.get());

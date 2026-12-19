@@ -128,7 +128,7 @@ Status AgentMetadataStateManagerImpl::PerformMetadataStateUpdate() {
   if (epoch_id % kEpochsBetweenPIDLivenessSweep == 0) {
     shadow_state->ReapDeadPIDsByLiveness(ts, [&](const UPID& upid, const PIDInfo*) {
       auto start_or = proc_parser_.GetPIDStartTimeTicks(static_cast<int32_t>(upid.pid()));
-      return start_or.ok() && static_cast<uint64_t>(start_or.ValueOrDie()) == upid.start_ts();
+      return start_or.ok() && start_or.ValueOrDie() == upid.start_ts();
     });
   }
 
@@ -136,7 +136,7 @@ Status AgentMetadataStateManagerImpl::PerformMetadataStateUpdate() {
     PX_RETURN_IF_ERROR(
         DeleteMetadataForDeadObjects(shadow_state.get(), kMinObjectRetentionAfterDeathNS));
   } else if (FLAGS_mds_max_dead_pids > 0 &&
-             shadow_state->NumStoppedPIDs() > FLAGS_mds_max_dead_pids) {
+             shadow_state->NumStoppedPIDs() > static_cast<size_t>(FLAGS_mds_max_dead_pids)) {
     shadow_state->CleanupExpiredPIDs(ts, DeadPIDRetentionTimeNS(kMinObjectRetentionAfterDeathNS),
                                      static_cast<size_t>(FLAGS_mds_max_dead_pids));
   }

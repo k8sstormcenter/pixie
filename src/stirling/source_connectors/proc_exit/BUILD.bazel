@@ -29,6 +29,7 @@ pl_cc_library(
     hdrs = glob(["*.h"]),
     deps = [
         "//src/common/metrics:cc_library",
+        "//src/common/system:cc_library",
         "//src/stirling/bpf_tools:cc_library",
         "//src/stirling/core:cc_library",
         "//src/stirling/source_connectors/proc_exit/bcc_bpf:proc_exit_trace",
@@ -41,6 +42,7 @@ pl_cc_test(
     srcs = ["proc_exit_connector_test.cc"],
     deps = [
         ":cc_library",
+        "//src/common/fs:cc_library",
         "//src/stirling/testing:cc_library",
     ],
 )

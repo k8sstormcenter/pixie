@@ -127,6 +127,8 @@ class PerfProfileConnector : public BCCSourceConnector {
   prometheus::Counter& profiler_transfer_data_counter_;
   prometheus::Counter& profiler_state_overflow_counter_;
   prometheus::Counter& profiler_state_map_read_error_counter_;
+  prometheus::Gauge& profiler_symcache_entries_gauge_;
+  prometheus::Counter& profiler_symcache_cap_evictions_counter_;
 
   // Expected number of stack traces sampled per transfer data invocation.
   int32_t expected_stack_traces_;

@@ -19,12 +19,15 @@
 #pragma once
 
 #include <prometheus/counter.h>
+#include <prometheus/gauge.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -53,6 +56,7 @@ class ProcExitConnector : public BCCSourceConnector {
 
   static constexpr auto kTables = MakeArray(kProcExitEventsTable);
   static constexpr size_t kMaxTrackedCgroups = 16384;
+  static constexpr uint64_t kCgroupExistenceSweepTicks = 50;
 
   static std::unique_ptr<SourceConnector> Create(std::string_view name) {
     return std::unique_ptr<SourceConnector>(new ProcExitConnector(name));
@@ -70,6 +74,13 @@ class ProcExitConnector : public BCCSourceConnector {
   void AcceptCgroupEventLoss(uint64_t lost);
   double CgroupEventLossCount() const { return cgroup_event_loss_counter_.Value(); }
   size_t NumTrackedCgroups() const { return cgroup_paths_.size(); }
+  size_t TrackedCgroupsBucketCount() const { return cgroup_paths_.bucket_count(); }
+  double CgroupCapEvictionsCount() const { return cgroup_cap_evictions_counter_.Value(); }
+  size_t PruneDeadCgroups();
+  void SetCgroupRootPathForTesting(std::filesystem::path root) {
+    cgroup_root_path_ = std::move(root);
+  }
+  void SetMaxTrackedCgroupsForTesting(size_t cap) { max_tracked_cgroups_ = cap; }
 
  protected:
   explicit ProcExitConnector(std::string_view name);
@@ -79,16 +90,28 @@ class ProcExitConnector : public BCCSourceConnector {
   Status StopImpl() override { return Status::OK(); }
 
  private:
+  enum class CgroupDirState {
+    kLiveNonEmpty,
+    kDeadOrEmpty,
+    kUnverifiable,
+  };
+
   struct TrackedCgroupPath {
     std::string path;
     uint64_t seq = 0;
   };
+
+  CgroupDirState CheckCgroupPathState(std::string_view rel_path) const;
+
   std::vector<struct proc_exit_event_t> events_;
   std::vector<struct proc_fork_event_t> fork_events_;
   std::vector<struct cgroup_event_t> cgroup_events_;
   absl::flat_hash_map<uint64_t, TrackedCgroupPath> cgroup_paths_;
   std::deque<std::pair<uint64_t, uint64_t>> cgroup_path_order_;
   uint64_t next_cgroup_seq_ = 0;
+  uint64_t transfer_ticks_ = 0;
+  size_t max_tracked_cgroups_ = kMaxTrackedCgroups;
+  std::filesystem::path cgroup_root_path_;
   std::vector<uint64_t> removed_cgroups_;
 
  private:
@@ -103,6 +126,8 @@ class ProcExitConnector : public BCCSourceConnector {
   prometheus::Counter& proc_exit_event_loss_counter_;
   prometheus::Counter& proc_fork_events_lost_counter_;
   prometheus::Counter& cgroup_event_loss_counter_;
+  prometheus::Gauge& proc_exit_cached_cgroups_gauge_;
+  prometheus::Counter& cgroup_cap_evictions_counter_;
   StirlingMonitor& monitor_ = *StirlingMonitor::GetInstance();
 };
 

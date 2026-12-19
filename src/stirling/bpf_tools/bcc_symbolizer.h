@@ -67,6 +67,7 @@ class BCCSymbolizer : public NotCopyMoveable {
   size_t ReleaseAllSymCaches();
 
   size_t num_sym_caches() const { return bcc_symbol_caches_by_pid_.size(); }
+  size_t sym_caches_bucket_count() const { return bcc_symbol_caches_by_pid_.bucket_count(); }
 
  private:
   /**

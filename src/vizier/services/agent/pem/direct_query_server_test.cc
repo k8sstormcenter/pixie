@@ -44,6 +44,7 @@
 #include "src/carnot/exec/local_grpc_result_server.h"
 #include "src/carnot/funcs/funcs.h"
 #include "src/carnot/udf/registry.h"
+#include "src/common/perf/tcmalloc.h"
 #include "src/common/testing/testing.h"
 #include "src/table_store/table_store.h"
 #include "src/vizier/services/agent/pem/direct_query_server.h"
@@ -864,13 +865,33 @@ TEST_F(DirectQueryServerTest, ToggleContract_DocumentBothLevels) {
 }
 
 TEST_F(DirectQueryServerExecTest, ReleasesSinkBufferAfterExecuteScript) {
-  auto out = RunPxL(
+  constexpr size_t kHeapToleranceBytes = 256 * 1024;
+  // Warm up Carnot compiler/JIT once before measuring steady-state baseline.
+  auto warmup = RunPxL(
       "import px\n"
-      "px.display(px.DataFrame('http_events'), 'http_events')\n"
-      "px.display(px.DataFrame('dns_events'), 'dns_events')\n");
-  EXPECT_EQ(::grpc::StatusCode::OK, out.status.error_code()) << out.status.error_message();
-  EXPECT_GE(out.response_count, 2);
-  EXPECT_TRUE(result_server_->raw_query_results().empty());
+      "px.display(px.DataFrame('http_events'), 'http_events')\n");
+  ASSERT_EQ(::grpc::StatusCode::OK, warmup.status.error_code());
+  px::ReleaseFreeMemory();
+  size_t baseline_inuse = 0;
+  const bool has_tcmalloc = px::GetTcmallocInUseBytes(&baseline_inuse);
+
+  for (int iter = 0; iter < 10; ++iter) {
+    auto out = RunPxL(
+        "import px\n"
+        "px.display(px.DataFrame('http_events'), 'http_events')\n"
+        "px.display(px.DataFrame('dns_events'), 'dns_events')\n");
+    EXPECT_EQ(::grpc::StatusCode::OK, out.status.error_code()) << out.status.error_message();
+    EXPECT_GE(out.response_count, 2);
+    EXPECT_TRUE(result_server_->raw_query_results().empty());
+    EXPECT_EQ(0U, result_server_->query_results_capacity());
+  }
+
+  px::ReleaseFreeMemory();
+  if (has_tcmalloc) {
+    size_t after_inuse = 0;
+    ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_inuse));
+    EXPECT_LE(after_inuse, baseline_inuse + kHeapToleranceBytes);
+  }
 }
 
 #endif  // PX_PEM_DIRECT_QUERY_DISABLED

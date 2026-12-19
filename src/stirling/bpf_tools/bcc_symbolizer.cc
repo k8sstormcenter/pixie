@@ -83,6 +83,12 @@ void BCCSymbolizer::ReleasePIDSymCache(uint32_t pid) {
       bcc_free_symcache(iter->second, iter->first);
     }
     bcc_symbol_caches_by_pid_.erase(iter);
+    if (bcc_symbol_caches_by_pid_.empty()) {
+      bcc_symbol_caches_by_pid_.rehash(0);
+    } else if (bcc_symbol_caches_by_pid_.bucket_count() > 64 &&
+               bcc_symbol_caches_by_pid_.size() * 4 < bcc_symbol_caches_by_pid_.bucket_count()) {
+      bcc_symbol_caches_by_pid_.rehash(bcc_symbol_caches_by_pid_.size());
+    }
     bcc_symbol_struct_ = {};
   }
 }
@@ -96,6 +102,7 @@ size_t BCCSymbolizer::ReleaseAllSymCaches() {
     }
   }
   bcc_symbol_caches_by_pid_.clear();
+  bcc_symbol_caches_by_pid_.rehash(0);
   bcc_symbol_struct_ = {};
   return released;
 }

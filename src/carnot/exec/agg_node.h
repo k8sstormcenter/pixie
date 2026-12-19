@@ -85,6 +85,11 @@ class AggNode : public ProcessingNode {
   Status ConsumeNextImpl(ExecState* exec_state, const table_store::schema::RowBatch& rb,
                          size_t parent_index) override;
 
+  size_t agg_hash_map_bucket_count() const { return agg_hash_map_.bucket_count(); }
+  size_t group_args_chunk_capacity() const { return group_args_chunk_.capacity(); }
+  size_t group_args_pool_capacity() { return group_args_pool_.capacity(); }
+  size_t udas_pool_capacity() { return udas_pool_.capacity(); }
+
  private:
   AggHashMap agg_hash_map_;
   bool HasNoGroups() const { return plan_node_->groups().empty(); }

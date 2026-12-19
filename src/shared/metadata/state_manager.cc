@@ -125,6 +125,13 @@ Status AgentMetadataStateManagerImpl::PerformMetadataStateUpdate() {
     }
   }
 
+  if (epoch_id % kEpochsBetweenPIDLivenessSweep == 0) {
+    shadow_state->ReapDeadPIDsByLiveness(ts, [&](const UPID& upid, const PIDInfo*) {
+      auto start_or = proc_parser_.GetPIDStartTimeTicks(static_cast<int32_t>(upid.pid()));
+      return start_or.ok() && static_cast<uint64_t>(start_or.ValueOrDie()) == upid.start_ts();
+    });
+  }
+
   if (epoch_id % kEpochsBetweenObjectDeletion == 0) {
     PX_RETURN_IF_ERROR(
         DeleteMetadataForDeadObjects(shadow_state.get(), kMinObjectRetentionAfterDeathNS));
@@ -132,6 +139,20 @@ Status AgentMetadataStateManagerImpl::PerformMetadataStateUpdate() {
              shadow_state->NumStoppedPIDs() > FLAGS_mds_max_dead_pids) {
     shadow_state->CleanupExpiredPIDs(ts, DeadPIDRetentionTimeNS(kMinObjectRetentionAfterDeathNS),
                                      static_cast<size_t>(FLAGS_mds_max_dead_pids));
+  }
+
+  mds_tracked_pids_gauge_.Set(static_cast<double>(shadow_state->pids_by_upid().size()));
+  mds_dead_pids_gauge_.Set(static_cast<double>(shadow_state->NumStoppedPIDs()));
+  mds_tracked_cgroups_gauge_.Set(static_cast<double>(shadow_state->NumTrackedCgroups()));
+  if (shadow_state->pid_cap_evictions_total() > last_pid_cap_evictions_) {
+    mds_pid_cap_evictions_counter_.Increment(
+        static_cast<double>(shadow_state->pid_cap_evictions_total() - last_pid_cap_evictions_));
+    last_pid_cap_evictions_ = shadow_state->pid_cap_evictions_total();
+  }
+  if (shadow_state->cgroup_cap_evictions_total() > last_cgroup_cap_evictions_) {
+    mds_cgroup_cap_evictions_counter_.Increment(static_cast<double>(
+        shadow_state->cgroup_cap_evictions_total() - last_cgroup_cap_evictions_));
+    last_cgroup_cap_evictions_ = shadow_state->cgroup_cap_evictions_total();
   }
 
   // Increment epoch and update ts.
@@ -277,6 +298,8 @@ Status ProcessPIDUpdates(
     CGroupMetadataReader* md_reader,
     moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>>* pid_updates) {
   const auto& k8s_md_state = md->k8s_metadata_state();
+  absl::flat_hash_set<CID> live_non_empty_cids;
+  absl::flat_hash_set<CID> dead_or_empty_cids;
 
   for (const auto& [cid, cinfo] : k8s_md_state->containers_by_id()) {
     if (cinfo->stop_time_ns() != 0) {
@@ -335,18 +358,34 @@ Status ProcessPIDUpdates(
       if (error::IsNotFound(s)) {
         cinfo->set_stop_time_ns(ts);
         StopContainerActiveUPIDs(cinfo.get(), ts, md, pid_updates);
+        dead_or_empty_cids.insert(cid);
       }
       continue;
     }
 
-    auto cgroup_id = md_reader->CgroupID(pod_info->qos_class(), pod_id, cid, cinfo->type());
-    if (cgroup_id.ok()) {
-      md->SetContainerCgroupID(cid, cgroup_id.ValueOrDie());
+    if (cgroups_active_pids.empty()) {
+      dead_or_empty_cids.insert(cid);
+    } else {
+      live_non_empty_cids.insert(cid);
+      auto cgroup_id = md_reader->CgroupID(pod_info->qos_class(), pod_id, cid, cinfo->type());
+      if (cgroup_id.ok()) {
+        md->SetContainerCgroupID(cid, cgroup_id.ValueOrDie());
+      }
     }
 
     ProcessContainerPIDUpdates(cid, ts, proc_parser, md, cinfo->mutable_active_upids(),
                                &cgroups_active_pids, pid_updates);
   }
+
+  md->PruneDeadContainerCgroups([&](uint64_t, const CID& cid) {
+    if (live_non_empty_cids.contains(cid)) {
+      return AgentMetadataState::CgroupLivenessState::kLiveNonEmpty;
+    }
+    if (dead_or_empty_cids.contains(cid)) {
+      return AgentMetadataState::CgroupLivenessState::kDeadOrEmpty;
+    }
+    return AgentMetadataState::CgroupLivenessState::kUnverifiable;
+  });
 
   return Status::OK();
 }

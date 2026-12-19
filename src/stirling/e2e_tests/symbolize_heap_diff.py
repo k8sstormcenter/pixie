@@ -18,6 +18,7 @@
 """Symbolizes multi-interval gperftools .heap snapshots and computes bytes/min diffs."""
 
 import argparse
+import bisect
 import glob
 import os
 import re
@@ -28,6 +29,11 @@ from typing import Dict, List, Optional, Tuple
 
 def find_tool(candidates: List[str]) -> Optional[str]:
     for cand in candidates:
+        if "*" in cand:
+            for match in sorted(glob.glob(cand), reverse=True):
+                if os.path.isfile(match) and os.access(match, os.X_OK):
+                    return match
+            continue
         resolved = shutil.which(cand)
         if resolved:
             return resolved
@@ -53,9 +59,12 @@ def parse_heap_file(path: str, binary_basename: str) -> Tuple[Dict[Tuple[int, ..
     """Returns ({stack_pcs: inuse_bytes}, exec_load_bias)."""
     stacks: Dict[Tuple[int, ...], int] = {}
     in_maps = False
-    load_bias = 0
+    zero_off_bias = 0
+    exec_bias = 0
     sample_re = re.compile(r"^\s*(\d+):\s*(\d+)\s+\[\s*\d+:\s*\d+\]\s+@\s+(.*)$")
-    map_re = re.compile(r"^([0-9a-fA-F]+)-([0-9a-fA-F]+)\s+(\S+)\s+([0-9a-fA-F]+)\s+\S+\s+\S+\s*(.*)$")
+    map_re = re.compile(
+        r"^([0-9a-fA-F]+)-([0-9a-fA-F]+)\s+(\S+)\s+([0-9a-fA-F]+)\s+\S+\s+\S+\s*(.*)$"
+    )
 
     with open(path, "r", encoding="utf-8", errors="replace") as f_in:
         for raw_line in f_in:
@@ -68,7 +77,9 @@ def parse_heap_file(path: str, binary_basename: str) -> Tuple[Dict[Tuple[int, ..
                 if not m_sample:
                     continue
                 inuse_bytes = int(m_sample.group(2))
-                pcs = tuple(int(tok, 16) for tok in m_sample.group(3).split() if tok.startswith("0x"))
+                pcs = tuple(
+                    int(tok, 16) for tok in m_sample.group(3).split() if tok.startswith("0x")
+                )
                 if pcs:
                     stacks[pcs] = stacks.get(pcs, 0) + inuse_bytes
             else:
@@ -79,9 +90,37 @@ def parse_heap_file(path: str, binary_basename: str) -> Tuple[Dict[Tuple[int, ..
                 perms = m_map.group(3)
                 file_off = int(m_map.group(4), 16)
                 pathname = m_map.group(5).strip()
-                if "x" in perms and pathname.endswith(binary_basename) and load_bias == 0:
-                    load_bias = start_addr - file_off
-    return stacks, load_bias
+                if pathname.endswith(binary_basename):
+                    if file_off == 0 and zero_off_bias == 0:
+                        zero_off_bias = start_addr
+                    if "x" in perms and exec_bias == 0:
+                        exec_bias = start_addr - file_off
+    return stacks, (zero_off_bias or exec_bias)
+
+
+def load_nm_table(binary: str, nm_tool: Optional[str]) -> Tuple[List[int], List[str]]:
+    if not nm_tool:
+        return [], []
+    proc = subprocess.run(
+        [nm_tool, "-C", "--defined-only", "--numeric-sort", binary],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    addrs: List[int] = []
+    names: List[str] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            addr = int(parts[0], 16)
+        except ValueError:
+            continue
+        if parts[1] in ("T", "t", "W", "w"):
+            addrs.append(addr)
+            names.append(parts[2].strip())
+    return addrs, names
 
 
 def symbolize_pcs(binary: str, symbolizer: str, file_addrs: List[int]) -> Dict[int, str]:
@@ -137,6 +176,7 @@ def first_app_frame(pcs: Tuple[int, ...], load_bias: int, sym_map: Dict[int, str
 def diff_snapshots(
     binary: str,
     symbolizer: Optional[str],
+    nm_table: Tuple[List[int], List[str]],
     early_path: str,
     late_path: str,
     delta_min: float,
@@ -161,6 +201,14 @@ def diff_snapshots(
     sym_map: Dict[int, str] = {}
     if symbolizer and addr_set:
         sym_map = symbolize_pcs(binary, symbolizer, sorted(addr_set))
+    nm_addrs, nm_names = nm_table
+    if nm_addrs and addr_set:
+        for adj in addr_set:
+            cur = sym_map.get(adj, "??")
+            if cur == "??" or cur.startswith("0x"):
+                idx = bisect.bisect_right(nm_addrs, adj) - 1
+                if idx >= 0 and (adj - nm_addrs[idx]) < 0x100000:
+                    sym_map[adj] = nm_names[idx]
 
     by_site: Dict[str, int] = {}
     total_early = sum(early_stacks.values())
@@ -192,7 +240,23 @@ def main() -> int:
     parser.add_argument("--outputs-dir", required=True)
     args = parser.parse_args()
 
-    symbolizer = find_tool(["llvm-symbolizer", "llvm-symbolizer-15", "llvm-symbolizer-14"])
+    symbolizer = find_tool(
+        [
+            "llvm-symbolizer",
+            "llvm-symbolizer-15",
+            "llvm-symbolizer-14",
+            "/opt/px_dev/tools/clang-*/bin/llvm-symbolizer",
+        ]
+    )
+    nm_tool = find_tool(
+        [
+            "llvm-nm",
+            "llvm-nm-15",
+            "/opt/px_dev/tools/clang-*/bin/llvm-nm",
+            "nm",
+        ]
+    )
+    nm_table = load_nm_table(args.binary, nm_tool)
     pprof_bin = find_tool(["pprof", "google-pprof", "/opt/px_dev/tools/gperftools/bin/pprof"])
 
     labeled = []
@@ -217,7 +281,7 @@ def main() -> int:
                 pairs.append(pair)
         for (t0, p0), (t1, p1) in pairs:
             dt_min = max((t1 - t0) / 60.0, 1.0 / 60.0)
-            sections.append(diff_snapshots(args.binary, symbolizer, p0, p1, dt_min))
+            sections.append(diff_snapshots(args.binary, symbolizer, nm_table, p0, p1, dt_min))
 
     if pprof_bin and len(labeled) >= 2:
         env = dict(os.environ)

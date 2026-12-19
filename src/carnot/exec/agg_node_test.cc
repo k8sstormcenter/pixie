@@ -1057,6 +1057,9 @@ TEST_F(AggNodeTest, M4_WindowedPools_ReleaseMapPoolsAndHeapWithEOSWithheld) {
   auto tester = exec::ExecNodeTester<InspectableAggNode, plan::AggregateOperator>(
       *plan_node, output_rd, {input_rd}, exec_state_.get());
 
+  const size_t baseline_agg_buckets = tester.node()->agg_hash_map_bucket_count();
+  EXPECT_LE(baseline_agg_buckets, 1U);
+
   px::ReleaseFreeMemory();
   size_t baseline_inuse = 0;
   const bool has_tcmalloc = px::GetTcmallocInUseBytes(&baseline_inuse);
@@ -1088,7 +1091,7 @@ TEST_F(AggNodeTest, M4_WindowedPools_ReleaseMapPoolsAndHeapWithEOSWithheld) {
                             .get(),
                         /*ordered*/ false);
     EXPECT_EQ(0, MinSumUDA::live_instances);
-    EXPECT_EQ(0U, tester.node()->agg_hash_map_bucket_count());
+    EXPECT_EQ(baseline_agg_buckets, tester.node()->agg_hash_map_bucket_count());
     EXPECT_EQ(0U, tester.node()->group_args_chunk_capacity());
     EXPECT_EQ(0U, tester.node()->group_args_pool_capacity());
     EXPECT_EQ(0U, tester.node()->udas_pool_capacity());

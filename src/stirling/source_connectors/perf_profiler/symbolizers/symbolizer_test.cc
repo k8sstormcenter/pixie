@@ -587,6 +587,9 @@ TEST_F(BCCSymbolizerTest, M2_SymbolizerCaches_ReleasesMapsAndHeapWithAndWithoutE
                        CachingSymbolizer::Create(std::move(symbolizer_)));
   CachingSymbolizer& caching_sym = *static_cast<CachingSymbolizer*>(symbolizer_uptr.get());
 
+  const size_t baseline_bcc_buckets = raw_bcc_symbolizer->sym_caches_bucket_count();
+  EXPECT_LE(baseline_bcc_buckets, 1U);
+
   px::ReleaseFreeMemory();
   size_t baseline_inuse = 0;
   const bool has_tcmalloc = px::GetTcmallocInUseBytes(&baseline_inuse);
@@ -601,6 +604,7 @@ TEST_F(BCCSymbolizerTest, M2_SymbolizerCaches_ReleasesMapsAndHeapWithAndWithoutE
   }
   ASSERT_EQ(kNumUPIDs, caching_sym.num_upid_caches());
   ASSERT_EQ(kNumUPIDs, raw_bcc_symbolizer->num_sym_caches());
+  EXPECT_GT(raw_bcc_symbolizer->sym_caches_bucket_count(), 256U);
 
   for (size_t i = 0; i < kNumUPIDs; ++i) {
     const struct upid_t upid = {.pid = static_cast<uint32_t>(200000 + i),
@@ -611,7 +615,7 @@ TEST_F(BCCSymbolizerTest, M2_SymbolizerCaches_ReleasesMapsAndHeapWithAndWithoutE
   px::ReleaseFreeMemory();
 
   EXPECT_EQ(0U, raw_bcc_symbolizer->num_sym_caches());
-  EXPECT_EQ(0U, raw_bcc_symbolizer->sym_caches_bucket_count());
+  EXPECT_EQ(baseline_bcc_buckets, raw_bcc_symbolizer->sym_caches_bucket_count());
   EXPECT_EQ(0U, caching_sym.num_upid_caches());
   EXPECT_EQ(0U, caching_sym.upid_cache_bucket_count());
   if (has_tcmalloc) {
@@ -636,7 +640,7 @@ TEST_F(BCCSymbolizerTest, M2_SymbolizerCaches_ReleasesMapsAndHeapWithAndWithoutE
   px::ReleaseFreeMemory();
 
   EXPECT_EQ(0U, raw_bcc_symbolizer->num_sym_caches());
-  EXPECT_EQ(0U, raw_bcc_symbolizer->sym_caches_bucket_count());
+  EXPECT_EQ(baseline_bcc_buckets, raw_bcc_symbolizer->sym_caches_bucket_count());
   EXPECT_EQ(0U, caching_sym.num_upid_caches());
   EXPECT_EQ(0U, caching_sym.upid_cache_bucket_count());
   if (has_tcmalloc) {

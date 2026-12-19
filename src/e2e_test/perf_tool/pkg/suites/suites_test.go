@@ -25,6 +25,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	pb "px.dev/pixie/src/e2e_test/perf_tool/experimentpb"
 )
 
 func TestProcessStormSuite(t *testing.T) {
@@ -74,13 +76,40 @@ func TestProcessStormSuite(t *testing.T) {
 	assert.Equal(t, PEMNATSMetricsRecorderName, promSpec.Name)
 	assert.Equal(t, int32(4222), promSpec.Port)
 	assert.Equal(t, map[string]string{
-		"proc_fork_events_lost":      "proc_fork_events_lost",
-		"proc_exit_events_lost":      "proc_exit_events_lost",
-		"cgroup_events_lost":         "cgroup_events_lost",
-		"proc_exit_cgroup_throttled": "proc_exit_cgroup_throttled",
-		"proc_fork_cgroup_throttled": "proc_fork_cgroup_throttled",
-		"table_batches_expired":      "pem_prom_table_batches_expired",
+		"proc_fork_events_lost":                 "proc_fork_events_lost",
+		"proc_exit_events_lost":                 "proc_exit_events_lost",
+		"cgroup_events_lost":                    "cgroup_events_lost",
+		"proc_exit_cgroup_throttled":            "proc_exit_cgroup_throttled",
+		"proc_fork_cgroup_throttled":            "proc_fork_cgroup_throttled",
+		"table_batches_expired":                 "pem_prom_table_batches_expired",
+		"mds_tracked_pids":                      "mds_tracked_pids",
+		"mds_dead_pids":                         "mds_dead_pids",
+		"mds_pid_cap_evictions_total":           "mds_pid_cap_evictions_total",
+		"mds_tracked_cgroups":                   "mds_tracked_cgroups",
+		"mds_cgroup_cap_evictions_total":        "mds_cgroup_cap_evictions_total",
+		"proc_exit_cached_cgroups":              "proc_exit_cached_cgroups",
+		"proc_exit_cgroup_cap_evictions_total":  "proc_exit_cgroup_cap_evictions_total",
+		"profiler_symcache_entries":             "profiler_symcache_entries",
+		"profiler_symcache_cap_evictions_total": "profiler_symcache_cap_evictions_total",
+		"heap_inuse_bytes":                      "pem_prom_heap_inuse_bytes",
+		"heap_free_bytes":                       "pem_prom_heap_free_bytes",
+		"tcmalloc_pageheap_free_bytes":          "tcmalloc_pageheap_free_bytes",
+		"tcmalloc_pageheap_unmapped_bytes":      "tcmalloc_pageheap_unmapped_bytes",
 	}, promSpec.MetricNames)
+
+	// Verify 50-min withheld-exit soak and 5m-storm + 30m-settle experiments are registered.
+	soakExp, ok := exps["process-storm/soak-50m-withheld5pct"]
+	require.True(t, ok)
+	assert.Contains(t, soakExp.Tags, "parameter/withheld_exit_pct/5")
+
+	settleExp, ok := exps["process-storm/storm-5m-1000rps-settle-30m"]
+	require.True(t, ok)
+	assert.Contains(t, settleExp.Tags, "parameter/exec_rate_per_sec/1000")
+	var actionTypes []pb.ActionType
+	for _, act := range settleExp.RunSpec.Actions {
+		actionTypes = append(actionTypes, act.Type)
+	}
+	assert.Contains(t, actionTypes, pb.STOP_WORKLOADS)
 
 	// Verify manifest exists on disk and contains expected namespace and env var.
 	manifestPath := filepath.Join("manifests", "process_storm.yaml")
@@ -89,4 +118,43 @@ func TestProcessStormSuite(t *testing.T) {
 	content := string(data)
 	assert.Contains(t, content, "px-process-storm")
 	assert.Contains(t, content, "NUM_WORKERS")
+	assert.Contains(t, content, "WITHHELD_EXIT_PCT")
+}
+
+func TestProcessStormLeakKPIs(t *testing.T) {
+	kpis := ProcessStormLeakKPIs()
+	require.Len(t, kpis, 20)
+
+	seenNames := make(map[string]bool)
+	dimsPerSite := make(map[string]map[LeakKPIDimension]bool)
+	for _, row := range kpis {
+		require.NotEmpty(t, row.Name)
+		require.False(t, seenNames[row.Name], "duplicate KPI name %s", row.Name)
+		seenNames[row.Name] = true
+		require.NotEmpty(t, row.Site)
+		require.NotEmpty(t, row.Definition)
+		require.NotEmpty(t, row.Source)
+		require.NotEmpty(t, row.Experiment)
+		assert.Nil(t, row.GateThreshold, "gate threshold for %s must come from Buildagent, not hardcoded", row.Name)
+
+		if dimsPerSite[row.Site] == nil {
+			dimsPerSite[row.Site] = make(map[LeakKPIDimension]bool)
+		}
+		dimsPerSite[row.Site][row.Dimension] = true
+	}
+
+	expectedSites := []string{
+		"M1_mds_pids_by_upid",
+		"M2_profiler_symcaches",
+		"M4_tcmalloc_pageheap_and_query_pools",
+		"M5a_mds_cids_by_cgroup_id",
+		"M5b_proc_exit_cgroup_paths",
+	}
+	for _, site := range expectedSites {
+		require.Contains(t, dimsPerSite, site)
+		assert.True(t, dimsPerSite[site][KPIDimEntriesNow])
+		assert.True(t, dimsPerSite[site][KPIDimSoakBytesPerMinSlope])
+		assert.True(t, dimsPerSite[site][KPIDimPostStorm30mRSSDelta])
+		assert.True(t, dimsPerSite[site][KPIDimCapForcedEvictions])
+	}
 }

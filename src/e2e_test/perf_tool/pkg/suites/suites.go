@@ -170,6 +170,13 @@ func processStormSuite() map[string]*pb.ExperimentSpec {
 		"process-storm/16w": ProcessStormExperiment(
 			numWorkers, httpNumConns, httpTargetRPS, defaultMetricPeriod, preDur, dur,
 		),
+		"process-storm/soak-50m-withheld5pct": ProcessStormWithheldSoakExperiment(
+			numWorkers, 200, 5, httpNumConns, httpTargetRPS, defaultMetricPeriod, preDur, 50*time.Minute,
+		),
+		"process-storm/storm-5m-1000rps-settle-30m": ProcessStormBurstAndSettleExperiment(
+			numWorkers, 1000, httpNumConns, httpTargetRPS, defaultMetricPeriod,
+			preDur, 2*time.Minute, 5*time.Minute, 30*time.Minute,
+		),
 	}
 	for _, e := range exps {
 		addTags(e, "suite/process-storm")

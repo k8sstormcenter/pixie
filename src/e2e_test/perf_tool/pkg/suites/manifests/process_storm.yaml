@@ -21,6 +21,8 @@ metadata:
   namespace: px-process-storm
 data:
   NUM_WORKERS: "16"
+  EXEC_RATE_PER_SEC: "0"
+  WITHHELD_EXIT_PCT: "0"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -51,9 +53,29 @@ spec:
           pids=""
           trap 'kill $pids 2>/dev/null; kill 0 2>/dev/null; exit 0' TERM INT
           workers="${NUM_WORKERS:-16}"
+          withheld_pct="${WITHHELD_EXIT_PCT:-0}"
+          rate_per_sec="${EXEC_RATE_PER_SEC:-0}"
+          sleep_s="0"
+          if [ "$rate_per_sec" -gt 0 ] && [ "$workers" -gt 0 ]; then
+            sleep_s="$(awk -v w="$workers" -v r="$rate_per_sec" 'BEGIN{printf "%.4f", w/r}')"
+          fi
           i=0
           while [ "$i" -lt "$workers" ]; do
-            (trap 'exit 0' TERM INT; while true; do /bin/true; done) &
+            (
+              trap 'exit 0' TERM INT
+              n=0
+              while true; do
+                n=$((n + 1))
+                if [ "$withheld_pct" -gt 0 ] && [ $((n % 100)) -lt "$withheld_pct" ]; then
+                  (sleep 30) &
+                else
+                  /bin/true
+                fi
+                if [ "$sleep_s" != "0" ]; then
+                  sleep "$sleep_s"
+                fi
+              done
+            ) &
             pids="$pids $!"
             i=$((i + 1))
           done

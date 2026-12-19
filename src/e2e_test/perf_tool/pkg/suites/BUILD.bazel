@@ -22,6 +22,7 @@ go_library(
     srcs = [
         "clusters.go",
         "experiments.go",
+        "kpis.go",
         "metrics.go",
         "suites.go",
         "workloads.go",
@@ -50,6 +51,7 @@ pl_go_test(
     srcs = ["suites_test.go"],
     embed = [":suites"],
     deps = [
+        "//src/e2e_test/perf_tool/experimentpb:experiment_pl_go_proto",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
     ],

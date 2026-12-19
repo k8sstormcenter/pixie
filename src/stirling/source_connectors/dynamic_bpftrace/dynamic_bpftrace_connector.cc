@@ -27,7 +27,13 @@
 #include <absl/memory/memory.h>
 #include <absl/strings/ascii.h>
 
+#include "src/common/metrics/metrics.h"
 #include "src/shared/types/typespb/wrapper/types_pb_wrapper.h"
+
+DEFINE_int64(stirling_dynamic_bpftrace_max_events_per_min,
+             gflags::Int64FromEnv("PL_STIRLING_DYNAMIC_BPFTRACE_MAX_EVENTS_PER_MIN", 100000),
+             "Maximum events per 60-second window accepted by a single DynamicBPFTraceConnector "
+             "(<= 0 disables rate cap).");
 
 namespace px {
 namespace stirling {
@@ -160,8 +166,14 @@ DynamicBPFTraceConnector::DynamicBPFTraceConnector(
     std::string_view source_name, std::unique_ptr<DynamicDataTableSchema> table_schema,
     std::unique_ptr<bpf_tools::BPFTraceWrapper> bpftrace)
     : SourceConnector(source_name, ArrayView<DataTableSchema>(&table_schema->Get(), 1)),
+      name_(source_name),
+      table_name_(table_schema->Get().name()),
       table_schema_(std::move(table_schema)),
-      bpftrace_(std::move(bpftrace)) {}
+      bpftrace_(std::move(bpftrace)),
+      events_throttled_counter_(
+          BuildCounterFamily("dynamic_bpftrace_events_throttled_total",
+                             "Count of dynamic bpftrace events throttled by per-connector rate cap")
+              .Add({{"table", table_name_}})) {}
 
 namespace {
 
@@ -264,7 +276,33 @@ std::string ResolveInet(int af, const uint8_t* inet) {
 
 }  // namespace
 
+bool DynamicBPFTraceConnector::ShouldThrottleEvent(uint64_t now_ns) {
+  const int64_t max_per_min = FLAGS_stirling_dynamic_bpftrace_max_events_per_min;
+  if (max_per_min <= 0) {
+    return false;
+  }
+  if (rate_window_start_ns_ == 0 || now_ns < rate_window_start_ns_ ||
+      (now_ns - rate_window_start_ns_) >= kRateWindowNS) {
+    rate_window_start_ns_ = now_ns;
+    events_in_window_ = 0;
+  }
+  if (events_in_window_ >= static_cast<uint64_t>(max_per_min)) {
+    ++throttled_events_total_;
+    events_throttled_counter_.Increment();
+    return true;
+  }
+  ++events_in_window_;
+  return false;
+}
+
 void DynamicBPFTraceConnector::HandleEvent(uint8_t* data) {
+  HandleEventAt(data, CurrentSteadyTimeNS());
+}
+
+void DynamicBPFTraceConnector::HandleEventAt(uint8_t* data, uint64_t now_ns) {
+  if (ShouldThrottleEvent(now_ns)) {
+    return;
+  }
   DataTable::DynamicRecordBuilder r(data_table_);
 
   const auto& columns = table_schema_->Get().elements();

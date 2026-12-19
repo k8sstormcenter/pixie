@@ -118,6 +118,20 @@ pl_cc_test(
 )
 
 pl_cc_test(
+    name = "exec_test",
+    srcs = ["exec_test.cc"],
+    deps = [
+        ":cc_library",
+        ":test_utils",
+        "//src/common/event:cc_library",
+        "//src/common/metrics:cc_library",
+        "//src/common/testing/event:cc_library",
+        "//src/common/uuid:cc_library",
+        "@com_github_rlyeh_sole//:sole",
+    ],
+)
+
+pl_cc_test(
     name = "registration_test",
     timeout = "moderate",
     srcs = ["registration_test.cc"],

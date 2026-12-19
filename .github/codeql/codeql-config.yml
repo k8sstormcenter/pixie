@@ -1,8 +1,7 @@
 ---
 name: "Pixie Production Security"
 
-queries:
-- uses: security-default
+disable-default-queries: false
 
 query-filters:
 - exclude:

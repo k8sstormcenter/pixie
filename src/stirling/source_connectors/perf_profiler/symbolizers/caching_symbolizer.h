@@ -18,7 +18,9 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <utility>
 
 #include "src/stirling/source_connectors/perf_profiler/symbol_cache/symbol_cache.h"
 #include "src/stirling/source_connectors/perf_profiler/symbolizers/symbolizer.h"
@@ -33,6 +35,8 @@ namespace stirling {
  */
 class CachingSymbolizer : public Symbolizer {
  public:
+  using UPIDLivenessFn = std::function<bool(const struct upid_t&)>;
+
   static StatusOr<std::unique_ptr<Symbolizer>> Create(std::unique_ptr<Symbolizer> inner_symbolizer);
 
   profiler::SymbolizerFn GetSymbolizerFn(const struct upid_t& upid) override;
@@ -41,10 +45,14 @@ class CachingSymbolizer : public Symbolizer {
   void IterationPreTick() override;
   void IterationPostTick() override;
   size_t PerformEvictions();
+  size_t ReapDeadUPIDs();
+  void SetUPIDLivenessFn(UPIDLivenessFn fn) { upid_liveness_fn_ = std::move(fn); }
 
   int64_t stat_accesses() const { return stat_accesses_; }
   int64_t stat_hits() const { return stat_hits_; }
   uint64_t GetNumberOfSymbolsCached() const;
+  size_t num_upid_caches() const { return symbol_caches_.size(); }
+  size_t upid_cache_bucket_count() const { return symbol_caches_.bucket_count(); }
   bool Uncacheable(const struct upid_t& /*upid*/) override { return false; }
 
  private:
@@ -55,6 +63,7 @@ class CachingSymbolizer : public Symbolizer {
   std::unique_ptr<Symbolizer> symbolizer_;
 
   absl::flat_hash_map<struct upid_t, std::unique_ptr<SymbolCache>> symbol_caches_;
+  UPIDLivenessFn upid_liveness_fn_;
 
   int64_t stat_accesses_ = 0;
   int64_t stat_hits_ = 0;

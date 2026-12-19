@@ -18,8 +18,10 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -387,6 +389,16 @@ class AgentMetadataState : NotCopyable {
   }
 
   static constexpr size_t kMaxProcessParents = 1 << 17;
+  static constexpr size_t kMaxTrackedCgroups = 16384;
+
+  enum class CgroupLivenessState {
+    kLiveNonEmpty,
+    kDeadOrEmpty,
+    kUnverifiable,
+  };
+
+  using UPIDLivenessFn = std::function<bool(const UPID&, const PIDInfo*)>;
+  using CgroupCIDStateFn = std::function<CgroupLivenessState(uint64_t cgroup_id, const CID& cid)>;
   static constexpr int kMaxAncestryDepth = 32;
 
   void AddProcessParent(UPID upid, UPID parent_upid);
@@ -428,7 +440,18 @@ class AgentMetadataState : NotCopyable {
 
   void CleanupExpiredPIDs(int64_t now, int64_t retention_time_ns, size_t max_stopped_pids = 0);
 
+  size_t ReapDeadPIDsByLiveness(int64_t now, const UPIDLivenessFn& is_alive);
+
+  size_t PruneDeadContainerCgroups(const CgroupCIDStateFn& state_fn,
+                                   size_t max_tracked_cgroups = kMaxTrackedCgroups);
+
   size_t NumTrackedCgroups() const { return cids_by_cgroup_id_.size(); }
+  size_t pids_by_upid_bucket_count() const { return pids_by_upid_.bucket_count(); }
+  size_t parent_upids_bucket_count() const { return parent_upids_.bucket_count(); }
+  size_t process_cids_bucket_count() const { return process_cids_.bucket_count(); }
+  size_t cids_by_cgroup_id_bucket_count() const { return cids_by_cgroup_id_.bucket_count(); }
+  uint64_t pid_cap_evictions_total() const { return pid_cap_evictions_total_; }
+  uint64_t cgroup_cap_evictions_total() const { return cgroup_cap_evictions_total_; }
 
   const absl::flat_hash_map<UPID, PIDInfoUPtr>& pids_by_upid() const { return pids_by_upid_; }
 
@@ -485,8 +508,11 @@ class AgentMetadataState : NotCopyable {
   absl::flat_hash_map<UPID, UPID> parent_upids_;
   std::deque<UPID> parent_upid_order_;
   absl::flat_hash_map<uint64_t, CID> cids_by_cgroup_id_;
+  std::deque<uint64_t> cgroup_id_order_;
   absl::flat_hash_map<UPID, CID> process_cids_;
   std::deque<UPID> process_cid_order_;
+  uint64_t pid_cap_evictions_total_ = 0;
+  uint64_t cgroup_cap_evictions_total_ = 0;
 };
 
 }  // namespace md

@@ -19,6 +19,8 @@
 #include "src/stirling/source_connectors/proc_exit/proc_exit_connector.h"
 
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
@@ -26,7 +28,9 @@
 
 #include <absl/container/flat_hash_map.h>
 
+#include "src/common/fs/temp_dir.h"
 #include "src/common/metrics/metrics.h"
+#include "src/common/perf/tcmalloc.h"
 #include "src/common/testing/testing.h"
 #include "src/stirling/core/connector_context.h"
 #include "src/stirling/core/data_tables.h"
@@ -214,46 +218,184 @@ class RecordingCgroupContext : public StandaloneContext {
 
 }  // namespace
 
-TEST(ProcExitConnectorUnitTest, TrackedCgroupPathsBoundedWhenRmdirMissed) {
+TEST(ProcExitConnectorUnitTest, M5_CgroupPaths_ReleasesMapAndHeapWithAndWithoutRmdir) {
   TestOnlyResetMetricsRegistry();
 
-  auto connector = ProcExitConnector::Create("test_proc_exit_cgroup_cap");
+  fs::TempDir temp_cgroup_root;
+  auto connector = ProcExitConnector::Create("test_proc_exit_m5_release");
   ASSERT_NE(nullptr, connector);
   auto* proc_connector = static_cast<ProcExitConnector*>(connector.get());
+  proc_connector->SetCgroupRootPathForTesting(temp_cgroup_root.path());
 
   RecordingCgroupContext context;
   DataTables data_tables{ProcExitConnector::kTables};
   connector->set_data_tables(data_tables.tables());
 
-  const size_t total = ProcExitConnector::kMaxTrackedCgroups + 128;
-  for (size_t i = 1; i <= total; ++i) {
-    cgroup_event_t cg_event{};
-    cg_event.cgroup_id = i;
-    cg_event.removed = false;
-    const std::string path = absl::StrCat("/kubepods/pod-", i);
-    std::strncpy(cg_event.path, path.c_str(), sizeof(cg_event.path) - 1);
-    proc_connector->AcceptCgroupEvent(cg_event);
+  constexpr size_t kNumCgroups = 1000;
+  constexpr size_t kHeapToleranceBytes = 128 * 1024;
+
+  px::ReleaseFreeMemory();
+  size_t baseline_inuse = 0;
+  const bool has_tcmalloc = px::GetTcmallocInUseBytes(&baseline_inuse);
+
+  // Cycle 1: N create + explicit cgroup_rmdir events + directory removal.
+  for (size_t i = 1; i <= kNumCgroups; ++i) {
+    const std::string rel = absl::StrCat("/kubepods/cycle1/pod-", i);
+    const std::filesystem::path dir = temp_cgroup_root.path() / absl::StripPrefix(rel, "/");
+    std::filesystem::create_directories(dir);
+    {
+      std::ofstream ofs(dir / "cgroup.procs");
+      ofs << (10000 + i) << "\n";
+    }
+    cgroup_event_t mkdir_ev{};
+    mkdir_ev.cgroup_id = i;
+    mkdir_ev.removed = false;
+    std::strncpy(mkdir_ev.path, rel.c_str(), sizeof(mkdir_ev.path) - 1);
+    proc_connector->AcceptCgroupEvent(mkdir_ev);
+  }
+  connector->TransferData(&context);
+  ASSERT_EQ(kNumCgroups, proc_connector->NumTrackedCgroups());
+
+  for (size_t i = 1; i <= kNumCgroups; ++i) {
+    const std::string rel = absl::StrCat("kubepods/cycle1/pod-", i);
+    std::filesystem::remove_all(temp_cgroup_root.path() / rel);
+    cgroup_event_t rmdir_ev{};
+    rmdir_ev.cgroup_id = i;
+    rmdir_ev.removed = true;
+    proc_connector->AcceptCgroupEvent(rmdir_ev);
+  }
+  connector->TransferData(&context);
+  connector->TransferData(&context);
+  proc_connector->PruneDeadCgroups();
+  px::ReleaseFreeMemory();
+
+  EXPECT_EQ(0U, proc_connector->NumTrackedCgroups());
+  EXPECT_EQ(0U, proc_connector->TrackedCgroupsBucketCount());
+  EXPECT_DOUBLE_EQ(0.0, proc_connector->CgroupCapEvictionsCount());
+  if (has_tcmalloc) {
+    size_t after_rmdir_inuse = 0;
+    ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_rmdir_inuse));
+    EXPECT_LE(after_rmdir_inuse, baseline_inuse + kHeapToleranceBytes);
   }
 
-  proc_exit_event_t evicted_exit{};
-  evicted_exit.timestamp_ns = 1000;
-  evicted_exit.upid.pid = 5001;
-  evicted_exit.upid.start_time_ticks = 10;
-  evicted_exit.cgroup_id = 1;
-  proc_connector->AcceptProcExitEvent(evicted_exit);
-
-  proc_exit_event_t retained_exit{};
-  retained_exit.timestamp_ns = 1001;
-  retained_exit.upid.pid = 5002;
-  retained_exit.upid.start_time_ticks = 11;
-  retained_exit.cgroup_id = total;
-  proc_connector->AcceptProcExitEvent(retained_exit);
-
+  // Cycle 2: N create with cgroup_rmdir WITHHELD (half emptied cgroup.procs, half removed dir).
+  for (size_t i = 1; i <= kNumCgroups; ++i) {
+    const std::string rel = absl::StrCat("/kubepods/cycle2/pod-", i);
+    const std::filesystem::path dir = temp_cgroup_root.path() / absl::StripPrefix(rel, "/");
+    std::filesystem::create_directories(dir);
+    {
+      std::ofstream ofs(dir / "cgroup.procs");
+      if (i % 2 == 0) {
+        // Empty cgroup.procs (all processes exited, rmdir withheld).
+        ofs << "";
+      } else {
+        ofs << (20000 + i) << "\n";
+      }
+    }
+    if (i % 2 == 1) {
+      // Directory gone on disk with rmdir event withheld.
+      std::filesystem::remove_all(dir);
+    }
+    cgroup_event_t mkdir_ev{};
+    mkdir_ev.cgroup_id = 100000 + i;
+    mkdir_ev.removed = false;
+    std::strncpy(mkdir_ev.path, rel.c_str(), sizeof(mkdir_ev.path) - 1);
+    proc_connector->AcceptCgroupEvent(mkdir_ev);
+  }
   connector->TransferData(&context);
+  ASSERT_EQ(kNumCgroups, proc_connector->NumTrackedCgroups());
 
-  EXPECT_EQ(ProcExitConnector::kMaxTrackedCgroups, proc_connector->NumTrackedCgroups());
-  EXPECT_EQ("", context.PathFor(1));
-  EXPECT_EQ(absl::StrCat("/kubepods/pod-", total), context.PathFor(total));
+  // Advance periodic existence-check sweep without any cgroup_rmdir events.
+  for (uint64_t tick = 0; tick < ProcExitConnector::kCgroupExistenceSweepTicks; ++tick) {
+    connector->TransferData(&context);
+  }
+  px::ReleaseFreeMemory();
+
+  EXPECT_EQ(0U, proc_connector->NumTrackedCgroups());
+  EXPECT_EQ(0U, proc_connector->TrackedCgroupsBucketCount());
+  EXPECT_DOUBLE_EQ(0.0, proc_connector->CgroupCapEvictionsCount());
+  if (has_tcmalloc) {
+    size_t after_withheld_inuse = 0;
+    ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_withheld_inuse));
+    EXPECT_LE(after_withheld_inuse, baseline_inuse + kHeapToleranceBytes);
+  }
+}
+
+TEST(ProcExitConnectorUnitTest, RulingC_LiveNonEmptyCgroupNeverPrunedPastTTLOrCap) {
+  TestOnlyResetMetricsRegistry();
+
+  fs::TempDir temp_cgroup_root;
+  auto connector = ProcExitConnector::Create("test_proc_exit_ruling_c_negative");
+  ASSERT_NE(nullptr, connector);
+  auto* proc_connector = static_cast<ProcExitConnector*>(connector.get());
+  proc_connector->SetCgroupRootPathForTesting(temp_cgroup_root.path());
+  proc_connector->SetMaxTrackedCgroupsForTesting(4);
+
+  RecordingCgroupContext context;
+  DataTables data_tables{ProcExitConnector::kTables};
+  connector->set_data_tables(data_tables.tables());
+
+  // Create 8 live cgroups (each still holding PID 4242 in cgroup.procs) + 8 empty cgroups.
+  for (size_t i = 1; i <= 8; ++i) {
+    const std::string live_rel = absl::StrCat("/kubepods/live/pod-", i);
+    const std::filesystem::path live_dir =
+        temp_cgroup_root.path() / absl::StripPrefix(live_rel, "/");
+    std::filesystem::create_directories(live_dir);
+    {
+      std::ofstream ofs(live_dir / "cgroup.procs");
+      ofs << "4242\n";
+    }
+    cgroup_event_t live_ev{};
+    live_ev.cgroup_id = i;
+    live_ev.removed = false;
+    std::strncpy(live_ev.path, live_rel.c_str(), sizeof(live_ev.path) - 1);
+    proc_connector->AcceptCgroupEvent(live_ev);
+
+    const std::string empty_rel = absl::StrCat("/kubepods/empty/pod-", i);
+    const std::filesystem::path empty_dir =
+        temp_cgroup_root.path() / absl::StripPrefix(empty_rel, "/");
+    std::filesystem::create_directories(empty_dir);
+    {
+      std::ofstream ofs(empty_dir / "cgroup.procs");
+      ofs << "\n";
+    }
+    cgroup_event_t empty_ev{};
+    empty_ev.cgroup_id = 100 + i;
+    empty_ev.removed = false;
+    std::strncpy(empty_ev.path, empty_rel.c_str(), sizeof(empty_ev.path) - 1);
+    proc_connector->AcceptCgroupEvent(empty_ev);
+  }
+
+  // Also insert 3 unverifiable (empty path) entries to verify last-resort cap counts ONLY
+  // non-verified evictions while NEVER evicting any of the 8 live non-empty cgroups!
+  for (size_t u = 1; u <= 3; ++u) {
+    cgroup_event_t unverified_ev{};
+    unverified_ev.cgroup_id = 900 + u;
+    unverified_ev.removed = false;
+    proc_connector->AcceptCgroupEvent(unverified_ev);
+  }
+
+  for (uint64_t tick = 0; tick <= ProcExitConnector::kCgroupExistenceSweepTicks * 2; ++tick) {
+    connector->TransferData(&context);
+  }
+
+  // All 8 empty cgroups pruned via normal existence check; all 3 unverifiable cgroups evicted via
+  // last-resort cap (counted = 3); ALL 8 live non-empty cgroups MUST remain despite cap = 4!
+  EXPECT_EQ(8U, proc_connector->NumTrackedCgroups());
+  EXPECT_DOUBLE_EQ(3.0, proc_connector->CgroupCapEvictionsCount());
+
+  for (size_t i = 1; i <= 8; ++i) {
+    proc_exit_event_t ex{};
+    ex.timestamp_ns = 2000 + i;
+    ex.upid.pid = static_cast<uint32_t>(6000 + i);
+    ex.upid.start_time_ticks = 20 + i;
+    ex.cgroup_id = i;
+    proc_connector->AcceptProcExitEvent(ex);
+  }
+  connector->TransferData(&context);
+  for (size_t i = 1; i <= 8; ++i) {
+    EXPECT_EQ(absl::StrCat("/kubepods/live/pod-", i), context.PathFor(i));
+  }
 }
 
 }  // namespace proc_exit_tracer

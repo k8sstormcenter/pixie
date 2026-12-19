@@ -578,6 +578,23 @@ Status K8sMetadataState::CleanupExpiredMetadata(int64_t now, int64_t retention_t
   return Status::OK();
 }
 
+namespace {
+
+template <typename MapType>
+void CompactMapIfSparse(MapType* map) {
+  if (map->empty()) {
+    if (map->bucket_count() > 0) {
+      map->rehash(0);
+    }
+    return;
+  }
+  if (map->bucket_count() > 64 && map->size() * 4 < map->bucket_count()) {
+    map->rehash(map->size());
+  }
+}
+
+}  // namespace
+
 void AgentMetadataState::CleanupExpiredPIDs(int64_t now, int64_t retention_time_ns,
                                             size_t max_stopped_pids) {
   for (auto iter = pids_by_upid_.begin(); iter != pids_by_upid_.end();) {
@@ -614,19 +631,117 @@ void AgentMetadataState::CleanupExpiredPIDs(int64_t now, int64_t retention_time_
       for (size_t i = 0; i < num_to_evict; ++i) {
         pids_by_upid_.erase(stopped_pids[i].second);
       }
+      pid_cap_evictions_total_ += num_to_evict;
     }
   }
 
-  if (k8s_metadata_state_ != nullptr) {
-    const auto& live_containers = k8s_metadata_state_->containers_by_id();
-    for (auto iter = cids_by_cgroup_id_.begin(); iter != cids_by_cgroup_id_.end();) {
-      if (live_containers.contains(iter->second)) {
-        ++iter;
-        continue;
-      }
-      cids_by_cgroup_id_.erase(iter++);
+  CompactMapIfSparse(&pids_by_upid_);
+  CompactMapIfSparse(&upids_);
+}
+
+size_t AgentMetadataState::ReapDeadPIDsByLiveness(int64_t now, const UPIDLivenessFn& is_alive) {
+  if (!is_alive) {
+    return 0;
+  }
+  std::vector<UPID> dead_upids;
+  for (const auto& [upid, pid_info] : pids_by_upid_) {
+    const bool considered_running =
+        upids_.contains(upid) || (pid_info != nullptr && pid_info->stop_time_ns() == 0);
+    if (considered_running && !is_alive(upid, pid_info.get())) {
+      dead_upids.push_back(upid);
     }
   }
+  for (const UPID& upid : dead_upids) {
+    MarkUPIDAsStopped(upid, now);
+  }
+
+  for (auto iter = parent_upids_.begin(); iter != parent_upids_.end();) {
+    const UPID& upid = iter->first;
+    if (pids_by_upid_.contains(upid) || is_alive(upid, nullptr)) {
+      ++iter;
+      continue;
+    }
+    parent_upids_.erase(iter++);
+  }
+  {
+    std::deque<UPID> live_parent_order;
+    for (const UPID& upid : parent_upid_order_) {
+      if (parent_upids_.contains(upid)) {
+        live_parent_order.push_back(upid);
+      }
+    }
+    live_parent_order.shrink_to_fit();
+    parent_upid_order_.swap(live_parent_order);
+  }
+  CompactMapIfSparse(&parent_upids_);
+
+  for (auto iter = process_cids_.begin(); iter != process_cids_.end();) {
+    const UPID& upid = iter->first;
+    if (pids_by_upid_.contains(upid) || is_alive(upid, nullptr)) {
+      ++iter;
+      continue;
+    }
+    process_cids_.erase(iter++);
+  }
+  {
+    std::deque<UPID> live_cid_order;
+    for (const UPID& upid : process_cid_order_) {
+      if (process_cids_.contains(upid)) {
+        live_cid_order.push_back(upid);
+      }
+    }
+    live_cid_order.shrink_to_fit();
+    process_cid_order_.swap(live_cid_order);
+  }
+  CompactMapIfSparse(&process_cids_);
+
+  return dead_upids.size();
+}
+
+size_t AgentMetadataState::PruneDeadContainerCgroups(const CgroupCIDStateFn& state_fn,
+                                                     size_t max_tracked_cgroups) {
+  if (!state_fn) {
+    return 0;
+  }
+  size_t pruned = 0;
+  for (auto iter = cids_by_cgroup_id_.begin(); iter != cids_by_cgroup_id_.end();) {
+    if (state_fn(iter->first, iter->second) == CgroupLivenessState::kDeadOrEmpty) {
+      cids_by_cgroup_id_.erase(iter++);
+      ++pruned;
+    } else {
+      ++iter;
+    }
+  }
+
+  if (max_tracked_cgroups > 0 && cids_by_cgroup_id_.size() > max_tracked_cgroups) {
+    for (auto order_it = cgroup_id_order_.begin();
+         order_it != cgroup_id_order_.end() && cids_by_cgroup_id_.size() > max_tracked_cgroups;
+         ++order_it) {
+      auto map_it = cids_by_cgroup_id_.find(*order_it);
+      if (map_it == cids_by_cgroup_id_.end()) {
+        continue;
+      }
+      if (state_fn(map_it->first, map_it->second) == CgroupLivenessState::kLiveNonEmpty) {
+        continue;
+      }
+      cids_by_cgroup_id_.erase(map_it);
+      ++cgroup_cap_evictions_total_;
+      ++pruned;
+    }
+  }
+
+  std::deque<uint64_t> live_order;
+  absl::flat_hash_set<uint64_t> seen;
+  for (uint64_t id : cgroup_id_order_) {
+    if (cids_by_cgroup_id_.contains(id) && seen.insert(id).second) {
+      live_order.push_back(id);
+    }
+  }
+  live_order.shrink_to_fit();
+  cgroup_id_order_.swap(live_order);
+
+  CompactMapIfSparse(&cids_by_cgroup_id_);
+  return pruned;
 }
 
 std::shared_ptr<AgentMetadataState> AgentMetadataState::CloneToShared() const {
@@ -644,8 +759,11 @@ std::shared_ptr<AgentMetadataState> AgentMetadataState::CloneToShared() const {
   state->parent_upids_ = parent_upids_;
   state->parent_upid_order_ = parent_upid_order_;
   state->cids_by_cgroup_id_ = cids_by_cgroup_id_;
+  state->cgroup_id_order_ = cgroup_id_order_;
   state->process_cids_ = process_cids_;
   state->process_cid_order_ = process_cid_order_;
+  state->pid_cap_evictions_total_ = pid_cap_evictions_total_;
+  state->cgroup_cap_evictions_total_ = cgroup_cap_evictions_total_;
   return state;
 }
 
@@ -708,7 +826,11 @@ std::vector<std::pair<UPID, UPID>> AgentMetadataState::ProcessParents() const {
 }
 
 void AgentMetadataState::SetContainerCgroupID(const CID& cid, uint64_t cgroup_id) {
-  cids_by_cgroup_id_[cgroup_id] = cid;
+  auto [it, inserted] = cids_by_cgroup_id_.insert_or_assign(cgroup_id, cid);
+  PX_UNUSED(it);
+  if (inserted) {
+    cgroup_id_order_.push_back(cgroup_id);
+  }
 }
 
 void AgentMetadataState::AddProcessCgroup(UPID upid, uint64_t cgroup_id,

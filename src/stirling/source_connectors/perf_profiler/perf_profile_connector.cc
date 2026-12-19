@@ -85,6 +85,12 @@ PerfProfileConnector::PerfProfileConnector(std::string_view source_name)
       profiler_state_map_read_error_counter_(
           BuildCounter("perf_profiler_map_read_error",
                        "Count of times the perf profiler encountered a map lookup error")),
+      profiler_symcache_entries_gauge_(
+          BuildGauge("profiler_symcache_entries",
+                     "Current number of cached symbols across user and kernel symbolizers")),
+      profiler_symcache_cap_evictions_counter_(
+          BuildCounter("profiler_symcache_cap_evictions_total",
+                       "Total threshold-triggered symbol cache evictions in PerfProfileConnector")),
       stats_log_interval_(std::chrono::minutes(FLAGS_stirling_profiler_log_period_minutes) /
                           sampling_period_) {
   constexpr auto kMaxSamplingPeriod = std::chrono::milliseconds{30000};
@@ -237,12 +243,18 @@ void PerfProfileConnector::CleanupSymbolizers(const absl::flat_hash_set<md::UPID
   }
 
   if (FLAGS_stirling_profiler_cache_symbols) {
-    size_t evict_count;
+    size_t evict_count = 0;
 
     evict_count = static_cast<CachingSymbolizer*>(u_symbolizer_.get())->PerformEvictions();
+    if (evict_count > 0) {
+      profiler_symcache_cap_evictions_counter_.Increment(static_cast<double>(evict_count));
+    }
     VLOG(1) << absl::Substitute("PerfProfiler symbol cache: Evicted $0 user symbols.", evict_count);
 
     evict_count = static_cast<CachingSymbolizer*>(k_symbolizer_.get())->PerformEvictions();
+    if (evict_count > 0) {
+      profiler_symcache_cap_evictions_counter_.Increment(static_cast<double>(evict_count));
+    }
     VLOG(1) << absl::Substitute("PerfProfiler symbol cache: Evicted $0 kernel symbols.",
                                 evict_count);
   }
@@ -451,6 +463,13 @@ void PerfProfileConnector::TransferDataImpl(ConnectorContext* ctx) {
   // Cleanup the symbolizer so we don't leak memory.
   proc_tracker_.Update(ctx->GetUPIDs());
   CleanupSymbolizers(proc_tracker_.deleted_upids());
+
+  if (FLAGS_stirling_profiler_cache_symbols) {
+    const auto* u_sym = static_cast<const CachingSymbolizer*>(u_symbolizer_.get());
+    const auto* k_sym = static_cast<const CachingSymbolizer*>(k_symbolizer_.get());
+    profiler_symcache_entries_gauge_.Set(
+        static_cast<double>(u_sym->GetNumberOfSymbolsCached() + k_sym->GetNumberOfSymbolsCached()));
+  }
 
   stats_.Increment(StatKey::kBPFMapSwitchoverEvent, 1);
 

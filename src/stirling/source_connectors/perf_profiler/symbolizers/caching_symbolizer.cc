@@ -16,10 +16,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <string>
 #include <utility>
+#include <vector>
 
 #include <absl/functional/bind_front.h>
+#include <absl/strings/str_cat.h>
 
+#include "src/common/fs/fs_wrapper.h"
+#include "src/common/system/proc_parser.h"
 #include "src/stirling/source_connectors/perf_profiler/symbolizers/caching_symbolizer.h"
 
 DEFINE_uint64(
@@ -28,6 +33,35 @@ DEFINE_uint64(
 
 namespace px {
 namespace stirling {
+
+namespace {
+
+template <typename MapType>
+void CompactFlatHashMap(MapType* map) {
+  if (map->empty()) {
+    if (map->bucket_count() > 0) {
+      map->rehash(0);
+    }
+    return;
+  }
+  if (map->bucket_count() > 64 && map->size() * 4 < map->bucket_count()) {
+    map->rehash(map->size());
+  }
+}
+
+bool DefaultUPIDLivenessCheck(const system::ProcParser& parser, const struct upid_t& upid) {
+  if (upid == profiler::kKernelUPID) {
+    return true;
+  }
+  if (upid.start_time_ticks == 0) {
+    return fs::Exists(
+        absl::StrCat(system::Config::GetInstance().proc_path().string(), "/", upid.pid));
+  }
+  auto start_or = parser.GetPIDStartTimeTicks(static_cast<int32_t>(upid.pid));
+  return start_or.ok() && static_cast<uint64_t>(start_or.ValueOrDie()) == upid.start_time_ticks;
+}
+
+}  // namespace
 
 StatusOr<std::unique_ptr<Symbolizer>> CachingSymbolizer::Create(
     std::unique_ptr<Symbolizer> inner_symbolizer) {
@@ -39,7 +73,31 @@ StatusOr<std::unique_ptr<Symbolizer>> CachingSymbolizer::Create(
 
 void CachingSymbolizer::IterationPreTick() { symbolizer_->IterationPreTick(); }
 
-void CachingSymbolizer::IterationPostTick() { symbolizer_->IterationPostTick(); }
+size_t CachingSymbolizer::ReapDeadUPIDs() {
+  system::ProcParser proc_parser;
+  std::vector<struct upid_t> dead_upids;
+  for (const auto& [upid, _] : symbol_caches_) {
+    if (upid == profiler::kKernelUPID) {
+      continue;
+    }
+    const bool alive =
+        upid_liveness_fn_ ? upid_liveness_fn_(upid) : DefaultUPIDLivenessCheck(proc_parser, upid);
+    if (!alive) {
+      dead_upids.push_back(upid);
+    }
+  }
+  for (const auto& upid : dead_upids) {
+    symbol_caches_.erase(upid);
+    symbolizer_->DeleteUPID(upid);
+  }
+  CompactFlatHashMap(&symbol_caches_);
+  return dead_upids.size();
+}
+
+void CachingSymbolizer::IterationPostTick() {
+  ReapDeadUPIDs();
+  symbolizer_->IterationPostTick();
+}
 
 profiler::SymbolizerFn CachingSymbolizer::GetSymbolizerFn(const struct upid_t& upid) {
   if (symbolizer_->Uncacheable(upid)) {
@@ -69,6 +127,7 @@ profiler::SymbolizerFn CachingSymbolizer::GetSymbolizerFn(const struct upid_t& u
 void CachingSymbolizer::DeleteUPID(const struct upid_t& upid) {
   // The inner map is owned by a unique_ptr; this will free the memory.
   symbol_caches_.erase(upid);
+  CompactFlatHashMap(&symbol_caches_);
 
   symbolizer_->DeleteUPID(upid);
 }

@@ -60,7 +60,17 @@ class ObjectPool final : public px::NotCopyable {
     for (auto& obj : obj_list_) {
       obj.delete_fn(obj.obj);
     }
-    obj_list_.clear();
+    std::vector<Entity>().swap(obj_list_);
+  }
+
+  size_t size() {
+    absl::base_internal::SpinLockHolder lock(&lock_);
+    return obj_list_.size();
+  }
+
+  size_t capacity() {
+    absl::base_internal::SpinLockHolder lock(&lock_);
+    return obj_list_.capacity();
   }
 
  private:

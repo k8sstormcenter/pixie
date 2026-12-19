@@ -21,14 +21,18 @@
 #include <signal.h>
 
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <utility>
 
 #include <absl/container/flat_hash_set.h>
+#include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
+#include <absl/strings/strip.h>
 
 #include "src/common/base/base.h"
 #include "src/common/metrics/metrics.h"
+#include "src/common/system/config.h"
 #include "src/stirling/bpf_tools/bcc_wrapper.h"
 #include "src/stirling/bpf_tools/macros.h"
 #include "src/stirling/bpf_tools/utils.h"
@@ -117,9 +121,12 @@ constexpr char kProcForkEventsLostCounter[] = "proc_fork_events_lost";
 constexpr char kCgroupEventLossCounter[] = "cgroup_events_lost";
 constexpr char kProcExitCgroupThrottledCounter[] = "proc_exit_cgroup_throttled";
 constexpr char kProcForkCgroupThrottledCounter[] = "proc_fork_cgroup_throttled";
+constexpr char kProcExitCachedCgroupsGauge[] = "proc_exit_cached_cgroups";
+constexpr char kProcExitCgroupCapEvictionsCounter[] = "proc_exit_cgroup_cap_evictions_total";
 
 ProcExitConnector::ProcExitConnector(std::string_view name)
     : BCCSourceConnector(name, kTables),
+      cgroup_root_path_(system::Config::GetInstance().sysfs_path() / "cgroup"),
       java_proc_crashed_counter_(
           BuildCounter(kJavaProcCrashedCounter, "Count of the crashed Java processes")),
       java_proc_crashed_with_profiler_counter_(BuildCounter(
@@ -136,9 +143,14 @@ ProcExitConnector::ProcExitConnector(std::string_view name)
           BuildCounter(kCgroupEventLossCounter, "Count of kernel perf buffer lost cgroup events")),
       proc_exit_cgroup_throttled_family_(BuildCounterFamily(
           kProcExitCgroupThrottledCounter, "Count of proc_exit events throttled in-BPF by cgroup")),
-      proc_fork_cgroup_throttled_family_(
-          BuildCounterFamily(kProcForkCgroupThrottledCounter,
-                             "Count of proc_fork events throttled in-BPF by cgroup")) {}
+      proc_fork_cgroup_throttled_family_(BuildCounterFamily(
+          kProcForkCgroupThrottledCounter, "Count of proc_fork events throttled in-BPF by cgroup")),
+      proc_exit_cached_cgroups_gauge_(
+          BuildGauge(kProcExitCachedCgroupsGauge,
+                     "Current number of tracked cgroup paths in ProcExitConnector")),
+      cgroup_cap_evictions_counter_(BuildCounter(
+          kProcExitCgroupCapEvictionsCounter,
+          "Count of last-resort cap evictions from ProcExitConnector::cgroup_paths_")) {}
 
 void ProcExitConnector::AcceptProcExitEvent(const struct proc_exit_event_t& event) {
   events_.push_back(event);
@@ -299,23 +311,130 @@ namespace {
 
 uint8_t GetExitSignal(uint32_t exit_code) { return exit_code & 0x7F; }
 
+template <typename MapType>
+void CompactCgroupMapIfSparse(MapType* map) {
+  if (map->empty()) {
+    if (map->bucket_count() > 0) {
+      map->rehash(0);
+    }
+    return;
+  }
+  if (map->bucket_count() > 64 && map->size() * 4 < map->bucket_count()) {
+    map->rehash(map->size());
+  }
+}
+
+bool HasAnyPositivePID(const std::filesystem::path& procs_file) {
+  std::ifstream ifs(procs_file);
+  if (!ifs.is_open()) {
+    return false;
+  }
+  std::string line;
+  while (std::getline(ifs, line)) {
+    std::string_view trimmed = absl::StripAsciiWhitespace(line);
+    if (trimmed.empty()) {
+      continue;
+    }
+    int64_t pid = 0;
+    if (absl::SimpleAtoi(trimmed, &pid) && pid > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
+
+ProcExitConnector::CgroupDirState ProcExitConnector::CheckCgroupPathState(
+    std::string_view rel_path) const {
+  if (rel_path.empty()) {
+    return CgroupDirState::kUnverifiable;
+  }
+  std::error_code ec;
+  if (!std::filesystem::is_directory(cgroup_root_path_, ec)) {
+    return CgroupDirState::kUnverifiable;
+  }
+  const std::string_view stripped = absl::StripPrefix(rel_path, "/");
+  const std::filesystem::path candidates[] = {
+      cgroup_root_path_ / stripped,
+      cgroup_root_path_ / "pids" / stripped,
+      cgroup_root_path_ / "cpu" / stripped,
+      cgroup_root_path_ / "cpu,cpuacct" / stripped,
+  };
+  bool any_dir_exists = false;
+  for (const auto& dir : candidates) {
+    ec.clear();
+    if (!std::filesystem::is_directory(dir, ec)) {
+      continue;
+    }
+    any_dir_exists = true;
+    if (HasAnyPositivePID(dir / "cgroup.procs") || HasAnyPositivePID(dir / "tasks")) {
+      return CgroupDirState::kLiveNonEmpty;
+    }
+  }
+  if (!any_dir_exists) {
+    return CgroupDirState::kDeadOrEmpty;
+  }
+  return CgroupDirState::kDeadOrEmpty;
+}
+
+size_t ProcExitConnector::PruneDeadCgroups() {
+  size_t pruned = 0;
+  for (auto iter = cgroup_paths_.begin(); iter != cgroup_paths_.end();) {
+    if (CheckCgroupPathState(iter->second.path) == CgroupDirState::kDeadOrEmpty) {
+      cgroup_paths_.erase(iter++);
+      ++pruned;
+    } else {
+      ++iter;
+    }
+  }
+
+  if (max_tracked_cgroups_ > 0 && cgroup_paths_.size() > max_tracked_cgroups_) {
+    for (auto order_it = cgroup_path_order_.begin();
+         order_it != cgroup_path_order_.end() && cgroup_paths_.size() > max_tracked_cgroups_;
+         ++order_it) {
+      const auto [evict_id, evict_seq] = *order_it;
+      auto it = cgroup_paths_.find(evict_id);
+      if (it == cgroup_paths_.end() || it->second.seq != evict_seq) {
+        continue;
+      }
+      if (CheckCgroupPathState(it->second.path) == CgroupDirState::kLiveNonEmpty) {
+        continue;
+      }
+      cgroup_paths_.erase(it);
+      cgroup_cap_evictions_counter_.Increment();
+      ++pruned;
+    }
+  }
+
+  std::deque<std::pair<uint64_t, uint64_t>> live_order;
+  for (const auto& [id, seq] : cgroup_path_order_) {
+    auto it = cgroup_paths_.find(id);
+    if (it != cgroup_paths_.end() && it->second.seq == seq) {
+      live_order.emplace_back(id, seq);
+    }
+  }
+  live_order.shrink_to_fit();
+  cgroup_path_order_.swap(live_order);
+  CompactCgroupMapIfSparse(&cgroup_paths_);
+  proc_exit_cached_cgroups_gauge_.Set(static_cast<double>(cgroup_paths_.size()));
+  return pruned;
+}
 
 void ProcExitConnector::TransferDataImpl(ConnectorContext* ctx) {
   DCHECK(data_tables_.size() == 1) << "Expect only one data table for proc_exit tracer";
+  ++transfer_ticks_;
 
-  for (uint64_t cgroup_id : removed_cgroups_) {
-    cgroup_paths_.erase(cgroup_id);
-  }
-  removed_cgroups_.clear();
-
-  while (!cgroup_path_order_.empty()) {
-    const auto& [oldest_id, oldest_seq] = cgroup_path_order_.front();
-    auto it = cgroup_paths_.find(oldest_id);
-    if (it != cgroup_paths_.end() && it->second.seq == oldest_seq) {
-      break;
+  if (!removed_cgroups_.empty()) {
+    for (uint64_t cgroup_id : removed_cgroups_) {
+      auto it = cgroup_paths_.find(cgroup_id);
+      if (it != cgroup_paths_.end() &&
+          CheckCgroupPathState(it->second.path) != CgroupDirState::kLiveNonEmpty) {
+        cgroup_paths_.erase(it);
+      }
     }
-    cgroup_path_order_.pop_front();
+    std::vector<uint64_t>().swap(removed_cgroups_);
+    CompactCgroupMapIfSparse(&cgroup_paths_);
   }
 
   bcc_->PollPerfBuffers();
@@ -328,28 +447,15 @@ void ProcExitConnector::TransferDataImpl(ConnectorContext* ctx) {
       cgroup_paths_[event.cgroup_id] =
           TrackedCgroupPath{std::string(event.path, strnlen(event.path, sizeof(event.path))), seq};
       cgroup_path_order_.emplace_back(event.cgroup_id, seq);
-      while (cgroup_paths_.size() > kMaxTrackedCgroups && !cgroup_path_order_.empty()) {
-        const auto [evict_id, evict_seq] = cgroup_path_order_.front();
-        cgroup_path_order_.pop_front();
-        auto it = cgroup_paths_.find(evict_id);
-        if (it != cgroup_paths_.end() && it->second.seq == evict_seq) {
-          cgroup_paths_.erase(it);
-        }
-      }
     }
   }
   cgroup_events_.clear();
 
-  if (cgroup_path_order_.size() > 2 * kMaxTrackedCgroups) {
-    std::deque<std::pair<uint64_t, uint64_t>> live_order;
-    for (const auto& [id, seq] : cgroup_path_order_) {
-      auto it = cgroup_paths_.find(id);
-      if (it != cgroup_paths_.end() && it->second.seq == seq) {
-        live_order.emplace_back(id, seq);
-      }
-    }
-    live_order.shrink_to_fit();
-    cgroup_path_order_.swap(live_order);
+  if (transfer_ticks_ % kCgroupExistenceSweepTicks == 0 ||
+      (max_tracked_cgroups_ > 0 && cgroup_paths_.size() > max_tracked_cgroups_)) {
+    PruneDeadCgroups();
+  } else {
+    proc_exit_cached_cgroups_gauge_.Set(static_cast<double>(cgroup_paths_.size()));
   }
 
   SyncCgroupStormMetrics();

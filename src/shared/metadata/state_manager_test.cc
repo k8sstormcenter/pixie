@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "src/common/event/event.h"
+#include "src/common/perf/tcmalloc.h"
 #include "src/common/testing/event/simulated_time_system.h"
 #include "src/common/testing/testing.h"
 #include "src/shared/k8s/metadatapb/metadata.pb.h"
@@ -866,17 +867,150 @@ TEST_F(AgentMetadataStateTest, prunes_cids_by_cgroup_id_when_container_expires) 
   metadata_state_.SetContainerCgroupID("orphan_cid", 88);
   EXPECT_EQ(2U, metadata_state_.NumTrackedCgroups());
 
-  metadata_state_.CleanupExpiredPIDs(/*now*/ 3000, /*retention_time_ns*/ 10);
+  metadata_state_.PruneDeadContainerCgroups([&](uint64_t, const CID& cid) {
+    return cid == "container_id1" ? AgentMetadataState::CgroupLivenessState::kLiveNonEmpty
+                                  : AgentMetadataState::CgroupLivenessState::kDeadOrEmpty;
+  });
   EXPECT_EQ(1U, metadata_state_.NumTrackedCgroups());
 
-  auto* cinfo = metadata_state_.k8s_metadata_state()->ContainerInfoByID("container_id1");
-  ASSERT_NE(nullptr, cinfo);
-  cinfo->set_stop_time_ns(2500);
-
-  ASSERT_OK(metadata_state_.k8s_metadata_state()->CleanupExpiredMetadata(/*now*/ 3000,
-                                                                         /*retention_time_ns*/ 10));
-  metadata_state_.CleanupExpiredPIDs(/*now*/ 3000, /*retention_time_ns*/ 10);
+  metadata_state_.PruneDeadContainerCgroups(
+      [&](uint64_t, const CID&) { return AgentMetadataState::CgroupLivenessState::kDeadOrEmpty; });
   EXPECT_EQ(0U, metadata_state_.NumTrackedCgroups());
+  EXPECT_EQ(0U, metadata_state_.cids_by_cgroup_id_bucket_count());
+}
+
+TEST_F(AgentMetadataStateTest, M1_PIDsByUPID_ReleasesMapAndHeapWithAndWithoutExitSignal) {
+  constexpr size_t kNumPIDs = 2000;
+  constexpr size_t kHeapToleranceBytes = 128 * 1024;
+  const int64_t t0 = 10'000;
+  const int64_t retention_ns = 100;
+
+  // Warm up allocator state once before recording baseline.
+  px::ReleaseFreeMemory();
+  size_t baseline_inuse = 0;
+  const bool has_tcmalloc = px::GetTcmallocInUseBytes(&baseline_inuse);
+
+  // Cycle 1: N create + explicit exit signal, then TTL expiry.
+  for (size_t i = 0; i < kNumPIDs; ++i) {
+    const UPID upid(kASID, static_cast<uint32_t>(10000 + i), static_cast<int64_t>(1000 + i));
+    const UPID parent(kASID, 1, 1);
+    metadata_state_.AddUPID(
+        upid, std::make_unique<PIDInfo>(
+                  upid, "/usr/bin/storm_worker", absl::StrCat("/usr/bin/storm_worker --idx=", i),
+                  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+    metadata_state_.AddProcessParent(upid, parent);
+    metadata_state_.AddProcessCgroup(
+        upid, 777,
+        "/kubepods/besteffort/pod1/"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    metadata_state_.MarkUPIDAsStopped(upid, t0);
+  }
+  ASSERT_EQ(kNumPIDs, metadata_state_.pids_by_upid().size());
+  ASSERT_GT(metadata_state_.pids_by_upid_bucket_count(), kNumPIDs);
+
+  metadata_state_.CleanupExpiredPIDs(t0 + retention_ns + 1, retention_ns, /*max_stopped_pids*/ 0);
+  metadata_state_.ReapDeadPIDsByLiveness(t0 + retention_ns + 1,
+                                         [](const UPID&, const PIDInfo*) { return false; });
+  px::ReleaseFreeMemory();
+
+  EXPECT_EQ(0U, metadata_state_.pids_by_upid().size());
+  EXPECT_EQ(0U, metadata_state_.pids_by_upid_bucket_count());
+  EXPECT_EQ(0U, metadata_state_.parent_upids_bucket_count());
+  EXPECT_EQ(0U, metadata_state_.process_cids_bucket_count());
+  if (has_tcmalloc) {
+    size_t after_exit_inuse = 0;
+    ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_exit_inuse));
+    EXPECT_LE(after_exit_inuse, baseline_inuse + kHeapToleranceBytes);
+  }
+
+  // Cycle 2: N create with exit signal WITHHELD (never calling MarkUPIDAsStopped); reaped solely
+  // by the independent liveness check (Ruling D).
+  for (size_t i = 0; i < kNumPIDs; ++i) {
+    const UPID upid(kASID, static_cast<uint32_t>(30000 + i), static_cast<int64_t>(5000 + i));
+    const UPID parent(kASID, 1, 1);
+    metadata_state_.AddUPID(
+        upid, std::make_unique<PIDInfo>(
+                  upid, "/usr/bin/withheld_exit", absl::StrCat("/usr/bin/withheld_exit --idx=", i),
+                  "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"));
+    metadata_state_.AddProcessParent(upid, parent);
+    metadata_state_.AddProcessCgroup(
+        upid, 888,
+        "/kubepods/besteffort/pod2/"
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+  }
+  ASSERT_EQ(kNumPIDs, metadata_state_.upids().size());
+  ASSERT_EQ(0U, metadata_state_.NumStoppedPIDs());
+
+  const size_t reaped = metadata_state_.ReapDeadPIDsByLiveness(
+      t0 + 500, [](const UPID&, const PIDInfo*) { return false; });
+  EXPECT_EQ(kNumPIDs, reaped);
+  EXPECT_EQ(0U, metadata_state_.upids().size());
+
+  metadata_state_.CleanupExpiredPIDs(t0 + 500 + retention_ns + 1, retention_ns, 0);
+  metadata_state_.ReapDeadPIDsByLiveness(t0 + 500 + retention_ns + 1,
+                                         [](const UPID&, const PIDInfo*) { return false; });
+  px::ReleaseFreeMemory();
+
+  EXPECT_EQ(0U, metadata_state_.pids_by_upid().size());
+  EXPECT_EQ(0U, metadata_state_.pids_by_upid_bucket_count());
+  EXPECT_EQ(0U, metadata_state_.parent_upids_bucket_count());
+  EXPECT_EQ(0U, metadata_state_.process_cids_bucket_count());
+  if (has_tcmalloc) {
+    size_t after_withheld_inuse = 0;
+    ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_withheld_inuse));
+    EXPECT_LE(after_withheld_inuse, baseline_inuse + kHeapToleranceBytes);
+  }
+}
+
+TEST_F(AgentMetadataStateTest, M5_ContainerCgroups_ReleasesDeadAndNeverPrunesLivePastTTLOrCap) {
+  constexpr size_t kNumDead = 2000;
+  constexpr size_t kHeapToleranceBytes = 128 * 1024;
+
+  px::ReleaseFreeMemory();
+  size_t baseline_inuse = 0;
+  const bool has_tcmalloc = px::GetTcmallocInUseBytes(&baseline_inuse);
+
+  // Negative check (Ruling C): 4 cgroups still holding a live process MUST NOT be pruned even when
+  // max_tracked_cgroups = 2 and K8s metadata has expired.
+  for (uint64_t cg = 1; cg <= 4; ++cg) {
+    metadata_state_.SetContainerCgroupID(absl::StrCat("live_cid_", cg), cg);
+  }
+  for (size_t i = 0; i < kNumDead; ++i) {
+    metadata_state_.SetContainerCgroupID(
+        absl::StrCat("dead_cid_0123456789abcdef0123456789abcdef_", i), 1000 + i);
+  }
+  metadata_state_.SetContainerCgroupID("unverifiable_cid_1", 900001);
+  metadata_state_.SetContainerCgroupID("unverifiable_cid_2", 900002);
+
+  metadata_state_.PruneDeadContainerCgroups(
+      [](uint64_t cgroup_id, const CID&) {
+        if (cgroup_id >= 1 && cgroup_id <= 4) {
+          return AgentMetadataState::CgroupLivenessState::kLiveNonEmpty;
+        }
+        if (cgroup_id >= 900001) {
+          return AgentMetadataState::CgroupLivenessState::kUnverifiable;
+        }
+        return AgentMetadataState::CgroupLivenessState::kDeadOrEmpty;
+      },
+      /*max_tracked_cgroups*/ 2);
+
+  // All 4 live non-empty cgroups survive despite cap=2; the 2 unverifiable entries were cap-evicted
+  // and counted; all 2000 dead/empty cgroups were pruned cleanly via the normal existence path.
+  EXPECT_EQ(4U, metadata_state_.NumTrackedCgroups());
+  EXPECT_EQ(2U, metadata_state_.cgroup_cap_evictions_total());
+
+  // Now once the 4 cgroups become empty, the map and its SwissTable buckets release completely.
+  metadata_state_.PruneDeadContainerCgroups(
+      [](uint64_t, const CID&) { return AgentMetadataState::CgroupLivenessState::kDeadOrEmpty; });
+  px::ReleaseFreeMemory();
+
+  EXPECT_EQ(0U, metadata_state_.NumTrackedCgroups());
+  EXPECT_EQ(0U, metadata_state_.cids_by_cgroup_id_bucket_count());
+  if (has_tcmalloc) {
+    size_t after_inuse = 0;
+    ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_inuse));
+    EXPECT_LE(after_inuse, baseline_inuse + kHeapToleranceBytes);
+  }
 }
 
 }  // namespace md

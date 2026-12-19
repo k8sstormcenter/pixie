@@ -78,6 +78,11 @@ class LocalResultSinkServer final : public carnotpb::ResultSinkService::Service 
     std::vector<carnotpb::TransferResultChunkRequest>().swap(query_results_);
   }
 
+  size_t query_results_capacity() {
+    const std::lock_guard<std::mutex> lock(result_mutex_);
+    return query_results_.capacity();
+  }
+
  private:
   // List of the query results received.
   std::vector<carnotpb::TransferResultChunkRequest> query_results_;
@@ -111,6 +116,8 @@ class LocalGRPCResultSinkServer {
   }
 
   void ResetQueryResults() { result_sink_server_.ResetQueryResults(); }
+
+  size_t query_results_capacity() { return result_sink_server_.query_results_capacity(); }
 
   StatusOr<QueryExecStats> exec_stats() {
     bool got_exec_stats = false;

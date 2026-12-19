@@ -135,6 +135,11 @@ type VizierMonitor struct {
 	vzUpdate     func(context.Context, client.Object, ...client.SubResourceUpdateOption) error
 	vzGet        func(context.Context, types.NamespacedName, client.Object, ...client.GetOption) error
 	vzSpecUpdate func(context.Context, client.Object, ...client.UpdateOption) error
+
+	natsDetector          *natsSaturationDetector
+	natsAutoScaleInterval time.Duration
+	natsLegacyWaitTimeout time.Duration
+	natsLegacyWaitPoll    time.Duration
 }
 
 // InitAndStartMonitor initializes and starts the status monitor for the Vizier.
@@ -150,6 +155,7 @@ func (m *VizierMonitor) InitAndStartMonitor(cloudClient *grpc.ClientConn) {
 	m.nodeState = okState()
 	m.pvcState = okState()
 	m.certState = okState()
+	m.natsDetector = &natsSaturationDetector{}
 
 	m.factory = informers.NewSharedInformerFactoryWithOptions(m.clientset, 0, informers.WithNamespace(m.namespace))
 
@@ -180,6 +186,7 @@ func (m *VizierMonitor) InitAndStartMonitor(cloudClient *grpc.ClientConn) {
 	// reconciling the Vizier status.
 	go m.statusAggregator(nodeStateCh, pvcStateCh)
 	go m.runReconciler()
+	go m.runNATSAutoScaler()
 }
 
 func (m *VizierMonitor) onAddPod(obj interface{}) {

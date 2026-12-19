@@ -1,0 +1,53 @@
+operator:
+  replicaCount: 1
+  image:
+    repository: ghcr.io/k8sstormcenter/operator-operator_image
+    tag: latest
+    pullPolicy: IfNotPresent
+  serviceAccount:
+    name: ""
+  metricsAddr: ":8080"
+  enableLeaderElection: false
+  annotations: {}
+  labels: {}
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  podSecurityContext: {}
+  securityContext: {}
+
+deleter:
+  enabled: true
+  image:
+    repository: ghcr.io/k8sstormcenter/operator-vizier_deleter
+    tag: "0.1.9"
+    pullPolicy: IfNotPresent
+
+vizier:
+  create: true
+
+name: "pixie"
+clusterName: ""
+version: ""
+deployKey: ""
+customDeployKeySecret: ""
+disableAutoUpdate: false
+disableNATSAutoScale: false
+useEtcdOperator: false
+cloudAddr: "withpixie.ai:443"
+devCloudNamespace: ""
+pemMemoryLimit: ""
+pemMemoryRequest: ""
+dataAccess: "Full"
+registry: ""
+autopilot: false
+dataCollectorParams: {}
+leadershipElectionParams: {}
+pod:
+  annotations: {}
+  labels: {}
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  securityContext: {}
+patches: {}

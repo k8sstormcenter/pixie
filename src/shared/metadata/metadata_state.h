@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -396,12 +397,32 @@ class AgentMetadataState : NotCopyable {
   void MarkUPIDAsStopped(UPID upid, int64_t ts) {
     auto* pid_info = GetPIDByUPID(upid);
     if (pid_info != nullptr) {
-      pid_info->set_stop_time_ns(ts);
+      const int64_t effective_ts = (ts > 0) ? ts : 1;
+      if (pid_info->stop_time_ns() == 0) {
+        pid_info->set_stop_time_ns(effective_ts);
+      }
       upids_.erase(upid);
     } else {
       DCHECK(!upids_.contains(upid));
     }
   }
+
+  size_t NumStoppedPIDs() const {
+    return (pids_by_upid_.size() >= upids_.size()) ? (pids_by_upid_.size() - upids_.size()) : 0;
+  }
+
+  void CleanupExpiredPIDs(int64_t now, int64_t retention_time_ns, size_t max_stopped_pids = 0);
+
+  using UPIDLivenessFn = std::function<bool(const UPID& upid, const PIDInfo* pid_info)>;
+
+  /**
+   * Reaps PIDs whose /proc/<pid> start time no longer matches upid.start_ts(), independent of
+   * whether an explicit exit signal or cgroup removal event was received.
+   */
+  size_t ReapDeadPIDsByLiveness(int64_t now, const UPIDLivenessFn& is_alive);
+
+  uint64_t pid_cap_evictions_total() const { return pid_cap_evictions_total_; }
+  size_t pids_by_upid_bucket_count() const { return pids_by_upid_.bucket_count(); }
 
   const absl::flat_hash_map<UPID, PIDInfoUPtr>& pids_by_upid() const { return pids_by_upid_; }
 
@@ -454,6 +475,8 @@ class AgentMetadataState : NotCopyable {
    * it is tracked separately as a performance optimization.
    */
   absl::flat_hash_set<md::UPID> upids_;
+
+  uint64_t pid_cap_evictions_total_ = 0;
 };
 
 }  // namespace md

@@ -38,6 +38,7 @@ void RegisterFuncsOrDie(carnot::udf::Registry* registry) {
   registry->RegisterOrDie<AgentProcSMapsUDTF>("_DebugAgentProcSMaps");
 
   registry->RegisterOrDie<HeapReleaseFreeMemoryUDTF>("_HeapReleaseFreeMemory");
+  registry->RegisterOrDie<PrometheusMetricsUDTF>("_DebugPrometheusMetrics");
 }
 
 }  // namespace internal

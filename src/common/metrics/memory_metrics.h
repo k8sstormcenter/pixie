@@ -35,6 +35,8 @@ struct MemoryMetrics {
   prometheus::Gauge& heap_size_bytes;
   prometheus::Gauge& heap_inuse_bytes;
   prometheus::Gauge& heap_free_bytes;
+  prometheus::Gauge& pageheap_free_bytes_gauge;
+  prometheus::Gauge& pageheap_unmapped_bytes_gauge;
 };
 
 }  // namespace metrics

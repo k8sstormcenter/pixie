@@ -34,8 +34,12 @@ class BCCSymbolizer : public Symbolizer, public NotCopyMoveable {
 
   profiler::SymbolizerFn GetSymbolizerFn(const struct upid_t& upid) override;
   void IterationPreTick() override {}
+  void IterationPostTick() override;
   void DeleteUPID(const struct upid_t& upid) override;
   bool Uncacheable(const struct upid_t& /*upid*/) override { return false; }
+
+  size_t num_sym_caches() const { return bcc_symbolizer_.num_sym_caches(); }
+  size_t sym_caches_bucket_count() const { return bcc_symbolizer_.sym_caches_bucket_count(); }
 
  private:
   BCCSymbolizer() = default;

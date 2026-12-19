@@ -28,9 +28,12 @@
 #include <absl/base/internal/spinlock.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
+#include <prometheus/counter.h>
+#include <prometheus/gauge.h>
 
 #include "src/common/base/base.h"
 #include "src/common/event/time_system.h"
+#include "src/common/metrics/metrics.h"
 #include "src/common/system/system.h"
 #include "src/shared/k8s/metadatapb/metadata.pb.h"
 #include "src/shared/metadata/cgroup_metadata_reader.h"
@@ -42,11 +45,32 @@
 #include "src/shared/upid/upid.h"
 
 PX_SUPPRESS_WARNINGS_START()
-#include "blockingconcurrentqueue.h"
+#include "blockingconcurrentqueue.h"  // NOLINT(build/include_subdir)
 PX_SUPPRESS_WARNINGS_END()
+
+DECLARE_int64(mds_dead_pid_retention_time_s);
+DECLARE_uint64(mds_max_dead_pids);
 
 namespace px {
 namespace md {
+
+/**
+ * kEpochsBetweenObjectDeletion is the interval between when we check if old objects should be
+ * removed and are no longer queryable by the metadata.
+ */
+constexpr uint64_t kEpochsBetweenObjectDeletion = 100;
+constexpr uint64_t kEpochsBetweenPIDLivenessSweep = 6;
+
+/**
+ * kMinObjectRetentionAfterDeathNS is the time in nanoseconds that the object is retained after
+ * being deleted.
+ */
+constexpr uint64_t kMinObjectRetentionAfterDeathNS = 24ULL * 3600ULL * 1'000'000'000ULL;
+
+/**
+ * Computes the effective retention window in nanoseconds for terminated PID metadata.
+ */
+int64_t DeadPIDRetentionTimeNS(int64_t object_retention_ns);
 
 using ResourceUpdate = px::shared::k8s::metadatapb::ResourceUpdate;
 using PodUpdate = px::shared::k8s::metadatapb::PodUpdate;
@@ -125,7 +149,39 @@ class AgentMetadataStateManagerImpl : public AgentMetadataStateManager {
                                 AgentMetadataFilter* metadata_filter, sole::uuid vizier_id,
                                 std::string vizier_name, std::string vizier_namespace,
                                 event::TimeSystem* time_system)
-      : pod_name_(pod_name), collects_data_(collects_data), metadata_filter_(metadata_filter) {
+      : pod_name_(pod_name),
+        collects_data_(collects_data),
+        metadata_filter_(metadata_filter),
+        mds_tracked_pids_gauge_(
+            prometheus::BuildGauge()
+                .Name("mds_tracked_pids")
+                .Help("Current number of live and retained stopped PIDs in AgentMetadataState")
+                .Register(GetMetricsRegistry())
+                .Add({})),
+        mds_dead_pids_gauge_(
+            prometheus::BuildGauge()
+                .Name("mds_dead_pids")
+                .Help("Current number of stopped PIDs retained in AgentMetadataState")
+                .Register(GetMetricsRegistry())
+                .Add({})),
+        mds_pid_cap_evictions_counter_(
+            prometheus::BuildCounter()
+                .Name("mds_pid_cap_evictions_total")
+                .Help("Total stopped PIDs evicted due to mds_max_dead_pids cap")
+                .Register(GetMetricsRegistry())
+                .Add({})),
+        mds_tracked_cgroups_gauge_(
+            prometheus::BuildGauge()
+                .Name("mds_tracked_cgroups")
+                .Help("Current number of container cgroup IDs tracked in AgentMetadataState")
+                .Register(GetMetricsRegistry())
+                .Add({})),
+        mds_cgroup_cap_evictions_counter_(
+            prometheus::BuildCounter()
+                .Name("mds_cgroup_cap_evictions_total")
+                .Help("Total last-resort cap evictions from AgentMetadataState::cids_by_cgroup_id_")
+                .Register(GetMetricsRegistry())
+                .Add({})) {
     md_reader_ = std::make_unique<CGroupMetadataReader>(config);
     agent_metadata_state_ =
         std::make_shared<AgentMetadataState>(hostname, asid, pid, agent_id, pod_name, vizier_id,
@@ -181,6 +237,13 @@ class AgentMetadataStateManagerImpl : public AgentMetadataStateManager {
   std::optional<std::vector<CIDRBlock>> pod_cidrs_;
 
   AgentMetadataFilter* metadata_filter_;
+
+  prometheus::Gauge& mds_tracked_pids_gauge_;
+  prometheus::Gauge& mds_dead_pids_gauge_;
+  prometheus::Counter& mds_pid_cap_evictions_counter_;
+  prometheus::Gauge& mds_tracked_cgroups_gauge_;
+  prometheus::Counter& mds_cgroup_cap_evictions_counter_;
+  uint64_t last_pid_cap_evictions_ = 0;
 };
 
 /**

@@ -16,13 +16,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <absl/synchronization/notification.h>
 #include <arrow/array.h>
-#include <google/protobuf/text_format.h>
-#include <google/protobuf/util/message_differencer.h>
+
 #include <random>
+#include <string>
+#include <utility>
 #include <vector>
 
+#include <absl/synchronization/notification.h>
+#include <google/protobuf/text_format.h>
+#include <google/protobuf/util/message_differencer.h>
+
+#include "src/common/perf/tcmalloc.h"
 #include "src/common/testing/testing.h"
 #include "src/shared/types/arrow_adapter.h"
 #include "src/shared/types/typespb/types.pb.h"
@@ -1473,6 +1478,105 @@ INSTANTIATE_TEST_SUITE_P(CursorTableTestSuite, CursorTableTest,
                          [](const ::testing::TestParamInfo<CursorTableTest::ParamType>& info) {
                            return info.param.name;
                          });
+
+TEST(TableStoreAgingOutReleaseTest, DistinguishesPhase1FillFromPhase2ControlledAgingOut) {
+  constexpr size_t kMaxTableSizeBytes = 16 * 1024 * 1024;
+  constexpr size_t kColdBatchMinBytes = 64 * 1024;
+  constexpr int kRowsPerHotBatch = 64;
+  constexpr size_t kPayloadStringBytes = 1024;
+  // Each hot batch carries ~64 KiB of string payload + time/int64 + offsets (~66 KiB).
+  // Pushing 2,560 batches writes > 160 MiB (10x full table turnovers).
+  constexpr int kTotalBatches = 2560;
+  constexpr int kTurnover2xBatch = 512;
+  constexpr int64_t kDriftToleranceBytes = 1024 * 1024;
+
+  schema::Relation rel({types::DataType::TIME64NS, types::DataType::INT64, types::DataType::STRING},
+                       {"time_", "upid_id", "payload"});
+  Table table("aging_out_test_table", rel, kMaxTableSizeBytes, kColdBatchMinBytes);
+
+  auto* arrow_pool = arrow::default_memory_pool();
+  const int64_t arrow_initial_bytes = arrow_pool->bytes_allocated();
+
+  const std::string payload_template(kPayloadStringBytes, 'x');
+  int64_t next_time_ns = 1'000'000'000LL;
+
+  bool saw_phase1_fill_growth = false;
+  int64_t arrow_bytes_at_2x = 0;
+  size_t tcmalloc_inuse_at_2x = 0;
+  bool has_tcmalloc = false;
+
+  for (int b = 1; b <= kTotalBatches; ++b) {
+    auto batch = std::make_unique<types::ColumnWrapperRecordBatch>();
+    auto time_col = std::make_shared<types::Time64NSValueColumnWrapper>(kRowsPerHotBatch);
+    auto id_col = std::make_shared<types::Int64ValueColumnWrapper>(kRowsPerHotBatch);
+    auto str_col = std::make_shared<types::StringValueColumnWrapper>(kRowsPerHotBatch);
+    time_col->Clear();
+    id_col->Clear();
+    str_col->Clear();
+
+    for (int r = 0; r < kRowsPerHotBatch; ++r) {
+      time_col->Append(types::Time64NSValue(next_time_ns++));
+      id_col->Append(types::Int64Value(static_cast<int64_t>(b) * 1000 + r));
+      str_col->Append(payload_template);
+    }
+    batch->push_back(std::move(time_col));
+    batch->push_back(std::move(id_col));
+    batch->push_back(std::move(str_col));
+
+    ASSERT_OK(table.TransferRecordBatch(std::move(batch)));
+
+    if (b % 4 == 0) {
+      ASSERT_OK(table.CompactHotToCold(arrow_pool));
+    }
+
+    // Phase 1 (Fill, ~8 MiB written, well below 16 MiB cap): zero expirations, Arrow bytes grow.
+    if (b == 128) {
+      const auto stats_fill = table.GetTableStats();
+      EXPECT_EQ(0, stats_fill.batches_expired);
+      EXPECT_GT(stats_fill.bytes, 4 * 1024 * 1024);
+      EXPECT_LE(stats_fill.bytes, static_cast<int64_t>(kMaxTableSizeBytes));
+      EXPECT_GT(arrow_pool->bytes_allocated(), arrow_initial_bytes + 4 * 1024 * 1024);
+      saw_phase1_fill_growth = true;
+    }
+
+    // Turnover 2x (~32 MiB written): table is full and actively aging out cold batches.
+    if (b == kTurnover2xBatch) {
+      ASSERT_OK(table.CompactHotToCold(arrow_pool));
+      px::ReleaseFreeMemory();
+      const auto stats_2x = table.GetTableStats();
+      EXPECT_GT(stats_2x.batches_expired, 0);
+      EXPECT_LE(stats_2x.bytes, static_cast<int64_t>(kMaxTableSizeBytes));
+      arrow_bytes_at_2x = arrow_pool->bytes_allocated();
+      has_tcmalloc = px::GetTcmallocInUseBytes(&tcmalloc_inuse_at_2x);
+    }
+  }
+
+  ASSERT_OK(table.CompactHotToCold(arrow_pool));
+  px::ReleaseFreeMemory();
+
+  EXPECT_TRUE(saw_phase1_fill_growth);
+  const auto stats_10x = table.GetTableStats();
+  EXPECT_GE(stats_10x.bytes_added, 160LL * 1024 * 1024);
+  EXPECT_GE(stats_10x.batches_expired, 200);
+  EXPECT_LE(stats_10x.bytes, static_cast<int64_t>(kMaxTableSizeBytes));
+
+  const int64_t arrow_bytes_at_10x = arrow_pool->bytes_allocated();
+  EXPECT_LE(arrow_bytes_at_10x, arrow_bytes_at_2x + kDriftToleranceBytes)
+      << "arrow_bytes_at_2x=" << arrow_bytes_at_2x << " arrow_bytes_at_10x=" << arrow_bytes_at_10x;
+
+#if !defined(ADDRESS_SANITIZER)
+  if (has_tcmalloc) {
+    size_t tcmalloc_inuse_at_10x = 0;
+    ASSERT_TRUE(px::GetTcmallocInUseBytes(&tcmalloc_inuse_at_10x));
+    EXPECT_LE(tcmalloc_inuse_at_10x,
+              tcmalloc_inuse_at_2x + static_cast<size_t>(kDriftToleranceBytes))
+        << "tcmalloc_inuse_at_2x=" << tcmalloc_inuse_at_2x
+        << " tcmalloc_inuse_at_10x=" << tcmalloc_inuse_at_10x;
+  }
+#else
+  PX_UNUSED(has_tcmalloc);
+#endif
+}
 
 }  // namespace table_store
 }  // namespace px

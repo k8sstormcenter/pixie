@@ -18,13 +18,20 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "src/common/metrics/metrics.h"
 #include "src/stirling/bpf_tools/bpftrace_wrapper.h"
 #include "src/stirling/core/source_connector.h"
 #include "src/stirling/source_connectors/dynamic_tracer/dynamic_tracing/ir/logicalpb/logical.pb.h"
+
+DECLARE_int64(stirling_dynamic_bpftrace_max_events_per_min);
+DECLARE_string(stirling_dynamic_bpftrace_table_max_events_per_min);
 
 namespace px {
 namespace stirling {
@@ -41,7 +48,11 @@ class DynamicBPFTraceConnector : public SourceConnector {
   DynamicBPFTraceConnector() = delete;
   ~DynamicBPFTraceConnector() override = default;
 
+  uint64_t throttled_events_total() const { return throttled_events_total_; }
+
  protected:
+  static constexpr uint64_t kRateWindowNS = 60ULL * 1000ULL * 1000ULL * 1000ULL;
+
   explicit DynamicBPFTraceConnector(std::string_view source_name,
                                     std::unique_ptr<DynamicDataTableSchema> table_schema,
                                     std::unique_ptr<bpf_tools::BPFTraceWrapper> bpftrace);
@@ -49,12 +60,29 @@ class DynamicBPFTraceConnector : public SourceConnector {
   Status StopImpl() override;
   void TransferDataImpl(ConnectorContext* ctx) override;
 
+  bool ShouldThrottleEvent(uint64_t now_ns);
+  void HandleEventAt(uint8_t* data, uint64_t now_ns);
+  void set_output_fields_for_testing(std::vector<bpftrace::Field> fields) {
+    output_fields_ = std::move(fields);
+  }
+  void set_data_table_for_testing(DataTable* data_table) { data_table_ = data_table; }
+
  private:
   void HandleEvent(uint8_t* data);
+  int64_t EffectiveMaxEventsPerMin();
 
   std::string name_;
+  std::string table_name_;
   std::unique_ptr<DynamicDataTableSchema> table_schema_;
   std::unique_ptr<bpf_tools::BPFTraceWrapper> bpftrace_;
+  prometheus::Counter& events_throttled_counter_;
+
+  bool table_overrides_initialized_ = false;
+  std::string cached_table_overrides_spec_;
+  std::optional<int64_t> cached_table_max_events_per_min_;
+  uint64_t rate_window_start_ns_ = 0;
+  uint64_t events_in_window_ = 0;
+  uint64_t throttled_events_total_ = 0;
 
   // The types according to the BPFTrace printf format.
   std::vector<bpftrace::Field> output_fields_;

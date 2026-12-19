@@ -24,6 +24,7 @@
 
 #include "src/common/exec/subprocess.h"
 #include "src/common/fs/fs_wrapper.h"
+#include "src/common/perf/tcmalloc.h"
 #include "src/common/testing/test_utils/container_runner.h"
 #include "src/common/testing/testing.h"
 #include "src/stirling/bpf_tools/bcc_wrapper.h"
@@ -485,6 +486,72 @@ TEST_F(BCCSymbolizerTest, Caching) {
   }
 }
 
+TEST_F(BCCSymbolizerTest, IterationPostTickReleasesUnderlyingSymCaches) {
+  const uint32_t pid = getpid();
+  const struct upid_t this_upid = {.pid = pid, .start_time_ticks = 0};
+  std::string_view kKernelSymbolName = "cpu_detect";
+  ASSERT_OK_AND_ASSIGN(const uint64_t kaddr, GetKernelSymAddr(kKernelSymbolName));
+
+  auto* raw_bcc_symbolizer = static_cast<BCCSymbolizer*>(symbolizer_.get());
+  EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 0U);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Symbolizer> symbolizer_uptr,
+                       CachingSymbolizer::Create(std::move(symbolizer_)));
+  CachingSymbolizer& symbolizer = *static_cast<CachingSymbolizer*>(symbolizer_uptr.get());
+
+  {
+    auto u_symbolize = symbolizer.GetSymbolizerFn(this_upid);
+    auto k_symbolize = symbolizer.GetSymbolizerFn(profiler::kKernelUPID);
+    EXPECT_EQ(u_symbolize(kFooAddr), "test::foo()");
+    EXPECT_EQ(std::string(k_symbolize(kaddr)), kKernelSymbolName);
+    EXPECT_EQ(symbolizer.stat_accesses(), 2);
+    EXPECT_EQ(symbolizer.stat_hits(), 0);
+    EXPECT_EQ(symbolizer.GetNumberOfSymbolsCached(), 2U);
+    EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 2U);
+  }
+
+  symbolizer.IterationPostTick();
+  EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 0U);
+  EXPECT_EQ(symbolizer.GetNumberOfSymbolsCached(), 2U);
+
+  // Cached user and kernel symbol hits are served from CachingSymbolizer without reloading
+  // BCCSymbolizer.
+  {
+    auto u_symbolize = symbolizer.GetSymbolizerFn(this_upid);
+    auto k_symbolize = symbolizer.GetSymbolizerFn(profiler::kKernelUPID);
+    EXPECT_EQ(u_symbolize(kFooAddr), "test::foo()");
+    EXPECT_EQ(std::string(k_symbolize(kaddr)), kKernelSymbolName);
+    EXPECT_EQ(symbolizer.stat_accesses(), 4);
+    EXPECT_EQ(symbolizer.stat_hits(), 2);
+    EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 0U);
+  }
+
+  // An uncached address lazily reloads BCCSymbolizer, populates CachingSymbolizer, and is released
+  // again on the next IterationPostTick().
+  {
+    auto u_symbolize = symbolizer.GetSymbolizerFn(this_upid);
+    EXPECT_EQ(u_symbolize(kBarAddr), "test::bar()");
+    EXPECT_EQ(symbolizer.stat_accesses(), 5);
+    EXPECT_EQ(symbolizer.stat_hits(), 2);
+    EXPECT_EQ(symbolizer.GetNumberOfSymbolsCached(), 3U);
+    EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 1U);
+  }
+
+  symbolizer.IterationPostTick();
+  EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 0U);
+
+  {
+    auto u_symbolize = symbolizer.GetSymbolizerFn(this_upid);
+    auto k_symbolize = symbolizer.GetSymbolizerFn(profiler::kKernelUPID);
+    EXPECT_EQ(u_symbolize(kFooAddr), "test::foo()");
+    EXPECT_EQ(u_symbolize(kBarAddr), "test::bar()");
+    EXPECT_EQ(std::string(k_symbolize(kaddr)), kKernelSymbolName);
+    EXPECT_EQ(symbolizer.stat_accesses(), 8);
+    EXPECT_EQ(symbolizer.stat_hits(), 5);
+    EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 0U);
+  }
+}
+
 // Expect that upids for Java processes (that we attempt to symbolize) are inserted to global set.
 TEST_F(BCCSymbolizerTest, JavaProcessBeingTracked) {
   PX_SET_FOR_SCOPE(FLAGS_stirling_profiler_java_agent_libs, GetAgentLibsFlagValueForTesting());
@@ -509,6 +576,78 @@ TEST_F(BCCSymbolizerTest, JavaProcessBeingTracked) {
   symbolizer->IterationPreTick();
   symbolizer->GetSymbolizerFn(child_upid);
   EXPECT_TRUE(JavaProfilingProcTracker::GetSingleton()->upids().contains(child_upid));
+}
+
+TEST_F(BCCSymbolizerTest, M2_SymbolizerCaches_ReleasesMapsAndHeapWithAndWithoutExitSignal) {
+  constexpr size_t kNumUPIDs = 512;
+  constexpr size_t kHeapToleranceBytes = 256 * 1024;
+
+  auto* raw_bcc_symbolizer = static_cast<BCCSymbolizer*>(symbolizer_.get());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Symbolizer> symbolizer_uptr,
+                       CachingSymbolizer::Create(std::move(symbolizer_)));
+  CachingSymbolizer& caching_sym = *static_cast<CachingSymbolizer*>(symbolizer_uptr.get());
+
+  const size_t baseline_bcc_buckets = raw_bcc_symbolizer->sym_caches_bucket_count();
+  EXPECT_LE(baseline_bcc_buckets, 1U);
+
+  px::ReleaseFreeMemory();
+  size_t baseline_inuse = 0;
+  const bool has_tcmalloc = px::GetTcmallocInUseBytes(&baseline_inuse);
+
+  // Cycle 1: N create + explicit DeleteUPID exit notifications.
+  caching_sym.SetUPIDLivenessFn([](const struct upid_t&) { return true; });
+  for (size_t i = 0; i < kNumUPIDs; ++i) {
+    const struct upid_t upid = {.pid = static_cast<uint32_t>(200000 + i),
+                                .start_time_ticks = 1000 + i};
+    auto sym_fn = caching_sym.GetSymbolizerFn(upid);
+    EXPECT_EQ(sym_fn(0x12345678ULL + i), absl::StrFormat("0x%016llx", 0x12345678ULL + i));
+  }
+  ASSERT_EQ(kNumUPIDs, caching_sym.num_upid_caches());
+  ASSERT_EQ(kNumUPIDs, raw_bcc_symbolizer->num_sym_caches());
+  EXPECT_GT(raw_bcc_symbolizer->sym_caches_bucket_count(), 256U);
+
+  for (size_t i = 0; i < kNumUPIDs; ++i) {
+    const struct upid_t upid = {.pid = static_cast<uint32_t>(200000 + i),
+                                .start_time_ticks = 1000 + i};
+    caching_sym.DeleteUPID(upid);
+  }
+  caching_sym.IterationPostTick();
+  px::ReleaseFreeMemory();
+
+  EXPECT_EQ(0U, raw_bcc_symbolizer->num_sym_caches());
+  EXPECT_EQ(baseline_bcc_buckets, raw_bcc_symbolizer->sym_caches_bucket_count());
+  EXPECT_EQ(0U, caching_sym.num_upid_caches());
+  EXPECT_EQ(0U, caching_sym.upid_cache_bucket_count());
+  if (has_tcmalloc) {
+    size_t after_exit_inuse = 0;
+    ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_exit_inuse));
+    EXPECT_LE(after_exit_inuse, baseline_inuse + kHeapToleranceBytes);
+  }
+
+  // Cycle 2: N create with exit signal WITHHELD (DeleteUPID never called); reaped on
+  // IterationPostTick() via independent UPID liveness check + ReleaseAllSymCaches().
+  for (size_t i = 0; i < kNumUPIDs; ++i) {
+    const struct upid_t upid = {.pid = static_cast<uint32_t>(300000 + i),
+                                .start_time_ticks = 5000 + i};
+    auto sym_fn = caching_sym.GetSymbolizerFn(upid);
+    EXPECT_EQ(sym_fn(0x87654321ULL + i), absl::StrFormat("0x%016llx", 0x87654321ULL + i));
+  }
+  ASSERT_EQ(kNumUPIDs, caching_sym.num_upid_caches());
+  ASSERT_EQ(kNumUPIDs, raw_bcc_symbolizer->num_sym_caches());
+
+  caching_sym.SetUPIDLivenessFn([](const struct upid_t&) { return false; });
+  caching_sym.IterationPostTick();
+  px::ReleaseFreeMemory();
+
+  EXPECT_EQ(0U, raw_bcc_symbolizer->num_sym_caches());
+  EXPECT_EQ(baseline_bcc_buckets, raw_bcc_symbolizer->sym_caches_bucket_count());
+  EXPECT_EQ(0U, caching_sym.num_upid_caches());
+  EXPECT_EQ(0U, caching_sym.upid_cache_bucket_count());
+  if (has_tcmalloc) {
+    size_t after_withheld_inuse = 0;
+    ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_withheld_inuse));
+    EXPECT_LE(after_withheld_inuse, baseline_inuse + kHeapToleranceBytes);
+  }
 }
 
 }  // namespace stirling

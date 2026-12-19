@@ -37,8 +37,10 @@ pl_cc_binary(
         "//src/carnot/planner/probes:tracepoint_generator_lib",
         "//src/common/signal:cc_library",
         "//src/common/system:cc_library",
+        "//src/shared/schema:cc_library",
         "//src/shared/tracepoint_translation:cc_library",
         "//src/stirling:cc_library",
+        "//src/table_store:cc_library",
     ],
 )
 

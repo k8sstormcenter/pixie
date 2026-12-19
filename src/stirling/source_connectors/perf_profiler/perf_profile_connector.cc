@@ -34,6 +34,14 @@ OBJ_STRVIEW(profiler_bcc_script, profiler);
 DEFINE_string(stirling_profiler_symbolizer, "bcc",
               "Choice of which symbolizer to use. Options: bcc, elf");
 DEFINE_bool(stirling_profiler_cache_symbols, true, "Whether to cache symbols");
+DEFINE_bool(stirling_profiler_release_user_symcaches_after_iter,
+            gflags::BoolFromEnv("PL_STIRLING_PROFILER_RELEASE_USER_SYMCACHES_AFTER_ITER", true),
+            "Release transient per-PID BCC ELF symbol tables after each profiler aggregation "
+            "sweep when symbol caching is enabled.");
+DEFINE_bool(stirling_profiler_release_kernel_symcache_after_iter,
+            gflags::BoolFromEnv("PL_STIRLING_PROFILER_RELEASE_KERNEL_SYMCACHE_AFTER_ITER", true),
+            "Release the transient BCC kernel symbol table after each profiler aggregation "
+            "sweep when symbol caching is enabled.");
 DEFINE_uint32(stirling_profiler_log_period_minutes, 10,
               "Number of minutes between profiler stats log printouts.");
 DEFINE_uint32(stirling_profiler_table_update_period_seconds,
@@ -77,6 +85,12 @@ PerfProfileConnector::PerfProfileConnector(std::string_view source_name)
       profiler_state_map_read_error_counter_(
           BuildCounter("perf_profiler_map_read_error",
                        "Count of times the perf profiler encountered a map lookup error")),
+      profiler_symcache_entries_gauge_(
+          BuildGauge("profiler_symcache_entries",
+                     "Current number of cached symbols across user and kernel symbolizers")),
+      profiler_symcache_cap_evictions_counter_(
+          BuildCounter("profiler_symcache_cap_evictions_total",
+                       "Total threshold-triggered symbol cache evictions in PerfProfileConnector")),
       stats_log_interval_(std::chrono::minutes(FLAGS_stirling_profiler_log_period_minutes) /
                           sampling_period_) {
   constexpr auto kMaxSamplingPeriod = std::chrono::milliseconds{30000};
@@ -229,12 +243,18 @@ void PerfProfileConnector::CleanupSymbolizers(const absl::flat_hash_set<md::UPID
   }
 
   if (FLAGS_stirling_profiler_cache_symbols) {
-    size_t evict_count;
+    size_t evict_count = 0;
 
     evict_count = static_cast<CachingSymbolizer*>(u_symbolizer_.get())->PerformEvictions();
+    if (evict_count > 0) {
+      profiler_symcache_cap_evictions_counter_.Increment(static_cast<double>(evict_count));
+    }
     VLOG(1) << absl::Substitute("PerfProfiler symbol cache: Evicted $0 user symbols.", evict_count);
 
     evict_count = static_cast<CachingSymbolizer*>(k_symbolizer_.get())->PerformEvictions();
+    if (evict_count > 0) {
+      profiler_symcache_cap_evictions_counter_.Increment(static_cast<double>(evict_count));
+    }
     VLOG(1) << absl::Substitute("PerfProfiler symbol cache: Evicted $0 kernel symbols.",
                                 evict_count);
   }
@@ -301,6 +321,15 @@ PerfProfileConnector::StackTraceHisto PerfProfileConnector::AggregateStackTraces
     // ... count_and_id.id = id;
     // ... count_and_id.count += count;
     // alternate impl. is a map from "stack-trace-id" => "count & symbolic-stack-trace"
+  }
+
+  if (FLAGS_stirling_profiler_cache_symbols) {
+    if (FLAGS_stirling_profiler_release_user_symcaches_after_iter) {
+      u_symbolizer_->IterationPostTick();
+    }
+    if (FLAGS_stirling_profiler_release_kernel_symcache_after_iter) {
+      k_symbolizer_->IterationPostTick();
+    }
   }
 
   // Clear any kernel stack-ids, that were potentially not already cleared,
@@ -434,6 +463,13 @@ void PerfProfileConnector::TransferDataImpl(ConnectorContext* ctx) {
   // Cleanup the symbolizer so we don't leak memory.
   proc_tracker_.Update(ctx->GetUPIDs());
   CleanupSymbolizers(proc_tracker_.deleted_upids());
+
+  if (FLAGS_stirling_profiler_cache_symbols) {
+    const auto* u_sym = static_cast<const CachingSymbolizer*>(u_symbolizer_.get());
+    const auto* k_sym = static_cast<const CachingSymbolizer*>(k_symbolizer_.get());
+    profiler_symcache_entries_gauge_.Set(
+        static_cast<double>(u_sym->GetNumberOfSymbolsCached() + k_sym->GetNumberOfSymbolsCached()));
+  }
 
   stats_.Increment(StatKey::kBPFMapSwitchoverEvent, 1);
 

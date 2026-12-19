@@ -32,6 +32,7 @@
 #include "src/carnot/udf/registry.h"
 #include "src/common/perf/perf.h"
 #include "src/common/system/config.h"
+#include "src/vizier/funcs/internal/internal_impl.h"
 #include "src/vizier/services/agent/shared/manager/exec.h"
 #include "src/vizier/services/agent/shared/manager/manager.h"
 #include "src/vizier/services/agent/shared/manager/ssl.h"
@@ -194,8 +195,11 @@ Status PEMManager::PostRegisterHookImpl() {
   PX_RETURN_IF_ERROR(InitSchemas());
   PX_RETURN_IF_ERROR(stirling_->RunAsThread());
 
+  const size_t max_concurrent_queries = FLAGS_pem_max_concurrent_queries > 0
+                                            ? static_cast<size_t>(FLAGS_pem_max_concurrent_queries)
+                                            : 0U;
   auto execute_query_handler = std::make_shared<ExecuteQueryMessageHandler>(
-      dispatcher(), info(), agent_nats_connector(), carnot());
+      dispatcher(), info(), agent_nats_connector(), carnot(), max_concurrent_queries);
   PX_RETURN_IF_ERROR(RegisterMessageHandler(messages::VizierMessage::MsgCase::kExecuteQueryRequest,
                                             execute_query_handler));
 
@@ -250,11 +254,18 @@ Status PEMManager::MaybeStartDirectQueryServer() {
   }
   try {
     LOG(INFO) << "direct-query: step 1/6 create sink server";
-    direct_query_sink_ = std::make_unique<carnot::exec::LocalGRPCResultSinkServer>();
+    auto sink_or = carnot::exec::LocalGRPCResultSinkServer::Create();
+    if (!sink_or.ok()) {
+      LOG(ERROR) << "direct-query: LocalGRPCResultSinkServer::Create failed: "
+                 << sink_or.status().msg() << " — staying up, direct-query disabled";
+      return Status::OK();
+    }
+    direct_query_sink_ = sink_or.ConsumeValueOrDie();
 
     LOG(INFO) << "direct-query: step 2/6 register udfs";
     auto func_registry = std::make_unique<carnot::udf::Registry>("direct_query_registry");
     carnot::funcs::RegisterFuncsOrDie(func_registry.get());
+    vizier::funcs::internal::RegisterFuncsOrDie(func_registry.get());
 
     LOG(INFO) << "direct-query: step 3/6 build carnot configs";
     auto clients_config =
@@ -304,6 +315,11 @@ Status PEMManager::MaybeStartDirectQueryServer() {
     // clusters where the operator sets PL_DISABLE_SSL=1 still get an
     // insecure channel — that's an EXPLICIT operator choice, not a
     // silent default. See DIRECT_QUERY_SECURITY.md "Transport".
+    builder.AddChannelArgument(GRPC_ARG_MAX_CONNECTION_IDLE_MS, 300000);
+    builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIME_MS, 120000);
+    builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 20000);
+    builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
+    builder.AddChannelArgument(GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS, 30000);
     builder.AddListeningPort(addr, SSL::DefaultGRPCServerCreds());
     builder.RegisterService(direct_query_service_.get());
     direct_query_grpc_server_ = builder.BuildAndStart();

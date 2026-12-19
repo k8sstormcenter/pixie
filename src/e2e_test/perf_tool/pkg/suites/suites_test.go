@@ -76,25 +76,31 @@ func TestProcessStormSuite(t *testing.T) {
 	assert.Equal(t, PEMNATSMetricsRecorderName, promSpec.Name)
 	assert.Equal(t, int32(4222), promSpec.Port)
 	assert.Equal(t, map[string]string{
-		"proc_fork_events_lost":                 "proc_fork_events_lost",
-		"proc_exit_events_lost":                 "proc_exit_events_lost",
-		"cgroup_events_lost":                    "cgroup_events_lost",
-		"proc_exit_cgroup_throttled":            "proc_exit_cgroup_throttled",
-		"proc_fork_cgroup_throttled":            "proc_fork_cgroup_throttled",
-		"table_batches_expired":                 "pem_prom_table_batches_expired",
-		"mds_tracked_pids":                      "mds_tracked_pids",
-		"mds_dead_pids":                         "mds_dead_pids",
-		"mds_pid_cap_evictions_total":           "mds_pid_cap_evictions_total",
-		"mds_tracked_cgroups":                   "mds_tracked_cgroups",
-		"mds_cgroup_cap_evictions_total":        "mds_cgroup_cap_evictions_total",
-		"proc_exit_cached_cgroups":              "proc_exit_cached_cgroups",
-		"proc_exit_cgroup_cap_evictions_total":  "proc_exit_cgroup_cap_evictions_total",
-		"profiler_symcache_entries":             "profiler_symcache_entries",
-		"profiler_symcache_cap_evictions_total": "profiler_symcache_cap_evictions_total",
-		"heap_inuse_bytes":                      "pem_prom_heap_inuse_bytes",
-		"heap_free_bytes":                       "pem_prom_heap_free_bytes",
-		"tcmalloc_pageheap_free_bytes":          "tcmalloc_pageheap_free_bytes",
-		"tcmalloc_pageheap_unmapped_bytes":      "tcmalloc_pageheap_unmapped_bytes",
+		"proc_fork_events_lost":                          "proc_fork_events_lost",
+		"proc_exit_events_lost":                          "proc_exit_events_lost",
+		"cgroup_events_lost":                             "cgroup_events_lost",
+		"proc_exit_cgroup_throttled":                     "proc_exit_cgroup_throttled",
+		"proc_fork_cgroup_throttled":                     "proc_fork_cgroup_throttled",
+		"table_batches_expired":                          "pem_prom_table_batches_expired",
+		"mds_tracked_pids":                               "mds_tracked_pids",
+		"mds_dead_pids":                                  "mds_dead_pids",
+		"mds_pid_cap_evictions_total":                    "mds_pid_cap_evictions_total",
+		"mds_tracked_cgroups":                            "mds_tracked_cgroups",
+		"mds_cgroup_cap_evictions_total":                 "mds_cgroup_cap_evictions_total",
+		"proc_exit_cached_cgroups":                       "proc_exit_cached_cgroups",
+		"proc_exit_cgroup_cap_evictions_total":           "proc_exit_cgroup_cap_evictions_total",
+		"profiler_symcache_entries":                      "profiler_symcache_entries",
+		"profiler_symcache_cap_evictions_total":          "profiler_symcache_cap_evictions_total",
+		"heap_inuse_bytes":                               "pem_prom_heap_inuse_bytes",
+		"heap_free_bytes":                                "pem_prom_heap_free_bytes",
+		"tcmalloc_pageheap_free_bytes":                   "tcmalloc_pageheap_free_bytes",
+		"tcmalloc_pageheap_unmapped_bytes":               "tcmalloc_pageheap_unmapped_bytes",
+		"pem_direct_query_requests_total":                "pem_direct_query_requests_total",
+		"pem_direct_query_active_rpcs":                   "pem_direct_query_active_rpcs",
+		"pem_direct_query_inproc_channels_created_total": "pem_direct_query_inproc_channels_created_total",
+		"pem_broker_queries_in_flight":                   "pem_broker_queries_in_flight",
+		"pem_broker_queries_queued_total":                "pem_broker_queries_queued_total",
+		"dynamic_bpftrace_events_throttled_total":        "dynamic_bpftrace_events_throttled_total",
 	}, promSpec.MetricNames)
 
 	// Verify 50-min withheld-exit soak and 5m-storm + 30m-settle experiments are registered.
@@ -123,15 +129,17 @@ func TestProcessStormSuite(t *testing.T) {
 
 func TestProcessStormLeakKPIs(t *testing.T) {
 	kpis := ProcessStormLeakKPIs()
-	require.Len(t, kpis, 20)
+	require.Len(t, kpis, 28)
 
-	seenNames := make(map[string]bool)
+	byName := make(map[string]LeakKPIRow, len(kpis))
 	dimsPerSite := make(map[string]map[LeakKPIDimension]bool)
 	for _, row := range kpis {
 		require.NotEmpty(t, row.Name)
-		require.False(t, seenNames[row.Name], "duplicate KPI name %s", row.Name)
-		seenNames[row.Name] = true
+		_, dup := byName[row.Name]
+		require.False(t, dup, "duplicate KPI name %s", row.Name)
+		byName[row.Name] = row
 		require.NotEmpty(t, row.Site)
+		require.NotEmpty(t, row.Unit)
 		require.NotEmpty(t, row.Definition)
 		require.NotEmpty(t, row.Source)
 		require.NotEmpty(t, row.Experiment)
@@ -140,21 +148,38 @@ func TestProcessStormLeakKPIs(t *testing.T) {
 		if dimsPerSite[row.Site] == nil {
 			dimsPerSite[row.Site] = make(map[LeakKPIDimension]bool)
 		}
+		require.False(t, dimsPerSite[row.Site][row.Dimension], "duplicate dimension %s for site %s", row.Dimension, row.Site)
 		dimsPerSite[row.Site][row.Dimension] = true
 	}
 
-	expectedSites := []string{
+	classicSites := []string{
 		"M1_mds_pids_by_upid",
 		"M2_profiler_symcaches",
 		"M4_tcmalloc_pageheap_and_query_pools",
 		"M5a_mds_cids_by_cgroup_id",
 		"M5b_proc_exit_cgroup_paths",
 	}
-	for _, site := range expectedSites {
+	for _, site := range classicSites {
 		require.Contains(t, dimsPerSite, site)
 		assert.True(t, dimsPerSite[site][KPIDimEntriesNow])
 		assert.True(t, dimsPerSite[site][KPIDimSoakBytesPerMinSlope])
 		assert.True(t, dimsPerSite[site][KPIDimPostStorm30mRSSDelta])
 		assert.True(t, dimsPerSite[site][KPIDimCapForcedEvictions])
 	}
+
+	// Verify M6 gRPC channel & transport KPIs.
+	require.Contains(t, dimsPerSite, "M6_pem_grpc_inproc_and_transport")
+	assert.Len(t, dimsPerSite["M6_pem_grpc_inproc_and_transport"], 4)
+	assert.Contains(t, byName["pem_m6_grpc_inproc_channels_created_total"].Source, "pem-nats-metrics:pem_direct_query_inproc_channels_created_total")
+	assert.Contains(t, byName["pem_m6_grpc_active_rpcs_now"].Source, "pem-nats-metrics:pem_direct_query_active_rpcs")
+	assert.Equal(t, "process-storm/soak-50m-withheld5pct", byName["pem_m6_grpc_soak_bytes_per_min_slope"].Experiment)
+	assert.Equal(t, "process-storm/storm-5m-1000rps-settle-30m", byName["pem_m6_grpc_post_storm_30m_rss_delta_bytes"].Experiment)
+
+	// Verify Controlled TableStore Aging-Out KPIs.
+	require.Contains(t, dimsPerSite, "TS_arrow_controlled_aging_out")
+	assert.Len(t, dimsPerSite["TS_arrow_controlled_aging_out"], 4)
+	assert.Contains(t, byName["pem_ts_aging_batches_expired_delta"].Source, "pem-nats-metrics:pem_prom_table_batches_expired")
+	assert.Equal(t, "TS_arrow_controlled_aging_out", byName["pem_ts_aging_post_cap_arrow_pool_slope_bytes_per_min"].Site)
+	assert.Equal(t, "TS_arrow_controlled_aging_out", byName["pem_ts_aging_post_cap_rss_anon_slope_bytes_per_min"].Site)
+	assert.Contains(t, byName["pem_ts_aging_dynamic_bpftrace_throttled_total"].Source, "pem-nats-metrics:dynamic_bpftrace_events_throttled_total")
 }

@@ -168,3 +168,69 @@ func TestPEMNATSMetricsRecorderGracefulRetryOnMissingCluster(t *testing.T) {
 	rec.Close()
 	require.NoError(t, eg.Wait())
 }
+
+func TestParseNATSMetricsDirectQueryBrokerAndBPFTraceMetrics(t *testing.T) {
+	promText := `# HELP pem_direct_query_requests_total Total number of direct-query ExecuteScript RPCs received by PEM.
+# TYPE pem_direct_query_requests_total counter
+pem_direct_query_requests_total 142 1766000005000
+# HELP pem_direct_query_active_rpcs Number of direct-query ExecuteScript RPCs currently in flight.
+# TYPE pem_direct_query_active_rpcs gauge
+pem_direct_query_active_rpcs 3 1766000005000
+# HELP pem_direct_query_inproc_channels_created_total Total number of in-process ResultSink channels created for direct-query.
+# TYPE pem_direct_query_inproc_channels_created_total counter
+pem_direct_query_inproc_channels_created_total 1 1766000005000
+# HELP pem_broker_queries_in_flight Number of broker queries currently executing on this agent.
+# TYPE pem_broker_queries_in_flight gauge
+pem_broker_queries_in_flight 2 1766000005000
+# HELP pem_broker_queries_queued_total Total number of broker queries queued due to concurrency limit.
+# TYPE pem_broker_queries_queued_total counter
+pem_broker_queries_queued_total 7 1766000005000
+# HELP dynamic_bpftrace_events_throttled_total Count of dynamic bpftrace events throttled by per-connector rate cap
+# TYPE dynamic_bpftrace_events_throttled_total counter
+dynamic_bpftrace_events_throttled_total{table="dx_execve"} 29 1766000005000
+`
+	msg := &natsMetricsMessage{
+		PromMetricsText: promText,
+		PodName:         "vizier-pem-m6node",
+	}
+	raw, err := proto.Marshal(msg)
+	require.NoError(t, err)
+
+	// Verify effectivePEMNATSMetricNames scrapes all M6, broker, and bpftrace throttling metrics by default
+	// while still honoring caller overrides.
+	metricNames := effectivePEMNATSMetricNames(map[string]string{
+		"custom_override_metric": "custom_override_metric_out",
+	})
+	assert.Equal(t, "custom_override_metric_out", metricNames["custom_override_metric"])
+
+	fallbackTS := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	rows, err := parseNATSMetricsMessage(raw, metricNames, fallbackTS)
+	require.NoError(t, err)
+	require.Len(t, rows, 6)
+
+	expectedTS := time.Unix(0, 1766000005000*int64(time.Millisecond)).UTC()
+	byKey := make(map[string]*ResultRow, len(rows))
+	for _, r := range rows {
+		assert.Equal(t, expectedTS, r.Timestamp)
+		assert.Equal(t, "vizier-pem-m6node", r.Tags["pod"])
+		byKey[r.Name+"|"+r.Tags["table"]] = r
+	}
+
+	require.Contains(t, byKey, "pem_direct_query_requests_total|")
+	assert.Equal(t, 142.0, byKey["pem_direct_query_requests_total|"].Value)
+
+	require.Contains(t, byKey, "pem_direct_query_active_rpcs|")
+	assert.Equal(t, 3.0, byKey["pem_direct_query_active_rpcs|"].Value)
+
+	require.Contains(t, byKey, "pem_direct_query_inproc_channels_created_total|")
+	assert.Equal(t, 1.0, byKey["pem_direct_query_inproc_channels_created_total|"].Value)
+
+	require.Contains(t, byKey, "pem_broker_queries_in_flight|")
+	assert.Equal(t, 2.0, byKey["pem_broker_queries_in_flight|"].Value)
+
+	require.Contains(t, byKey, "pem_broker_queries_queued_total|")
+	assert.Equal(t, 7.0, byKey["pem_broker_queries_queued_total|"].Value)
+
+	require.Contains(t, byKey, "dynamic_bpftrace_events_throttled_total|dx_execve")
+	assert.Equal(t, 29.0, byKey["dynamic_bpftrace_events_throttled_total|dx_execve"].Value)
+}

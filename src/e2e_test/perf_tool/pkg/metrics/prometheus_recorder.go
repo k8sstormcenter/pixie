@@ -56,6 +56,48 @@ const (
 	natsRetryMaxDelay          = 15 * time.Second
 )
 
+// defaultPEMNATSMetricNames defines the baseline PEM Prometheus metrics scraped from NATS
+// MetricsMessage payloads when recording pem-nats-metrics, merged with any caller-supplied
+// PrometheusScrapeSpec.MetricNames overrides.
+var defaultPEMNATSMetricNames = map[string]string{
+	"proc_fork_events_lost":                          "proc_fork_events_lost",
+	"proc_exit_events_lost":                          "proc_exit_events_lost",
+	"cgroup_events_lost":                             "cgroup_events_lost",
+	"proc_exit_cgroup_throttled":                     "proc_exit_cgroup_throttled",
+	"proc_fork_cgroup_throttled":                     "proc_fork_cgroup_throttled",
+	"table_batches_expired":                          "pem_prom_table_batches_expired",
+	"mds_tracked_pids":                               "mds_tracked_pids",
+	"mds_dead_pids":                                  "mds_dead_pids",
+	"mds_pid_cap_evictions_total":                    "mds_pid_cap_evictions_total",
+	"mds_tracked_cgroups":                            "mds_tracked_cgroups",
+	"mds_cgroup_cap_evictions_total":                 "mds_cgroup_cap_evictions_total",
+	"proc_exit_cached_cgroups":                       "proc_exit_cached_cgroups",
+	"proc_exit_cgroup_cap_evictions_total":           "proc_exit_cgroup_cap_evictions_total",
+	"profiler_symcache_entries":                      "profiler_symcache_entries",
+	"profiler_symcache_cap_evictions_total":          "profiler_symcache_cap_evictions_total",
+	"heap_inuse_bytes":                               "pem_prom_heap_inuse_bytes",
+	"heap_free_bytes":                                "pem_prom_heap_free_bytes",
+	"tcmalloc_pageheap_free_bytes":                   "tcmalloc_pageheap_free_bytes",
+	"tcmalloc_pageheap_unmapped_bytes":               "tcmalloc_pageheap_unmapped_bytes",
+	"pem_direct_query_requests_total":                "pem_direct_query_requests_total",
+	"pem_direct_query_active_rpcs":                   "pem_direct_query_active_rpcs",
+	"pem_direct_query_inproc_channels_created_total": "pem_direct_query_inproc_channels_created_total",
+	"pem_broker_queries_in_flight":                   "pem_broker_queries_in_flight",
+	"pem_broker_queries_queued_total":                "pem_broker_queries_queued_total",
+	"dynamic_bpftrace_events_throttled_total":        "dynamic_bpftrace_events_throttled_total",
+}
+
+func effectivePEMNATSMetricNames(specMetricNames map[string]string) map[string]string {
+	merged := make(map[string]string, len(defaultPEMNATSMetricNames)+len(specMetricNames))
+	for k, v := range defaultPEMNATSMetricNames {
+		merged[k] = v
+	}
+	for k, v := range specMetricNames {
+		merged[k] = v
+	}
+	return merged
+}
+
 type prometheusRecorderImpl struct {
 	clusterCtx     *cluster.Context
 	ownsClusterCtx bool
@@ -377,6 +419,8 @@ func (r *prometheusRecorderImpl) subscribeAndConsumeNATSMetrics() error {
 		_ = sub.Unsubscribe()
 	}()
 
+	metricNames := effectivePEMNATSMetricNames(r.spec.MetricNames)
+
 	for {
 		select {
 		case <-r.stopCh:
@@ -389,7 +433,7 @@ func (r *prometheusRecorderImpl) subscribeAndConsumeNATSMetrics() error {
 			}
 			return errors.New("NATS port-forward closed")
 		case msg := <-msgCh:
-			rows, err := parseNATSMetricsMessage(msg.Data, r.spec.MetricNames, time.Now())
+			rows, err := parseNATSMetricsMessage(msg.Data, metricNames, time.Now())
 			if err != nil {
 				log.WithError(err).Warn("failed to parse PEM NATS MetricsMessage")
 				continue

@@ -18,7 +18,7 @@
 
 package suites
 
-// LeakKPIDimension enumerates the four required KPI dimensions per PEM memory/leak site.
+// LeakKPIDimension enumerates the KPI dimensions tracked across PEM memory/leak and TableStore aging sites.
 type LeakKPIDimension string
 
 const (
@@ -30,6 +30,16 @@ const (
 	KPIDimPostStorm30mRSSDelta LeakKPIDimension = "post_storm_30m_rss_delta_bytes"
 	// KPIDimCapForcedEvictions tracks total last-resort cap-forced evictions on the site.
 	KPIDimCapForcedEvictions LeakKPIDimension = "cap_forced_evictions_total"
+	// KPIDimInprocChannelsCreated tracks cumulative in-process gRPC channels created on PEM DirectQueryServer.
+	KPIDimInprocChannelsCreated LeakKPIDimension = "inproc_channels_created_total"
+	// KPIDimBatchesExpiredDelta tracks TableStore row-batch expirations after reaching max_table_size cap.
+	KPIDimBatchesExpiredDelta LeakKPIDimension = "batches_expired_delta"
+	// KPIDimPostCapArrowPoolSlope tracks post-cap OLS bytes/min slope of Arrow/TableStore pool bytes.
+	KPIDimPostCapArrowPoolSlope LeakKPIDimension = "post_cap_arrow_pool_slope_bytes_per_min"
+	// KPIDimPostCapRSSAnonSlope tracks post-cap OLS bytes/min slope of PEM anonymous RSS.
+	KPIDimPostCapRSSAnonSlope LeakKPIDimension = "post_cap_rss_anon_slope_bytes_per_min"
+	// KPIDimEventsThrottledTotal tracks total events throttled by connector rate caps to bound TableStore pressure.
+	KPIDimEventsThrottledTotal LeakKPIDimension = "events_throttled_total"
 )
 
 // LeakKPIRow defines a single PEM leak/retention KPI row (definition + telemetry source).
@@ -46,12 +56,14 @@ type LeakKPIRow struct {
 	GateThreshold *float64
 }
 
-// ProcessStormLeakKPIs returns the canonical KPI table covering every PEM leak/retention site:
+// ProcessStormLeakKPIs returns the canonical KPI table covering every PEM leak/retention and TableStore aging site:
 //   - M1: AgentMetadataState::pids_by_upid_ (+ parent_upids_ / process_cids_)
 //   - M2: PerfProfileConnector BCCSymbolizer & CachingSymbolizer
 //   - M4: tcmalloc pageheap_free + DirectQueryServer sink + Carnot AggNode window pools
 //   - M5a: AgentMetadataState::cids_by_cgroup_id_
 //   - M5b: ProcExitConnector::cgroup_paths_
+//   - M6: PEM DirectQueryServer / LocalGRPCResultSinkServer in-process gRPC channel & transport pools
+//   - TS: Controlled TableStore Arrow batch aging-out & dynamic bpftrace rate-cap throttling
 func ProcessStormLeakKPIs() []LeakKPIRow {
 	const (
 		soakExp   = "process-storm/soak-50m-withheld5pct"
@@ -245,6 +257,82 @@ func ProcessStormLeakKPIs() []LeakKPIRow {
 			Unit:       "evictions",
 			Definition: "Last-resort cap-forced evictions from ProcExitConnector::cgroup_paths_ (must never evict live non-empty cgroups)",
 			Source:     "pem-nats-metrics:proc_exit_cgroup_cap_evictions_total",
+			Experiment: soakExp,
+		},
+
+		// M6: PEM DirectQueryServer / LocalGRPCResultSinkServer in-process gRPC channel & transport pools
+		{
+			Name:       "pem_m6_grpc_inproc_channels_created_total",
+			Site:       "M6_pem_grpc_inproc_and_transport",
+			Dimension:  KPIDimInprocChannelsCreated,
+			Unit:       "channels",
+			Definition: "Total in-process ResultSink gRPC channels created on PEM DirectQueryServer / LocalGRPCResultSinkServer (singleton reuse keeps count constant)",
+			Source:     "pem-nats-metrics:pem_direct_query_inproc_channels_created_total",
+			Experiment: soakExp,
+		},
+		{
+			Name:       "pem_m6_grpc_active_rpcs_now",
+			Site:       "M6_pem_grpc_inproc_and_transport",
+			Dimension:  KPIDimEntriesNow,
+			Unit:       "rpcs",
+			Definition: "Current in-flight direct-query ExecuteScript RPCs on PEM (must settle to 0 at idle without leaked streams)",
+			Source:     "pem-nats-metrics:pem_direct_query_active_rpcs (companion: pem_direct_query_requests_total, pem_broker_queries_in_flight, pem_broker_queries_queued_total)",
+			Experiment: soakExp,
+		},
+		{
+			Name:       "pem_m6_grpc_soak_bytes_per_min_slope",
+			Site:       "M6_pem_grpc_inproc_and_transport",
+			Dimension:  KPIDimSoakBytesPerMinSlope,
+			Unit:       "bytes/min",
+			Definition: "OLS slope of PEM non-TableStore heap_allocated_bytes over T+10m..T+50m under continuous direct/broker query load and 5% withheld exits",
+			Source:     "HeapMetrics:heap_allocated_bytes + pem-nats-metrics:pem_direct_query_inproc_channels_created_total",
+			Experiment: soakExp,
+		},
+		{
+			Name:       "pem_m6_grpc_post_storm_30m_rss_delta_bytes",
+			Site:       "M6_pem_grpc_inproc_and_transport",
+			Dimension:  KPIDimPostStorm30mRSSDelta,
+			Unit:       "bytes",
+			Definition: "PEM non-TableStore RSS delta at T+30m after 5-min 1,000 exec/s storm and query burst minus pre_storm_baseline RSS",
+			Source:     "ProcessStatsMetrics:rss - HeapMetrics:table_size + pem-nats-metrics:pem_direct_query_active_rpcs",
+			Experiment: settleExp,
+		},
+
+		// Controlled TableStore Aging-Out: Arrow batch ring expiration & dynamic bpftrace rate-cap throttling
+		{
+			Name:       "pem_ts_aging_batches_expired_delta",
+			Site:       "TS_arrow_controlled_aging_out",
+			Dimension:  KPIDimBatchesExpiredDelta,
+			Unit:       "batches",
+			Definition: "Delta of TableStore hot/cold Arrow batches aged out once table_size reaches steady-state max_table_size cap",
+			Source:     "pem-nats-metrics:pem_prom_table_batches_expired (companion: TableStoreMetrics:table_batches_expired)",
+			Experiment: soakExp,
+		},
+		{
+			Name:       "pem_ts_aging_post_cap_arrow_pool_slope_bytes_per_min",
+			Site:       "TS_arrow_controlled_aging_out",
+			Dimension:  KPIDimPostCapArrowPoolSlope,
+			Unit:       "bytes/min",
+			Definition: "OLS slope of PEM Arrow/TableStore allocated bytes (table_size and heap_inuse_bytes) over T+10m..T+50m after TableStore hits max_table_size cap",
+			Source:     "HeapMetrics:table_size + pem-nats-metrics:pem_prom_heap_inuse_bytes",
+			Experiment: soakExp,
+		},
+		{
+			Name:       "pem_ts_aging_post_cap_rss_anon_slope_bytes_per_min",
+			Site:       "TS_arrow_controlled_aging_out",
+			Dimension:  KPIDimPostCapRSSAnonSlope,
+			Unit:       "bytes/min",
+			Definition: "OLS slope of PEM anonymous resident memory (rss) over T+10m..T+50m after TableStore reaches max_table_size cap and periodic compaction",
+			Source:     "ProcessStatsMetrics:rss + pem-nats-metrics:tcmalloc_pageheap_free_bytes",
+			Experiment: soakExp,
+		},
+		{
+			Name:       "pem_ts_aging_dynamic_bpftrace_throttled_total",
+			Site:       "TS_arrow_controlled_aging_out",
+			Dimension:  KPIDimEventsThrottledTotal,
+			Unit:       "events",
+			Definition: "Total dynamic bpftrace events throttled by per-connector rate cap to bound high-volume tracepoint TableStore pressure",
+			Source:     "pem-nats-metrics:dynamic_bpftrace_events_throttled_total",
 			Experiment: soakExp,
 		},
 	}

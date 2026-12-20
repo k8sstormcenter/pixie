@@ -168,3 +168,17 @@ diff -ruN a/http2/config_pre_go124.go b/http2/config_pre_go124.go
 +func fillNetHTTPServerConfig(conf *http2Config, srv *http.Server) {}
 +
 +func fillNetHTTPTransportConfig(conf *http2Config, tr *http.Transport) {}
+diff -ruN a/http2/BUILD.bazel b/http2/BUILD.bazel
+--- a/http2/BUILD.bazel
++++ b/http2/BUILD.bazel
+@@ -7,8 +7,10 @@
+         "ciphers.go",
+         "client_conn_pool.go",
+         "config.go",
++        "config_go124.go",
+         "config_go125.go",
+         "config_go126.go",
++        "config_pre_go124.go",
+         "databuffer.go",
+         "errors.go",
+         "flow.go",

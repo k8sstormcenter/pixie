@@ -287,7 +287,7 @@ def _ch_tls(start_time: str, clickhouse_dsn: str, namespace: str):
     df.ssl = 1
     df.bytes_sent = 0
     df.bytes_recv = 0
-    return df[_COLS].head(40)
+    return df[_COLS].head(120)
 
 
 def _observed(start_time: str, clickhouse_dsn: str, namespace: str):

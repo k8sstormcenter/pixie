@@ -64,6 +64,9 @@ export interface TopologyEdge {
   tlsCipher: string;
   tlsGroup: string;
   pqReady: number;
+  pqCount: number;
+  classicCount: number;
+  pqState: PqState;
 }
 
 export interface TopologyModel {
@@ -77,6 +80,7 @@ export interface TopologyModel {
     uncovered: number;
     declared_only: number;
     pq_ready: number;
+    pq_mixed: number;
     pq_classical: number;
   };
   sbobCount: number;
@@ -116,6 +120,26 @@ export const PROTOCOL_COLORS: Record<string, string> = {
   NATS: '#6366f1',
   UNKNOWN: '#64748b',
 };
+
+export const PROTOCOL_SYMBOLS: Record<string, string> = {
+  HTTP: '⇄',
+  HTTP2: '⇄',
+  PGSQL: '▤',
+  MYSQL: '▦',
+  CQL: '◈',
+  KAFKA: '»',
+  AMQP: '⊞',
+  REDIS: '✦',
+  DNS: '◎',
+  TLS: '◆',
+  TCP: '▬',
+  MUX: '⧖',
+  MONGO: '◉',
+  NATS: '▸',
+  UNKNOWN: '·',
+};
+
+export type PqState = 'none' | 'pq' | 'mixed' | 'classic';
 
 export const TOPOLOGY_REQUIRED_COLS = ['row_kind', 'src_entity', 'dst_entity', 'protocol', 'port'];
 
@@ -562,14 +586,20 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
 
     const eKey = `${src}|${dst}|${protocol}|${port}`;
     const existing = edgeMap.get(eKey);
+    const incPq = pqReady === 1 ? Math.max(1, connCount) : 0;
+    const incClassic = pqReady === 0 ? Math.max(1, connCount) : 0;
     if (existing) {
       existing.connCount += connCount;
       existing.bytesSent += bytesSent;
       existing.bytesRecv += bytesRecv;
+      existing.pqCount += incPq;
+      existing.classicCount += incClassic;
+      if (existing.pqCount > 0 && existing.classicCount > 0) existing.pqState = 'mixed';
+      else if (existing.pqCount > 0) existing.pqState = 'pq';
+      else if (existing.classicCount > 0) existing.pqState = 'classic';
       if (existing.direction !== direction) existing.direction = 'both';
       if (ssl) existing.ssl = true;
-      if (pqReady === 1 && existing.pqReady !== 1) {
-        existing.pqReady = 1;
+      if (pqReady === 1 && !existing.tlsGroup && tlsGroup) {
         existing.tlsVersion = tlsVersion;
         existing.tlsCipher = tlsCipher;
         existing.tlsGroup = tlsGroup;
@@ -587,6 +617,7 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
         existing.matchReason = matchReason;
       }
     } else {
+      const pqState: PqState = incPq > 0 && incClassic > 0 ? 'mixed' : incPq > 0 ? 'pq' : incClassic > 0 ? 'classic' : 'none';
       edgeMap.set(eKey, {
         id: eKey,
         src,
@@ -610,6 +641,9 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
         tlsCipher,
         tlsGroup,
         pqReady,
+        pqCount: incPq,
+        classicCount: incClassic,
+        pqState,
       });
     }
   }
@@ -655,6 +689,9 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
           tlsCipher: '',
           tlsGroup: '',
           pqReady: -1,
+          pqCount: 0,
+          classicCount: 0,
+          pqState: 'none',
         });
       }
     }
@@ -696,6 +733,9 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
           tlsCipher: '',
           tlsGroup: '',
           pqReady: -1,
+          pqCount: 0,
+          classicCount: 0,
+          pqState: 'none',
         });
       }
     }
@@ -709,12 +749,14 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
     uncovered: 0,
     declared_only: 0,
     pq_ready: 0,
+    pq_mixed: 0,
     pq_classical: 0,
   };
   for (const e of edges) {
     counts[e.coverage] += 1;
-    if (e.pqReady === 1) counts.pq_ready += 1;
-    else if (e.pqReady === 0) counts.pq_classical += 1;
+    if (e.pqState === 'pq') counts.pq_ready += 1;
+    else if (e.pqState === 'mixed') counts.pq_mixed += 1;
+    else if (e.pqState === 'classic') counts.pq_classical += 1;
     const sNode = nodeMap.get(e.src);
     const dNode = nodeMap.get(e.dst);
     const bytes = e.bytesSent + e.bytesRecv;

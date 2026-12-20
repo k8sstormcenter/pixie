@@ -6,7 +6,7 @@ import { Theme } from '@mui/material/styles';
 import { LiveRouteContext } from 'app/containers/App/live-routing';
 import {
   buildTopologyModel, COVERAGE_META, CoverageState, ENTITY_META, EntityKind,
-  PROTOCOL_COLORS, TopologyEdge, TopologyNode,
+  PROTOCOL_COLORS, PROTOCOL_SYMBOLS, TopologyEdge, TopologyNode,
 } from './topology-model';
 
 const useStyles = makeStyles((theme: Theme) => createStyles({
@@ -231,7 +231,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
   const model = React.useMemo(() => buildTopologyModel(data || []), [data]);
 
   const [coverageFilter, setCoverageFilter] = React.useState<'all' | CoverageState>('all');
-  const [pqFilter, setPqFilter] = React.useState<'all' | 'pq' | 'classic'>('all');
+  const [pqFilter, setPqFilter] = React.useState<'all' | 'pq' | 'mixed' | 'classic'>('all');
   const [selectedProtos, setSelectedProtos] = React.useState<Set<string>>(() => new Set());
   const [enabledKinds, setEnabledKinds] = React.useState<Set<EntityKind>>(
     () => new Set<EntityKind>(['workload', 'job', 'node', 'external', 'sbob']),
@@ -265,8 +265,9 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
     const edges = model.edges.filter((e) => {
       if (!showDeclared && e.coverage === 'declared_only') return false;
       if (coverageFilter !== 'all' && e.coverage !== coverageFilter) return false;
-      if (pqFilter === 'pq' && e.pqReady !== 1) return false;
-      if (pqFilter === 'classic' && e.pqReady !== 0) return false;
+      if (pqFilter === 'pq' && e.pqState !== 'pq') return false;
+      if (pqFilter === 'mixed' && e.pqState !== 'mixed') return false;
+      if (pqFilter === 'classic' && e.pqState !== 'classic') return false;
       if (selectedProtos.size > 0 && !selectedProtos.has(e.protocol)) return false;
       const s = nodeById.get(e.src);
       const d = nodeById.get(e.dst);
@@ -434,15 +435,23 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
         if ((showLabels && cam.zoom >= 0.45 && !dimmed) || isSel) {
           const mx = 0.25 * p0.sx + 0.5 * cx + 0.25 * p1.sx;
           const my = 0.25 * p0.sy + 0.5 * cy + 0.25 * p1.sy;
-          const pqTag = e.pqReady === 1 ? ' PQ' : e.pqReady === 0 ? ' classic' : '';
-          const lbl = e.port > 0 ? `${e.protocol}:${e.port}${pqTag}` : `${e.protocol}${pqTag}`;
+          const sym = e.pqState === 'pq'
+            ? '★'
+            : e.pqState === 'mixed'
+              ? '◐'
+              : e.pqState === 'classic'
+                ? '○'
+                : (PROTOCOL_SYMBOLS[e.protocol] || '·');
+          const pqTag = e.pqState === 'pq' ? ' PQ' : e.pqState === 'mixed' ? ' mix' : e.pqState === 'classic' ? ' cls' : '';
+          const lbl = e.port > 0 ? `${sym} ${e.protocol}:${e.port}${pqTag}` : `${sym} ${e.protocol}${pqTag}`;
           ctx.font = '600 9.5px Roboto, sans-serif';
-          const tw = ctx.measureText(lbl).width + 8;
+          const tw = ctx.measureText(lbl).width + 12;
+          const th = 16;
           ctx.fillStyle = '#0e1217';
-          ctx.strokeStyle = e.pqReady === 1 ? '#34d399' : e.pqReady === 0 ? '#c2854b' : (PROTOCOL_COLORS[e.protocol] || color);
-          ctx.lineWidth = 1;
+          ctx.strokeStyle = e.pqState === 'pq' ? '#34d399' : e.pqState === 'mixed' ? '#f59e0b' : e.pqState === 'classic' ? '#c2854b' : (PROTOCOL_COLORS[e.protocol] || color);
+          ctx.lineWidth = 1.4;
           ctx.beginPath();
-          ctx.roundRect(mx - tw / 2, my - 7, tw, 14, 4);
+          ctx.roundRect(mx - tw / 2, my - th / 2, tw, th, th / 2);
           ctx.fill();
           ctx.stroke();
           ctx.fillStyle = '#f8fafc';
@@ -652,28 +661,38 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
               className={`${classes.chip} ${selectedProtos.has(p) ? classes.chipActive : ''}`}
               onClick={() => toggleProto(p)}
             >
-              <span className={classes.dot} style={{ backgroundColor: PROTOCOL_COLORS[p] || '#94a3b8' }} />
+              <span style={{ color: PROTOCOL_COLORS[p] || '#94a3b8', fontSize: 12, lineHeight: 1 }}>
+                {PROTOCOL_SYMBOLS[p] || '·'}
+              </span>
               {p}
             </button>
           ))}
         </div>
 
-        {(model.counts.pq_ready > 0 || model.counts.pq_classical > 0) && (
+        {(model.counts.pq_ready > 0 || model.counts.pq_mixed > 0 || model.counts.pq_classical > 0) && (
           <div className={classes.group}>
             <button
               type="button"
               className={`${classes.chip} ${pqFilter === 'pq' ? classes.chipActive : ''}`}
               onClick={() => setPqFilter(pqFilter === 'pq' ? 'all' : 'pq')}
             >
-              <span className={classes.dot} style={{ backgroundColor: '#34d399' }} />
+              <span style={{ color: '#34d399' }}>★</span>
               PQ ({model.counts.pq_ready})
+            </button>
+            <button
+              type="button"
+              className={`${classes.chip} ${pqFilter === 'mixed' ? classes.chipActive : ''}`}
+              onClick={() => setPqFilter(pqFilter === 'mixed' ? 'all' : 'mixed')}
+            >
+              <span style={{ color: '#f59e0b' }}>◐</span>
+              Mixed ({model.counts.pq_mixed})
             </button>
             <button
               type="button"
               className={`${classes.chip} ${pqFilter === 'classic' ? classes.chipActive : ''}`}
               onClick={() => setPqFilter(pqFilter === 'classic' ? 'all' : 'classic')}
             >
-              <span className={classes.dot} style={{ backgroundColor: '#c2854b' }} />
+              <span style={{ color: '#c2854b' }}>○</span>
               Classical ({model.counts.pq_classical})
             </button>
           </div>
@@ -839,11 +858,15 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
                   <span className={classes.kvVal}>{selEdge.sbobName || '—'}</span>
                   <span className={classes.kvKey}>Reason</span>
                   <span className={classes.kvVal}>{selEdge.matchReason}</span>
-                  {selEdge.pqReady >= 0 && (
+                  {selEdge.pqState !== 'none' && (
                     <>
                       <span className={classes.kvKey}>Quantum Ready</span>
-                      <span className={classes.kvVal} style={{ color: selEdge.pqReady === 1 ? '#34d399' : '#c2854b', fontWeight: 600 }}>
-                        {selEdge.pqReady === 1 ? 'YES (post-quantum hybrid)' : 'NO (classical)'}
+                      <span className={classes.kvVal} style={{ color: selEdge.pqState === 'pq' ? '#34d399' : selEdge.pqState === 'mixed' ? '#f59e0b' : '#c2854b', fontWeight: 600 }}>
+                        {selEdge.pqState === 'pq'
+                          ? `YES (all ${selEdge.pqCount} PQ hybrid)`
+                          : selEdge.pqState === 'mixed'
+                            ? `MIXED (${selEdge.pqCount} PQ / ${selEdge.classicCount} classical)`
+                            : `NO (all ${selEdge.classicCount} classical)`}
                       </span>
                       <span className={classes.kvKey}>TLS Version</span>
                       <span className={classes.kvVal}>{selEdge.tlsVersion || '—'}</span>

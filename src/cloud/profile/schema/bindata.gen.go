@@ -19,6 +19,7 @@
 // 000009_org_add_updated_created_at.up.sql
 // 000010_user_add_identity_provider.down.sql
 // 000010_user_add_identity_provider.up.sql
+// 000011_user_set_identity_provider_google_oauth2.up.sql
 // 000012_user_add_auth_provider_id.down.sql
 // 000012_user_add_auth_provider_id.up.sql
 // 000013_lengthen_profile_email.down.sql
@@ -497,6 +498,26 @@ func _000010_user_add_identity_providerUpSql() (*asset, error) {
 	}
 
 	info := bindataFileInfo{name: "000010_user_add_identity_provider.up.sql", size: 60, mode: os.FileMode(436), modTime: time.Unix(1, 0)}
+	a := &asset{bytes: bytes, info: info}
+	return a, nil
+}
+
+var __000011_user_set_identity_provider_google_oauth2UpSql = []byte("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x5c\xd0\xb1\x6e\xf3\x30\x0c\x04\xe0\xdd\x4f\x71\x9b\xff\x7f\x70\x5a\x74\x2d\x3a\x04\x6d\xe6\x16\x70\x3a\x17\x4c\x44\x5b\x44\x25\xd1\x90\x28\xa7\x7e\xfb\xc2\x71\x90\xa1\x2b\x09\x1e\xbe\x63\xd7\xa1\x67\x83\xe3\x81\x6a\x30\xcc\x14\x2a\xc3\x14\xed\xa8\x3a\x06\xee\x94\xaa\xf9\xa7\x16\x27\x3e\x53\x2d\x0c\xf3\x52\x20\x05\xe6\x19\x91\x24\x35\x5d\x87\x52\xa7\x49\xb3\xb1\x83\x38\x4e\x26\xb6\x60\xca\x3a\x8b\xe3\x8c\x21\x6b\xc4\xbe\x9a\x7f\xdc\xe1\xbd\xef\xf1\x1a\xb4\x3a\xd4\xc2\xb9\xe0\x22\xe6\xaf\xc3\x75\x8f\x7f\x7e\x71\x99\x1e\xbe\x33\x99\x96\xff\x6b\xee\x45\x42\x80\xa7\xf9\x0a\x8a\x94\x2a\x85\xb0\x20\x73\xae\x69\x73\x9c\x35\x46\x4a\x6e\x0b\x6a\xb7\xcb\x16\x32\xac\xba\x05\x8e\xa7\xa0\x0b\xbb\x35\xea\xc4\x83\xe6\x9b\x3e\xca\x98\xc9\x44\x13\xf8\x47\x8a\xb1\xdb\x35\x9f\x1f\x6f\xfb\xe3\xe1\xc6\xea\x0f\xc7\x7b\x91\xaf\x7b\x91\x97\xbf\x2f\x79\x6e\x7e\x03\x00\x00\xff\xff\xb8\x08\xfb\x21\x3c\x01\x00\x00")
+
+func _000011_user_set_identity_provider_google_oauth2UpSqlBytes() ([]byte, error) {
+	return bindataRead(
+		__000011_user_set_identity_provider_google_oauth2UpSql,
+		"000011_user_set_identity_provider_google_oauth2.up.sql",
+	)
+}
+
+func _000011_user_set_identity_provider_google_oauth2UpSql() (*asset, error) {
+	bytes, err := _000011_user_set_identity_provider_google_oauth2UpSqlBytes()
+	if err != nil {
+		return nil, err
+	}
+
+	info := bindataFileInfo{name: "000011_user_set_identity_provider_google_oauth2.up.sql", size: 316, mode: os.FileMode(436), modTime: time.Unix(1, 0)}
 	a := &asset{bytes: bytes, info: info}
 	return a, nil
 }
@@ -1092,6 +1113,7 @@ var _bindata = map[string]func() (*asset, error){
 	"000009_org_add_updated_created_at.up.sql":                   _000009_org_add_updated_created_atUpSql,
 	"000010_user_add_identity_provider.down.sql":                 _000010_user_add_identity_providerDownSql,
 	"000010_user_add_identity_provider.up.sql":                   _000010_user_add_identity_providerUpSql,
+	"000011_user_set_identity_provider_google_oauth2.up.sql":     _000011_user_set_identity_provider_google_oauth2UpSql,
 	"000012_user_add_auth_provider_id.down.sql":                  _000012_user_add_auth_provider_idDownSql,
 	"000012_user_add_auth_provider_id.up.sql":                    _000012_user_add_auth_provider_idUpSql,
 	"000013_lengthen_profile_email.down.sql":                     _000013_lengthen_profile_emailDownSql,
@@ -1180,6 +1202,7 @@ var _bintree = &bintree{nil, map[string]*bintree{
 	"000009_org_add_updated_created_at.up.sql":                   &bintree{_000009_org_add_updated_created_atUpSql, map[string]*bintree{}},
 	"000010_user_add_identity_provider.down.sql":                 &bintree{_000010_user_add_identity_providerDownSql, map[string]*bintree{}},
 	"000010_user_add_identity_provider.up.sql":                   &bintree{_000010_user_add_identity_providerUpSql, map[string]*bintree{}},
+	"000011_user_set_identity_provider_google_oauth2.up.sql":     &bintree{_000011_user_set_identity_provider_google_oauth2UpSql, map[string]*bintree{}},
 	"000012_user_add_auth_provider_id.down.sql":                  &bintree{_000012_user_add_auth_provider_idDownSql, map[string]*bintree{}},
 	"000012_user_add_auth_provider_id.up.sql":                    &bintree{_000012_user_add_auth_provider_idUpSql, map[string]*bintree{}},
 	"000013_lengthen_profile_email.down.sql":                     &bintree{_000013_lengthen_profile_emailDownSql, map[string]*bintree{}},

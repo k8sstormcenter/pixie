@@ -271,18 +271,22 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	// Check if vizier already exists, if not create a new vizier.
+	var err error
 	if vizier.Status.VizierPhase == v1alpha1.VizierPhaseNone && vizier.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseNone {
 		// We are creating a new vizier instance.
-		err := r.createVizier(ctx, req, &vizier)
+		err = r.createVizier(ctx, req, &vizier)
 		if err != nil {
 			log.WithError(err).Info("Failed to deploy new Vizier instance")
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
-	}
-
-	err := r.updateVizier(ctx, req, &vizier)
-	if err != nil {
-		log.WithError(err).Info("Failed to update Vizier instance")
+		if vizier.Status.ReconciliationPhase != v1alpha1.ReconciliationPhaseReady {
+			return ctrl.Result{}, nil
+		}
+	} else {
+		err = r.updateVizier(ctx, req, &vizier)
+		if err != nil {
+			log.WithError(err).Info("Failed to update Vizier instance")
+		}
 	}
 
 	// Check if we are already monitoring this Vizier.
@@ -1040,7 +1044,7 @@ func updatePodSpec(nodeSelector map[string]string, tolerations []v1.Toleration, 
 func waitForCluster(clientset *kubernetes.Clientset, namespace string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	t := time.NewTicker(2 * time.Second)
+	t := time.NewTicker(500 * time.Millisecond)
 	defer t.Stop()
 
 	clusterID := false

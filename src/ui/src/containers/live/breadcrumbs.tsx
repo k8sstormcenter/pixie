@@ -84,7 +84,7 @@ function useAutocompleteFieldSuggester(clusterUID: string): AutocompleteFieldSug
     )), [client, clusterUID]);
 }
 
-const PRESET_ARG_VALUES: Record<string, Array<{ value: string; description: string }>> = {
+export const PRESET_ARG_VALUES: Record<string, Array<{ value: string; description: string }>> = {
   surface: [
     { value: 'execs', description: 'Process executions' },
     { value: 'opens', description: 'File opens' },
@@ -95,22 +95,24 @@ const PRESET_ARG_VALUES: Record<string, Array<{ value: string; description: stri
   ],
   status: [
     { value: 'bound', description: 'Matched by paired SBoB' },
-    { value: 'outside_paired_sbob', description: 'Observed outside paired SBoB' },
-    { value: 'network_uncomparable', description: 'Hashed peer vs selector' },
-    { value: 'unpaired', description: 'No paired SBoB' },
+    { value: 'residual', description: 'Outside the paired SBoB, unpaired or not comparable' },
     { value: 'sbob_entry', description: 'Entry from user SBoB' },
     { value: 'runtime_entry', description: 'Entry from runtime fragment' },
-    { value: 'residual', description: 'Legacy uncovered status' },
   ],
   frag_class: [
-    { value: 'user', description: 'User-defined SBoB' },
+    { value: 'bound_sbob', description: 'Bound user SBoB' },
+    { value: 'learned', description: 'Learned profile fragment' },
     { value: 'runtime', description: 'Runtime fragment' },
-    { value: 'learned', description: 'Learned profile' },
+    { value: 'kernel', description: 'Kernel fragment' },
+    { value: 'custom', description: 'Custom fragment' },
+    { value: 'packages', description: 'Package fragment' },
+    { value: 'admission', description: 'Admission fragment' },
+    { value: 'overlay', description: 'Overlay fragment' },
+    { value: 'base', description: 'Base fragment' },
   ],
   scope: [
     { value: 'pods', description: 'Pod workloads' },
-    { value: 'host', description: 'Host / node processes' },
-    { value: 'all', description: 'All scopes' },
+    { value: 'all', description: 'All scopes including host and node processes' },
   ],
   min_sev: [
     { value: '1', description: 'Info and above' },
@@ -139,9 +141,9 @@ const ARG_SYNTAX_HINTS: Record<string, string> = {
   rule_id: 'Exact rule ID (e.g. R0012). Empty shows all.',
   min_sev: 'Minimum severity integer (1–10).',
   surface: 'One of: execs, opens, egress, ingress, syscalls, capabilities.',
-  status: 'One of: bound, outside_paired_sbob, network_uncomparable, unpaired, sbob_entry, runtime_entry.',
-  frag_class: 'One of: user, runtime, learned.',
-  scope: 'One of: pods, host, all.',
+  status: 'One of: bound, residual, sbob_entry, runtime_entry.',
+  frag_class: 'One of: bound_sbob, learned, runtime, kernel, custom, packages, admission, overlay, base.',
+  scope: 'pods (default) or all; all adds host and node processes.',
 };
 
 const useStyles = makeStyles(({ spacing }: Theme) => createStyles({

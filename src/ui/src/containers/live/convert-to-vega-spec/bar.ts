@@ -215,9 +215,11 @@ export function barChartInternal(chart: BarChartProps, spec: VgSpec): VegaSpecWi
     ...chart.labelScale,
   });
 
+  const isAlertLogScale = chart.stackBy === 'RuleID' || chart.stackBy === 'bucket';
   const valueScale = addScale(spec, {
     name: (horizontalBars) ? 'x' : 'y',
-    type: 'linear',
+    type: isAlertLogScale ? 'symlog' : 'linear',
+    ...(isAlertLogScale ? { constant: 1 } : {}),
     domain: {
       data: chart.transformedDataSrc.name,
       fields: (valueStartField) ? [valueStartField, valueEndField] : [valueField],
@@ -227,7 +229,44 @@ export function barChartInternal(chart: BarChartProps, spec: VgSpec): VegaSpecWi
     zero: true,
   });
 
-  const colorScale = addScale(spec, {
+  const SEMANTIC_COLORS: Record<string, string> = {
+    bound: '#22c55e',
+    residual: '#ef4444',
+    R0001: '#f97316',
+    R0002: '#fde047',
+    R0004: '#7c3aed',
+    R0005: '#14b8a6',
+    R0006: '#818cf8',
+    R0007: '#64748b',
+    R0011: '#2563eb',
+    R0012: '#06b6d4',
+    R0040: '#c084fc',
+    execs: '#f97316',
+    opens: '#fde047',
+    egress: '#3b82f6',
+    ingress: '#06b6d4',
+    syscalls: '#e879f9',
+    capabilities: '#7c3aed',
+  };
+  const semanticFields: Record<string, string[]> = {
+    bucket: ['bound', 'residual'],
+    surface: ['execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
+    RuleID: ['R0001', 'R0002', 'R0004', 'R0005', 'R0006', 'R0007', 'R0011', 'R0012', 'R0040'],
+  };
+  const mappedDomain = chart.stackBy ? semanticFields[chart.stackBy] : undefined;
+  const colorScale = addScale(spec, mappedDomain ? {
+    name: 'color',
+    type: 'ordinal',
+    domain: {
+      data: chart.transformedDataSrc.name,
+      field: chart.stackBy,
+      sort: true,
+    },
+    range: {
+      data: chart.transformedDataSrc.name,
+      field: chart.stackBy,
+    },
+  } : {
     name: 'color',
     type: 'ordinal',
     range: 'category',
@@ -237,6 +276,10 @@ export function barChartInternal(chart: BarChartProps, spec: VgSpec): VegaSpecWi
       sort: true,
     },
   });
+  if (mappedDomain) {
+    colorScale.domain = mappedDomain;
+    colorScale.range = mappedDomain.map((k) => SEMANTIC_COLORS[k]);
+  }
 
   // Add marks.
   let group: VgSpec | GroupMark = spec;

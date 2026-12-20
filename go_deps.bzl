@@ -4421,6 +4421,10 @@ def pl_go_dependencies():
         name = "org_golang_x_net",
         build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
         importpath = "golang.org/x/net",
+        patch_args = ["-p1"],  # keep
+        patches = [  # keep
+            "//bazel/external:x_net_go123_compat.patch",
+        ],
         sum = "h1:Mx+4dIFzqraBXUugkia1OOvlD6LemFo1ALMHjrXDOhY=",
         version = "v0.47.0",
     )

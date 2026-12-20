@@ -439,7 +439,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
           ctx.font = '600 9.5px Roboto, sans-serif';
           const tw = ctx.measureText(lbl).width + 8;
           ctx.fillStyle = '#0e1217';
-          ctx.strokeStyle = e.pqReady === 1 ? '#10b981' : e.pqReady === 0 ? '#fb923c' : (PROTOCOL_COLORS[e.protocol] || color);
+          ctx.strokeStyle = e.pqReady === 1 ? '#34d399' : e.pqReady === 0 ? '#c2854b' : (PROTOCOL_COLORS[e.protocol] || color);
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.roundRect(mx - tw / 2, my - 7, tw, 14, 4);
@@ -665,7 +665,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
               className={`${classes.chip} ${pqFilter === 'pq' ? classes.chipActive : ''}`}
               onClick={() => setPqFilter(pqFilter === 'pq' ? 'all' : 'pq')}
             >
-              <span className={classes.dot} style={{ backgroundColor: '#10b981' }} />
+              <span className={classes.dot} style={{ backgroundColor: '#34d399' }} />
               PQ ({model.counts.pq_ready})
             </button>
             <button
@@ -673,7 +673,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
               className={`${classes.chip} ${pqFilter === 'classic' ? classes.chipActive : ''}`}
               onClick={() => setPqFilter(pqFilter === 'classic' ? 'all' : 'classic')}
             >
-              <span className={classes.dot} style={{ backgroundColor: '#fb923c' }} />
+              <span className={classes.dot} style={{ backgroundColor: '#c2854b' }} />
               Classical ({model.counts.pq_classical})
             </button>
           </div>
@@ -739,7 +739,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
           ))}
           <span style={{ color: '#475569' }}>|</span>
           <span style={{ color: '#22c55e' }}>— exact</span>
-          <span style={{ color: '#f59e0b' }}>— partial</span>
+          <span style={{ color: '#f97316' }}>— partial</span>
           <span style={{ color: '#ef4444' }}>— uncovered</span>
           <span style={{ color: '#38bdf8' }}>-- declared</span>
         </div>
@@ -842,7 +842,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
                   {selEdge.pqReady >= 0 && (
                     <>
                       <span className={classes.kvKey}>Quantum Ready</span>
-                      <span className={classes.kvVal} style={{ color: selEdge.pqReady === 1 ? '#10b981' : '#fb923c', fontWeight: 600 }}>
+                      <span className={classes.kvVal} style={{ color: selEdge.pqReady === 1 ? '#34d399' : '#c2854b', fontWeight: 600 }}>
                         {selEdge.pqReady === 1 ? 'YES (post-quantum hybrid)' : 'NO (classical)'}
                       </span>
                       <span className={classes.kvKey}>TLS Version</span>

@@ -86,35 +86,35 @@ export interface TopologyModel {
 
 export const COVERAGE_META: Record<CoverageState, { label: string; color: string; short: string }> = {
   covered_exact: { label: 'Covered', color: '#22c55e', short: 'EXACT' },
-  covered_partial: { label: 'Partial (labels unverified)', color: '#f59e0b', short: 'PARTIAL' },
+  covered_partial: { label: 'Partial (labels unverified)', color: '#f97316', short: 'PARTIAL' },
   uncovered: { label: 'Uncovered', color: '#ef4444', short: 'UNCOVERED' },
   declared_only: { label: 'Declared only', color: '#38bdf8', short: 'DECLARED' },
 };
 
 export const ENTITY_META: Record<EntityKind, { label: string; color: string }> = {
-  workload: { label: 'Workload', color: '#2dd4bf' },
-  job: { label: 'Job', color: '#f59e0b' },
-  node: { label: 'Node', color: '#a78bfa' },
+  workload: { label: 'Workload', color: '#e879f9' },
+  job: { label: 'Job', color: '#a3e635' },
+  node: { label: 'Node', color: '#8b5cf6' },
   external: { label: 'External', color: '#60a5fa' },
-  sbob: { label: 'SBoB peer', color: '#38bdf8' },
+  sbob: { label: 'SBoB peer', color: '#2dd4bf' },
 };
 
 export const PROTOCOL_COLORS: Record<string, string> = {
-  HTTP: '#38bdf8',
-  HTTP2: '#0ea5e9',
-  PGSQL: '#818cf8',
-  MYSQL: '#f97316',
-  CQL: '#c084fc',
-  KAFKA: '#e879f9',
-  AMQP: '#ec4899',
-  REDIS: '#fb7185',
-  DNS: '#fde047',
-  TLS: '#22d3ee',
+  HTTP: '#ec4899',
+  HTTP2: '#f472b6',
+  PGSQL: '#c084fc',
+  MYSQL: '#a16207',
+  CQL: '#d946ef',
+  KAFKA: '#fb7185',
+  AMQP: '#be185d',
+  REDIS: '#e11d48',
+  DNS: '#facc15',
+  TLS: '#06b6d4',
   TCP: '#94a3b8',
-  MUX: '#2dd4bf',
-  MONGO: '#4ade80',
-  NATS: '#34d399',
-  UNKNOWN: '#94a3b8',
+  MUX: '#14b8a6',
+  MONGO: '#84cc16',
+  NATS: '#6366f1',
+  UNKNOWN: '#64748b',
 };
 
 export const TOPOLOGY_REQUIRED_COLS = ['row_kind', 'src_entity', 'dst_entity', 'protocol', 'port'];

@@ -241,6 +241,10 @@ export function barChartInternal(chart: BarChartProps, spec: VgSpec): VegaSpecWi
     R0011: '#2563eb',
     R0012: '#06b6d4',
     R0040: '#c084fc',
+    R1017: '#ef4444',
+    R1018: '#a3e635',
+    R1019: '#d6d3d1',
+    R1032: '#ec4899',
     execs: '#f97316',
     opens: '#fde047',
     egress: '#3b82f6',
@@ -251,7 +255,7 @@ export function barChartInternal(chart: BarChartProps, spec: VgSpec): VegaSpecWi
   const semanticFields: Record<string, string[]> = {
     bucket: ['bound', 'residual'],
     surface: ['execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
-    RuleID: ['R0001', 'R0002', 'R0004', 'R0005', 'R0006', 'R0007', 'R0011', 'R0012', 'R0040'],
+    RuleID: ['R0001', 'R0002', 'R0004', 'R0005', 'R0006', 'R0007', 'R0011', 'R0012', 'R0040', 'R1017', 'R1018', 'R1019', 'R1032'],
   };
   const mappedDomain = chart.stackBy ? semanticFields[chart.stackBy] : undefined;
   const colorScale = addScale(spec, mappedDomain ? {

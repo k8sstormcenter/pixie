@@ -204,12 +204,8 @@ const webpackConfig = {
         resolve(__dirname, 'src/configurables/private/'),
         resolve(__dirname, 'src/configurables/base/'),
       ],
-      'app/*': [
-        resolve(__dirname, 'src/'),
-      ],
-      'assets/*': [
-        resolve(__dirname, 'assets/'),
-      ]
+      app: resolve(__dirname, 'src/'),
+      assets: resolve(__dirname, 'assets/'),
     },
   },
   optimization: {

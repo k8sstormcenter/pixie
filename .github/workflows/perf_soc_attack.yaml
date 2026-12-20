@@ -49,8 +49,12 @@ jobs:
       env:
         TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
       run: |
-        curl -fsSL https://raw.githubusercontent.com/tailscale/tailscale/6384c5362f1e90bed038436d28f586fb14d2954b/scripts/installer.sh -o /tmp/tailscale-install.sh
-        echo "361bef21cb4bd5d6a5d09d00863231dec9da07a0d17a8cd9f39bc55e62628558  /tmp/tailscale-install.sh" | sha256sum --check -
+        ts_ref="6384c5362f1e90bed038436d28f586fb14d2954b"
+        curl -fsSL \
+          "https://raw.githubusercontent.com/tailscale/tailscale/${ts_ref}/scripts/installer.sh" \
+          -o /tmp/tailscale-install.sh
+        echo "361bef21cb4bd5d6a5d09d00863231dec9da07a0d17a8cd9f39bc55e62628558  /tmp/tailscale-install.sh" \
+          | sha256sum --check -
         sh /tmp/tailscale-install.sh
         rm -f /tmp/tailscale-install.sh
         mkdir -p /var/run/tailscale /var/lib/tailscale

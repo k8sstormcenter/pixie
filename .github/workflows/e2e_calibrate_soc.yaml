@@ -27,8 +27,11 @@ jobs:
 
     - name: Install k3s
       run: |
-        curl -sfL https://raw.githubusercontent.com/k3s-io/k3s/2b723db54007ab1509fc86ee2712ecc93cc49843/install.sh -o /tmp/k3s-install.sh
-        echo "c2a2643dd7c259121a876d16538844c60928de3d38ae98f22f7b95a7ffcfab9d  /tmp/k3s-install.sh" | sha256sum --check -
+        curl -sfL \
+          https://raw.githubusercontent.com/k3s-io/k3s/2b723db54007ab1509fc86ee2712ecc93cc49843/install.sh \
+          -o /tmp/k3s-install.sh
+        echo "c2a2643dd7c259121a876d16538844c60928de3d38ae98f22f7b95a7ffcfab9d  /tmp/k3s-install.sh" \
+          | sha256sum --check -
         sh /tmp/k3s-install.sh --write-kubeconfig-mode 644
         rm -f /tmp/k3s-install.sh
         for i in $(seq 1 60); do kubectl get nodes --no-headers 2>/dev/null | grep -q ' Ready' && break; sleep 5; done

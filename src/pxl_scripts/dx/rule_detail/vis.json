@@ -1,0 +1,51 @@
+{
+  "variables": [
+    {
+      "name": "start_time",
+      "type": "PX_STRING",
+      "description": "Time window for alert counts and recent alerts.",
+      "defaultValue": "-6h"
+    },
+    {
+      "name": "clickhouse_dsn",
+      "type": "PX_STRING",
+      "description": "ClickHouse DSN using TLS client certificate.",
+      "defaultValue": "forensic_analyst@clickhouse-forensic-soc-db.clickhouse.svc.cluster.local:9440/forensic_db"
+    },
+    {
+      "name": "rule_id",
+      "type": "PX_STRING",
+      "description": "Exact rule ID (e.g. R0012). Empty shows all rule definitions.",
+      "defaultValue": ""
+    }
+  ],
+  "globalFuncs": [],
+  "widgets": [
+    {
+      "name": "Rule Definitions",
+      "position": { "x": 0, "y": 0, "w": 12, "h": 7 },
+      "func": {
+        "name": "definitions",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "rule_id", "variable": "rule_id" }
+        ]
+      },
+      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+    },
+    {
+      "name": "Recent Alerts for Rule",
+      "position": { "x": 0, "y": 7, "w": 12, "h": 5 },
+      "func": {
+        "name": "recent_alerts",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "rule_id", "variable": "rule_id" }
+        ]
+      },
+      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+    }
+  ]
+}

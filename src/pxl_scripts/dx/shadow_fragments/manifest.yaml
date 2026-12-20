@@ -1,0 +1,3 @@
+---
+short: Shadow Fragments
+long: Fragment breakdown across host (kernel, runtime, custom, packages) and container (admission, base, overlay, runtime, bound SBoB) layers.

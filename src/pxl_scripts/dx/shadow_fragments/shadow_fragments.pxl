@@ -1,0 +1,220 @@
+import px
+
+_PROFILE_WINDOW = '-720h'
+
+
+def _count_delim(col, delim: str):
+    return px.select(col == '', 0, px.length(col) - px.length(px.replace(delim, col, '')) + 1)
+
+
+def _fragment_class(kind, workload_container):
+    return px.select(
+        workload_container == 'host-kernel', 'kernel',
+        px.select(
+            workload_container == 'host-runtime', 'runtime',
+            px.select(
+                workload_container == 'host-custom', 'custom',
+                px.select(
+                    workload_container == 'host-packages', 'packages',
+                    px.select(
+                        kind == 'runtime' or px.contains(workload_container, '.runtime'), 'runtime',
+                        px.select(
+                            kind == 'admission', 'admission',
+                            px.select(
+                                kind == 'overlay', 'overlay',
+                                px.select(
+                                    kind == 'base', 'base',
+                                    px.select(kind == 'user', 'bound_sbob', 'learned')
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+
+def _profiles(clickhouse_dsn: str, workload: str, container: str):
+    df = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    df = df[px.contains(df.workload_name, workload) or px.contains(df.name, workload)]
+    df = df[px.contains(df.workload_container, container)]
+    df.exec_n = _count_delim(df.execs, '\n')
+    df.open_n = _count_delim(df.opens, '\n')
+    df.egress_n = _count_delim(df.egress, '\n')
+    df.ingress_n = _count_delim(df.ingress, '\n')
+    df.syscall_n = _count_delim(df.syscalls, ',')
+    df.cap_n = _count_delim(df.capabilities, ',')
+    df.total = df.exec_n + df.open_n + df.egress_n + df.ingress_n + df.syscall_n + df.cap_n
+    df.frag_class = _fragment_class(df.kind, df.workload_container)
+    df.scope = px.select(px.contains(df.workload_container, 'host-'), 'host', 'container')
+    return df
+
+
+def _surface_rows(agg, surface_name: str, col_name: str):
+    out = agg[['frag_class', col_name]]
+    out.surface = surface_name
+    out.count = out[col_name]
+    return out[['frag_class', 'surface', 'count']]
+
+
+def kpi_host(start_time: str, clickhouse_dsn: str, workload: str, container: str):
+    df = _profiles(clickhouse_dsn, workload, container)
+    df.is_match = px.select(df.scope == 'host', 1, 0)
+    df.one = 'all'
+    agg = df.groupby('one').agg(total=('is_match', px.sum))
+    return agg[['total']]
+
+
+def kpi_container_frags(start_time: str, clickhouse_dsn: str, workload: str, container: str):
+    df = _profiles(clickhouse_dsn, workload, container)
+    df.is_match = px.select(df.scope == 'container' and df.frag_class != 'learned', 1, 0)
+    df.one = 'all'
+    agg = df.groupby('one').agg(total=('is_match', px.sum))
+    return agg[['total']]
+
+
+def kpi_bound(start_time: str, clickhouse_dsn: str, workload: str, container: str):
+    df = _profiles(clickhouse_dsn, workload, container)
+    df.is_match = px.select(df.kind == 'user', 1, 0)
+    df.one = 'all'
+    agg = df.groupby('one').agg(total=('is_match', px.sum))
+    return agg[['total']]
+
+
+def kpi_signed(start_time: str, clickhouse_dsn: str, workload: str, container: str):
+    df = _profiles(clickhouse_dsn, workload, container)
+    df.is_match = px.select(df.signed == 1, 1, 0)
+    df.one = 'all'
+    agg = df.groupby('one').agg(total=('is_match', px.sum))
+    return agg[['total']]
+
+
+def _bars_for_scope(clickhouse_dsn: str, workload: str, container: str, scope: str, include_learned: bool):
+    df = _profiles(clickhouse_dsn, workload, container)
+    df = df[df.scope == scope]
+    df = df[px.select(include_learned, True, df.frag_class != 'learned')]
+    agg = df.groupby('frag_class').agg(
+        ex=('exec_n', px.sum),
+        op=('open_n', px.sum),
+        eg=('egress_n', px.sum),
+        ig=('ingress_n', px.sum),
+        sy=('syscall_n', px.sum),
+        cp=('cap_n', px.sum),
+    )
+    out = _surface_rows(agg, 'execs', 'ex')
+    out = out.append(_surface_rows(agg, 'opens', 'op'))
+    out = out.append(_surface_rows(agg, 'egress', 'eg'))
+    out = out.append(_surface_rows(agg, 'ingress', 'ig'))
+    out = out.append(_surface_rows(agg, 'syscalls', 'sy'))
+    out = out.append(_surface_rows(agg, 'capabilities', 'cp'))
+    return out
+
+
+def host_bars(start_time: str, clickhouse_dsn: str, workload: str, container: str):
+    return _bars_for_scope(clickhouse_dsn, workload, container, 'host', True)
+
+
+def container_bars(start_time: str, clickhouse_dsn: str, workload: str, container: str):
+    return _bars_for_scope(clickhouse_dsn, workload, container, 'container', False)
+
+
+def host_table(start_time: str, clickhouse_dsn: str, workload: str, container: str):
+    df = _profiles(clickhouse_dsn, workload, container)
+    df = df[df.scope == 'host']
+    df.frag_link = px.script_reference(df.frag_class, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.name,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
+    df.name_link = px.script_reference(df.name, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.name,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
+    df.frag_class = df.frag_link
+    df.name = df.name_link
+    df.node = df.workload_name
+    df.execs = df.exec_n
+    df.opens = df.open_n
+    df.net = df.egress_n + df.ingress_n
+    df.syscalls = df.syscall_n
+    df.caps = df.cap_n
+    return df[['frag_class', 'node', 'signed', 'execs', 'opens', 'net',
+               'syscalls', 'caps', 'total', 'name']]
+
+
+def container_table(start_time: str, clickhouse_dsn: str, workload: str, container: str):
+    df = _profiles(clickhouse_dsn, workload, container)
+    df = df[df.scope == 'container' and df.frag_class != 'learned']
+    df.frag_link = px.script_reference(df.frag_class, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.name,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
+    df.name_link = px.script_reference(df.name, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.name,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
+    df.container = px.script_reference(df.workload_container, 'dx/shadow_sbob', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'namespace': df.namespace,
+        'workload': df.workload_name,
+        'container': df.workload_container,
+    })
+    df.frag_class = df.frag_link
+    df.name = df.name_link
+    df.workload = df.workload_name
+    df.ns = df.namespace
+    df.execs = df.exec_n
+    df.opens = df.open_n
+    df.net = df.egress_n + df.ingress_n
+    df.syscalls = df.syscall_n
+    df.caps = df.cap_n
+    df.signer = df.signer_identity
+    return df[['frag_class', 'container', 'workload', 'ns', 'signed', 'signer',
+               'execs', 'opens', 'net', 'syscalls', 'caps', 'total', 'name']]
+
+
+def class_summary(start_time: str, clickhouse_dsn: str, workload: str, container: str):
+    df = _profiles(clickhouse_dsn, workload, container)
+    agg = df.groupby(['scope', 'frag_class']).agg(
+        profiles=('name', px.count),
+        signed=('signed', px.sum),
+        execs=('exec_n', px.sum),
+        opens=('open_n', px.sum),
+        egress=('egress_n', px.sum),
+        ingress=('ingress_n', px.sum),
+        syscalls=('syscall_n', px.sum),
+        caps=('cap_n', px.sum),
+        total=('total', px.sum),
+    )
+    agg.frag_class = px.script_reference(agg.frag_class, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': '',
+        'frag_class': agg.frag_class,
+        'surface': '',
+        'status': '',
+    })
+    return agg[['scope', 'frag_class', 'profiles', 'signed', 'execs', 'opens',
+                'egress', 'ingress', 'syscalls', 'caps', 'total']]
+
+
+def trust_matrix(start_time: str, clickhouse_dsn: str):
+    df = px.DataFrame('dx_trust__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    return df[['class', 'allowed_paths', 'signer_key']]

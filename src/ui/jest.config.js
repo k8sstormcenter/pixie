@@ -61,6 +61,11 @@ module.exports = {
         target: 'node16',
       }]
     }), {}),
+    '^.+\\.mjs$': ['esbuild-jest', {
+      loader: 'js',
+      sourcemap: true,
+      target: 'node16',
+    }],
     [`node_modules/(${esModules}).*\\.jsx?$`]: './jest-esm-transform',
     '^.+\\.toml$': 'jest-raw-loader',
   },

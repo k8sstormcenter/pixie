@@ -214,6 +214,7 @@
     "universal-cookie/cookie": "0.7.1",
     "uuid": "^11.1.1",
     "vega": "^6.2.0",
+    "vega-embed": "^7.5.0",
     "vega-expression": "^5.2.1",
     "vega-functions": "^6.1.1",
     "vega-selections": "^5.6.3",

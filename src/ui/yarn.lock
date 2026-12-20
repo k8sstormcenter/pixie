@@ -8784,13 +8784,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"fast-json-patch@npm:^3.0.0-1":
-  version: 3.1.1
-  resolution: "fast-json-patch@npm:3.1.1"
-  checksum: c4525b61b2471df60d4b025b4118b036d99778a93431aa44d1084218182841d82ce93056f0f3bbd731a24e6a8e69820128adf1873eb2199a26c62ef58d137833
-  languageName: node
-  linkType: hard
-
 "fast-json-patch@npm:^3.1.1":
   version: 3.2.0
   resolution: "fast-json-patch@npm:3.2.0"
@@ -11532,13 +11525,6 @@ __metadata:
   version: 1.0.1
   resolution: "json-stable-stringify-without-jsonify@npm:1.0.1"
   checksum: cff44156ddce9c67c44386ad5cddf91925fe06b1d217f2da9c4910d01f358c6e3989c4d5a02683c7a5667f9727ff05831f7aa8ae66c8ff691c556f0884d49215
-  languageName: node
-  linkType: hard
-
-"json-stringify-pretty-compact@npm:^2.0.0":
-  version: 2.0.0
-  resolution: "json-stringify-pretty-compact@npm:2.0.0"
-  checksum: b476aa4ce2728cc7d89bffc4e99433015efc7065313cb90b7a6450cfd934aa3a61846ee9040c79ce00c44ca046cdd6ec0113157c9b895c85b7529c3056d6a1ea
   languageName: node
   linkType: hard
 
@@ -16751,24 +16737,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"vega-embed@npm:6.5.1":
-  version: 6.5.1
-  resolution: "vega-embed@npm:6.5.1"
-  dependencies:
-    fast-json-patch: ^3.0.0-1
-    json-stringify-pretty-compact: ^2.0.0
-    semver: ^7.1.3
-    vega-schema-url-parser: ^1.1.0
-    vega-themes: ^2.8.2
-    vega-tooltip: ^0.22.0
-  peerDependencies:
-    vega: ^5.8.0
-    vega-lite: "*"
-  checksum: 194dff7b4c2c8a4a912628e43bf1f6b2a3ea5b4e459fd242f8d0c0bdb5e848aa0ea52880eef89712b1c02ff32cd1194fbf20344347628526ad669a79717f6114
-  languageName: node
-  linkType: hard
-
-"vega-embed@npm:^7.0.1":
+"vega-embed@npm:^7.5.0":
   version: 7.5.0
   resolution: "vega-embed@npm:7.5.0"
   dependencies:
@@ -17016,13 +16985,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"vega-schema-url-parser@npm:^1.1.0":
-  version: 1.1.0
-  resolution: "vega-schema-url-parser@npm:1.1.0"
-  checksum: 0631a349fa8c295d9b9329aed22f788ac2b2556459656530bbd38285559d4a01b54d5a92cc0516db8dc7cfb607ab4a2cd3da7eac51947d50f243bcc32486d834
-  languageName: node
-  linkType: hard
-
 "vega-schema-url-parser@npm:^3.0.2":
   version: 3.0.2
   resolution: "vega-schema-url-parser@npm:3.0.2"
@@ -17060,16 +17022,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"vega-themes@npm:^2.8.2":
-  version: 2.15.0
-  resolution: "vega-themes@npm:2.15.0"
-  peerDependencies:
-    vega: "*"
-    vega-lite: "*"
-  checksum: 7ef06baca0e8ddd915ce0b4d2b94a58ec72c926f43b105c82031b470db28074c4633f4d9654c6365db161c4300049a5d230d9babf92f5a06a1c8260ae0939b62
-  languageName: node
-  linkType: hard
-
 "vega-time@npm:^3.3.2, vega-time@npm:~3.3.2":
   version: 3.3.2
   resolution: "vega-time@npm:3.3.2"
@@ -17078,15 +17030,6 @@ __metadata:
     d3-time: ^3.1.0
     vega-util: ^2.1.4
   checksum: ca366cb153254eee946ae53586fa76a3de43142a9d64bf6cd8aaa0be3aa37f471de1ca35a8d4f29625462ab109d288cdfb6b7f64284fb76f7feee2a563472435
-  languageName: node
-  linkType: hard
-
-"vega-tooltip@npm:^0.22.0":
-  version: 0.22.1
-  resolution: "vega-tooltip@npm:0.22.1"
-  dependencies:
-    vega-util: ^1.13.1
-  checksum: 7ec3b3cc253b5554432017a8fa9289150dedb07bdc3913e41d2868b11b930e251ea132fa63617ca911ee7621b803435ac6ea7cb05ab878cbb585169a6c4488ff
   languageName: node
   linkType: hard
 
@@ -17124,7 +17067,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"vega-util@npm:^1.13.1, vega-util@npm:^1.17.4":
+"vega-util@npm:^1.17.4":
   version: 1.17.4
   resolution: "vega-util@npm:1.17.4"
   checksum: 07b4808fc5d43afc20566a15f4d02465c13d20ec8f36859f4be3ffad9ed3b12220c20efaa12aaf9bcc7b0a07003a513f038cbcebc6e3e90e2bfc3456be085bd0

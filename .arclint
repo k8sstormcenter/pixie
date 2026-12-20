@@ -210,7 +210,8 @@
       "exclude": [
         "(.*\\.crt$)",
         "(.*\\.key$)",
-        "(^k8s\/operator\/helm\/crds\/olm_crd.yaml$)"
+        "(^k8s\/operator\/helm\/crds\/olm_crd.yaml$)",
+        "(^src/shared/p2filter/piiclass/internal/pii/testdata/.*$)"
       ]
     },
     "text": {

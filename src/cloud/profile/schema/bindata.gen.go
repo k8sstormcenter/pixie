@@ -19,7 +19,6 @@
 // 000009_org_add_updated_created_at.up.sql
 // 000010_user_add_identity_provider.down.sql
 // 000010_user_add_identity_provider.up.sql
-// 000011_user_set_identity_provider_google_oauth2.up.sql
 // 000012_user_add_auth_provider_id.down.sql
 // 000012_user_add_auth_provider_id.up.sql
 // 000013_lengthen_profile_email.down.sql
@@ -44,6 +43,8 @@
 // 000022_users_drop_usernames.up.sql
 // 000023_convert_profile_picture_to_text.down.sql
 // 000023_convert_profile_picture_to_text.up.sql
+// 000024_add_rbac_data_access_role_and_p2_scrubbing.down.sql
+// 000024_add_rbac_data_access_role_and_p2_scrubbing.up.sql
 package schema
 
 import (
@@ -496,26 +497,6 @@ func _000010_user_add_identity_providerUpSql() (*asset, error) {
 	}
 
 	info := bindataFileInfo{name: "000010_user_add_identity_provider.up.sql", size: 60, mode: os.FileMode(436), modTime: time.Unix(1, 0)}
-	a := &asset{bytes: bytes, info: info}
-	return a, nil
-}
-
-var __000011_user_set_identity_provider_google_oauth2UpSql = []byte("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x5c\xd0\xb1\x6e\xf3\x30\x0c\x04\xe0\xdd\x4f\x71\x9b\xff\x7f\x70\x5a\x74\x2d\x3a\x04\x6d\xe6\x16\x70\x3a\x17\x4c\x44\x5b\x44\x25\xd1\x90\x28\xa7\x7e\xfb\xc2\x71\x90\xa1\x2b\x09\x1e\xbe\x63\xd7\xa1\x67\x83\xe3\x81\x6a\x30\xcc\x14\x2a\xc3\x14\xed\xa8\x3a\x06\xee\x94\xaa\xf9\xa7\x16\x27\x3e\x53\x2d\x0c\xf3\x52\x20\x05\xe6\x19\x91\x24\x35\x5d\x87\x52\xa7\x49\xb3\xb1\x83\x38\x4e\x26\xb6\x60\xca\x3a\x8b\xe3\x8c\x21\x6b\xc4\xbe\x9a\x7f\xdc\xe1\xbd\xef\xf1\x1a\xb4\x3a\xd4\xc2\xb9\xe0\x22\xe6\xaf\xc3\x75\x8f\x7f\x7e\x71\x99\x1e\xbe\x33\x99\x96\xff\x6b\xee\x45\x42\x80\xa7\xf9\x0a\x8a\x94\x2a\x85\xb0\x20\x73\xae\x69\x73\x9c\x35\x46\x4a\x6e\x0b\x6a\xb7\xcb\x16\x32\xac\xba\x05\x8e\xa7\xa0\x0b\xbb\x35\xea\xc4\x83\xe6\x9b\x3e\xca\x98\xc9\x44\x13\xf8\x47\x8a\xb1\xdb\x35\x9f\x1f\x6f\xfb\xe3\xe1\xc6\xea\x0f\xc7\x7b\x91\xaf\x7b\x91\x97\xbf\x2f\x79\x6e\x7e\x03\x00\x00\xff\xff\xb8\x08\xfb\x21\x3c\x01\x00\x00")
-
-func _000011_user_set_identity_provider_google_oauth2UpSqlBytes() ([]byte, error) {
-	return bindataRead(
-		__000011_user_set_identity_provider_google_oauth2UpSql,
-		"000011_user_set_identity_provider_google_oauth2.up.sql",
-	)
-}
-
-func _000011_user_set_identity_provider_google_oauth2UpSql() (*asset, error) {
-	bytes, err := _000011_user_set_identity_provider_google_oauth2UpSqlBytes()
-	if err != nil {
-		return nil, err
-	}
-
-	info := bindataFileInfo{name: "000011_user_set_identity_provider_google_oauth2.up.sql", size: 316, mode: os.FileMode(436), modTime: time.Unix(1, 0)}
 	a := &asset{bytes: bytes, info: info}
 	return a, nil
 }
@@ -1000,6 +981,46 @@ func _000023_convert_profile_picture_to_textUpSql() (*asset, error) {
 	return a, nil
 }
 
+var __000024_add_rbac_data_access_role_and_p2_scrubbingDownSql = []byte("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x72\x09\xf2\x0f\x50\x08\x71\x74\xf2\x71\x55\xf0\x74\x53\x70\x8d\xf0\x0c\x0e\x09\x56\x28\x2d\x4e\x2d\x8a\x2f\xca\xcf\x49\x8d\x4f\x2c\x4d\xc9\x2c\x89\xcf\xc9\x4f\xb7\xe6\x72\xf4\x09\x71\x0d\x82\x2a\xcd\x2f\x4a\x2f\x56\x00\x6b\x75\xf6\xf7\x09\xf5\xf5\x43\xd2\x5b\x60\x14\x5f\x9c\x5c\x54\x9a\x94\x94\x99\x97\x1e\x9f\x9a\x97\x98\x94\x93\x9a\x82\xaa\x19\x64\x3a\x2e\xdd\x99\xc5\xf1\xf9\x45\xe9\xf1\x89\x29\xb9\x99\x79\xc4\xeb\x4a\x49\x2c\x49\x8c\x4f\x4c\x4e\x4e\x2d\x2e\x06\x3b\xdb\x9a\x0b\x10\x00\x00\xff\xff\x04\x00\x62\xd1\xd7\x00\x00\x00")
+
+func _000024_add_rbac_data_access_role_and_p2_scrubbingDownSqlBytes() ([]byte, error) {
+	return bindataRead(
+		__000024_add_rbac_data_access_role_and_p2_scrubbingDownSql,
+		"000024_add_rbac_data_access_role_and_p2_scrubbing.down.sql",
+	)
+}
+
+func _000024_add_rbac_data_access_role_and_p2_scrubbingDownSql() (*asset, error) {
+	bytes, err := _000024_add_rbac_data_access_role_and_p2_scrubbingDownSqlBytes()
+	if err != nil {
+		return nil, err
+	}
+
+	info := bindataFileInfo{name: "000024_add_rbac_data_access_role_and_p2_scrubbing.down.sql", size: 215, mode: os.FileMode(436), modTime: time.Unix(1, 0)}
+	a := &asset{bytes: bytes, info: info}
+	return a, nil
+}
+
+var __000024_add_rbac_data_access_role_and_p2_scrubbingUpSql = []byte("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x84\x92\x41\x8f\x9b\x30\x10\x85\xef\xfe\x15\x73\x0b\x48\xab\x3d\x6c\x57\xbd\x44\x3d\x38\x66\xa2\xa0\x25\x26\x35\xa6\x6d\x4e\x96\x83\x5d\x6a\x35\x85\xc8\x40\xda\xfd\xf7\x15\x84\x24\xdb\xb0\x55\xae\xf6\x7b\x6f\x66\xbe\x19\x9a\x48\x14\x20\xe9\x22\x41\xe8\x1a\xeb\x1b\x02\x40\xa3\x08\x58\x9a\xe4\x6b\x0e\x46\xb7\x5a\xe9\xa2\xb0\x4d\xa3\x7c\xbd\xb7\xf0\x85\x0a\xb6\xa2\x22\xf8\xf0\x14\x02\x4f\x25\xf0\x3c\x49\x20\xc2\x25\xcd\x13\x09\x33\x7b\xb4\xfe\x55\x19\xfd\xaa\x8c\xdd\x75\xe5\x8c\x00\xb0\x94\x67\x52\xd0\x98\xcb\x53\xbe\xba\x8d\x54\xc5\x0f\x5b\xfc\x04\xb6\x42\xf6\x02\xc1\xa4\x60\xcc\x21\x98\xe4\x3e\xc0\xac\xb1\x55\xe3\x5a\x77\xb4\x6f\x03\x67\x61\x38\x27\xe4\xce\x4c\xae\x51\xb5\x2f\x95\x36\xbf\x5c\x05\x8b\x34\x4d\x90\xf2\xe9\x2c\x4b\x9a\x64\x38\x27\x24\xdf\x44\x54\x8e\x39\xd0\x91\x0c\xe5\xbf\x01\x9f\x40\x8a\x1c\xc9\x52\xa4\x6b\x08\x08\x40\x86\x09\x32\x09\x51\x9c\xc9\x98\x33\x09\x29\x87\xa0\x57\x3b\x13\x82\x33\x04\x60\x50\x9e\xdb\xfa\xba\x42\x81\x70\xfa\x87\x38\xbb\xb6\x41\x79\xd4\xd7\xd1\x87\x83\xaf\x8f\xd6\x9c\xcb\x00\xa4\x22\x42\x01\x8b\xed\x68\x7a\x80\xc2\x5b\xdd\x5a\xa3\x74\x0b\x34\x63\x24\x84\xef\x75\x57\x19\xeb\xc9\x29\xbb\x7b\x74\xbd\x7b\x7c\x7c\x74\xe6\x06\x50\xed\xcb\x1b\x3e\x87\x27\xd5\x14\xbe\xdb\xed\x5c\x55\x2a\x5b\xe9\xdd\xde\x9a\xfb\x9c\x98\xc0\x9e\xd3\x95\xfa\x69\xb9\xba\x33\xae\x55\xfb\xba\x1c\xe0\x38\x03\x79\x1e\x47\x90\xf3\xf8\x73\x8e\xd3\xb0\xae\x73\x46\x95\xb6\xb2\x5e\xb7\x56\x1d\x9f\x83\xf0\x81\xc0\x19\xcf\xe0\xbc\x58\x04\x2e\x51\x20\x67\x98\x0d\x23\x04\x3d\xdf\x94\x43\x84\x09\x4a\x04\x46\x33\x46\x23\xec\xdd\xba\x68\x6b\xaf\x86\x8e\xc6\x90\xfe\xb5\xd5\xbe\xb4\xed\xe4\x59\x17\xad\xab\xab\xcb\x95\x7f\x7c\xbe\x5e\xf9\xd0\xc9\xde\xa8\xa3\xde\x77\xf6\xbf\x8a\xca\xfe\xbe\xa3\x78\xb3\x2f\x19\xaf\x31\x93\x74\xbd\x99\x92\x60\xb9\x10\xc8\xa5\xba\x48\x7a\xeb\x46\xc4\x6b\x2a\xb6\xf0\x82\x5b\xe8\x07\x26\xe1\x15\x7c\xcc\x23\xfc\x06\xce\xfc\x51\xef\xc0\x57\x23\xc2\x94\xbf\xbf\x9a\xf1\x40\xe7\xe4\x6f\x00\x00\x00\xff\xff\xeb\xdf\x04\xaa\x0f\x04\x00\x00")
+
+func _000024_add_rbac_data_access_role_and_p2_scrubbingUpSqlBytes() ([]byte, error) {
+	return bindataRead(
+		__000024_add_rbac_data_access_role_and_p2_scrubbingUpSql,
+		"000024_add_rbac_data_access_role_and_p2_scrubbing.up.sql",
+	)
+}
+
+func _000024_add_rbac_data_access_role_and_p2_scrubbingUpSql() (*asset, error) {
+	bytes, err := _000024_add_rbac_data_access_role_and_p2_scrubbingUpSqlBytes()
+	if err != nil {
+		return nil, err
+	}
+
+	info := bindataFileInfo{name: "000024_add_rbac_data_access_role_and_p2_scrubbing.up.sql", size: 1039, mode: os.FileMode(436), modTime: time.Unix(1, 0)}
+	a := &asset{bytes: bytes, info: info}
+	return a, nil
+}
+
 // Asset loads and returns the asset for the given name.
 // It returns an error if the asset could not be found or
 // could not be loaded.
@@ -1052,50 +1073,51 @@ func AssetNames() []string {
 
 // _bindata is a table, holding each asset generator, mapped to its name.
 var _bindata = map[string]func() (*asset, error){
-	"000001_create_org_user_tables.down.sql":                 _000001_create_org_user_tablesDownSql,
-	"000001_create_org_user_tables.up.sql":                   _000001_create_org_user_tablesUpSql,
-	"000002_add_unique_constraint_email.down.sql":            _000002_add_unique_constraint_emailDownSql,
-	"000002_add_unique_constraint_email.up.sql":              _000002_add_unique_constraint_emailUpSql,
-	"000003_add_profile_picture.down.sql":                    _000003_add_profile_pictureDownSql,
-	"000003_add_profile_picture.up.sql":                      _000003_add_profile_pictureUpSql,
-	"000004_add_updated_created_at.down.sql":                 _000004_add_updated_created_atDownSql,
-	"000004_add_updated_created_at.up.sql":                   _000004_add_updated_created_atUpSql,
-	"000005_create_user_settings_table.down.sql":             _000005_create_user_settings_tableDownSql,
-	"000005_create_user_settings_table.up.sql":               _000005_create_user_settings_tableUpSql,
-	"000006_add_approved_column.down.sql":                    _000006_add_approved_columnDownSql,
-	"000006_add_approved_column.up.sql":                      _000006_add_approved_columnUpSql,
-	"000007_add_enable_approvals_column.down.sql":            _000007_add_enable_approvals_columnDownSql,
-	"000007_add_enable_approvals_column.up.sql":              _000007_add_enable_approvals_columnUpSql,
-	"000008_insert_default_user_value.up.sql":                _000008_insert_default_user_valueUpSql,
-	"000009_org_add_updated_created_at.down.sql":             _000009_org_add_updated_created_atDownSql,
-	"000009_org_add_updated_created_at.up.sql":               _000009_org_add_updated_created_atUpSql,
-	"000010_user_add_identity_provider.down.sql":             _000010_user_add_identity_providerDownSql,
-	"000010_user_add_identity_provider.up.sql":               _000010_user_add_identity_providerUpSql,
-	"000011_user_set_identity_provider_google_oauth2.up.sql": _000011_user_set_identity_provider_google_oauth2UpSql,
-	"000012_user_add_auth_provider_id.down.sql":              _000012_user_add_auth_provider_idDownSql,
-	"000012_user_add_auth_provider_id.up.sql":                _000012_user_add_auth_provider_idUpSql,
-	"000013_lengthen_profile_email.down.sql":                 _000013_lengthen_profile_emailDownSql,
-	"000013_lengthen_profile_email.up.sql":                   _000013_lengthen_profile_emailUpSql,
-	"000014_lengthen_auth_provider_id.down.sql":              _000014_lengthen_auth_provider_idDownSql,
-	"000014_lengthen_auth_provider_id.up.sql":                _000014_lengthen_auth_provider_idUpSql,
-	"000015_create_user_attributes_table.down.sql":           _000015_create_user_attributes_tableDownSql,
-	"000015_create_user_attributes_table.up.sql":             _000015_create_user_attributes_tableUpSql,
-	"000016_move_user_settings.down.sql":                     _000016_move_user_settingsDownSql,
-	"000016_move_user_settings.up.sql":                       _000016_move_user_settingsUpSql,
-	"000017_reformat_user_settings.down.sql":                 _000017_reformat_user_settingsDownSql,
-	"000017_reformat_user_settings.up.sql":                   _000017_reformat_user_settingsUpSql,
-	"000018_add_unique_constraint_auth_provider_id.down.sql": _000018_add_unique_constraint_auth_provider_idDownSql,
-	"000018_add_unique_constraint_auth_provider_id.up.sql":   _000018_add_unique_constraint_auth_provider_idUpSql,
-	"000019_create_org_ide_configs_tables.down.sql":          _000019_create_org_ide_configs_tablesDownSql,
-	"000019_create_org_ide_configs_tables.up.sql":            _000019_create_org_ide_configs_tablesUpSql,
-	"000020_empty_domain_name_col.down.sql":                  _000020_empty_domain_name_colDownSql,
-	"000020_empty_domain_name_col.up.sql":                    _000020_empty_domain_name_colUpSql,
-	"000021_org_add_invite_signing_key.down.sql":             _000021_org_add_invite_signing_keyDownSql,
-	"000021_org_add_invite_signing_key.up.sql":               _000021_org_add_invite_signing_keyUpSql,
-	"000022_users_drop_usernames.down.sql":                   _000022_users_drop_usernamesDownSql,
-	"000022_users_drop_usernames.up.sql":                     _000022_users_drop_usernamesUpSql,
-	"000023_convert_profile_picture_to_text.down.sql":        _000023_convert_profile_picture_to_textDownSql,
-	"000023_convert_profile_picture_to_text.up.sql":          _000023_convert_profile_picture_to_textUpSql,
+	"000001_create_org_user_tables.down.sql":                     _000001_create_org_user_tablesDownSql,
+	"000001_create_org_user_tables.up.sql":                       _000001_create_org_user_tablesUpSql,
+	"000002_add_unique_constraint_email.down.sql":                _000002_add_unique_constraint_emailDownSql,
+	"000002_add_unique_constraint_email.up.sql":                  _000002_add_unique_constraint_emailUpSql,
+	"000003_add_profile_picture.down.sql":                        _000003_add_profile_pictureDownSql,
+	"000003_add_profile_picture.up.sql":                          _000003_add_profile_pictureUpSql,
+	"000004_add_updated_created_at.down.sql":                     _000004_add_updated_created_atDownSql,
+	"000004_add_updated_created_at.up.sql":                       _000004_add_updated_created_atUpSql,
+	"000005_create_user_settings_table.down.sql":                 _000005_create_user_settings_tableDownSql,
+	"000005_create_user_settings_table.up.sql":                   _000005_create_user_settings_tableUpSql,
+	"000006_add_approved_column.down.sql":                        _000006_add_approved_columnDownSql,
+	"000006_add_approved_column.up.sql":                          _000006_add_approved_columnUpSql,
+	"000007_add_enable_approvals_column.down.sql":                _000007_add_enable_approvals_columnDownSql,
+	"000007_add_enable_approvals_column.up.sql":                  _000007_add_enable_approvals_columnUpSql,
+	"000008_insert_default_user_value.up.sql":                    _000008_insert_default_user_valueUpSql,
+	"000009_org_add_updated_created_at.down.sql":                 _000009_org_add_updated_created_atDownSql,
+	"000009_org_add_updated_created_at.up.sql":                   _000009_org_add_updated_created_atUpSql,
+	"000010_user_add_identity_provider.down.sql":                 _000010_user_add_identity_providerDownSql,
+	"000010_user_add_identity_provider.up.sql":                   _000010_user_add_identity_providerUpSql,
+	"000012_user_add_auth_provider_id.down.sql":                  _000012_user_add_auth_provider_idDownSql,
+	"000012_user_add_auth_provider_id.up.sql":                    _000012_user_add_auth_provider_idUpSql,
+	"000013_lengthen_profile_email.down.sql":                     _000013_lengthen_profile_emailDownSql,
+	"000013_lengthen_profile_email.up.sql":                       _000013_lengthen_profile_emailUpSql,
+	"000014_lengthen_auth_provider_id.down.sql":                  _000014_lengthen_auth_provider_idDownSql,
+	"000014_lengthen_auth_provider_id.up.sql":                    _000014_lengthen_auth_provider_idUpSql,
+	"000015_create_user_attributes_table.down.sql":               _000015_create_user_attributes_tableDownSql,
+	"000015_create_user_attributes_table.up.sql":                 _000015_create_user_attributes_tableUpSql,
+	"000016_move_user_settings.down.sql":                         _000016_move_user_settingsDownSql,
+	"000016_move_user_settings.up.sql":                           _000016_move_user_settingsUpSql,
+	"000017_reformat_user_settings.down.sql":                     _000017_reformat_user_settingsDownSql,
+	"000017_reformat_user_settings.up.sql":                       _000017_reformat_user_settingsUpSql,
+	"000018_add_unique_constraint_auth_provider_id.down.sql":     _000018_add_unique_constraint_auth_provider_idDownSql,
+	"000018_add_unique_constraint_auth_provider_id.up.sql":       _000018_add_unique_constraint_auth_provider_idUpSql,
+	"000019_create_org_ide_configs_tables.down.sql":              _000019_create_org_ide_configs_tablesDownSql,
+	"000019_create_org_ide_configs_tables.up.sql":                _000019_create_org_ide_configs_tablesUpSql,
+	"000020_empty_domain_name_col.down.sql":                      _000020_empty_domain_name_colDownSql,
+	"000020_empty_domain_name_col.up.sql":                        _000020_empty_domain_name_colUpSql,
+	"000021_org_add_invite_signing_key.down.sql":                 _000021_org_add_invite_signing_keyDownSql,
+	"000021_org_add_invite_signing_key.up.sql":                   _000021_org_add_invite_signing_keyUpSql,
+	"000022_users_drop_usernames.down.sql":                       _000022_users_drop_usernamesDownSql,
+	"000022_users_drop_usernames.up.sql":                         _000022_users_drop_usernamesUpSql,
+	"000023_convert_profile_picture_to_text.down.sql":            _000023_convert_profile_picture_to_textDownSql,
+	"000023_convert_profile_picture_to_text.up.sql":              _000023_convert_profile_picture_to_textUpSql,
+	"000024_add_rbac_data_access_role_and_p2_scrubbing.down.sql": _000024_add_rbac_data_access_role_and_p2_scrubbingDownSql,
+	"000024_add_rbac_data_access_role_and_p2_scrubbing.up.sql":   _000024_add_rbac_data_access_role_and_p2_scrubbingUpSql,
 }
 
 // AssetDir returns the file names below a certain
@@ -1139,50 +1161,51 @@ type bintree struct {
 }
 
 var _bintree = &bintree{nil, map[string]*bintree{
-	"000001_create_org_user_tables.down.sql":                 &bintree{_000001_create_org_user_tablesDownSql, map[string]*bintree{}},
-	"000001_create_org_user_tables.up.sql":                   &bintree{_000001_create_org_user_tablesUpSql, map[string]*bintree{}},
-	"000002_add_unique_constraint_email.down.sql":            &bintree{_000002_add_unique_constraint_emailDownSql, map[string]*bintree{}},
-	"000002_add_unique_constraint_email.up.sql":              &bintree{_000002_add_unique_constraint_emailUpSql, map[string]*bintree{}},
-	"000003_add_profile_picture.down.sql":                    &bintree{_000003_add_profile_pictureDownSql, map[string]*bintree{}},
-	"000003_add_profile_picture.up.sql":                      &bintree{_000003_add_profile_pictureUpSql, map[string]*bintree{}},
-	"000004_add_updated_created_at.down.sql":                 &bintree{_000004_add_updated_created_atDownSql, map[string]*bintree{}},
-	"000004_add_updated_created_at.up.sql":                   &bintree{_000004_add_updated_created_atUpSql, map[string]*bintree{}},
-	"000005_create_user_settings_table.down.sql":             &bintree{_000005_create_user_settings_tableDownSql, map[string]*bintree{}},
-	"000005_create_user_settings_table.up.sql":               &bintree{_000005_create_user_settings_tableUpSql, map[string]*bintree{}},
-	"000006_add_approved_column.down.sql":                    &bintree{_000006_add_approved_columnDownSql, map[string]*bintree{}},
-	"000006_add_approved_column.up.sql":                      &bintree{_000006_add_approved_columnUpSql, map[string]*bintree{}},
-	"000007_add_enable_approvals_column.down.sql":            &bintree{_000007_add_enable_approvals_columnDownSql, map[string]*bintree{}},
-	"000007_add_enable_approvals_column.up.sql":              &bintree{_000007_add_enable_approvals_columnUpSql, map[string]*bintree{}},
-	"000008_insert_default_user_value.up.sql":                &bintree{_000008_insert_default_user_valueUpSql, map[string]*bintree{}},
-	"000009_org_add_updated_created_at.down.sql":             &bintree{_000009_org_add_updated_created_atDownSql, map[string]*bintree{}},
-	"000009_org_add_updated_created_at.up.sql":               &bintree{_000009_org_add_updated_created_atUpSql, map[string]*bintree{}},
-	"000010_user_add_identity_provider.down.sql":             &bintree{_000010_user_add_identity_providerDownSql, map[string]*bintree{}},
-	"000010_user_add_identity_provider.up.sql":               &bintree{_000010_user_add_identity_providerUpSql, map[string]*bintree{}},
-	"000011_user_set_identity_provider_google_oauth2.up.sql": &bintree{_000011_user_set_identity_provider_google_oauth2UpSql, map[string]*bintree{}},
-	"000012_user_add_auth_provider_id.down.sql":              &bintree{_000012_user_add_auth_provider_idDownSql, map[string]*bintree{}},
-	"000012_user_add_auth_provider_id.up.sql":                &bintree{_000012_user_add_auth_provider_idUpSql, map[string]*bintree{}},
-	"000013_lengthen_profile_email.down.sql":                 &bintree{_000013_lengthen_profile_emailDownSql, map[string]*bintree{}},
-	"000013_lengthen_profile_email.up.sql":                   &bintree{_000013_lengthen_profile_emailUpSql, map[string]*bintree{}},
-	"000014_lengthen_auth_provider_id.down.sql":              &bintree{_000014_lengthen_auth_provider_idDownSql, map[string]*bintree{}},
-	"000014_lengthen_auth_provider_id.up.sql":                &bintree{_000014_lengthen_auth_provider_idUpSql, map[string]*bintree{}},
-	"000015_create_user_attributes_table.down.sql":           &bintree{_000015_create_user_attributes_tableDownSql, map[string]*bintree{}},
-	"000015_create_user_attributes_table.up.sql":             &bintree{_000015_create_user_attributes_tableUpSql, map[string]*bintree{}},
-	"000016_move_user_settings.down.sql":                     &bintree{_000016_move_user_settingsDownSql, map[string]*bintree{}},
-	"000016_move_user_settings.up.sql":                       &bintree{_000016_move_user_settingsUpSql, map[string]*bintree{}},
-	"000017_reformat_user_settings.down.sql":                 &bintree{_000017_reformat_user_settingsDownSql, map[string]*bintree{}},
-	"000017_reformat_user_settings.up.sql":                   &bintree{_000017_reformat_user_settingsUpSql, map[string]*bintree{}},
-	"000018_add_unique_constraint_auth_provider_id.down.sql": &bintree{_000018_add_unique_constraint_auth_provider_idDownSql, map[string]*bintree{}},
-	"000018_add_unique_constraint_auth_provider_id.up.sql":   &bintree{_000018_add_unique_constraint_auth_provider_idUpSql, map[string]*bintree{}},
-	"000019_create_org_ide_configs_tables.down.sql":          &bintree{_000019_create_org_ide_configs_tablesDownSql, map[string]*bintree{}},
-	"000019_create_org_ide_configs_tables.up.sql":            &bintree{_000019_create_org_ide_configs_tablesUpSql, map[string]*bintree{}},
-	"000020_empty_domain_name_col.down.sql":                  &bintree{_000020_empty_domain_name_colDownSql, map[string]*bintree{}},
-	"000020_empty_domain_name_col.up.sql":                    &bintree{_000020_empty_domain_name_colUpSql, map[string]*bintree{}},
-	"000021_org_add_invite_signing_key.down.sql":             &bintree{_000021_org_add_invite_signing_keyDownSql, map[string]*bintree{}},
-	"000021_org_add_invite_signing_key.up.sql":               &bintree{_000021_org_add_invite_signing_keyUpSql, map[string]*bintree{}},
-	"000022_users_drop_usernames.down.sql":                   &bintree{_000022_users_drop_usernamesDownSql, map[string]*bintree{}},
-	"000022_users_drop_usernames.up.sql":                     &bintree{_000022_users_drop_usernamesUpSql, map[string]*bintree{}},
-	"000023_convert_profile_picture_to_text.down.sql":        &bintree{_000023_convert_profile_picture_to_textDownSql, map[string]*bintree{}},
-	"000023_convert_profile_picture_to_text.up.sql":          &bintree{_000023_convert_profile_picture_to_textUpSql, map[string]*bintree{}},
+	"000001_create_org_user_tables.down.sql":                     &bintree{_000001_create_org_user_tablesDownSql, map[string]*bintree{}},
+	"000001_create_org_user_tables.up.sql":                       &bintree{_000001_create_org_user_tablesUpSql, map[string]*bintree{}},
+	"000002_add_unique_constraint_email.down.sql":                &bintree{_000002_add_unique_constraint_emailDownSql, map[string]*bintree{}},
+	"000002_add_unique_constraint_email.up.sql":                  &bintree{_000002_add_unique_constraint_emailUpSql, map[string]*bintree{}},
+	"000003_add_profile_picture.down.sql":                        &bintree{_000003_add_profile_pictureDownSql, map[string]*bintree{}},
+	"000003_add_profile_picture.up.sql":                          &bintree{_000003_add_profile_pictureUpSql, map[string]*bintree{}},
+	"000004_add_updated_created_at.down.sql":                     &bintree{_000004_add_updated_created_atDownSql, map[string]*bintree{}},
+	"000004_add_updated_created_at.up.sql":                       &bintree{_000004_add_updated_created_atUpSql, map[string]*bintree{}},
+	"000005_create_user_settings_table.down.sql":                 &bintree{_000005_create_user_settings_tableDownSql, map[string]*bintree{}},
+	"000005_create_user_settings_table.up.sql":                   &bintree{_000005_create_user_settings_tableUpSql, map[string]*bintree{}},
+	"000006_add_approved_column.down.sql":                        &bintree{_000006_add_approved_columnDownSql, map[string]*bintree{}},
+	"000006_add_approved_column.up.sql":                          &bintree{_000006_add_approved_columnUpSql, map[string]*bintree{}},
+	"000007_add_enable_approvals_column.down.sql":                &bintree{_000007_add_enable_approvals_columnDownSql, map[string]*bintree{}},
+	"000007_add_enable_approvals_column.up.sql":                  &bintree{_000007_add_enable_approvals_columnUpSql, map[string]*bintree{}},
+	"000008_insert_default_user_value.up.sql":                    &bintree{_000008_insert_default_user_valueUpSql, map[string]*bintree{}},
+	"000009_org_add_updated_created_at.down.sql":                 &bintree{_000009_org_add_updated_created_atDownSql, map[string]*bintree{}},
+	"000009_org_add_updated_created_at.up.sql":                   &bintree{_000009_org_add_updated_created_atUpSql, map[string]*bintree{}},
+	"000010_user_add_identity_provider.down.sql":                 &bintree{_000010_user_add_identity_providerDownSql, map[string]*bintree{}},
+	"000010_user_add_identity_provider.up.sql":                   &bintree{_000010_user_add_identity_providerUpSql, map[string]*bintree{}},
+	"000012_user_add_auth_provider_id.down.sql":                  &bintree{_000012_user_add_auth_provider_idDownSql, map[string]*bintree{}},
+	"000012_user_add_auth_provider_id.up.sql":                    &bintree{_000012_user_add_auth_provider_idUpSql, map[string]*bintree{}},
+	"000013_lengthen_profile_email.down.sql":                     &bintree{_000013_lengthen_profile_emailDownSql, map[string]*bintree{}},
+	"000013_lengthen_profile_email.up.sql":                       &bintree{_000013_lengthen_profile_emailUpSql, map[string]*bintree{}},
+	"000014_lengthen_auth_provider_id.down.sql":                  &bintree{_000014_lengthen_auth_provider_idDownSql, map[string]*bintree{}},
+	"000014_lengthen_auth_provider_id.up.sql":                    &bintree{_000014_lengthen_auth_provider_idUpSql, map[string]*bintree{}},
+	"000015_create_user_attributes_table.down.sql":               &bintree{_000015_create_user_attributes_tableDownSql, map[string]*bintree{}},
+	"000015_create_user_attributes_table.up.sql":                 &bintree{_000015_create_user_attributes_tableUpSql, map[string]*bintree{}},
+	"000016_move_user_settings.down.sql":                         &bintree{_000016_move_user_settingsDownSql, map[string]*bintree{}},
+	"000016_move_user_settings.up.sql":                           &bintree{_000016_move_user_settingsUpSql, map[string]*bintree{}},
+	"000017_reformat_user_settings.down.sql":                     &bintree{_000017_reformat_user_settingsDownSql, map[string]*bintree{}},
+	"000017_reformat_user_settings.up.sql":                       &bintree{_000017_reformat_user_settingsUpSql, map[string]*bintree{}},
+	"000018_add_unique_constraint_auth_provider_id.down.sql":     &bintree{_000018_add_unique_constraint_auth_provider_idDownSql, map[string]*bintree{}},
+	"000018_add_unique_constraint_auth_provider_id.up.sql":       &bintree{_000018_add_unique_constraint_auth_provider_idUpSql, map[string]*bintree{}},
+	"000019_create_org_ide_configs_tables.down.sql":              &bintree{_000019_create_org_ide_configs_tablesDownSql, map[string]*bintree{}},
+	"000019_create_org_ide_configs_tables.up.sql":                &bintree{_000019_create_org_ide_configs_tablesUpSql, map[string]*bintree{}},
+	"000020_empty_domain_name_col.down.sql":                      &bintree{_000020_empty_domain_name_colDownSql, map[string]*bintree{}},
+	"000020_empty_domain_name_col.up.sql":                        &bintree{_000020_empty_domain_name_colUpSql, map[string]*bintree{}},
+	"000021_org_add_invite_signing_key.down.sql":                 &bintree{_000021_org_add_invite_signing_keyDownSql, map[string]*bintree{}},
+	"000021_org_add_invite_signing_key.up.sql":                   &bintree{_000021_org_add_invite_signing_keyUpSql, map[string]*bintree{}},
+	"000022_users_drop_usernames.down.sql":                       &bintree{_000022_users_drop_usernamesDownSql, map[string]*bintree{}},
+	"000022_users_drop_usernames.up.sql":                         &bintree{_000022_users_drop_usernamesUpSql, map[string]*bintree{}},
+	"000023_convert_profile_picture_to_text.down.sql":            &bintree{_000023_convert_profile_picture_to_textDownSql, map[string]*bintree{}},
+	"000023_convert_profile_picture_to_text.up.sql":              &bintree{_000023_convert_profile_picture_to_textUpSql, map[string]*bintree{}},
+	"000024_add_rbac_data_access_role_and_p2_scrubbing.down.sql": &bintree{_000024_add_rbac_data_access_role_and_p2_scrubbingDownSql, map[string]*bintree{}},
+	"000024_add_rbac_data_access_role_and_p2_scrubbing.up.sql":   &bintree{_000024_add_rbac_data_access_role_and_p2_scrubbingUpSql, map[string]*bintree{}},
 }}
 
 // RestoreAsset restores an asset under the given directory

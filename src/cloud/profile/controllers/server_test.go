@@ -1639,6 +1639,7 @@ func TestServer_GetUsersInOrg(t *testing.T) {
 		IsApproved:       true,
 		IdentityProvider: "github",
 		AuthProviderID:   "github|asdfghjkl;",
+		DataAccessRole:   datastore.DataAccessRoleEverydayDebug,
 	}, resp.Users[0])
 
 	_, err = s.GetUsersInOrg(ctx, &profilepb.GetUsersInOrgRequest{

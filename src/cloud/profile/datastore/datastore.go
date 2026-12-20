@@ -36,6 +36,11 @@ const (
 
 	// SaltLength is the length of the salt used when encrypting the invite signing key.
 	SaltLength = 10
+
+	// DataAccessRoleEverydayDebug is the default fail-closed data access role.
+	DataAccessRoleEverydayDebug = "every_day_debug"
+	// DataAccessRoleSensitive allows privileged forensic access when org P2 scrubbing is disabled.
+	DataAccessRoleSensitive = "sensitive_data_access"
 )
 
 // TODO(zasgar): Move these to models ?
@@ -51,14 +56,17 @@ type UserInfo struct {
 	IsApproved       bool       `db:"is_approved"`
 	IdentityProvider string     `db:"identity_provider"`
 	AuthProviderID   string     `db:"auth_provider_id"`
+	DataAccessRole   string     `db:"data_access_role"`
+	IsOrgAdmin       bool       `db:"is_org_admin"`
 }
 
 // OrgInfo tracks information about an organization.
 type OrgInfo struct {
-	ID              uuid.UUID `db:"id"`
-	OrgName         string    `db:"org_name"`
-	DomainName      *string   `db:"domain_name"`
-	EnableApprovals bool      `db:"enable_approvals"`
+	ID                 uuid.UUID `db:"id"`
+	OrgName            string    `db:"org_name"`
+	DomainName         *string   `db:"domain_name"`
+	EnableApprovals    bool      `db:"enable_approvals"`
+	P2ScrubbingEnabled bool      `db:"p2_scrubbing_enabled"`
 }
 
 // GetDomainName is a helper to nil check the DomainName column value and convert
@@ -96,6 +104,14 @@ var (
 	ErrDuplicateOrgName = errors.New("cannot create org (name already in use)")
 	// ErrDuplicateUser is used when the user creation violates unique constraints for auth_provider_id or email.
 	ErrDuplicateUser = errors.New("cannot create duplicate user")
+	// ErrInvalidDataAccessRole is returned when an unknown data access role is specified.
+	ErrInvalidDataAccessRole = errors.New("invalid data access role")
+	// ErrCrossOrgAccess is returned when attempting to modify a user belonging to a different org.
+	ErrCrossOrgAccess = errors.New("user does not belong to specified org")
+	// ErrNotOrgAdmin is returned when a non-admin user attempts an org-admin operation.
+	ErrNotOrgAdmin = errors.New("caller is not an org admin")
+	// ErrCannotDemoteLastOrgAdmin is returned when attempting to remove the last org admin from an org.
+	ErrCannotDemoteLastOrgAdmin = errors.New("cannot remove the last org admin")
 )
 
 // CreateUser creates a new user.
@@ -126,7 +142,7 @@ func (d *Datastore) CreateUser(userInfo *UserInfo) (uuid.UUID, error) {
 
 // GetUser gets user information by user ID.
 func (d *Datastore) GetUser(id uuid.UUID) (*UserInfo, error) {
-	query := `SELECT id, org_id, first_name, last_name, email, profile_picture, is_approved, identity_provider, auth_provider_id FROM users WHERE id=$1`
+	query := `SELECT id, org_id, first_name, last_name, email, profile_picture, is_approved, identity_provider, auth_provider_id, data_access_role, is_org_admin FROM users WHERE id=$1`
 	rows, err := d.db.Queryx(query, id)
 	if err != nil {
 		return nil, err
@@ -170,6 +186,7 @@ func (d *Datastore) CreateUserAndOrg(orgInfo *OrgInfo, userInfo *UserInfo) (uuid
 		return uuid.Nil, uuid.Nil, err
 	}
 	userInfo.OrgID = &orgID
+	userInfo.IsOrgAdmin = true
 	userID, err := d.createUserUsingTxn(txn, userInfo)
 	if err != nil {
 		return uuid.Nil, uuid.Nil, err
@@ -194,7 +211,7 @@ func (d *Datastore) CreateUserAndOrg(orgInfo *OrgInfo, userInfo *UserInfo) (uuid
 
 // GetOrg gets org information by ID.
 func (d *Datastore) GetOrg(id uuid.UUID) (*OrgInfo, error) {
-	query := `SELECT id, org_name, domain_name, enable_approvals FROM orgs WHERE id=$1`
+	query := `SELECT id, org_name, domain_name, enable_approvals, p2_scrubbing_enabled FROM orgs WHERE id=$1`
 	rows, err := d.db.Queryx(query, id)
 	if err != nil {
 		return nil, err
@@ -211,7 +228,7 @@ func (d *Datastore) GetOrg(id uuid.UUID) (*OrgInfo, error) {
 
 // GetOrgs gets all orgs.
 func (d *Datastore) GetOrgs() ([]*OrgInfo, error) {
-	query := `SELECT id, org_name, domain_name, enable_approvals FROM orgs`
+	query := `SELECT id, org_name, domain_name, enable_approvals, p2_scrubbing_enabled FROM orgs`
 	rows, err := d.db.Queryx(query)
 	if err != nil {
 		return nil, err
@@ -232,7 +249,7 @@ func (d *Datastore) GetOrgs() ([]*OrgInfo, error) {
 
 // GetOrgByName gets org information by domain.
 func (d *Datastore) GetOrgByName(name string) (*OrgInfo, error) {
-	query := `SELECT id, org_name, domain_name, enable_approvals FROM orgs WHERE org_name=$1`
+	query := `SELECT id, org_name, domain_name, enable_approvals, p2_scrubbing_enabled FROM orgs WHERE org_name=$1`
 	rows, err := d.db.Queryx(query, name)
 	if err != nil {
 		return nil, err
@@ -249,7 +266,7 @@ func (d *Datastore) GetOrgByName(name string) (*OrgInfo, error) {
 
 // GetOrgByDomain gets org information by domain.
 func (d *Datastore) GetOrgByDomain(domainName string) (*OrgInfo, error) {
-	query := `SELECT id, org_name, domain_name, enable_approvals FROM orgs WHERE domain_name=$1`
+	query := `SELECT id, org_name, domain_name, enable_approvals, p2_scrubbing_enabled FROM orgs WHERE domain_name=$1`
 	rows, err := d.db.Queryx(query, domainName)
 	if err != nil {
 		return nil, err
@@ -315,7 +332,7 @@ func (d *Datastore) CreateInviteSigningKey(id uuid.UUID) (string, error) {
 
 // GetUserByEmail gets user info by email.
 func (d *Datastore) GetUserByEmail(email string) (*UserInfo, error) {
-	query := `SELECT id, org_id, first_name, last_name, email, profile_picture, is_approved, identity_provider, auth_provider_id FROM users WHERE email=$1`
+	query := `SELECT id, org_id, first_name, last_name, email, profile_picture, is_approved, identity_provider, auth_provider_id, data_access_role, is_org_admin FROM users WHERE email=$1`
 	rows, err := d.db.Queryx(query, email)
 	if err != nil {
 		return nil, err
@@ -332,7 +349,7 @@ func (d *Datastore) GetUserByEmail(email string) (*UserInfo, error) {
 
 // GetUserByAuthProviderID gets userinfo by auth provider id.
 func (d *Datastore) GetUserByAuthProviderID(id string) (*UserInfo, error) {
-	query := `SELECT id, org_id, first_name, last_name, email, profile_picture, is_approved, identity_provider, auth_provider_id FROM users WHERE auth_provider_id=$1`
+	query := `SELECT id, org_id, first_name, last_name, email, profile_picture, is_approved, identity_provider, auth_provider_id, data_access_role, is_org_admin FROM users WHERE auth_provider_id=$1`
 	rows, err := d.db.Queryx(query, id)
 	if err != nil {
 		return nil, err
@@ -406,7 +423,16 @@ func (d *Datastore) DeleteOrgAndUsers(orgID uuid.UUID) error {
 }
 
 func (d *Datastore) createUserUsingTxn(txn *sqlx.Tx, userInfo *UserInfo) (uuid.UUID, error) {
-	query := `INSERT INTO users (org_id, first_name, last_name, email, is_approved, identity_provider, auth_provider_id) VALUES (:org_id, :first_name, :last_name, :email, :is_approved, :identity_provider, :auth_provider_id) RETURNING id`
+	if userInfo.OrgID != nil && !userInfo.IsOrgAdmin {
+		var adminCount int
+		if err := txn.Get(&adminCount, `SELECT COUNT(*) FROM users WHERE org_id=$1 AND is_org_admin=TRUE`, *userInfo.OrgID); err != nil {
+			return uuid.Nil, err
+		}
+		if adminCount == 0 {
+			userInfo.IsOrgAdmin = true
+		}
+	}
+	query := `INSERT INTO users (org_id, first_name, last_name, email, is_approved, identity_provider, auth_provider_id, is_org_admin) VALUES (:org_id, :first_name, :last_name, :email, :is_approved, :identity_provider, :auth_provider_id, :is_org_admin) RETURNING id`
 	rows, err := txn.NamedQuery(query, userInfo)
 	if err != nil {
 		return uuid.Nil, err
@@ -457,7 +483,7 @@ func (d *Datastore) createOrgUsingTxn(txn *sqlx.Tx, orgInfo *OrgInfo) (uuid.UUID
 
 // GetUsersInOrg gets all users in the given org.
 func (d *Datastore) GetUsersInOrg(orgID uuid.UUID) ([]*UserInfo, error) {
-	query := `SELECT id, org_id, first_name, last_name, email, profile_picture, is_approved, identity_provider, auth_provider_id FROM users WHERE org_id=$1 order by created_at desc`
+	query := `SELECT id, org_id, first_name, last_name, email, profile_picture, is_approved, identity_provider, auth_provider_id, data_access_role, is_org_admin FROM users WHERE org_id=$1 order by created_at desc`
 	rows, err := d.db.Queryx(query, orgID)
 	if err != nil {
 		return nil, err
@@ -508,6 +534,167 @@ func (d *Datastore) UpdateOrg(orgInfo *OrgInfo) error {
 	query := `UPDATE orgs SET enable_approvals = :enable_approvals, domain_name = :domain_name WHERE id = :id`
 	_, err := d.db.NamedExec(query, orgInfo)
 	return err
+}
+
+func requireOrgAdminInTxn(txn *sqlx.Tx, orgID, actorUserID uuid.UUID) error {
+	if actorUserID == uuid.Nil {
+		// Internal service caller.
+		return nil
+	}
+	var isAdmin bool
+	if err := txn.Get(&isAdmin, `SELECT is_org_admin FROM users WHERE id=$1 AND org_id=$2 FOR SHARE`, actorUserID, orgID); err != nil {
+		return ErrNotOrgAdmin
+	}
+	if !isAdmin {
+		return ErrNotOrgAdmin
+	}
+	return nil
+}
+
+// UpdateUserDataAccessRole updates a user's data_access_role and writes an audit log entry in one transaction.
+func (d *Datastore) UpdateUserDataAccessRole(orgID, actorUserID, targetUserID uuid.UUID, newRole string) (*UserInfo, error) {
+	if newRole != DataAccessRoleEverydayDebug && newRole != DataAccessRoleSensitive {
+		return nil, ErrInvalidDataAccessRole
+	}
+	txn, err := d.db.Beginx()
+	if err != nil {
+		return nil, err
+	}
+	defer txn.Rollback()
+
+	if err := requireOrgAdminInTxn(txn, orgID, actorUserID); err != nil {
+		return nil, err
+	}
+
+	var userInfo UserInfo
+	selectQuery := `SELECT id, org_id, first_name, last_name, email, profile_picture, is_approved, identity_provider, auth_provider_id, data_access_role, is_org_admin FROM users WHERE id=$1 FOR UPDATE`
+	if err := txn.Get(&userInfo, selectQuery, targetUserID); err != nil {
+		return nil, ErrUserNotFound
+	}
+	if orgID != uuid.Nil && (userInfo.OrgID == nil || *userInfo.OrgID != orgID) {
+		return nil, ErrCrossOrgAccess
+	}
+
+	oldRole := userInfo.DataAccessRole
+	if oldRole != newRole {
+		if _, err := txn.Exec(`UPDATE users SET data_access_role=$1 WHERE id=$2`, newRole, targetUserID); err != nil {
+			return nil, err
+		}
+		var actorPtr *uuid.UUID
+		if actorUserID != uuid.Nil {
+			actorPtr = &actorUserID
+		}
+		auditOrgID := orgID
+		if auditOrgID == uuid.Nil && userInfo.OrgID != nil {
+			auditOrgID = *userInfo.OrgID
+		}
+		auditQuery := `INSERT INTO user_role_audit_log (org_id, actor_user_id, target_user_id, action, old_value, new_value) VALUES ($1, $2, $3, $4, $5, $6)`
+		if _, err := txn.Exec(auditQuery, auditOrgID, actorPtr, targetUserID, "update_user_data_access_role", oldRole, newRole); err != nil {
+			return nil, err
+		}
+		userInfo.DataAccessRole = newRole
+	}
+	if err := txn.Commit(); err != nil {
+		return nil, err
+	}
+	return &userInfo, nil
+}
+
+// UpdateUserOrgAdmin updates a user's is_org_admin flag and writes an audit log entry in one transaction.
+func (d *Datastore) UpdateUserOrgAdmin(orgID, actorUserID, targetUserID uuid.UUID, isOrgAdmin bool) (*UserInfo, error) {
+	txn, err := d.db.Beginx()
+	if err != nil {
+		return nil, err
+	}
+	defer txn.Rollback()
+
+	if err := requireOrgAdminInTxn(txn, orgID, actorUserID); err != nil {
+		return nil, err
+	}
+
+	var userInfo UserInfo
+	selectQuery := `SELECT id, org_id, first_name, last_name, email, profile_picture, is_approved, identity_provider, auth_provider_id, data_access_role, is_org_admin FROM users WHERE id=$1 FOR UPDATE`
+	if err := txn.Get(&userInfo, selectQuery, targetUserID); err != nil {
+		return nil, ErrUserNotFound
+	}
+	if orgID != uuid.Nil && (userInfo.OrgID == nil || *userInfo.OrgID != orgID) {
+		return nil, ErrCrossOrgAccess
+	}
+
+	if !isOrgAdmin && userInfo.IsOrgAdmin {
+		if userInfo.OrgID != nil {
+			var adminCount int
+			if err := txn.Get(&adminCount, `SELECT COUNT(*) FROM users WHERE org_id=$1 AND is_org_admin=TRUE`, *userInfo.OrgID); err != nil {
+				return nil, err
+			}
+			if adminCount <= 1 {
+				return nil, ErrCannotDemoteLastOrgAdmin
+			}
+		}
+	}
+
+	oldVal := userInfo.IsOrgAdmin
+	if oldVal != isOrgAdmin {
+		if _, err := txn.Exec(`UPDATE users SET is_org_admin=$1 WHERE id=$2`, isOrgAdmin, targetUserID); err != nil {
+			return nil, err
+		}
+		var actorPtr *uuid.UUID
+		if actorUserID != uuid.Nil {
+			actorPtr = &actorUserID
+		}
+		auditOrgID := orgID
+		if auditOrgID == uuid.Nil && userInfo.OrgID != nil {
+			auditOrgID = *userInfo.OrgID
+		}
+		auditQuery := `INSERT INTO user_role_audit_log (org_id, actor_user_id, target_user_id, action, old_value, new_value) VALUES ($1, $2, $3, $4, $5, $6)`
+		if _, err := txn.Exec(auditQuery, auditOrgID, actorPtr, targetUserID, "update_user_org_admin", fmt.Sprintf("%t", oldVal), fmt.Sprintf("%t", isOrgAdmin)); err != nil {
+			return nil, err
+		}
+		userInfo.IsOrgAdmin = isOrgAdmin
+	}
+	if err := txn.Commit(); err != nil {
+		return nil, err
+	}
+	return &userInfo, nil
+}
+
+// UpdateOrgP2Scrubbing updates an org's p2_scrubbing_enabled toggle and writes an audit log entry in one transaction.
+func (d *Datastore) UpdateOrgP2Scrubbing(orgID, actorUserID uuid.UUID, enabled bool) (*OrgInfo, error) {
+	txn, err := d.db.Beginx()
+	if err != nil {
+		return nil, err
+	}
+	defer txn.Rollback()
+
+	if err := requireOrgAdminInTxn(txn, orgID, actorUserID); err != nil {
+		return nil, err
+	}
+
+	var orgInfo OrgInfo
+	selectQuery := `SELECT id, org_name, domain_name, enable_approvals, p2_scrubbing_enabled FROM orgs WHERE id=$1 FOR UPDATE`
+	if err := txn.Get(&orgInfo, selectQuery, orgID); err != nil {
+		return nil, ErrOrgNotFound
+	}
+
+	oldVal := orgInfo.P2ScrubbingEnabled
+	if oldVal != enabled {
+		if _, err := txn.Exec(`UPDATE orgs SET p2_scrubbing_enabled=$1 WHERE id=$2`, enabled, orgID); err != nil {
+			return nil, err
+		}
+		var actorPtr *uuid.UUID
+		if actorUserID != uuid.Nil {
+			actorPtr = &actorUserID
+		}
+		auditQuery := `INSERT INTO user_role_audit_log (org_id, actor_user_id, target_user_id, action, old_value, new_value) VALUES ($1, $2, NULL, $3, $4, $5)`
+		if _, err := txn.Exec(auditQuery, orgID, actorPtr, "update_org_p2_scrubbing", fmt.Sprintf("%t", oldVal), fmt.Sprintf("%t", enabled)); err != nil {
+			return nil, err
+		}
+		orgInfo.P2ScrubbingEnabled = enabled
+	}
+	if err := txn.Commit(); err != nil {
+		return nil, err
+	}
+	return &orgInfo, nil
 }
 
 // ApproveAllOrgUsers sets all users is_approved column to true in an org.

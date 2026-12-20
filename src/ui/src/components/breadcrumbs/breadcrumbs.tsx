@@ -446,7 +446,9 @@ const Breadcrumb = React.memo<BreadcrumbProps>(({
           <div className={classes.content}>
             {!omitKey && <span className={classes.title} >{`${title}: `}</span>}
             <span className={selectable ? classes.selectable : ''}>
-              <span className={classes.value} title={value}>{displayValue ?? value}</span>
+              <span className={classes.value} title={displayValue && displayValue !== value ? value : undefined}>
+                {displayValue ?? value}
+              </span>
               {selectable && (
                 <div className={classes.dropdownArrow}>
                   <ArrowDropDownIcon />

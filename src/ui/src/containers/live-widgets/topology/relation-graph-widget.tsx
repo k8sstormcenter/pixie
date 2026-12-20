@@ -147,6 +147,28 @@ const useStyles = makeStyles((theme: Theme) => createStyles({
     fontSize: 11,
     textDecoration: 'none',
   },
+  emptyOverlay: {
+    position: 'absolute',
+    inset: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    color: '#cbd5e1',
+    pointerEvents: 'none',
+    textAlign: 'center',
+    padding: 16,
+  },
+  emptyTitle: {
+    fontSize: 14,
+    fontWeight: 600,
+    color: '#e2e8f0',
+  },
+  emptySub: {
+    fontSize: 12,
+    color: '#94a3b8',
+  },
 }));
 
 interface RelNode {
@@ -782,6 +804,19 @@ export const RelationGraphWidget: React.FC<RelationGraphWidgetProps> = React.mem
           onMouseUp={onMouseUp}
           onWheel={onWheel}
         />
+
+        {visible.nodes.length === 0 && (
+          <div className={classes.emptyOverlay} data-testid='relation-graph-empty'>
+            <div className={classes.emptyTitle}>
+              {graph.nodes.length === 0 ? 'No data returned by query' : 'No matching nodes or edges'}
+            </div>
+            <div className={classes.emptySub}>
+              {graph.nodes.length === 0
+                ? 'Check the selected namespace, time range, or filters.'
+                : 'Clear the filter to see all results.'}
+            </div>
+          </div>
+        )}
 
         {(selNode || selEdge) && (
           <div className={classes.inspector}>

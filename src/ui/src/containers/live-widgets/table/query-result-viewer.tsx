@@ -115,7 +115,7 @@ const useStyles = makeStyles(({ spacing, typography, palette }: Theme) => create
   },
 }), { name: 'QueryResultViewer' });
 
-const TableSummary = React.memo<{
+export const TableSummary = React.memo<{
   visibleStart: number, visibleStop: number, numRows: number, isOverload: boolean,
 }>(({
   visibleStart, visibleStop, numRows, isOverload,
@@ -128,11 +128,11 @@ const TableSummary = React.memo<{
 
   const count = visibleStop - visibleStart + 1;
 
-  if (count <= 0) {
+  if (numRows <= 0 || count <= 0) {
     return <span>No records to show</span>;
   } else if (count >= numRows) {
     return <>
-      <span>Showing {count} records</span>
+      <span>Showing {numRows} records</span>
       {overloadWarning}
     </>;
   } else {
@@ -232,8 +232,8 @@ export const QueryResultTable = React.memo<QueryResultTableProps>(({
   }, [table, activeFilterEntries]);
   const activeRowCount = filteredRows ? filteredRows.length : numRows;
 
-  const [visibleStart, setVisibleStart] = React.useState(1);
-  const [visibleStop, setVisibleStop] = React.useState(1);
+  const [visibleStart, setVisibleStart] = React.useState(0);
+  const [visibleStop, setVisibleStop] = React.useState(0);
 
   const onRowsRendered = React.useCallback(({ visibleStartIndex, visibleStopIndex }) => {
     setVisibleStart(visibleStartIndex);

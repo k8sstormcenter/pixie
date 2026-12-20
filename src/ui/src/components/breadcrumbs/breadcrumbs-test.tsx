@@ -77,4 +77,25 @@ describe('<Breadcrumbs/>', () => {
     await screen.findByText('cluster:'); // Entirely to wait for actions
     expect(container).toMatchSnapshot();
   });
+
+  it('renders displayValue with full value in title when abbreviated', async () => {
+    const { container } = render(
+      <ThemeProvider theme={DARK_THEME}>
+        <Breadcrumbs
+          breadcrumbs={[
+            {
+              title: 'db',
+              value: 'user@host:9440/forensic_db',
+              displayValue: 'tls',
+              selectable: false,
+            },
+          ]}
+        />
+      </ThemeProvider>,
+    );
+    await screen.findByText('db:');
+    const val = screen.getByText('tls');
+    expect(val.getAttribute('title')).toBe('user@host:9440/forensic_db');
+    expect(container.textContent).toContain('tls');
+  });
 });

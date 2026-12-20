@@ -400,6 +400,7 @@ DialogDropdown.displayName = 'DialogDropdown';
 export interface BreadcrumbProps {
   title: string;
   value: string;
+  displayValue?: string;
   selectable: boolean;
   getListItems?: (input: string) => Promise<{ items: BreadcrumbListItem[], hasMoreItems: boolean }>;
   onSelect?: (input: string) => void;
@@ -411,6 +412,7 @@ export interface BreadcrumbProps {
 const Breadcrumb = React.memo<BreadcrumbProps>(({
   title,
   value,
+  displayValue,
   selectable,
   getListItems,
   onSelect,
@@ -444,7 +446,7 @@ const Breadcrumb = React.memo<BreadcrumbProps>(({
           <div className={classes.content}>
             {!omitKey && <span className={classes.title} >{`${title}: `}</span>}
             <span className={selectable ? classes.selectable : ''}>
-              <span className={classes.value} >{value}</span>
+              <span className={classes.value} title={value}>{displayValue ?? value}</span>
               {selectable && (
                 <div className={classes.dropdownArrow}>
                   <ArrowDropDownIcon />

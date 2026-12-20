@@ -84,6 +84,66 @@ function useAutocompleteFieldSuggester(clusterUID: string): AutocompleteFieldSug
     )), [client, clusterUID]);
 }
 
+const PRESET_ARG_VALUES: Record<string, Array<{ value: string; description: string }>> = {
+  surface: [
+    { value: 'execs', description: 'Process executions' },
+    { value: 'opens', description: 'File opens' },
+    { value: 'egress', description: 'Outbound network' },
+    { value: 'ingress', description: 'Inbound network' },
+    { value: 'syscalls', description: 'System calls' },
+    { value: 'capabilities', description: 'Linux capabilities' },
+  ],
+  status: [
+    { value: 'bound', description: 'Matched by paired SBoB' },
+    { value: 'outside_paired_sbob', description: 'Observed outside paired SBoB' },
+    { value: 'network_uncomparable', description: 'Hashed peer vs selector' },
+    { value: 'unpaired', description: 'No paired SBoB' },
+    { value: 'sbob_entry', description: 'Entry from user SBoB' },
+    { value: 'runtime_entry', description: 'Entry from runtime fragment' },
+    { value: 'residual', description: 'Legacy uncovered status' },
+  ],
+  frag_class: [
+    { value: 'user', description: 'User-defined SBoB' },
+    { value: 'runtime', description: 'Runtime fragment' },
+    { value: 'learned', description: 'Learned profile' },
+  ],
+  scope: [
+    { value: 'pods', description: 'Pod workloads' },
+    { value: 'host', description: 'Host / node processes' },
+    { value: 'all', description: 'All scopes' },
+  ],
+  min_sev: [
+    { value: '1', description: 'Info and above' },
+    { value: '3', description: 'Low and above' },
+    { value: '5', description: 'Medium and above' },
+    { value: '8', description: 'High and above' },
+    { value: '10', description: 'Critical only' },
+  ],
+  rule_id: [
+    { value: 'R0001', description: 'Unexpected process execution' },
+    { value: 'R0002', description: 'Unexpected file access' },
+    { value: 'R0004', description: 'Unexpected capability' },
+    { value: 'R0005', description: 'DNS anomaly' },
+    { value: 'R0011', description: 'Unexpected network egress' },
+    { value: 'R0012', description: 'Unexpected network ingress' },
+    { value: 'R1017', description: 'Rogue container activity' },
+    { value: 'R1032', description: 'DNS / domain alert' },
+  ],
+};
+
+const ARG_SYNTAX_HINTS: Record<string, string> = {
+  clickhouse_dsn: 'Syntax: user@host:9440/db (TLS via Vizier client cert)',
+  workload: 'Substring match on workload name. Empty shows all.',
+  container: 'Substring match on container name. Empty shows all.',
+  fragment_name: 'Substring or exact profile/fragment name. Empty shows all.',
+  rule_id: 'Exact rule ID (e.g. R0012). Empty shows all.',
+  min_sev: 'Minimum severity integer (1–10).',
+  surface: 'One of: execs, opens, egress, ingress, syscalls, capabilities.',
+  status: 'One of: bound, outside_paired_sbob, network_uncomparable, unpaired, sbob_entry, runtime_entry.',
+  frag_class: 'One of: user, runtime, learned.',
+  scope: 'One of: pods, host, all.',
+};
+
 const useStyles = makeStyles(({ spacing }: Theme) => createStyles({
   spacer: {
     flex: 1,
@@ -243,6 +303,90 @@ export const LiveViewBreadcrumbs: React.FC = React.memo(() => {
       // arg appears in the argBreadcrumbs. However, some entities still don't have a corresponding entity type
       // (such as nodes), since they are not yet supported in autocomplete. Until that is fixed, this is hard-coded
       // for now.
+      if (argName === 'clickhouse_dsn') {
+        const cur = String(argVal ?? '').trim();
+        const def = variable?.defaultValue?.trim() || '';
+        const isDefault = !cur || cur === def;
+        argProps.title = 'db';
+        argProps.displayValue = isDefault ? 'tls' : 'custom';
+        argProps.placeholder = 'user@host:9440/db';
+        argProps.explanation = (
+          <div style={{ fontSize: 12 }}>
+            <div><strong>{ARG_SYNTAX_HINTS.clickhouse_dsn}</strong></div>
+            <div style={{ marginTop: 4, opacity: 0.78, wordBreak: 'break-all' }}>Current: {cur || '(empty)'}</div>
+          </div>
+        );
+        if (def) {
+          argProps.getListItems = async () => ({
+            items: [{ value: def, description: 'Default cluster ClickHouse (mTLS)' }],
+            hasMoreItems: false,
+          });
+        }
+        argBreadcrumbs.push(argProps);
+        continue;
+      }
+
+      if (!argProps.getListItems) {
+        if (argName === 'namespace') {
+          argProps.getListItems = async (input) => {
+            const { suggestions, hasAdditionalMatches } = await getCompletions(
+              input,
+              GQLAutocompleteEntityKind.AEK_NAMESPACE,
+            );
+            return {
+              items: suggestions.map((s) => ({
+                value: s.name,
+                description: s.description,
+                highlights: s.matchedIndexes,
+                icon: <StatusCell statusGroup={entityStatusGroup(s.state)} />,
+              })),
+              hasMoreItems: hasAdditionalMatches,
+            };
+          };
+        } else if (argName === 'pod') {
+          argProps.getListItems = async (input) => {
+            const { suggestions, hasAdditionalMatches } = await getCompletions(
+              input,
+              GQLAutocompleteEntityKind.AEK_POD,
+            );
+            return {
+              items: suggestions.map((s) => ({
+                value: s.name,
+                description: s.description,
+                highlights: s.matchedIndexes,
+                icon: <StatusCell statusGroup={entityStatusGroup(s.state)} />,
+              })),
+              hasMoreItems: hasAdditionalMatches,
+            };
+          };
+        } else if (PRESET_ARG_VALUES[argName]) {
+          const presets = PRESET_ARG_VALUES[argName];
+          argProps.getListItems = async (input) => ({
+            items: presets
+              .map((p) => ({
+                ...p,
+                match: input === '' ? { isMatch: true, distance: 0, highlights: [] } : highlightScoredMatch(input, p.value),
+              }))
+              .filter(({ match }) => match.isMatch)
+              .sort((a, b) => a.match.distance - b.match.distance)
+              .map(({ value, description, match }) => ({
+                value,
+                description,
+                highlights: match.highlights,
+              })),
+            hasMoreItems: false,
+          });
+        }
+      }
+
+      if (!argProps.explanation && ARG_SYNTAX_HINTS[argName]) {
+        argProps.explanation = (
+          <div style={{ fontSize: 12, opacity: 0.9 }}>
+            {ARG_SYNTAX_HINTS[argName]}
+          </div>
+        );
+      }
+
       if (argName === 'start_time' || argName === 'start') {
         // Don't show the time picker at all if it is disabled.
         if (!disableTimePicker) {

@@ -77,8 +77,9 @@ export const StatChart = React.memo<StatChartProps>(({
 
   const { stat: { value: yAxis }, title: innerTitle } = display;
   const valueST = table.relation.getColumnsList().find(col => col.getColumnName() === yAxis).getColumnSemanticType();
-  // Just use the latest value in the data set
-  const label = formatBySemType(valueST, data[data.length - 1][yAxis]);
+  const label = data.length > 0
+    ? formatBySemType(valueST, data[data.length - 1][yAxis])
+    : formatBySemType(valueST, 0);
 
   return (
     <div className={classes.root} data-title={title}>

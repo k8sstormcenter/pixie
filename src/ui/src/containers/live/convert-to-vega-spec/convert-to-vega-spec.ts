@@ -184,6 +184,18 @@ function hydrateSpecWithTheme(spec: VgSpec, theme: Theme) {
     axisBand: {
       grid: false,
     },
+    legend: {
+      labelColor: theme.palette.text.primary,
+      labelFont: 'Roboto',
+      labelFontSize: 12,
+      titleColor: theme.palette.text.primary,
+      titleFont: 'Roboto',
+      titleFontSize: 13,
+    },
+    title: {
+      color: theme.palette.text.primary,
+      font: 'Roboto',
+    },
     group: {
       fill: spec.config?.style?.group?.fill ?? theme.palette.foreground.grey5,
     },

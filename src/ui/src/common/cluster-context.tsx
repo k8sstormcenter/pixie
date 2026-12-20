@@ -128,7 +128,9 @@ export function useClusterConfig(): ClusterConfig | null {
     if (loading || !selectedClusterID) return null;
     // If a PASSTHROUGH_PROXY_PORT is explicitly specified then there's probably no Ingress
     // resource to automatically route passthrough requests. Manually direct to the proxy port.
-    const passthroughClusterAddress = window.location.origin + (PASSTHROUGH_PROXY_PORT && `:${PASSTHROUGH_PROXY_PORT}`);
+    const passthroughClusterAddress = PASSTHROUGH_PROXY_PORT
+      ? `${window.location.protocol}//${window.location.hostname}:${PASSTHROUGH_PROXY_PORT}`
+      : window.location.origin;
     return {
       id: selectedClusterID,
       passthroughClusterAddress,

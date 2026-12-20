@@ -28,6 +28,10 @@ _COLS = [
     'bytes_sent',
     'bytes_recv',
     'direction',
+    'tls_version',
+    'tls_cipher',
+    'tls_group',
+    'pq_ready',
 ]
 
 
@@ -71,6 +75,10 @@ def _finalize_observed(df):
     df.dst_fragment = ''
     df.dst_sbob = ''
     df.dst_workload_kind = ''
+    df.tls_version = ''
+    df.tls_cipher = ''
+    df.tls_group = ''
+    df.pq_ready = -1
     return df[_COLS]
 
 
@@ -176,21 +184,110 @@ def _ch_tls(start_time: str, clickhouse_dsn: str, namespace: str):
     df = df[df.remote_addr != '-']
     df = df[df.remote_port > 0]
     df = df[px.select(namespace == '', True, df.namespace == namespace)]
+    df.version_id = px.pluck_int64(df.resp_body, 'version')
+    df.cipher_id = px.pluck_int64(df.resp_body, 'cipher_suite')
+    df.group_id = px.pluck_int64(df.resp_body, 'group')
+    df.tls_version = px.select(
+        df.version_id == 772, 'TLS 1.3',
+        px.select(
+            df.version_id == 771, 'TLS 1.2',
+            px.select(
+                df.version_id == 770, 'TLS 1.1',
+                px.select(df.version_id == 769, 'TLS 1.0', '')
+            )
+        )
+    )
+    df.tls_cipher = px.select(
+        df.cipher_id == 4865, 'TLS_AES_128_GCM_SHA256',
+        px.select(
+            df.cipher_id == 4866, 'TLS_AES_256_GCM_SHA384',
+            px.select(
+                df.cipher_id == 4867, 'TLS_CHACHA20_POLY1305_SHA256',
+                px.select(
+                    df.cipher_id == 49195, 'ECDHE_ECDSA_AES_128_GCM_SHA256',
+                    px.select(
+                        df.cipher_id == 49196, 'ECDHE_ECDSA_AES_256_GCM_SHA384',
+                        px.select(
+                            df.cipher_id == 49199, 'ECDHE_RSA_AES_128_GCM_SHA256',
+                            px.select(
+                                df.cipher_id == 49200, 'ECDHE_RSA_AES_256_GCM_SHA384',
+                                px.select(
+                                    df.cipher_id == 52392, 'ECDHE_RSA_CHACHA20_POLY1305_SHA256',
+                                    px.select(
+                                        df.cipher_id == 52393, 'ECDHE_ECDSA_CHACHA20_POLY1305_SHA256',
+                                        px.select(
+                                            df.cipher_id == 156, 'RSA_AES_128_GCM_SHA256',
+                                            px.select(df.cipher_id == 157, 'RSA_AES_256_GCM_SHA384', '')
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    df.tls_group = px.select(
+        df.group_id == 4588, 'X25519MLKEM768',
+        px.select(
+            df.group_id == 4587, 'SecP256r1MLKEM768',
+            px.select(
+                df.group_id == 4589, 'SecP384r1MLKEM1024',
+                px.select(
+                    df.group_id == 29, 'x25519',
+                    px.select(
+                        df.group_id == 23, 'secp256r1',
+                        px.select(
+                            df.group_id == 24, 'secp384r1',
+                            px.select(
+                                df.group_id == 25, 'secp521r1',
+                                px.select(df.group_id == 30, 'x448', '')
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    df.pq_ready = px.select(
+        df.group_id == 4588, 1,
+        px.select(
+            df.group_id == 4587, 1,
+            px.select(
+                df.group_id == 4589, 1,
+                px.select(df.version_id > 0, 0, -1)
+            )
+        )
+    )
     df.is_client = df.trace_role == 1
     df = _resolve_peer(df)
     df = df.groupby([
         'src_entity', 'src_kind', 'src_ns',
         'dst_entity', 'dst_kind', 'dst_ns',
         'remote_port', 'direction',
+        'tls_version', 'tls_cipher', 'tls_group', 'pq_ready',
     ]).agg(
         conn_open=('trace_role', px.count),
     )
+    df.row_kind = 'observed'
+    df.src_container = ''
+    df.src_fragment = ''
+    df.src_sbob = ''
+    df.src_workload_kind = ''
+    df.src_signed = 0
+    df.src_egress = ''
+    df.src_ingress = ''
+    df.dst_container = ''
+    df.dst_fragment = ''
+    df.dst_sbob = ''
+    df.dst_workload_kind = ''
     df.protocol = 'TLS'
     df.port = df.remote_port
     df.ssl = 1
     df.bytes_sent = 0
     df.bytes_recv = 0
-    return _finalize_observed(df.head(25))
+    return df[_COLS].head(40)
 
 
 def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
@@ -230,6 +327,10 @@ def _declared(clickhouse_dsn: str, namespace: str):
     df.bytes_sent = 0
     df.bytes_recv = 0
     df.direction = 'declared'
+    df.tls_version = ''
+    df.tls_cipher = ''
+    df.tls_group = ''
+    df.pq_ready = -1
     return df[_COLS]
 
 
@@ -271,7 +372,12 @@ def edge_table(start_time: str, clickhouse_dsn: str, namespace: str):
     df.dst = df.dst_entity
     df.proto = df.protocol
     df.conns = df.conn_open
+    df.quantum_ready = px.select(
+        df.pq_ready == 1, 'yes',
+        px.select(df.pq_ready == 0, 'no', '')
+    )
     return df[['src', 'src_kind', 'dst', 'dst_kind', 'proto', 'port', 'ssl',
+               'tls_version', 'tls_cipher', 'tls_group', 'quantum_ready',
                'direction', 'conns', 'bytes_sent', 'bytes_recv']]
 
 

@@ -231,6 +231,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
   const model = React.useMemo(() => buildTopologyModel(data || []), [data]);
 
   const [coverageFilter, setCoverageFilter] = React.useState<'all' | CoverageState>('all');
+  const [pqFilter, setPqFilter] = React.useState<'all' | 'pq' | 'classic'>('all');
   const [selectedProtos, setSelectedProtos] = React.useState<Set<string>>(() => new Set());
   const [enabledKinds, setEnabledKinds] = React.useState<Set<EntityKind>>(
     () => new Set<EntityKind>(['workload', 'job', 'node', 'external', 'sbob']),
@@ -264,6 +265,8 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
     const edges = model.edges.filter((e) => {
       if (!showDeclared && e.coverage === 'declared_only') return false;
       if (coverageFilter !== 'all' && e.coverage !== coverageFilter) return false;
+      if (pqFilter === 'pq' && e.pqReady !== 1) return false;
+      if (pqFilter === 'classic' && e.pqReady !== 0) return false;
       if (selectedProtos.size > 0 && !selectedProtos.has(e.protocol)) return false;
       const s = nodeById.get(e.src);
       const d = nodeById.get(e.dst);
@@ -282,7 +285,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
     }
     const nodes = model.nodes.filter((nd) => usedIds.has(nd.id));
     return { nodes, edges, nodeById };
-  }, [model, coverageFilter, selectedProtos, enabledKinds, showDeclared, query]);
+  }, [model, coverageFilter, pqFilter, selectedProtos, enabledKinds, showDeclared, query]);
 
   const fitView = React.useCallback(() => {
     const el = stageRef.current;
@@ -431,11 +434,12 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
         if ((showLabels && cam.zoom >= 0.45 && !dimmed) || isSel) {
           const mx = 0.25 * p0.sx + 0.5 * cx + 0.25 * p1.sx;
           const my = 0.25 * p0.sy + 0.5 * cy + 0.25 * p1.sy;
-          const lbl = e.port > 0 ? `${e.protocol}:${e.port}` : e.protocol;
+          const pqTag = e.pqReady === 1 ? ' PQ' : e.pqReady === 0 ? ' classic' : '';
+          const lbl = e.port > 0 ? `${e.protocol}:${e.port}${pqTag}` : `${e.protocol}${pqTag}`;
           ctx.font = '600 9.5px Roboto, sans-serif';
           const tw = ctx.measureText(lbl).width + 8;
           ctx.fillStyle = '#0e1217';
-          ctx.strokeStyle = PROTOCOL_COLORS[e.protocol] || color;
+          ctx.strokeStyle = e.pqReady === 1 ? '#10b981' : e.pqReady === 0 ? '#fb923c' : (PROTOCOL_COLORS[e.protocol] || color);
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.roundRect(mx - tw / 2, my - 7, tw, 14, 4);
@@ -654,6 +658,27 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
           ))}
         </div>
 
+        {(model.counts.pq_ready > 0 || model.counts.pq_classical > 0) && (
+          <div className={classes.group}>
+            <button
+              type="button"
+              className={`${classes.chip} ${pqFilter === 'pq' ? classes.chipActive : ''}`}
+              onClick={() => setPqFilter(pqFilter === 'pq' ? 'all' : 'pq')}
+            >
+              <span className={classes.dot} style={{ backgroundColor: '#10b981' }} />
+              PQ ({model.counts.pq_ready})
+            </button>
+            <button
+              type="button"
+              className={`${classes.chip} ${pqFilter === 'classic' ? classes.chipActive : ''}`}
+              onClick={() => setPqFilter(pqFilter === 'classic' ? 'all' : 'classic')}
+            >
+              <span className={classes.dot} style={{ backgroundColor: '#fb923c' }} />
+              Classical ({model.counts.pq_classical})
+            </button>
+          </div>
+        )}
+
         <div className={classes.group}>
           {(['workload', 'job', 'node', 'external'] as EntityKind[]).map((k) => (
             <button
@@ -814,6 +839,20 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
                   <span className={classes.kvVal}>{selEdge.sbobName || '—'}</span>
                   <span className={classes.kvKey}>Reason</span>
                   <span className={classes.kvVal}>{selEdge.matchReason}</span>
+                  {selEdge.pqReady >= 0 && (
+                    <>
+                      <span className={classes.kvKey}>Quantum Ready</span>
+                      <span className={classes.kvVal} style={{ color: selEdge.pqReady === 1 ? '#10b981' : '#fb923c', fontWeight: 600 }}>
+                        {selEdge.pqReady === 1 ? 'YES (post-quantum hybrid)' : 'NO (classical)'}
+                      </span>
+                      <span className={classes.kvKey}>TLS Version</span>
+                      <span className={classes.kvVal}>{selEdge.tlsVersion || '—'}</span>
+                      <span className={classes.kvKey}>Cipher Suite</span>
+                      <span className={classes.kvVal}>{selEdge.tlsCipher || '—'}</span>
+                      <span className={classes.kvKey}>Key Exchange</span>
+                      <span className={classes.kvVal}>{selEdge.tlsGroup || 'none'}</span>
+                    </>
+                  )}
                 </div>
                 {selEdge.unverifiedKeys.length > 0 && (
                   <div className={classes.codeBox} style={{ borderColor: '#f59e0b', color: '#fbbf24' }}>
@@ -827,6 +866,11 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
                   {selEdge.sbobName && (
                     <a className={classes.linkBtn} href={buildUrl('dx/fragment_detail', { fragment_name: selEdge.sbobName })}>
                       sbob_detail
+                    </a>
+                  )}
+                  {selEdge.pqReady >= 0 && (
+                    <a className={classes.linkBtn} href={buildUrl('dx/tls_handshakes', {})}>
+                      dx/tls_handshakes
                     </a>
                   )}
                   {PROTO_SCRIPT_MAP[selEdge.protocol] && (

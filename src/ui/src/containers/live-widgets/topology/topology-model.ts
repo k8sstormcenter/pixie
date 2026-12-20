@@ -60,6 +60,10 @@ export interface TopologyEdge {
   dstFragment: string;
   rowKind: 'observed' | 'declared';
   matchReason: string;
+  tlsVersion: string;
+  tlsCipher: string;
+  tlsGroup: string;
+  pqReady: number;
 }
 
 export interface TopologyModel {
@@ -72,6 +76,8 @@ export interface TopologyModel {
     covered_partial: number;
     uncovered: number;
     declared_only: number;
+    pq_ready: number;
+    pq_classical: number;
   };
   sbobCount: number;
   hasObserved: boolean;
@@ -528,6 +534,10 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
     const connCount = Math.max(0, asNum(r.conn_open));
     const bytesSent = Math.max(0, asNum(r.bytes_sent));
     const bytesRecv = Math.max(0, asNum(r.bytes_recv));
+    const tlsVersion = asStr(r.tls_version);
+    const tlsCipher = asStr(r.tls_cipher);
+    const tlsGroup = asStr(r.tls_group);
+    const pqReady = r.pq_ready === undefined || r.pq_ready === null || r.pq_ready === '' ? -1 : asNum(r.pq_ready);
     protoSet.add(protocol);
 
     upsertNode(src, srcKind, srcNs, srcCont, srcFrag, srcSbobRec ? srcSbobRec.name : asStr(r.src_sbob), asStr(r.src_workload_kind), srcSbobRec ? srcSbobRec.signed : false);
@@ -558,6 +568,17 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
       existing.bytesRecv += bytesRecv;
       if (existing.direction !== direction) existing.direction = 'both';
       if (ssl) existing.ssl = true;
+      if (pqReady === 1 && existing.pqReady !== 1) {
+        existing.pqReady = 1;
+        existing.tlsVersion = tlsVersion;
+        existing.tlsCipher = tlsCipher;
+        existing.tlsGroup = tlsGroup;
+      } else if (existing.pqReady < 0 && pqReady >= 0) {
+        existing.pqReady = pqReady;
+        existing.tlsVersion = tlsVersion;
+        existing.tlsCipher = tlsCipher;
+        existing.tlsGroup = tlsGroup;
+      }
       if (existing.coverage === 'uncovered' && coverage !== 'uncovered') {
         existing.coverage = coverage;
         existing.sbobName = sbobName;
@@ -585,6 +606,10 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
         dstFragment: dstFrag,
         rowKind: 'observed',
         matchReason,
+        tlsVersion,
+        tlsCipher,
+        tlsGroup,
+        pqReady,
       });
     }
   }
@@ -626,6 +651,10 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
           dstFragment: '',
           rowKind: 'declared',
           matchReason: 'declared egress (no observed traffic in window)',
+          tlsVersion: '',
+          tlsCipher: '',
+          tlsGroup: '',
+          pqReady: -1,
         });
       }
     }
@@ -663,6 +692,10 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
           dstFragment: sbob.name,
           rowKind: 'declared',
           matchReason: 'declared ingress (no observed traffic in window)',
+          tlsVersion: '',
+          tlsCipher: '',
+          tlsGroup: '',
+          pqReady: -1,
         });
       }
     }
@@ -675,9 +708,13 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
     covered_partial: 0,
     uncovered: 0,
     declared_only: 0,
+    pq_ready: 0,
+    pq_classical: 0,
   };
   for (const e of edges) {
     counts[e.coverage] += 1;
+    if (e.pqReady === 1) counts.pq_ready += 1;
+    else if (e.pqReady === 0) counts.pq_classical += 1;
     const sNode = nodeMap.get(e.src);
     const dNode = nodeMap.get(e.dst);
     const bytes = e.bytesSent + e.bytesRecv;

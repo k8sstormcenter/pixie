@@ -66,6 +66,46 @@ const useStyles = makeStyles(({ spacing, typography, palette }: Theme) => create
     justifyContent: 'flex-end',
     alignItems: 'center',
   },
+  filterBar: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+  },
+  filterSelect: {
+    backgroundColor: '#12161c',
+    color: '#cbd5e1',
+    border: '1px solid #303a49',
+    borderRadius: 4,
+    padding: '2px 4px',
+    fontSize: 11,
+    maxWidth: 110,
+    outline: 'none',
+  },
+  filterInput: {
+    backgroundColor: '#12161c',
+    color: '#e2e8f0',
+    border: '1px solid #303a49',
+    borderRadius: 4,
+    padding: '2px 7px',
+    fontSize: 11,
+    width: 118,
+    outline: 'none',
+    '&:focus': {
+      borderColor: '#38bdf8',
+    },
+  },
+  filterClear: {
+    backgroundColor: 'transparent',
+    color: '#94a3b8',
+    border: 'none',
+    cursor: 'pointer',
+    fontSize: 13,
+    lineHeight: 1,
+    padding: '0 2px',
+    '&:hover': {
+      color: '#ffffff',
+    },
+  },
   overload: {
     fontStyle: 'italic',
     color: alpha(palette.foreground.one, 0.8),
@@ -131,6 +171,32 @@ export const QueryResultTable = React.memo<QueryResultTableProps>(({
   const numRows = useLatestRowCount(table.name);
   const isOverload = streaming && numRows >= ROW_RETENTION_LIMIT;
 
+  const [filterText, setFilterText] = React.useState('');
+  const [filterCol, setFilterCol] = React.useState('');
+  const colNames = React.useMemo(
+    () => table.relation.getColumnsList().map((c) => c.getColumnName()),
+    [table.relation],
+  );
+  const filteredRows = React.useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    if (!q) return undefined;
+    return table.rows.filter((row) => {
+      if (filterCol) {
+        const v = row[filterCol];
+        if (v === null || v === undefined) return false;
+        const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+        return s.toLowerCase().includes(q);
+      }
+      return colNames.some((c) => {
+        const v = row[c];
+        if (v === null || v === undefined) return false;
+        const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+        return s.toLowerCase().includes(q);
+      });
+    });
+  }, [table, filterText, filterCol, colNames]);
+  const activeRowCount = filteredRows ? filteredRows.length : numRows;
+
   const [visibleStart, setVisibleStart] = React.useState(1);
   const [visibleStop, setVisibleStop] = React.useState(1);
 
@@ -146,11 +212,42 @@ export const QueryResultTable = React.memo<QueryResultTableProps>(({
     if (setExternalControls) {
       setExternalControls(
         <div className={classes.externalControls}>
+          <div className={classes.filterBar}>
+            <select
+              className={classes.filterSelect}
+              value={filterCol}
+              onChange={(e) => setFilterCol(e.target.value)}
+              aria-label="Filter column"
+            >
+              <option value="">All cols</option>
+              {colNames.map((c) => (
+                <option key={c} value={c}>{c}</option>
+              ))}
+            </select>
+            <input
+              type="text"
+              className={classes.filterInput}
+              placeholder="Filter..."
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+              aria-label="Filter rows"
+            />
+            {filterText && (
+              <button
+                type="button"
+                className={classes.filterClear}
+                onClick={() => setFilterText('')}
+                aria-label="Clear filter"
+              >
+                ×
+              </button>
+            )}
+          </div>
           <div className={classes.tableSummaryExtern}>
             <TableSummary
               visibleStart={visibleStart}
               visibleStop={visibleStop}
-              numRows={numRows}
+              numRows={activeRowCount}
               isOverload={isOverload}
             />
           </div>
@@ -159,8 +256,9 @@ export const QueryResultTable = React.memo<QueryResultTableProps>(({
       );
     }
   }, [
-    setExternalControls, isOverload, numRows, visibleStart, visibleStop, globalControls,
-    classes.tableSummaryExtern, classes.externalControls,
+    setExternalControls, isOverload, activeRowCount, visibleStart, visibleStop, globalControls,
+    filterText, filterCol, colNames, classes.filterBar, classes.filterSelect, classes.filterInput,
+    classes.filterClear, classes.tableSummaryExtern, classes.externalControls,
   ]);
 
   // To reduce how many components update when scrolling
@@ -171,12 +269,12 @@ export const QueryResultTable = React.memo<QueryResultTableProps>(({
         <TableSummary
           visibleStart={visibleStart}
           visibleStop={visibleStop}
-          numRows={numRows}
+          numRows={activeRowCount}
           isOverload={isOverload}
         />
       </div>
     );
-  }, [setExternalControls, classes.tableSummary, visibleStart, visibleStop, numRows, isOverload]);
+  }, [setExternalControls, classes.tableSummary, visibleStart, visibleStop, activeRowCount, isOverload]);
 
   // This gets memoized too, since scrolling should _only_ be updating the innermost <List /> and the summary.
   // Without this, the entire context stack in between the two wastes as much as 8ms per scroll event changing nothing.
@@ -185,6 +283,7 @@ export const QueryResultTable = React.memo<QueryResultTableProps>(({
       <div className={classes.table}>
         <LiveDataTable
           table={table}
+          filteredRows={filteredRows}
           gutterColumns={[display.gutterColumn, ...(customGutters ?? [])].filter(g => g)}
           propagatedArgs={propagatedArgs}
           onRowsRendered={onRowsRendered}
@@ -195,7 +294,7 @@ export const QueryResultTable = React.memo<QueryResultTableProps>(({
     </div>
   ), [
     classes.root, classes.table, defaultSummary, customGutters, display.gutterColumn, globalControlsRef,
-    onRowsRendered, propagatedArgs, setExternalControls, table,
+    onRowsRendered, propagatedArgs, setExternalControls, table, filteredRows,
   ]);
 });
 QueryResultTable.displayName = 'QueryResultTable';

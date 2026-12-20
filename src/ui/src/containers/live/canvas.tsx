@@ -43,6 +43,7 @@ import { RequestGraphWidget } from 'app/containers/live-widgets/graph/request-gr
 import { RequestGraphDisplay } from 'app/containers/live-widgets/graph/request-graph-manager';
 import { QueryResultTableDisplay, QueryResultTable } from 'app/containers/live-widgets/table/query-result-viewer';
 import { isTopologyColumns } from 'app/containers/live-widgets/topology/topology-model';
+import { RelationGraphWidget } from 'app/containers/live-widgets/topology/relation-graph-widget';
 import { TopologyWidget } from 'app/containers/live-widgets/topology/topology-widget';
 import Vega from 'app/containers/live-widgets/vega/vega';
 import { LayoutContext } from 'app/context/layout-context';
@@ -286,6 +287,19 @@ const WidgetDisplay: React.FC<{
   }
 
   if (display[DISPLAY_TYPE_KEY] === GRAPH_DISPLAY_TYPE) {
+    const gDisplay = display as GraphDisplay;
+    if (gDisplay.adjacencyList?.fromColumn && gDisplay.adjacencyList?.toColumn) {
+      return (
+        <div className={classes.graphContainer}>
+          <WidgetTitlebar title={widgetName} affix={affix} />
+          <RelationGraphWidget
+            display={gDisplay}
+            data={parsedTable}
+            propagatedArgs={propagatedArgs}
+          />
+        </div>
+      );
+    }
     return (
       <div className={classes.graphContainer}>
         <WidgetTitlebar title={widgetName} affix={affix} />

@@ -64,6 +64,7 @@ function useConvertedTable(
   table: VizierTable,
   propagatedArgs?: Arguments,
   gutterColumns: Array<string | CompleteColumnDef> = [],
+  overrideRows?: Array<Record<string, any>>,
 ): ReactTable {
   // Some cell renderers need a bit of extra information that isn't directly related to the table.
   const theme = useTheme();
@@ -145,11 +146,12 @@ function useConvertedTable(
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [displayMap, customGutters]);
 
-  const oldestRow = table.rows[0]; // Used to force updates when row limit is reached
+  const activeRows = overrideRows ?? table.rows;
+  const oldestRow = activeRows[0]; // Used to force updates when row limit is reached
   return React.useMemo(
-    () => ({ columns, data: table.rows }),
+    () => ({ columns, data: activeRows }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [columns, table.rows.length, oldestRow],
+    [columns, activeRows, activeRows.length, oldestRow],
   );
 }
 
@@ -213,11 +215,12 @@ export interface LiveDataTableProps extends Pick<DataTableProps, 'onRowsRendered
   propagatedArgs?: Arguments;
   gutterColumns?: Array<string | CompleteColumnDef>;
   setExternalControls?: React.RefCallback<React.ReactNode>;
+  filteredRows?: Array<Record<string, any>>;
 }
 
-const LiveDataTableImpl = React.memo<LiveDataTableProps>(({ table, ...options }) => {
+const LiveDataTableImpl = React.memo<LiveDataTableProps>(({ table, filteredRows, ...options }) => {
   const classes = useLiveDataTableStyles();
-  const reactTable = useConvertedTable(table, options.propagatedArgs, options.gutterColumns);
+  const reactTable = useConvertedTable(table, options.propagatedArgs, options.gutterColumns, filteredRows);
   const { width: containerWidth, height: containerHeight } = React.useContext(AutoSizerContext);
 
   const [details, setDetails] = React.useState<Record<string, any>>(null);

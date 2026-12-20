@@ -1,4 +1,20 @@
 #!/usr/bin/env python3
+# Copyright 2018- The Pixie Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+# flake8: noqa
 """Synthetic regression corpus for piiclass — NO real data: body skeletons shaped like the commons-grid traffic
 (API JSON, db-hop rows with *_hash fields, SQL statements, a JS/HTML blob, form/query bodies), injected with
 labelled values of every class and with decoys that must not fire. Byte offsets.

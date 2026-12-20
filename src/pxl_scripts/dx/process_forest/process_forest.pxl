@@ -56,6 +56,11 @@ def summary(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm
         first_started=('started_at', px.min),
         last_update=('event_time', px.max),
     )
+    df.pod_link = px.script_reference(df.pod, 'px/pod', {
+        'start_time': start_time,
+        'pod': df.namespace + '/' + df.pod,
+    })
+    df.pod = df.pod_link
     return df[['namespace', 'pod', 'container', 'hostname', 'processes', 'execs', 'exited', 'max_tree_depth',
                'pixie', 'cgroup', 'lineage', 'runtime', 'first_started', 'last_update']]
 

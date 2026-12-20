@@ -2727,6 +2727,13 @@ def pl_go_dependencies():
         version = "v0.5.0",
     )
     go_repository(
+        name = "com_github_moby_sys_user",
+        build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
+        importpath = "github.com/moby/sys/user",
+        sum = "h1:9ni5DlcW5an3SvRSx4MouotOygvzaXbaSrc/wGDFWPo=",
+        version = "v0.3.0",
+    )
+    go_repository(
         name = "com_github_moby_term",
         build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
         importpath = "github.com/moby/term",

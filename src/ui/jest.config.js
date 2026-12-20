@@ -50,6 +50,7 @@ module.exports = {
     'monaco-editor': require.resolve('react-monaco-editor'),
     '^configurable/(.*)': '<rootDir>/src/configurables/base/$1',
     '^app/(.*)': '<rootDir>/src/$1',
+    '^vega-canvas$': '<rootDir>/src/testing/vega-canvas-mock.js',
   },
   resolver: null,
   transform: {

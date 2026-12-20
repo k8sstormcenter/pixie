@@ -65,8 +65,16 @@ const (
 	natsLabel = "pl-nats"
 	// The name of the nats pod.
 	natsPodName = "pl-nats-0"
-	// How often we should ping the vizier pods for status updates.
+	// How often we should ping the vizier pods for status updates once healthy.
 	statuszCheckInterval = 20 * time.Second
+	// How often we should ping the vizier pods while Vizier is not yet healthy.
+	fastStatuszCheckInterval = 2 * time.Second
+	// Debounce window after a relevant pod/node/PVC event before reconciling status.
+	podWakeDebounce = 500 * time.Millisecond
+	// Initial delay before the first status reconciliation pass.
+	initialReconcileDelay = 500 * time.Millisecond
+	// Condition type reporting whether all observed PEM pods are Running and Ready.
+	pemReadyConditionType = "PEMsReady"
 	// The threshold of number of crashing PEM pods before we declare a cluster degraded.
 	pemCrashingThreshold = 0.25
 	// The number of times etcd should crash before we try to autorepair.
@@ -131,6 +139,7 @@ type VizierMonitor struct {
 	nodeState *vizierState
 	pvcState  *vizierState
 	certState *vizierState
+	wakeCh    chan struct{}
 
 	vzUpdate     func(context.Context, client.Object, ...client.SubResourceUpdateOption) error
 	vzGet        func(context.Context, types.NamespacedName, client.Object, ...client.GetOption) error
@@ -151,6 +160,7 @@ func (m *VizierMonitor) InitAndStartMonitor(cloudClient *grpc.ClientConn) {
 	m.cloudClient = cloudClient
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.podStates = &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+	m.wakeCh = make(chan struct{}, 1)
 
 	m.nodeState = okState()
 	m.pvcState = okState()
@@ -189,6 +199,119 @@ func (m *VizierMonitor) InitAndStartMonitor(cloudClient *grpc.ClientConn) {
 	go m.runNATSAutoScaler()
 }
 
+func (m *VizierMonitor) triggerWake() {
+	if m.wakeCh == nil {
+		return
+	}
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func containerStatusesChanged(oldStatuses, newStatuses []v1.ContainerStatus) bool {
+	if len(oldStatuses) != len(newStatuses) {
+		return true
+	}
+	oldByName := make(map[string]v1.ContainerStatus, len(oldStatuses))
+	for _, cs := range oldStatuses {
+		oldByName[cs.Name] = cs
+	}
+	for _, ncs := range newStatuses {
+		ocs, ok := oldByName[ncs.Name]
+		if !ok {
+			return true
+		}
+		if ocs.RestartCount != ncs.RestartCount {
+			return true
+		}
+		if (ocs.State.Waiting == nil) != (ncs.State.Waiting == nil) {
+			return true
+		}
+		if ocs.State.Waiting != nil && ocs.State.Waiting.Reason != ncs.State.Waiting.Reason {
+			return true
+		}
+		if (ocs.State.Terminated == nil) != (ncs.State.Terminated == nil) {
+			return true
+		}
+		if ocs.State.Terminated != nil &&
+			(ocs.State.Terminated.Reason != ncs.State.Terminated.Reason ||
+				ocs.State.Terminated.ExitCode != ncs.State.Terminated.ExitCode) {
+			return true
+		}
+	}
+	return false
+}
+
+func podReadinessRelevantChange(oldPod, newPod *v1.Pod) bool {
+	if oldPod == nil || newPod == nil {
+		return true
+	}
+	if oldPod.Status.Phase != newPod.Status.Phase {
+		return true
+	}
+	if isPodReady(oldPod) != isPodReady(newPod) {
+		return true
+	}
+	return containerStatusesChanged(oldPod.Status.ContainerStatuses, newPod.Status.ContainerStatuses)
+}
+
+func isPodCrashing(pod *v1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	for _, c := range pod.Status.ContainerStatuses {
+		if c.State.Terminated != nil && c.State.Terminated.Reason == "Error" {
+			return true
+		}
+		if c.State.Waiting != nil && c.State.Waiting.Reason == "CrashLoopBackOff" {
+			return true
+		}
+	}
+	return false
+}
+
+func computePEMsReadyCondition(pods *concurrentPodMap, generation int64, prev []metav1.Condition) metav1.Condition {
+	cond := metav1.Condition{
+		Type:               pemReadyConditionType,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: generation,
+		LastTransitionTime: metav1.Now(),
+		Reason:             "PEMsNotReady",
+		Message:            "No PEM pods observed yet",
+	}
+
+	if pods != nil {
+		pods.mapMu.Lock()
+		pems := pods.unsafeMap[vizierPemLabel]
+		total := len(pems)
+		readyCount := 0
+		for _, pem := range pems {
+			if isPodReady(pem.pod) && !isPodCrashing(pem.pod) {
+				readyCount++
+			}
+		}
+		pods.mapMu.Unlock()
+
+		if total > 0 {
+			cond.Message = fmt.Sprintf("%d/%d PEM pods Running and Ready", readyCount, total)
+			if readyCount == total {
+				cond.Status = metav1.ConditionTrue
+				cond.Reason = "PEMsReady"
+			}
+		}
+	}
+
+	for _, existing := range prev {
+		if existing.Type == pemReadyConditionType && existing.Status == cond.Status && !existing.LastTransitionTime.IsZero() {
+			cond.LastTransitionTime = existing.LastTransitionTime
+			break
+		}
+	}
+
+	return cond
+}
+
 func (m *VizierMonitor) onAddPod(obj interface{}) {
 	pod, ok := obj.(*v1.Pod)
 	if !ok {
@@ -199,6 +322,7 @@ func (m *VizierMonitor) onAddPod(obj interface{}) {
 		return
 	}
 	m.podStates.write(pod.ObjectMeta.Labels["name"], pod.ObjectMeta.Name, &podWrapper{pod: pod})
+	m.triggerWake()
 }
 
 func (m *VizierMonitor) onUpdatePod(oldObj, newObj interface{}) {
@@ -209,9 +333,14 @@ func (m *VizierMonitor) onUpdatePod(oldObj, newObj interface{}) {
 	if pod.Status.Phase == v1.PodFailed {
 		// Remove failed pods, we only care about the currently running or pending pod.
 		m.podStates.delete(pod.ObjectMeta.Labels["name"], pod.ObjectMeta.Name)
+		m.triggerWake()
 		return
 	}
 	m.podStates.write(pod.ObjectMeta.Labels["name"], pod.ObjectMeta.Name, &podWrapper{pod: pod})
+	oldPod, _ := oldObj.(*v1.Pod)
+	if podReadinessRelevantChange(oldPod, pod) {
+		m.triggerWake()
+	}
 }
 
 func (m *VizierMonitor) onDeletePod(obj interface{}) {
@@ -220,6 +349,7 @@ func (m *VizierMonitor) onDeletePod(obj interface{}) {
 		return
 	}
 	m.podStates.delete(pod.ObjectMeta.Labels["name"], pod.ObjectMeta.Name)
+	m.triggerWake()
 }
 
 func (m *VizierMonitor) watchK8sPods() {
@@ -583,15 +713,8 @@ func getPEMCrashingState(pods *concurrentPodMap) *vizierState {
 		if pem.pod.Status.Phase != v1.PodRunning {
 			continue
 		}
-		for _, c := range pem.pod.Status.ContainerStatuses {
-			if c.State.Terminated != nil && c.State.Terminated.Reason == "Error" {
-				pemCrashing++
-				break
-			}
-			if c.State.Waiting != nil && c.State.Waiting.Reason == "CrashLoopBackOff" {
-				pemCrashing++
-				break
-			}
+		if isPodCrashing(pem.pod) {
+			pemCrashing++
 		}
 	}
 	numPems := float64(len(pems))
@@ -610,10 +733,12 @@ func getPEMCrashingState(pods *concurrentPodMap) *vizierState {
 func (m *VizierMonitor) getVizierState(vz *pixiev1alpha1.Vizier) *vizierState {
 	// Check the latest vizier version, and current vizier version first. Regardless of
 	// whether the vizier pods are running, we consider the cluster in a degraded state.
-	atClient := cloudpb.NewArtifactTrackerClient(m.cloudClient)
-	vzVersionState := getVizierVersionState(atClient, vz)
-	if vzVersionState != nil && !isOk(vzVersionState) {
-		return vzVersionState
+	if m.cloudClient != nil {
+		atClient := cloudpb.NewArtifactTrackerClient(m.cloudClient)
+		vzVersionState := getVizierVersionState(atClient, vz)
+		if vzVersionState != nil && !isOk(vzVersionState) {
+			return vzVersionState
+		}
 	}
 
 	if !isOk(m.certState) {
@@ -676,15 +801,10 @@ func (m *VizierMonitor) statusAggregator(nodeStateCh, pvcStateCh <-chan *vizierS
 			return
 		case u := <-nodeStateCh:
 			m.nodeState = u
+			m.triggerWake()
 		case u := <-pvcStateCh:
 			m.pvcState = u
-		}
-
-		vz := &pixiev1alpha1.Vizier{}
-		err := m.vzGet(context.Background(), m.namespacedName, vz)
-		if err != nil {
-			log.WithError(err).Error("Failed to get vizier")
-			continue
+			m.triggerWake()
 		}
 	}
 }
@@ -769,36 +889,89 @@ func (m *VizierMonitor) repairVizier(state *vizierState) error {
 	return nil
 }
 
+// reconcileStatusOnce evaluates the Vizier status, updates the PEMsReady condition and phase,
+// and triggers autorepair when unhealthy. It returns true when Vizier is healthy.
+func (m *VizierMonitor) reconcileStatusOnce() bool {
+	vz := &pixiev1alpha1.Vizier{}
+	err := m.vzGet(context.Background(), m.namespacedName, vz)
+	if err != nil {
+		log.WithError(err).Error("Failed to get vizier")
+		return false
+	}
+
+	vizierState := m.getVizierState(vz)
+	setVizierCondition(&vz.Status, computePEMsReadyCondition(m.podStates, vz.Generation, vz.Status.Conditions))
+	vz.SetStatus(vizierState.Reason)
+
+	err = m.vzUpdate(context.Background(), vz)
+	if err != nil {
+		log.WithError(err).Error("Failed to update vizier status")
+	}
+
+	if !isOk(vizierState) {
+		err := m.repairVizier(vizierState)
+		if err != nil {
+			log.WithError(err).Info("Failed to autorepair vizier")
+		}
+		return false
+	}
+
+	return true
+}
+
+func stopAndDrainTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
+
 // runReconciler periodically evaluates the state of the Vizier Cluster and sends the state as an update.
+// It uses a fast polling interval while unhealthy and wakes early on relevant pod/node/PVC events.
 func (m *VizierMonitor) runReconciler() {
-	t := time.NewTicker(statuszCheckInterval)
+	timer := time.NewTimer(initialReconcileDelay)
+	defer stopAndDrainTimer(timer)
+
+	select {
+	case <-m.ctx.Done():
+		log.Info("Received cancel, stopping status reconciler")
+		return
+	case <-timer.C:
+	}
+
+	healthy := m.reconcileStatusOnce()
+
 	for {
+		interval := fastStatuszCheckInterval
+		if healthy {
+			interval = statuszCheckInterval
+		}
+		timer.Reset(interval)
+
 		select {
 		case <-m.ctx.Done():
 			log.Info("Received cancel, stopping status reconciler")
 			return
-		case <-t.C:
-			vz := &pixiev1alpha1.Vizier{}
-			err := m.vzGet(context.Background(), m.namespacedName, vz)
-			if err != nil {
-				log.WithError(err).Error("Failed to get vizier")
-				continue
+		case <-timer.C:
+			healthy = m.reconcileStatusOnce()
+		case <-m.wakeCh:
+			stopAndDrainTimer(timer)
+			debounce := time.NewTimer(podWakeDebounce)
+			select {
+			case <-m.ctx.Done():
+				stopAndDrainTimer(debounce)
+				log.Info("Received cancel, stopping status reconciler")
+				return
+			case <-debounce.C:
 			}
-
-			vizierState := m.getVizierState(vz)
-			vz.SetStatus(vizierState.Reason)
-
-			err = m.vzUpdate(context.Background(), vz)
-			if err != nil {
-				log.WithError(err).Error("Failed to update vizier status")
+			// Drain any additional wake signal accumulated during the debounce window.
+			select {
+			case <-m.wakeCh:
+			default:
 			}
-
-			if !isOk(vizierState) {
-				err := m.repairVizier(vizierState)
-				if err != nil {
-					log.WithError(err).Info("Failed to autorepair vizier")
-				}
-			}
+			healthy = m.reconcileStatusOnce()
 		}
 	}
 }

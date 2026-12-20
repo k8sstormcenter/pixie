@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -1390,5 +1391,179 @@ func TestMonitor_repairVizier_consolidateVizierDeployments(t *testing.T) {
 			assert.Equal(t, test.forceUpdate, callsStatusUpdate)
 			assert.Nil(t, err)
 		})
+	}
+}
+
+func makePEMPodWithReadiness(name string, phase v1.PodPhase, ready bool, crashing bool) *v1.Pod {
+	readyStatus := v1.ConditionFalse
+	if ready {
+		readyStatus = v1.ConditionTrue
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+			Labels: map[string]string{
+				"name": vizierPemLabel,
+			},
+		},
+		Status: v1.PodStatus{
+			Phase: phase,
+			Conditions: []v1.PodCondition{
+				{
+					Type:   v1.PodReady,
+					Status: readyStatus,
+				},
+			},
+		},
+	}
+	if crashing {
+		pod.Status.ContainerStatuses = []v1.ContainerStatus{
+			{
+				Name: "pem",
+				State: v1.ContainerState{
+					Waiting: &v1.ContainerStateWaiting{
+						Reason: "CrashLoopBackOff",
+					},
+				},
+				RestartCount: 3,
+			},
+		}
+	}
+	return pod
+}
+
+func TestMonitor_computePEMsReadyCondition(t *testing.T) {
+	pods := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+
+	cond := computePEMsReadyCondition(pods, 1, nil)
+	assert.Equal(t, pemReadyConditionType, cond.Type)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, "PEMsNotReady", cond.Reason)
+	assert.Equal(t, "No PEM pods observed yet", cond.Message)
+	assert.Equal(t, int64(1), cond.ObservedGeneration)
+
+	pods.write(vizierPemLabel, "pem-1", &podWrapper{pod: makePEMPodWithReadiness("pem-1", v1.PodPending, false, false)})
+	cond = computePEMsReadyCondition(pods, 2, []metav1.Condition{cond})
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, "0/1 PEM pods Running and Ready", cond.Message)
+
+	pods.write(vizierPemLabel, "pem-1", &podWrapper{pod: makePEMPodWithReadiness("pem-1", v1.PodRunning, true, false)})
+	pods.write(vizierPemLabel, "pem-2", &podWrapper{pod: makePEMPodWithReadiness("pem-2", v1.PodRunning, false, false)})
+	cond = computePEMsReadyCondition(pods, 2, []metav1.Condition{cond})
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, "1/2 PEM pods Running and Ready", cond.Message)
+
+	pods.write(vizierPemLabel, "pem-2", &podWrapper{pod: makePEMPodWithReadiness("pem-2", v1.PodRunning, true, false)})
+	condTrue := computePEMsReadyCondition(pods, 3, []metav1.Condition{cond})
+	assert.Equal(t, metav1.ConditionTrue, condTrue.Status)
+	assert.Equal(t, "PEMsReady", condTrue.Reason)
+	assert.Equal(t, "2/2 PEM pods Running and Ready", condTrue.Message)
+	assert.Equal(t, int64(3), condTrue.ObservedGeneration)
+
+	// Preserves LastTransitionTime when status stays True.
+	earlier := metav1.NewTime(time.Now().Add(-5 * time.Minute))
+	condTrue.LastTransitionTime = earlier
+	condStillTrue := computePEMsReadyCondition(pods, 4, []metav1.Condition{condTrue})
+	assert.Equal(t, metav1.ConditionTrue, condStillTrue.Status)
+	assert.Equal(t, earlier, condStillTrue.LastTransitionTime)
+	assert.Equal(t, int64(4), condStillTrue.ObservedGeneration)
+
+	// Crashing PEM turns PEMsReady back to False.
+	pods.write(vizierPemLabel, "pem-2", &podWrapper{pod: makePEMPodWithReadiness("pem-2", v1.PodRunning, true, true)})
+	condCrashing := computePEMsReadyCondition(pods, 4, []metav1.Condition{condStillTrue})
+	assert.Equal(t, metav1.ConditionFalse, condCrashing.Status)
+	assert.Equal(t, "PEMsNotReady", condCrashing.Reason)
+	assert.Equal(t, "1/2 PEM pods Running and Ready", condCrashing.Message)
+}
+
+func TestMonitor_onUpdatePod_WakesReconcilerFast(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var mu sync.Mutex
+	storedVZ := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "pixie",
+			Namespace:  "pl",
+			Generation: 2,
+		},
+	}
+	updateCh := make(chan v1alpha1.Vizier, 8)
+
+	monitor := &VizierMonitor{
+		ctx:       ctx,
+		cancel:    cancel,
+		namespace: "pl",
+		podStates: &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)},
+		nodeState: okState(),
+		pvcState:  okState(),
+		certState: okState(),
+		wakeCh:    make(chan struct{}, 1),
+		clientset: testclient.NewSimpleClientset(),
+		vzGet: func(ctx context.Context, namespacedName k8stypes.NamespacedName, obj client.Object, opts ...client.GetOption) error {
+			mu.Lock()
+			defer mu.Unlock()
+			out := obj.(*v1alpha1.Vizier)
+			*out = *storedVZ.DeepCopy()
+			return nil
+		},
+		vzUpdate: func(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			mu.Lock()
+			in := obj.(*v1alpha1.Vizier)
+			storedVZ = in.DeepCopy()
+			mu.Unlock()
+			updateCh <- *in.DeepCopy()
+			return nil
+		},
+	}
+
+	// Noisy annotation-only update should not wake the reconciler.
+	oldUnready := makePEMPodWithReadiness("pem-1", v1.PodRunning, false, false)
+	newUnreadyNoisy := oldUnready.DeepCopy()
+	newUnreadyNoisy.Annotations = map[string]string{"noise": "1"}
+	monitor.onUpdatePod(oldUnready, newUnreadyNoisy)
+	select {
+	case <-monitor.wakeCh:
+		t.Fatal("expected metadata-only pod update not to trigger wakeCh")
+	default:
+	}
+
+	// Start reconciler and wait for the initial pass (PEMsReady=False).
+	go monitor.runReconciler()
+
+	select {
+	case vz := <-updateCh:
+		var found bool
+		for _, c := range vz.Status.Conditions {
+			if c.Type == pemReadyConditionType {
+				found = true
+				assert.Equal(t, metav1.ConditionFalse, c.Status)
+			}
+		}
+		assert.True(t, found)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial reconcile pass")
+	}
+
+	// Transition PEM pod to Ready (cloud-connector still absent) and verify fast wake.
+	start := time.Now()
+	readyPod := makePEMPodWithReadiness("pem-1", v1.PodRunning, true, false)
+	monitor.onUpdatePod(newUnreadyNoisy, readyPod)
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case vz := <-updateCh:
+			for _, c := range vz.Status.Conditions {
+				if c.Type == pemReadyConditionType && c.Status == metav1.ConditionTrue {
+					assert.Less(t, time.Since(start), 2*time.Second)
+					assert.Equal(t, "PEMsReady", c.Reason)
+					assert.Equal(t, "1/1 PEM pods Running and Ready", c.Message)
+					return
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for fast wake reconcile with PEMsReady=True")
+		}
 	}
 }

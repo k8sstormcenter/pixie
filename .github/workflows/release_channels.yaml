@@ -60,9 +60,7 @@ on:
         default: false
         type: boolean
 permissions:
-  contents: write
-  actions: write
-  pull-requests: write
+  contents: read
 concurrency:
   group: release-channels-${{ inputs.action || github.ref_name }}-${{ inputs.dry_run && github.run_id || 'live' }}
   cancel-in-progress: false
@@ -93,6 +91,10 @@ jobs:
     name: Execute Channel Action (${{ inputs.action }})
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+      pull-requests: write
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:

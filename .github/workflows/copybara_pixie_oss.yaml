@@ -23,14 +23,15 @@ on:
   schedule:
   - cron: '0 15 * * *'
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 concurrency:
   group: copybara-pixie-oss-${{ inputs.dry_run && github.run_id || 'live' }}
   cancel-in-progress: false
 jobs:
   run-copybara:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     container:
       # image built from upstream's 9675cc2a commit with ssh added
       image: ghcr.io/k8sstormcenter/copybara:9675cc2a-ssh

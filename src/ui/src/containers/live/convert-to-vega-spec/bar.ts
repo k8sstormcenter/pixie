@@ -261,15 +261,8 @@ export function barChartInternal(chart: BarChartProps, spec: VgSpec): VegaSpecWi
   const colorScale = addScale(spec, mappedDomain ? {
     name: 'color',
     type: 'ordinal',
-    domain: {
-      data: chart.transformedDataSrc.name,
-      field: chart.stackBy,
-      sort: true,
-    },
-    range: {
-      data: chart.transformedDataSrc.name,
-      field: chart.stackBy,
-    },
+    domain: mappedDomain,
+    range: mappedDomain.map((k) => SEMANTIC_COLORS[k]),
   } : {
     name: 'color',
     type: 'ordinal',
@@ -280,10 +273,6 @@ export function barChartInternal(chart: BarChartProps, spec: VgSpec): VegaSpecWi
       sort: true,
     },
   });
-  if (mappedDomain) {
-    colorScale.domain = mappedDomain;
-    colorScale.range = mappedDomain.map((k) => SEMANTIC_COLORS[k]);
-  }
 
   // Add marks.
   let group: VgSpec | GroupMark = spec;

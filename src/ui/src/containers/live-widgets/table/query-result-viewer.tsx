@@ -171,30 +171,65 @@ export const QueryResultTable = React.memo<QueryResultTableProps>(({
   const numRows = useLatestRowCount(table.name);
   const isOverload = streaming && numRows >= ROW_RETENTION_LIMIT;
 
-  const [filterText, setFilterText] = React.useState('');
-  const [filterCol, setFilterCol] = React.useState('');
-  const colNames = React.useMemo(
-    () => table.relation.getColumnsList().map((c) => c.getColumnName()),
-    [table.relation],
-  );
-  const filteredRows = React.useMemo(() => {
-    const q = filterText.trim().toLowerCase();
-    if (!q) return undefined;
-    return table.rows.filter((row) => {
-      if (filterCol) {
-        const v = row[filterCol];
-        if (v === null || v === undefined) return false;
-        const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
-        return s.toLowerCase().includes(q);
+  const [colFilters, setColFilters] = React.useState<Record<string, string>>({});
+  const onColumnFilterChange = React.useCallback((colId: string, value: string) => {
+    setColFilters((prev) => {
+      if (!value) {
+        if (!(colId in prev)) return prev;
+        const next = { ...prev };
+        delete next[colId];
+        return next;
       }
-      return colNames.some((c) => {
-        const v = row[c];
-        if (v === null || v === undefined) return false;
-        const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
-        return s.toLowerCase().includes(q);
-      });
+      return { ...prev, [colId]: value };
     });
-  }, [table, filterText, filterCol, colNames]);
+  }, []);
+  const clearAllFilters = React.useCallback(() => setColFilters({}), []);
+  const activeFilterEntries = React.useMemo(
+    () => Object.entries(colFilters).filter(([, v]) => v.trim().length > 0),
+    [colFilters],
+  );
+  const parseQuantity = (rawNum: string, unit: string): number => {
+    const n = Number(rawNum);
+    if (!Number.isFinite(n)) return NaN;
+    const u = unit.toLowerCase();
+    if (u === 'kb' || u === 'kib' || u === 'k') return n * 1024;
+    if (u === 'mb' || u === 'mib' || u === 'm') return n * 1024 * 1024;
+    if (u === 'gb' || u === 'gib' || u === 'g') return n * 1024 * 1024 * 1024;
+    if (u === 'b') return n;
+    if (u === 'ns') return n;
+    if (u === 'us' || u === 'µs') return n * 1000;
+    if (u === 'ms') return n * 1000000;
+    if (u === 's' || u === 'sec') return n * 1000000000;
+    if (u === 'min') return n * 60000000000;
+    if (u === 'h' || u === 'hr') return n * 3600000000000;
+    return n;
+  };
+  const filteredRows = React.useMemo(() => {
+    if (activeFilterEntries.length === 0) return undefined;
+    return table.rows.filter((row) => activeFilterEntries.every(([col, raw]) => {
+      const q = raw.trim();
+      const v = row[col];
+      if (v === null || v === undefined) return false;
+      const cmp = q.match(/^(>=|<=|!=|>|<|=)\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Zµ]*)$/);
+      if (cmp) {
+        const num = Number(v);
+        const rhs = parseQuantity(cmp[2], cmp[3]);
+        if (Number.isFinite(num) && Number.isFinite(rhs)) {
+          if (cmp[1] === '>') return num > rhs;
+          if (cmp[1] === '>=') return num >= rhs;
+          if (cmp[1] === '<') return num < rhs;
+          if (cmp[1] === '<=') return num <= rhs;
+          if (cmp[1] === '!=') return num !== rhs;
+          return num === rhs;
+        }
+      }
+      if (q.toLowerCase() === 'true' || q.toLowerCase() === 'false') {
+        if (typeof v === 'boolean') return String(v) === q.toLowerCase();
+      }
+      const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+      return s.toLowerCase().includes(q.toLowerCase());
+    }));
+  }, [table, activeFilterEntries]);
   const activeRowCount = filteredRows ? filteredRows.length : numRows;
 
   const [visibleStart, setVisibleStart] = React.useState(1);
@@ -212,37 +247,22 @@ export const QueryResultTable = React.memo<QueryResultTableProps>(({
     if (setExternalControls) {
       setExternalControls(
         <div className={classes.externalControls}>
-          <div className={classes.filterBar}>
-            <select
-              className={classes.filterSelect}
-              value={filterCol}
-              onChange={(e) => setFilterCol(e.target.value)}
-              aria-label="Filter column"
+          {activeFilterEntries.length > 0 && (
+            <button
+              type="button"
+              className={classes.filterClear}
+              onClick={clearAllFilters}
+              style={{
+                border: '1px solid #38bdf8',
+                borderRadius: 4,
+                padding: '2px 7px',
+                fontSize: 11,
+                color: '#38bdf8',
+              }}
             >
-              <option value="">All cols</option>
-              {colNames.map((c) => (
-                <option key={c} value={c}>{c}</option>
-              ))}
-            </select>
-            <input
-              type="text"
-              className={classes.filterInput}
-              placeholder="Filter..."
-              value={filterText}
-              onChange={(e) => setFilterText(e.target.value)}
-              aria-label="Filter rows"
-            />
-            {filterText && (
-              <button
-                type="button"
-                className={classes.filterClear}
-                onClick={() => setFilterText('')}
-                aria-label="Clear filter"
-              >
-                ×
-              </button>
-            )}
-          </div>
+              Clear filters ({activeFilterEntries.length})
+            </button>
+          )}
           <div className={classes.tableSummaryExtern}>
             <TableSummary
               visibleStart={visibleStart}
@@ -257,8 +277,8 @@ export const QueryResultTable = React.memo<QueryResultTableProps>(({
     }
   }, [
     setExternalControls, isOverload, activeRowCount, visibleStart, visibleStop, globalControls,
-    filterText, filterCol, colNames, classes.filterBar, classes.filterSelect, classes.filterInput,
-    classes.filterClear, classes.tableSummaryExtern, classes.externalControls,
+    activeFilterEntries.length, clearAllFilters, classes.filterClear, classes.tableSummaryExtern,
+    classes.externalControls,
   ]);
 
   // To reduce how many components update when scrolling
@@ -284,6 +304,8 @@ export const QueryResultTable = React.memo<QueryResultTableProps>(({
         <LiveDataTable
           table={table}
           filteredRows={filteredRows}
+          columnFilters={colFilters}
+          onColumnFilterChange={onColumnFilterChange}
           gutterColumns={[display.gutterColumn, ...(customGutters ?? [])].filter(g => g)}
           propagatedArgs={propagatedArgs}
           onRowsRendered={onRowsRendered}
@@ -294,7 +316,7 @@ export const QueryResultTable = React.memo<QueryResultTableProps>(({
     </div>
   ), [
     classes.root, classes.table, defaultSummary, customGutters, display.gutterColumn, globalControlsRef,
-    onRowsRendered, propagatedArgs, setExternalControls, table, filteredRows,
+    onRowsRendered, propagatedArgs, setExternalControls, table, filteredRows, colFilters, onColumnFilterChange,
   ]);
 });
 QueryResultTable.displayName = 'QueryResultTable';

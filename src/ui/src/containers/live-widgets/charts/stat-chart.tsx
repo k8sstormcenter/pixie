@@ -43,29 +43,59 @@ const useStyles = makeStyles((theme: Theme) => createStyles({
   root: {
     position: 'relative',
     height: '100%',
-    boxSizing: 'content-box', // For the next rules to work properly
-    margin: theme.spacing(-0.75), // Push to the edges of the containing box
-    paddingBottom: theme.spacing(1.5), // Including the bottom edge
-    borderRadius: theme.shape.borderRadius, // And match the shape of that box
+    boxSizing: 'border-box',
+    padding: '0 14px',
+    borderRadius: theme.shape.borderRadius,
     display: 'flex',
-    justifyContent: 'center',
+    justifyContent: 'flex-start',
     alignItems: 'center',
+    gap: 12,
+  },
+  accent: {
+    width: 3,
+    height: '58%',
+    minHeight: 22,
+    borderRadius: 2,
+    flexShrink: 0,
+  },
+  body: {
+    display: 'flex',
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 10,
+    minWidth: 0,
+    overflow: 'hidden',
   },
   title: {
-    ...theme.typography.caption,
-    marginTop: theme.spacing(0.25),
+    fontSize: '0.78rem',
+    color: theme.palette.text.secondary,
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
   },
   label: {
-    ...theme.typography.h2,
-    textAlign: 'center',
+    fontSize: '1.55rem',
+    fontWeight: 700,
+    lineHeight: 1.1,
+    color: theme.palette.text.primary,
+    whiteSpace: 'nowrap',
   },
   labelUnits: {
-    position: 'relative',
-    left: theme.spacing(0.25),
-    bottom: '0.75em',
-    fontSize: '0.75rem',
+    marginLeft: 3,
+    fontSize: '0.72rem',
+    fontWeight: 500,
+    color: theme.palette.text.secondary,
   },
 }), { name: 'StatChart' });
+
+function accentForTitle(t: string): string {
+  const s = t.toLowerCase();
+  if (s.includes('bound') || s.includes('covered')) return '#22c55e';
+  if (s.includes('residual') || s.includes('outside') || s.includes('uncovered')) return '#ef4444';
+  if (s.includes('alert') || s.includes('uncomparable') || s.includes('unpaired')) return '#f59e0b';
+  if (s.includes('node') || s.includes('signed') || s.includes('host')) return '#a78bfa';
+  return '#38bdf8';
+}
 
 export const StatChart = React.memo<StatChartProps>(({
   title,
@@ -80,13 +110,17 @@ export const StatChart = React.memo<StatChartProps>(({
   const label = data.length > 0
     ? formatBySemType(valueST, data[data.length - 1][yAxis])
     : formatBySemType(valueST, 0);
+  const accent = accentForTitle(innerTitle || title || '');
 
   return (
     <div className={classes.root} data-title={title}>
-      <div className={classes.label}>
-        {label.val}
-        <span className={classes.labelUnits}>{label.units}</span>
-        <div className={classes.title}>{innerTitle}</div>
+      <span className={classes.accent} style={{ backgroundColor: accent }} />
+      <div className={classes.body}>
+        <span className={classes.label}>
+          {label.val}
+          {label.units ? <span className={classes.labelUnits}>{label.units}</span> : null}
+        </span>
+        <span className={classes.title}>{innerTitle}</span>
       </div>
     </div>
   );

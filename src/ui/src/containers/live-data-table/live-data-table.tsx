@@ -210,7 +210,7 @@ export const MinimalLiveDataTable = React.memo<{ table: VizierTable }>(({ table 
 });
 MinimalLiveDataTable.displayName = 'MinimalLiveDataTable';
 
-export interface LiveDataTableProps extends Pick<DataTableProps, 'onRowsRendered'> {
+export interface LiveDataTableProps extends Pick<DataTableProps, 'onRowsRendered' | 'columnFilters' | 'onColumnFilterChange'> {
   table: VizierTable;
   propagatedArgs?: Arguments;
   gutterColumns?: Array<string | CompleteColumnDef>;

@@ -29,11 +29,16 @@ import {
   deepLinkURLFromScript, deepLinkURLFromSemanticType, EmbedState,
 } from './live-view-params';
 
-const useStyles = makeStyles(({ palette }: Theme) => createStyles({
+const useStyles = makeStyles(() => createStyles({
   root: {
-    color: palette.text.primary,
+    color: '#38bdf8',
+    textDecoration: 'underline',
+    textDecorationColor: 'rgba(56, 189, 248, 0.45)',
+    textUnderlineOffset: 2,
+    cursor: 'pointer',
     '&:hover': {
-      color: palette.secondary.main,
+      color: '#7dd3fc',
+      textDecorationColor: '#7dd3fc',
     },
   },
 }), { name: 'ScriptReference' });

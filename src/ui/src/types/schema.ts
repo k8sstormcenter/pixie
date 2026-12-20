@@ -77,6 +77,8 @@ export interface GQLUserInfo {
   orgName: string;
   orgID: string;
   isApproved: boolean;
+  dataAccessRole: string;
+  isOrgAdmin: boolean;
 }
 
 export interface GQLIDEPath {
@@ -89,6 +91,7 @@ export interface GQLOrgInfo {
   name: string;
   domainName: string;
   enableApprovals: boolean;
+  p2ScrubbingEnabled: boolean;
   idePaths: Array<GQLIDEPath>;
 }
 
@@ -271,10 +274,13 @@ export interface GQLScriptContents {
 
 export interface GQLEditableUserPermissions {
   isApproved?: boolean;
+  dataAccessRole?: string;
+  isOrgAdmin?: boolean;
 }
 
 export interface GQLEditableOrgSettings {
   enableApprovals?: boolean;
+  p2ScrubbingEnabled?: boolean;
 }
 
 export interface GQLPlugin {
@@ -751,6 +757,8 @@ export interface GQLUserInfoTypeResolver<TParent = any> {
   orgName?: UserInfoToOrgNameResolver<TParent>;
   orgID?: UserInfoToOrgIDResolver<TParent>;
   isApproved?: UserInfoToIsApprovedResolver<TParent>;
+  dataAccessRole?: UserInfoToDataAccessRoleResolver<TParent>;
+  isOrgAdmin?: UserInfoToIsOrgAdminResolver<TParent>;
 }
 
 export interface UserInfoToIdResolver<TParent = any, TResult = any> {
@@ -781,6 +789,14 @@ export interface UserInfoToIsApprovedResolver<TParent = any, TResult = any> {
   (parent: TParent, args: {}, context: any, info: GraphQLResolveInfo): TResult;
 }
 
+export interface UserInfoToDataAccessRoleResolver<TParent = any, TResult = any> {
+  (parent: TParent, args: {}, context: any, info: GraphQLResolveInfo): TResult;
+}
+
+export interface UserInfoToIsOrgAdminResolver<TParent = any, TResult = any> {
+  (parent: TParent, args: {}, context: any, info: GraphQLResolveInfo): TResult;
+}
+
 export interface GQLIDEPathTypeResolver<TParent = any> {
   IDEName?: IDEPathToIDENameResolver<TParent>;
   path?: IDEPathToPathResolver<TParent>;
@@ -799,6 +815,7 @@ export interface GQLOrgInfoTypeResolver<TParent = any> {
   name?: OrgInfoToNameResolver<TParent>;
   domainName?: OrgInfoToDomainNameResolver<TParent>;
   enableApprovals?: OrgInfoToEnableApprovalsResolver<TParent>;
+  p2ScrubbingEnabled?: OrgInfoToP2ScrubbingEnabledResolver<TParent>;
   idePaths?: OrgInfoToIdePathsResolver<TParent>;
 }
 
@@ -815,6 +832,10 @@ export interface OrgInfoToDomainNameResolver<TParent = any, TResult = any> {
 }
 
 export interface OrgInfoToEnableApprovalsResolver<TParent = any, TResult = any> {
+  (parent: TParent, args: {}, context: any, info: GraphQLResolveInfo): TResult;
+}
+
+export interface OrgInfoToP2ScrubbingEnabledResolver<TParent = any, TResult = any> {
   (parent: TParent, args: {}, context: any, info: GraphQLResolveInfo): TResult;
 }
 

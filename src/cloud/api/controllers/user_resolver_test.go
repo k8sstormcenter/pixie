@@ -450,3 +450,57 @@ func TestUserSettingsResolver_DeleteUser(t *testing.T) {
 		})
 	})
 }
+
+func TestUserInfoResolver_UpdateUserPermissions_RBAC(t *testing.T) {
+	gqlEnv, mockClients, cleanup := gqltestutils.CreateTestGraphQLEnv(t)
+	defer cleanup()
+	ctx := CreateTestContext()
+
+	userID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c9")
+
+	mockClients.MockUser.EXPECT().UpdateUser(gomock.Any(), &cloudpb.UpdateUserRequest{
+		ID:             userID,
+		DataAccessRole: &types.StringValue{Value: "sensitive_data_access"},
+		IsOrgAdmin:     &types.BoolValue{Value: true},
+	}).Return(nil, nil)
+
+	mockClients.MockUser.EXPECT().GetUser(gomock.Any(), userID).Return(&cloudpb.UserInfo{
+		ID:             userID,
+		OrgID:          utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID),
+		FirstName:      "first",
+		LastName:       "last",
+		Email:          "test@test.com",
+		IsApproved:     true,
+		DataAccessRole: "sensitive_data_access",
+		IsOrgAdmin:     true,
+	}, nil)
+
+	gqlSchema := LoadSchema(gqlEnv)
+	gqltesting.RunTests(t, []*gqltesting.Test{
+		{
+			Schema:  gqlSchema,
+			Context: ctx,
+			Query: `
+				mutation {
+					UpdateUserPermissions(
+						userID: "6ba7b810-9dad-11d1-80b4-00c04fd430c9",
+						userPermissions: { dataAccessRole: "sensitive_data_access", isOrgAdmin: true }
+					) {
+						name
+						dataAccessRole
+						isOrgAdmin
+					}
+				}
+			`,
+			ExpectedResult: `
+				{
+					"UpdateUserPermissions": {
+						"name": "first last",
+						"dataAccessRole": "sensitive_data_access",
+						"isOrgAdmin": true
+					}
+				}
+			`,
+		},
+	})
+}

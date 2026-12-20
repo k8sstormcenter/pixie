@@ -38,6 +38,24 @@ type UserServiceServer struct {
 	OrgServiceClient     profilepb.OrgServiceClient
 }
 
+func profileUserToCloudUser(resp *profilepb.UserInfo) *cloudpb.UserInfo {
+	role := resp.DataAccessRole
+	if role == "" {
+		role = "every_day_debug"
+	}
+	return &cloudpb.UserInfo{
+		ID:             resp.ID,
+		OrgID:          resp.OrgID,
+		FirstName:      resp.FirstName,
+		LastName:       resp.LastName,
+		Email:          resp.Email,
+		ProfilePicture: resp.ProfilePicture,
+		IsApproved:     resp.IsApproved,
+		DataAccessRole: role,
+		IsOrgAdmin:     resp.IsOrgAdmin,
+	}
+}
+
 // GetUser will retrieve user based on UUID.
 func (u *UserServiceServer) GetUser(ctx context.Context, req *uuidpb.UUID) (*cloudpb.UserInfo, error) {
 	ctx, err := contextWithAuthToken(ctx)
@@ -49,15 +67,7 @@ func (u *UserServiceServer) GetUser(ctx context.Context, req *uuidpb.UUID) (*clo
 	if err != nil {
 		return nil, err
 	}
-	return &cloudpb.UserInfo{
-		ID:             resp.ID,
-		OrgID:          resp.OrgID,
-		FirstName:      resp.FirstName,
-		LastName:       resp.LastName,
-		Email:          resp.Email,
-		ProfilePicture: resp.ProfilePicture,
-		IsApproved:     resp.IsApproved,
-	}, nil
+	return profileUserToCloudUser(resp), nil
 }
 
 // GetUserSettings will retrieve settings given the user ID.
@@ -121,9 +131,14 @@ func (u *UserServiceServer) UpdateUser(ctx context.Context, req *cloudpb.UpdateU
 	claimsOrgID := uuid.FromStringOrNil(sCtx.Claims.GetUserClaims().OrgID)
 	claimsUserID := uuid.FromStringOrNil(sCtx.Claims.GetUserClaims().UserID)
 
+	ctx, err = contextWithAuthToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	// Check permissions.
-	// If user is in the org, they are permitted to update any org user's info, since all
-	// users are considered admins.
+	// If user is in the org, they are permitted to update any org user's info, unless restricted
+	// by profile service (e.g. role / org admin mutations require org admin).
 	userResp, err := u.ProfileServiceClient.GetUser(ctx, req.ID)
 	if err != nil {
 		return nil, err
@@ -136,31 +151,44 @@ func (u *UserServiceServer) UpdateUser(ctx context.Context, req *cloudpb.UpdateU
 		return nil, errors.New("Unauthorized")
 	}
 
-	ctx, err = contextWithAuthToken(ctx)
-	if err != nil {
-		return nil, err
+	latest := userResp
+	if req.DisplayPicture != nil || req.IsApproved != nil || (req.DataAccessRole == nil && req.IsOrgAdmin == nil) {
+		in := &profilepb.UpdateUserRequest{
+			ID:             req.ID,
+			DisplayPicture: req.DisplayPicture,
+			IsApproved:     req.IsApproved,
+		}
+
+		resp, err := u.ProfileServiceClient.UpdateUser(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		latest = resp
 	}
 
-	in := &profilepb.UpdateUserRequest{
-		ID:             req.ID,
-		DisplayPicture: req.DisplayPicture,
-		IsApproved:     req.IsApproved,
+	if req.DataAccessRole != nil {
+		resp, err := u.ProfileServiceClient.UpdateUserDataAccessRole(ctx, &profilepb.UpdateUserDataAccessRoleRequest{
+			UserID:         req.ID,
+			DataAccessRole: req.DataAccessRole.Value,
+		})
+		if err != nil {
+			return nil, err
+		}
+		latest = resp
 	}
 
-	resp, err := u.ProfileServiceClient.UpdateUser(ctx, in)
-	if err != nil {
-		return nil, err
+	if req.IsOrgAdmin != nil {
+		resp, err := u.ProfileServiceClient.UpdateUserOrgAdmin(ctx, &profilepb.UpdateUserOrgAdminRequest{
+			UserID:     req.ID,
+			IsOrgAdmin: req.IsOrgAdmin.Value,
+		})
+		if err != nil {
+			return nil, err
+		}
+		latest = resp
 	}
 
-	return &cloudpb.UserInfo{
-		ID:             resp.ID,
-		OrgID:          resp.OrgID,
-		FirstName:      resp.FirstName,
-		LastName:       resp.LastName,
-		Email:          resp.Email,
-		ProfilePicture: resp.ProfilePicture,
-		IsApproved:     resp.IsApproved,
-	}, nil
+	return profileUserToCloudUser(latest), nil
 }
 
 // GetUserAttributes will retrieve attributes given the user ID.

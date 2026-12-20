@@ -67,6 +67,8 @@ type UserInfo {
   orgName: String!
   orgID: String!
   isApproved: Boolean!
+  dataAccessRole: String!
+  isOrgAdmin: Boolean!
 }
 
 type IDEPath {
@@ -79,6 +81,7 @@ type OrgInfo {
   name: String!
   domainName: String!
   enableApprovals: Boolean!
+  p2ScrubbingEnabled: Boolean!
   idePaths: [IDEPath!]!
 }
 
@@ -290,10 +293,13 @@ type ScriptContents {
 
 input EditableUserPermissions {
   isApproved: Boolean
+  dataAccessRole: String
+  isOrgAdmin: Boolean
 }
 
 input EditableOrgSettings {
   enableApprovals: Boolean
+  p2ScrubbingEnabled: Boolean
 }
 
 # Plugin-related types.

@@ -296,6 +296,10 @@ func (*fakeOrg) UpdateOrg(ctx context.Context, _ *profilepb.UpdateOrgRequest, _ 
 	return &profilepb.OrgInfo{}, nil
 }
 
+func (*fakeOrg) UpdateOrgP2Scrubbing(ctx context.Context, _ *profilepb.UpdateOrgP2ScrubbingRequest, _ ...grpc.CallOption) (*profilepb.OrgInfo, error) {
+	return &profilepb.OrgInfo{}, nil
+}
+
 func (*fakeOrg) CreateOrg(ctx context.Context, _ *profilepb.CreateOrgRequest, _ ...grpc.CallOption) (*uuidpb.UUID, error) {
 	return &uuidpb.UUID{}, nil
 }
@@ -470,4 +474,81 @@ func TestOrganizationServiceServer_GetOrgIDEConfigs(t *testing.T) {
 			Path:    "sublime://{{symbol}}",
 		},
 	}, resp.Configs)
+}
+
+func TestOrganizationServiceServer_UpdateOrg_P2Scrubbing(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	_, mockClients, cleanup := testutils.CreateTestAPIEnv(t)
+	defer cleanup()
+	ctx := CreateTestContext()
+	orgID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+
+	mockClients.MockOrg.EXPECT().UpdateOrgP2Scrubbing(gomock.Any(), &profilepb.UpdateOrgP2ScrubbingRequest{
+		OrgID:              orgID,
+		P2ScrubbingEnabled: true,
+	}).Return(&profilepb.OrgInfo{
+		ID:                 orgID,
+		OrgName:            "test-org",
+		P2ScrubbingEnabled: true,
+	}, nil)
+
+	os := &controllers.OrganizationServiceServer{mockClients.MockProfile, mockClients.MockAuth, mockClients.MockOrg}
+	resp, err := os.UpdateOrg(ctx, &cloudpb.UpdateOrgRequest{
+		ID:                 orgID,
+		P2ScrubbingEnabled: &types.BoolValue{Value: true},
+	})
+	require.NoError(t, err)
+	assert.True(t, resp.P2ScrubbingEnabled)
+	assert.Equal(t, "test-org", resp.OrgName)
+}
+
+func TestOrganizationServiceServer_GetOrg_And_GetUsersInOrg_RBACFields(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	_, mockClients, cleanup := testutils.CreateTestAPIEnv(t)
+	defer cleanup()
+	ctx := CreateTestContext()
+	orgID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+	userID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c9")
+
+	mockClients.MockOrg.EXPECT().GetOrg(gomock.Any(), orgID).Return(&profilepb.OrgInfo{
+		ID:                 orgID,
+		OrgName:            "test-org",
+		P2ScrubbingEnabled: true,
+	}, nil)
+
+	mockClients.MockOrg.EXPECT().GetUsersInOrg(gomock.Any(), &profilepb.GetUsersInOrgRequest{
+		OrgID: orgID,
+	}).Return(&profilepb.GetUsersInOrgResponse{
+		Users: []*profilepb.UserInfo{
+			{
+				ID:             userID,
+				OrgID:          orgID,
+				Email:          "admin@test.com",
+				DataAccessRole: "sensitive_data_access",
+				IsOrgAdmin:     true,
+			},
+			{
+				ID:    userID,
+				OrgID: orgID,
+				Email: "member@test.com",
+			},
+		},
+	}, nil)
+
+	os := &controllers.OrganizationServiceServer{mockClients.MockProfile, mockClients.MockAuth, mockClients.MockOrg}
+	orgResp, err := os.GetOrg(ctx, orgID)
+	require.NoError(t, err)
+	assert.True(t, orgResp.P2ScrubbingEnabled)
+
+	usersResp, err := os.GetUsersInOrg(ctx, &cloudpb.GetUsersInOrgRequest{OrgID: orgID})
+	require.NoError(t, err)
+	require.Len(t, usersResp.Users, 2)
+	assert.Equal(t, "sensitive_data_access", usersResp.Users[0].DataAccessRole)
+	assert.True(t, usersResp.Users[0].IsOrgAdmin)
+	assert.Equal(t, "every_day_debug", usersResp.Users[1].DataAccessRole)
+	assert.False(t, usersResp.Users[1].IsOrgAdmin)
 }

@@ -29,6 +29,7 @@
 #pragma once
 
 #include <grpcpp/grpcpp.h>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>  // std::move (used in DirectQueryServer ctor)
@@ -37,6 +38,7 @@
 
 #include "src/api/proto/vizierpb/vizierapi.grpc.pb.h"
 #include "src/api/proto/vizierpb/vizierapi.pb.h"
+#include "src/common/metrics/metrics.h"
 
 namespace px {
 namespace carnot {
@@ -72,11 +74,7 @@ class DirectQueryServer final : public api::vizierpb::VizierService::Service {
   DirectQueryServer() = delete;
   DirectQueryServer(carnot::Carnot* carnot, carnot::EngineState* engine_state,
                     carnot::exec::LocalGRPCResultSinkServer* result_server,
-                    std::string jwt_signing_key)
-      : carnot_(carnot),
-        engine_state_(engine_state),
-        result_server_(result_server),
-        jwt_signing_key_(std::move(jwt_signing_key)) {}
+                    std::string jwt_signing_key);
 
   // ExecuteScript: authenticate, then run the PxL on the local Carnot and stream
   // ExecuteScriptResponse rows. Mutations are out of scope (return UNIMPLEMENTED).
@@ -85,10 +83,17 @@ class DirectQueryServer final : public api::vizierpb::VizierService::Service {
       ::grpc::ServerWriter<::px::api::vizierpb::ExecuteScriptResponse>* writer) override;
 
  private:
+  void SyncInprocChannelMetric();
+
   carnot::Carnot* carnot_;
   carnot::EngineState* engine_state_;
   carnot::exec::LocalGRPCResultSinkServer* result_server_;
   std::string jwt_signing_key_;
+
+  prometheus::Counter& requests_total_;
+  prometheus::Gauge& active_rpcs_;
+  prometheus::Counter& inproc_channels_created_total_;
+  uint64_t last_synced_inproc_channels_ = 0;
 
   // exec_mu_ serializes the ResetQueryResults / ExecuteQuery /
   // drainSinkAndStream critical section. The LocalGRPCResultSinkServer's

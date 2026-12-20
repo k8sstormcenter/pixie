@@ -18,11 +18,19 @@
 
 #pragma once
 
+#include <grpcpp/grpcpp.h>
+
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <queue>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include <absl/container/flat_hash_set.h>
 
 #include "src/carnot/carnotpb/carnot.grpc.pb.h"
 #include "src/carnot/carnotpb/carnot.pb.h"
@@ -47,6 +55,13 @@ class LocalResultSinkServer final : public carnotpb::ResultSinkService::Service 
     return query_results_;
   }
 
+  std::vector<carnotpb::TransferResultChunkRequest> ConsumeQueryResults() {
+    const std::lock_guard<std::mutex> lock(result_mutex_);
+    std::vector<carnotpb::TransferResultChunkRequest> results;
+    results.swap(query_results_);
+    return results;
+  }
+
   // Implements the TransferResultChunkAPI of ResultSinkService.
   ::grpc::Status TransferResultChunk(
       ::grpc::ServerContext*,
@@ -68,7 +83,12 @@ class LocalResultSinkServer final : public carnotpb::ResultSinkService::Service 
     // Takes the same lock TransferResultChunk does: a caller resetting between
     // queries races an in-flight chunk write otherwise.
     const std::lock_guard<std::mutex> lock(result_mutex_);
-    query_results_.clear();
+    std::vector<carnotpb::TransferResultChunkRequest>().swap(query_results_);
+  }
+
+  size_t query_results_capacity() {
+    const std::lock_guard<std::mutex> lock(result_mutex_);
+    return query_results_.capacity();
   }
 
  private:
@@ -87,10 +107,18 @@ class LocalGRPCResultSinkServer {
       return error::ResourceUnavailable(
           "failed to start the local result sink server on 127.0.0.1:0");
     }
+    grpc::ChannelArguments args;
+    server->inproc_channel_ = server->grpc_server_->InProcessChannel(args);
+    if (server->inproc_channel_ == nullptr) {
+      return error::ResourceUnavailable(
+          "failed to create in-process channel for local result sink server");
+    }
+    server->inproc_channels_created_.fetch_add(1, std::memory_order_relaxed);
     return server;
   }
 
   ~LocalGRPCResultSinkServer() {
+    inproc_channel_.reset();
     if (grpc_server_) {
       grpc_server_->Shutdown();
     }
@@ -100,7 +128,13 @@ class LocalGRPCResultSinkServer {
     return result_sink_server_.query_results();
   }
 
+  std::vector<carnotpb::TransferResultChunkRequest> ConsumeQueryResults() {
+    return result_sink_server_.ConsumeQueryResults();
+  }
+
   void ResetQueryResults() { result_sink_server_.ResetQueryResults(); }
+
+  size_t query_results_capacity() { return result_sink_server_.query_results_capacity(); }
 
   StatusOr<QueryExecStats> exec_stats() {
     bool got_exec_stats = false;
@@ -152,8 +186,11 @@ class LocalGRPCResultSinkServer {
 
   std::unique_ptr<carnotpb::ResultSinkService::StubInterface> StubGenerator(
       const std::string&) const {
-    grpc::ChannelArguments args;
-    return px::carnotpb::ResultSinkService::NewStub(grpc_server_->InProcessChannel(args));
+    return px::carnotpb::ResultSinkService::NewStub(inproc_channel_);
+  }
+
+  uint64_t inproc_channels_created() const {
+    return inproc_channels_created_.load(std::memory_order_relaxed);
   }
 
  private:
@@ -166,6 +203,8 @@ class LocalGRPCResultSinkServer {
   }
 
   std::unique_ptr<grpc::Server> grpc_server_;
+  std::shared_ptr<grpc::Channel> inproc_channel_;
+  std::atomic<uint64_t> inproc_channels_created_{0};
   LocalResultSinkServer result_sink_server_;
 };
 

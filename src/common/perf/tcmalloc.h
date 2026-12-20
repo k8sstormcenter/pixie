@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 #ifdef TCMALLOC
 #include <gperftools/malloc_extension.h>
 #endif
@@ -27,8 +29,22 @@ namespace px {
 // Call out to tcmalloc to request that previously freed memory is released to the OS.
 inline void ReleaseFreeMemory() {
 #ifdef TCMALLOC
-  MallocExtension::instance()->ReleaseFreeMemory();
+  if (MallocExtension::instance() != nullptr) {
+    MallocExtension::instance()->ReleaseFreeMemory();
+  }
 #endif
+}
+
+inline bool GetTcmallocInUseBytes(size_t* out_bytes) {
+#ifdef TCMALLOC
+  if (MallocExtension::instance() != nullptr) {
+    return MallocExtension::instance()->GetNumericProperty("generic.current_allocated_bytes",
+                                                           out_bytes);
+  }
+#else
+  (void)out_bytes;
+#endif
+  return false;
 }
 
 }  // namespace px

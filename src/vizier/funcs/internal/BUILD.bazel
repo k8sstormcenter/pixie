@@ -16,7 +16,10 @@
 
 load("//bazel:pl_build_system.bzl", "pl_cc_library")
 
-package(default_visibility = ["//src/vizier/funcs:__subpackages__"])
+package(default_visibility = [
+    "//src/vizier/funcs:__subpackages__",
+    "//src/vizier/services/agent/pem:__pkg__",
+])
 
 pl_cc_library(
     name = "cc_library",
@@ -33,6 +36,7 @@ pl_cc_library(
     ),
     deps = [
         "//src/carnot/udf:cc_library",
+        "//src/common/metrics:cc_library",
         "//src/shared/version:cc_library",
         "//src/vizier/funcs/context:cc_library",
         "@com_github_thoughtspot_threadstacks//threadstacks:signal_handler",

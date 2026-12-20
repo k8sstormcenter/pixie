@@ -152,6 +152,15 @@ pl_cc_test(
 )
 
 pl_cc_test(
+    name = "local_grpc_result_server_test",
+    srcs = ["local_grpc_result_server_test.cc"],
+    deps = [
+        ":cc_library",
+        "//src/common/perf:cc_library",
+    ],
+)
+
+pl_cc_test(
     name = "agg_node_test",
     srcs = ["agg_node_test.cc"] + glob(["*_mock.h"]),
     deps = [
@@ -159,6 +168,7 @@ pl_cc_test(
         ":exec_node_test_helpers",
         ":test_utils",
         "//src/carnot/planpb:plan_testutils",
+        "//src/common/perf:cc_library",
         "@com_github_apache_arrow//:arrow",
     ],
 )

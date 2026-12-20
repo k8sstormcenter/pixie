@@ -18,12 +18,16 @@
 
 #pragma once
 
+#include <cstddef>
+#include <deque>
 #include <memory>
 
 #include <absl/container/flat_hash_map.h>
 #include <prometheus/registry.h>
 #include "src/carnot/plan/plan.h"
 #include "src/vizier/services/agent/shared/manager/manager.h"
+
+DECLARE_int32(pem_max_concurrent_queries);
 
 namespace px {
 namespace vizier {
@@ -40,10 +44,14 @@ class ExecuteQueryMessageHandler : public Manager::MessageHandler {
  public:
   ExecuteQueryMessageHandler() = delete;
   ExecuteQueryMessageHandler(px::event::Dispatcher* dispatcher, Info* agent_info,
-                             Manager::VizierNATSConnector* nats_conn, carnot::Carnot* carnot);
+                             Manager::VizierNATSConnector* nats_conn, carnot::Carnot* carnot,
+                             size_t max_concurrent_queries = 0);
   ~ExecuteQueryMessageHandler() override = default;
 
   Status HandleMessage(std::unique_ptr<messages::VizierMessage> msg) override;
+
+  size_t num_running_queries() const { return running_queries_.size(); }
+  size_t num_queued_queries() const { return pending_queries_.size(); }
 
  protected:
   /**
@@ -56,11 +64,19 @@ class ExecuteQueryMessageHandler : public Manager::MessageHandler {
   // Forward declare private task class.
   class ExecuteQueryTask;
 
+  void StartQuery(std::unique_ptr<messages::VizierMessage> msg);
+  void UpdateMetrics();
+
   carnot::Carnot* carnot_;
+  const size_t max_concurrent_queries_;
   // Map from query_id -> Running query task.
   absl::flat_hash_map<sole::uuid, px::event::RunnableAsyncTaskUPtr> running_queries_;
+  // FIFO admission queue for broker queries waiting on a concurrency slot.
+  std::deque<std::unique_ptr<messages::VizierMessage>> pending_queries_;
 
   prometheus::Gauge& num_queries_in_flight_;
+  prometheus::Gauge& broker_queries_in_flight_;
+  prometheus::Counter& broker_queries_queued_total_;
 };
 
 }  // namespace agent

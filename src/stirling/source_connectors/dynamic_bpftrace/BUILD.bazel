@@ -14,7 +14,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-load("//bazel:pl_build_system.bzl", "pl_cc_bpf_test", "pl_cc_library")
+load("//bazel:pl_build_system.bzl", "pl_cc_bpf_test", "pl_cc_library", "pl_cc_test")
 
 package(default_visibility = ["//src/stirling:__subpackages__"])
 
@@ -28,9 +28,19 @@ pl_cc_library(
     ),
     hdrs = glob(["*.h"]),
     deps = [
+        "//src/common/metrics:cc_library",
         "//src/stirling/bpf_tools:cc_library",
         "//src/stirling/core:cc_library",
         "//src/stirling/source_connectors/dynamic_tracer/dynamic_tracing/ir/logicalpb:logical_pl_cc_proto",
+    ],
+)
+
+pl_cc_test(
+    name = "dynamic_bpftrace_connector_test",
+    srcs = ["dynamic_bpftrace_connector_test.cc"],
+    deps = [
+        ":cc_library",
+        "//src/common/metrics:cc_library",
     ],
 )
 

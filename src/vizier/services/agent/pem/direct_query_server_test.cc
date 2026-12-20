@@ -44,8 +44,11 @@
 #include "src/carnot/exec/local_grpc_result_server.h"
 #include "src/carnot/funcs/funcs.h"
 #include "src/carnot/udf/registry.h"
+#include "src/common/metrics/metrics.h"
+#include "src/common/perf/tcmalloc.h"
 #include "src/common/testing/testing.h"
 #include "src/table_store/table_store.h"
+#include "src/vizier/funcs/internal/internal_impl.h"
 #include "src/vizier/services/agent/pem/direct_query_server.h"
 
 namespace px {
@@ -168,6 +171,7 @@ class DirectQueryServerTest : public ::testing::Test {
     stub_ = ::px::api::vizierpb::VizierService::NewStub(server_->InProcessChannel({}));
   }
   void TearDown() override {
+    stub_.reset();
     if (server_) server_->Shutdown();
   }
 
@@ -465,10 +469,11 @@ class DirectQueryServerExecTest : public ::testing::Test {
  protected:
   void SetUp() override {
     table_store_ = std::make_shared<::px::table_store::TableStore>();
-    result_server_ = std::make_unique<::px::carnot::exec::LocalGRPCResultSinkServer>();
+    ASSERT_OK_AND_ASSIGN(result_server_, ::px::carnot::exec::LocalGRPCResultSinkServer::Create());
 
     auto func_registry = std::make_unique<::px::carnot::udf::Registry>("direct_query_test");
     ::px::carnot::funcs::RegisterFuncsOrDie(func_registry.get());
+    ::px::vizier::funcs::internal::RegisterFuncsOrDie(func_registry.get());
 
     auto clients_config =
         std::make_unique<::px::carnot::Carnot::ClientsConfig>(::px::carnot::Carnot::ClientsConfig{
@@ -500,6 +505,7 @@ class DirectQueryServerExecTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    stub_.reset();
     if (server_) server_->Shutdown();
   }
 
@@ -861,6 +867,139 @@ TEST_F(DirectQueryServerTest, ToggleContract_DocumentBothLevels) {
                "Compile-time PX_PEM_DIRECT_QUERY=disabled additionally drops all "
                "feature bytes from the binary (no JWT verifier, no Carnot driver, "
                "no openssl/rapidjson includes). See DIRECT_QUERY_SECURITY.md.";
+}
+
+TEST_F(DirectQueryServerExecTest, ReleasesSinkBufferAfterExecuteScript) {
+  constexpr size_t kHeapToleranceBytes = 256 * 1024;
+  // Warm up Carnot compiler/JIT once before measuring steady-state baseline.
+  auto warmup = RunPxL(
+      "import px\n"
+      "px.display(px.DataFrame('http_events'), 'http_events')\n");
+  ASSERT_EQ(::grpc::StatusCode::OK, warmup.status.error_code());
+  px::ReleaseFreeMemory();
+  size_t baseline_inuse = 0;
+  const bool has_tcmalloc = px::GetTcmallocInUseBytes(&baseline_inuse);
+
+  for (int iter = 0; iter < 10; ++iter) {
+    auto out = RunPxL(
+        "import px\n"
+        "px.display(px.DataFrame('http_events'), 'http_events')\n"
+        "px.display(px.DataFrame('dns_events'), 'dns_events')\n");
+    EXPECT_EQ(::grpc::StatusCode::OK, out.status.error_code()) << out.status.error_message();
+    EXPECT_GE(out.response_count, 2);
+    EXPECT_TRUE(result_server_->raw_query_results().empty());
+    EXPECT_EQ(0U, result_server_->query_results_capacity());
+  }
+
+  px::ReleaseFreeMemory();
+  if (has_tcmalloc) {
+    size_t after_inuse = 0;
+    ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_inuse));
+    EXPECT_LE(after_inuse, baseline_inuse + kHeapToleranceBytes);
+  }
+}
+
+TEST_F(DirectQueryServerExecTest, M6_RepeatedExecuteScript_DoesNotLeakInprocChannelsOrHeap) {
+  constexpr int kNumIterations = 2000;
+
+  // Warm up Carnot compilation and result-sink buffers once before capturing baseline.
+  auto warmup = RunPxL(
+      "import px\n"
+      "px.display(px.DataFrame('http_events'), 'http_events')\n");
+  ASSERT_EQ(::grpc::StatusCode::OK, warmup.status.error_code()) << warmup.status.error_message();
+  ASSERT_EQ(1U, result_server_->inproc_channels_created());
+
+  double baseline_inproc_metric = 0.0;
+  for (const auto& family : GetMetricsRegistry().Collect()) {
+    if (family.name == "pem_direct_query_inproc_channels_created_total" && !family.metric.empty()) {
+      baseline_inproc_metric = family.metric[0].counter.value;
+    }
+  }
+
+  px::ReleaseFreeMemory();
+  size_t baseline_inuse = 0;
+  const bool has_tcmalloc = px::GetTcmallocInUseBytes(&baseline_inuse);
+
+  for (int iter = 0; iter < kNumIterations; ++iter) {
+    auto out = RunPxL(
+        "import px\n"
+        "px.display(px.DataFrame('http_events'), 'http_events')\n");
+    ASSERT_EQ(::grpc::StatusCode::OK, out.status.error_code()) << out.status.error_message();
+    ASSERT_GE(out.response_count, 1);
+  }
+
+  EXPECT_EQ(1U, result_server_->inproc_channels_created());
+
+  double after_inproc_metric = 0.0;
+  for (const auto& family : GetMetricsRegistry().Collect()) {
+    if (family.name == "pem_direct_query_inproc_channels_created_total" && !family.metric.empty()) {
+      after_inproc_metric = family.metric[0].counter.value;
+    }
+  }
+  EXPECT_DOUBLE_EQ(baseline_inproc_metric, after_inproc_metric);
+
+#if !defined(ADDRESS_SANITIZER)
+  constexpr size_t kHeapToleranceBytes = 512 * 1024;
+  px::ReleaseFreeMemory();
+  if (has_tcmalloc) {
+    size_t after_inuse = 0;
+    ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_inuse));
+    EXPECT_LE(after_inuse, baseline_inuse + kHeapToleranceBytes)
+        << "baseline_inuse=" << baseline_inuse << " after_inuse=" << after_inuse;
+  }
+#else
+  PX_UNUSED(has_tcmalloc);
+#endif
+}
+
+TEST_F(DirectQueryServerExecTest, DebugPrometheusMetrics_ReturnsDirectQueryAndCgroupCounters) {
+  auto& throttled_family = BuildCounterFamily(
+      "proc_exit_cgroup_throttled", "Count of proc_exit events throttled in-BPF by cgroup");
+  auto& cgroup_counter = throttled_family.Add({{"cgroup", "/kubepods.slice/pod-storm"}});
+  cgroup_counter.Increment(42.0);
+
+  auto tok = MakeBearerToken(kTestSigningKey, TokenKind::kValid);
+  ::grpc::ClientContext ctx;
+  ctx.AddMetadata("authorization", "Bearer " + tok);
+  ::px::api::vizierpb::ExecuteScriptRequest req;
+  req.set_query_str(
+      "import px\n"
+      "px.display(px._DebugPrometheusMetrics(), 'prom_metrics')\n");
+  req.set_mutation(false);
+
+  auto reader = stub_->ExecuteScript(&ctx, req);
+  ::px::api::vizierpb::ExecuteScriptResponse resp;
+  bool saw_direct_query_requests = false;
+  bool saw_proc_exit_throttled = false;
+  double direct_query_requests_val = 0.0;
+  double proc_exit_throttled_val = 0.0;
+
+  while (reader->Read(&resp)) {
+    if (!resp.has_data() || !resp.data().has_batch()) {
+      continue;
+    }
+    const auto& batch = resp.data().batch();
+    ASSERT_EQ(4, batch.cols_size());
+    for (int r = 0; r < batch.num_rows(); ++r) {
+      const std::string& name = batch.cols(1).string_data().data(r);
+      const std::string& labels = batch.cols(2).string_data().data(r);
+      const double value = batch.cols(3).float64_data().data(r);
+      if (name == "pem_direct_query_requests_total") {
+        saw_direct_query_requests = true;
+        direct_query_requests_val = value;
+      } else if (name == "proc_exit_cgroup_throttled" &&
+                 labels == "cgroup=\"/kubepods.slice/pod-storm\"") {
+        saw_proc_exit_throttled = true;
+        proc_exit_throttled_val = value;
+      }
+    }
+  }
+  auto status = reader->Finish();
+  ASSERT_EQ(::grpc::StatusCode::OK, status.error_code()) << status.error_message();
+  EXPECT_TRUE(saw_direct_query_requests);
+  EXPECT_GE(direct_query_requests_val, 1.0);
+  EXPECT_TRUE(saw_proc_exit_throttled);
+  EXPECT_GE(proc_exit_throttled_val, 42.0);
 }
 
 #endif  // PX_PEM_DIRECT_QUERY_DISABLED

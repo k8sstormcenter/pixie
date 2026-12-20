@@ -161,7 +161,8 @@ Status AggNode::ConsumeNextImpl(ExecState* exec_state, const RowBatch& rb, size_
 
 Status AggNode::CloseImpl(ExecState*) {
   udas_no_groups_.clear();
-  group_args_chunk_.clear();
+  decltype(agg_hash_map_)().swap(agg_hash_map_);
+  std::vector<GroupArgs>().swap(group_args_chunk_);
   group_args_pool_.Clear();
   udas_pool_.Clear();
 
@@ -177,7 +178,10 @@ Status AggNode::ClearAggState(ExecState* exec_state) {
     udas_no_groups_.clear();
     PX_RETURN_IF_ERROR(CreateUDAInfoValues(&udas_no_groups_, exec_state));
   }
-  agg_hash_map_.clear();
+  decltype(agg_hash_map_)().swap(agg_hash_map_);
+  std::vector<GroupArgs>().swap(group_args_chunk_);
+  group_args_pool_.Clear();
+  udas_pool_.Clear();
   return Status::OK();
 }
 

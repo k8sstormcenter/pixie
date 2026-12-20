@@ -32,6 +32,7 @@
 #include "src/common/base/base.h"
 #include "src/common/metrics/metrics.h"
 #include "src/common/perf/perf.h"
+#include "src/common/perf/tcmalloc.h"
 #include "src/shared/services/jwt/service_token.h"
 #include "src/vizier/funcs/context/vizier_context.h"
 #include "src/vizier/funcs/funcs.h"
@@ -331,6 +332,7 @@ Status Manager::PostRegisterHook(uint32_t asid) {
     // the default pool.
     auto status = table_store()->RunCompaction(arrow::default_memory_pool());
     LOG_IF(ERROR, !status.ok()) << status.msg();
+    px::ReleaseFreeMemory();
     if (tablestore_compaction_timer_) {
       tablestore_compaction_timer_->EnableTimer(kTableStoreCompactionPeriod);
     }

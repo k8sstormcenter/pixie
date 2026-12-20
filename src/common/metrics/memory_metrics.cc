@@ -47,16 +47,34 @@ MemoryMetrics::MemoryMetrics(prometheus::Registry* registry, std::string tag_key
                           .Help("Number of bytes of the heap that have been freed to tcmalloc but "
                                 "not released to the OS.")
                           .Register(*registry)
-                          .Add({{tag_key, tag_value}})) {}
+                          .Add({{tag_key, tag_value}})),
+      pageheap_free_bytes_gauge(
+          prometheus::BuildGauge()
+              .Name("tcmalloc_pageheap_free_bytes")
+              .Help("Number of bytes in free mapped spans in tcmalloc page heap.")
+              .Register(*registry)
+              .Add({{tag_key, tag_value}})),
+      pageheap_unmapped_bytes_gauge(
+          prometheus::BuildGauge()
+              .Name("tcmalloc_pageheap_unmapped_bytes")
+              .Help("Number of bytes in unmapped spans in tcmalloc page heap.")
+              .Register(*registry)
+              .Add({{tag_key, tag_value}})) {}
 
 void MemoryMetrics::MeasureMemory() {
 #ifdef TCMALLOC
   auto instance = MallocExtension::instance();
-  size_t inuse_bytes, heap_size, pageheap_free_bytes, central_cache_free_bytes,
-      transfer_cache_free_bytes, thread_cache_free_bytes;
+  size_t inuse_bytes = 0;
+  size_t heap_size = 0;
+  size_t pageheap_free_bytes = 0;
+  size_t pageheap_unmapped_bytes = 0;
+  size_t central_cache_free_bytes = 0;
+  size_t transfer_cache_free_bytes = 0;
+  size_t thread_cache_free_bytes = 0;
   instance->GetNumericProperty("generic.current_allocated_bytes", &inuse_bytes);
   instance->GetNumericProperty("generic.heap_size", &heap_size);
   instance->GetNumericProperty("tcmalloc.pageheap_free_bytes", &pageheap_free_bytes);
+  instance->GetNumericProperty("tcmalloc.pageheap_unmapped_bytes", &pageheap_unmapped_bytes);
   instance->GetNumericProperty("tcmalloc.central_cache_free_bytes", &central_cache_free_bytes);
   instance->GetNumericProperty("tcmalloc.transfer_cache_free_bytes", &transfer_cache_free_bytes);
   instance->GetNumericProperty("tcmalloc.thread_cache_free_bytes", &thread_cache_free_bytes);
@@ -65,6 +83,8 @@ void MemoryMetrics::MeasureMemory() {
   heap_inuse_bytes.Set(static_cast<double>(inuse_bytes));
   heap_free_bytes.Set(static_cast<double>(pageheap_free_bytes + central_cache_free_bytes +
                                           transfer_cache_free_bytes + thread_cache_free_bytes));
+  pageheap_free_bytes_gauge.Set(static_cast<double>(pageheap_free_bytes));
+  pageheap_unmapped_bytes_gauge.Set(static_cast<double>(pageheap_unmapped_bytes));
 #endif
 }
 

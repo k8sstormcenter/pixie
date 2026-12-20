@@ -277,7 +277,8 @@ void TableToCsv(const std::string& filename,
 
 // ClickHouse container configuration
 constexpr char kClickHouseImage[] =
-    "src/stirling/source_connectors/socket_tracer/testing/container_images/clickhouse/clickhouse.tar";
+    "src/stirling/source_connectors/socket_tracer/testing/container_images/clickhouse/"
+    "clickhouse.tar";
 constexpr char kClickHouseReadyMessage[] = "Ready for connections";
 constexpr int kClickHousePort = 9000;
 
@@ -588,16 +589,15 @@ int main(int argc, char* argv[]) {
 
   // Execute query.
   auto table_store = std::make_shared<px::table_store::TableStore>();
-  auto result_server = px::carnot::exec::LocalGRPCResultSinkServer();
+  auto result_server = px::carnot::exec::LocalGRPCResultSinkServer::Create().ConsumeValueOrDie();
 
   // Create vizier func factory context with metadata stub
   px::vizier::funcs::VizierFuncFactoryContext func_context(
       nullptr,  // agent_manager
       nullptr,
-      nullptr,                                  // mdtp_stub
-      nullptr,                                  // cronscript_stub
-      table_store, [](grpc::ClientContext*) {}  // add_grpc_auth
-  );
+      nullptr,                                    // mdtp_stub
+      nullptr,                                    // cronscript_stub
+      table_store, [](grpc::ClientContext*) {});  // add_grpc_auth
 
   auto func_registry = std::make_unique<px::carnot::udf::Registry>("default_registry");
   px::vizier::funcs::RegisterFuncsOrDie(func_context, func_registry.get());
@@ -605,7 +605,7 @@ int main(int argc, char* argv[]) {
   auto clients_config =
       std::make_unique<px::carnot::Carnot::ClientsConfig>(px::carnot::Carnot::ClientsConfig{
           [&result_server](const std::string& address, const std::string&) {
-            return result_server.StubGenerator(address);
+            return result_server->StubGenerator(address);
           },
           [](grpc::ClientContext*) {},
       });
@@ -663,7 +663,7 @@ int main(int argc, char* argv[]) {
   }
 
   // Get and log execution stats
-  auto exec_stats_or = result_server.exec_stats();
+  auto exec_stats_or = result_server->exec_stats();
   if (exec_stats_or.ok()) {
     auto exec_stats = exec_stats_or.ConsumeValueOrDie();
     if (exec_stats.has_execution_stats()) {
@@ -684,13 +684,13 @@ int main(int argc, char* argv[]) {
     }
   }
 
-  auto output_names = result_server.output_tables();
+  auto output_names = result_server->output_tables();
   if (!output_names.size()) {
     LOG(FATAL) << "Query produced no output tables.";
   }
-  std::string output_name = *(result_server.output_tables().begin());
+  std::string output_name = *(result_server->output_tables().begin());
   LOG(INFO) << absl::Substitute("Writing results for output table: $0", output_name);
   // Write output table to CSV.
-  TableToCsv(output_filename, result_server.query_results(output_name));
+  TableToCsv(output_filename, result_server->query_results(output_name));
   return 0;
 }

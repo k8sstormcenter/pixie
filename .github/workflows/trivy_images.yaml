@@ -191,6 +191,7 @@ jobs:
               "elasticsearch_7.6.0-patched1.sarif"
               "envoy_v1.34.2.sarif"
               "postgres_14-alpine-pl1.sarif"
+              "hydra_v1.9.2-alpine.sarif"
               "hydra_v1.9.2-sqlite.sarif"
               "kratos_v0.10.1.sarif"
               "pixie-oss-pixie-dev-public-curl_8.15.0.sarif"

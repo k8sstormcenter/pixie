@@ -39,6 +39,7 @@ gazelle(
 # gazelle:exclude **/*.pb.go
 # gazelle:exclude **/mock.go
 # gazelle:exclude external
+# gazelle:exclude src/e2e_test/adaptive_export_loadtest/suite
 
 # Make gazelle not generate proto files. We need to use gogo proto and this does
 # not seem to work automatically right now. Keep an eye out on issue:

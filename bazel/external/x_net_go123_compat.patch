@@ -1,0 +1,184 @@
+diff -ruN a/http2/config.go b/http2/config.go
+--- a/http2/config.go	2026-12-20 18:14:28.864097322 +0100
++++ b/http2/config.go	2026-12-20 18:14:28.883165659 +0100
+@@ -56,7 +56,7 @@
+ 		PermitProhibitedCipherSuites: h2.PermitProhibitedCipherSuites,
+ 		CountError:                   h2.CountError,
+ 	}
+-	fillNetHTTPConfig(&conf, h1.HTTP2)
++	fillNetHTTPServerConfig(&conf, h1)
+ 	setConfigDefaults(&conf, true)
+ 	return conf
+ }
+@@ -83,7 +83,7 @@
+ 	}
+ 
+ 	if h2.t1 != nil {
+-		fillNetHTTPConfig(&conf, h2.t1.HTTP2)
++		fillNetHTTPTransportConfig(&conf, h2.t1)
+ 	}
+ 	setConfigDefaults(&conf, false)
+ 	return conf
+@@ -122,48 +122,3 @@
+ 	const typicalHeaders = 10   // conservative
+ 	return n + typicalHeaders*perFieldOverhead
+ }
+-
+-func fillNetHTTPConfig(conf *http2Config, h2 *http.HTTP2Config) {
+-	if h2 == nil {
+-		return
+-	}
+-	if h2.MaxConcurrentStreams != 0 {
+-		conf.MaxConcurrentStreams = uint32(h2.MaxConcurrentStreams)
+-	}
+-	if http2ConfigStrictMaxConcurrentRequests(h2) {
+-		conf.StrictMaxConcurrentRequests = true
+-	}
+-	if h2.MaxEncoderHeaderTableSize != 0 {
+-		conf.MaxEncoderHeaderTableSize = uint32(h2.MaxEncoderHeaderTableSize)
+-	}
+-	if h2.MaxDecoderHeaderTableSize != 0 {
+-		conf.MaxDecoderHeaderTableSize = uint32(h2.MaxDecoderHeaderTableSize)
+-	}
+-	if h2.MaxConcurrentStreams != 0 {
+-		conf.MaxConcurrentStreams = uint32(h2.MaxConcurrentStreams)
+-	}
+-	if h2.MaxReadFrameSize != 0 {
+-		conf.MaxReadFrameSize = uint32(h2.MaxReadFrameSize)
+-	}
+-	if h2.MaxReceiveBufferPerConnection != 0 {
+-		conf.MaxUploadBufferPerConnection = int32(h2.MaxReceiveBufferPerConnection)
+-	}
+-	if h2.MaxReceiveBufferPerStream != 0 {
+-		conf.MaxUploadBufferPerStream = int32(h2.MaxReceiveBufferPerStream)
+-	}
+-	if h2.SendPingTimeout != 0 {
+-		conf.SendPingTimeout = h2.SendPingTimeout
+-	}
+-	if h2.PingTimeout != 0 {
+-		conf.PingTimeout = h2.PingTimeout
+-	}
+-	if h2.WriteByteTimeout != 0 {
+-		conf.WriteByteTimeout = h2.WriteByteTimeout
+-	}
+-	if h2.PermitProhibitedCipherSuites {
+-		conf.PermitProhibitedCipherSuites = true
+-	}
+-	if h2.CountError != nil {
+-		conf.CountError = h2.CountError
+-	}
+-}
+diff -ruN a/http2/config_go124.go b/http2/config_go124.go
+--- a/http2/config_go124.go	1970-01-01 01:00:00.000000000 +0100
++++ b/http2/config_go124.go	2026-12-20 18:14:28.884159120 +0100
+@@ -0,0 +1,64 @@
++// Copyright 2024 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build go1.24
++
++package http2
++
++import "net/http"
++
++// fillNetHTTPServerConfig sets fields in conf from srv.HTTP2.
++func fillNetHTTPServerConfig(conf *http2Config, srv *http.Server) {
++	fillNetHTTPConfig(conf, srv.HTTP2)
++}
++
++// fillNetHTTPTransportConfig sets fields in conf from tr.HTTP2.
++func fillNetHTTPTransportConfig(conf *http2Config, tr *http.Transport) {
++	fillNetHTTPConfig(conf, tr.HTTP2)
++}
++
++func fillNetHTTPConfig(conf *http2Config, h2 *http.HTTP2Config) {
++	if h2 == nil {
++		return
++	}
++	if h2.MaxConcurrentStreams != 0 {
++		conf.MaxConcurrentStreams = uint32(h2.MaxConcurrentStreams)
++	}
++	if http2ConfigStrictMaxConcurrentRequests(h2) {
++		conf.StrictMaxConcurrentRequests = true
++	}
++	if h2.MaxEncoderHeaderTableSize != 0 {
++		conf.MaxEncoderHeaderTableSize = uint32(h2.MaxEncoderHeaderTableSize)
++	}
++	if h2.MaxDecoderHeaderTableSize != 0 {
++		conf.MaxDecoderHeaderTableSize = uint32(h2.MaxDecoderHeaderTableSize)
++	}
++	if h2.MaxConcurrentStreams != 0 {
++		conf.MaxConcurrentStreams = uint32(h2.MaxConcurrentStreams)
++	}
++	if h2.MaxReadFrameSize != 0 {
++		conf.MaxReadFrameSize = uint32(h2.MaxReadFrameSize)
++	}
++	if h2.MaxReceiveBufferPerConnection != 0 {
++		conf.MaxUploadBufferPerConnection = int32(h2.MaxReceiveBufferPerConnection)
++	}
++	if h2.MaxReceiveBufferPerStream != 0 {
++		conf.MaxUploadBufferPerStream = int32(h2.MaxReceiveBufferPerStream)
++	}
++	if h2.SendPingTimeout != 0 {
++		conf.SendPingTimeout = h2.SendPingTimeout
++	}
++	if h2.PingTimeout != 0 {
++		conf.PingTimeout = h2.PingTimeout
++	}
++	if h2.WriteByteTimeout != 0 {
++		conf.WriteByteTimeout = h2.WriteByteTimeout
++	}
++	if h2.PermitProhibitedCipherSuites {
++		conf.PermitProhibitedCipherSuites = true
++	}
++	if h2.CountError != nil {
++		conf.CountError = h2.CountError
++	}
++}
+diff -ruN a/http2/config_go125.go b/http2/config_go125.go
+--- a/http2/config_go125.go	2026-12-20 18:14:28.865097324 +0100
++++ b/http2/config_go125.go	2026-12-20 18:14:28.884105703 +0100
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !go1.26
++//go:build go1.24 && !go1.26
+ 
+ package http2
+ 
+diff -ruN a/http2/config_pre_go124.go b/http2/config_pre_go124.go
+--- a/http2/config_pre_go124.go	1970-01-01 01:00:00.000000000 +0100
++++ b/http2/config_pre_go124.go	2026-12-20 18:14:28.884196828 +0100
+@@ -0,0 +1,16 @@
++// Copyright 2024 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build !go1.24
++
++package http2
++
++import "net/http"
++
++// Pre-Go 1.24 fallback.
++// The Server.HTTP2 and Transport.HTTP2 config fields were added in Go 1.24.
++
++func fillNetHTTPServerConfig(conf *http2Config, srv *http.Server) {}
++
++func fillNetHTTPTransportConfig(conf *http2Config, tr *http.Transport) {}
+diff -ruN a/http2/BUILD.bazel b/http2/BUILD.bazel
+--- a/http2/BUILD.bazel
++++ b/http2/BUILD.bazel
+@@ -7,8 +7,10 @@
+         "ciphers.go",
+         "client_conn_pool.go",
+         "config.go",
++        "config_go124.go",
+         "config_go125.go",
+         "config_go126.go",
++        "config_pre_go124.go",
+         "databuffer.go",
+         "errors.go",
+         "flow.go",

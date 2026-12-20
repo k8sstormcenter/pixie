@@ -1,0 +1,6 @@
+p2filter/piiclass
+Copyright (c) 2026 The Pixie Authors
+
+This package includes software from the go-llmflow project:
+  github.com/go-llmflow/pii v0.2.2 (commit 0d469a48), Copyright (c) 2026, go-llmflow,
+  licensed under the BSD 3-Clause License (internal/pii/LICENSE).

@@ -22,7 +22,6 @@ on:
         value: ${{ jobs.get-perf-outputs.outputs.experiments }}
 permissions:
   contents: read
-  packages: write
 jobs:
   get-dev-image-with-extras:
     uses: ./.github/workflows/get_image.yaml
@@ -133,6 +132,9 @@ jobs:
     needs: [get-dev-image-with-extras, generate-perf-matrix]
     runs-on: oracle-vm-16cpu-64gb-x86-64
     timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
     container:
       image: ${{ needs.get-dev-image-with-extras.outputs.image-with-tag }}
       options: --privileged --cap-add=NET_ADMIN

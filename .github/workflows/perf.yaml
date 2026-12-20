@@ -22,11 +22,13 @@ on:
         required: false
 permissions:
   contents: read
-  packages: write
 jobs:
   nightly-perf-eval:
     name: Nightly Performance Evaluation
     if: github.event.schedule
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/perf_common.yaml
     with:
       suites: "pem-perf"
@@ -36,6 +38,9 @@ jobs:
   manual-perf-eval:
     name: Manual Performance Evaluation
     if: inputs.ref && inputs.suite
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/perf_common.yaml
     with:
       ref: ${{ inputs.ref }}
@@ -85,6 +90,9 @@ jobs:
     name: PR Performance Evaluation
     needs: pr-perf-setup
     if: ${{ needs.pr-perf-setup.outputs.outcome == 'success' }}
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/perf_common.yaml
     with:
       suites: ${{ needs.pr-perf-setup.outputs.suites }}

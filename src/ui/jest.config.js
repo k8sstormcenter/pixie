@@ -63,7 +63,7 @@ module.exports = {
       }]
     }), {}),
     '^.+\\.mjs$': ['esbuild-jest', {
-      loader: 'js',
+      loaders: { '.mjs': 'js' },
       sourcemap: true,
       target: 'node16',
     }],

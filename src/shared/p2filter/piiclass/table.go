@@ -15,7 +15,7 @@ import (
 const maxTableCols = 200
 
 // tableHeader returns the column names if the first line of s is a header, and where the rows begin.
-func tableHeader(s string) (cols []string, body int) {
+func tableHeader(s string) ([]string, int) {
 	nl := strings.IndexByte(s, '\n')
 	if nl < 3 || nl > 4000 {
 		return nil, 0
@@ -24,7 +24,7 @@ func tableHeader(s string) (cols []string, body int) {
 	if strings.IndexByte(head, ',') < 0 {
 		return nil, 0
 	}
-	cols = strings.Split(head, ",")
+	cols := strings.Split(head, ",")
 	if len(cols) > maxTableCols {
 		return nil, 0
 	}

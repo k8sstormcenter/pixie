@@ -1,3 +1,6 @@
+// Copyright (c) 2026, go-llmflow
+// SPDX-License-Identifier: BSD-3-Clause
+
 // Package pii finds personal data in text: e-mail addresses, phone numbers,
 // IBANs, French social security numbers (NIR), payment card numbers and IP
 // addresses.

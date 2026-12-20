@@ -5,6 +5,7 @@ labelled values of every class and with decoys that must not fire. Byte offsets.
 
     python3 gen_corpus.py corpus.jsonl
 """
+from typing import Any
 import json, random, sys
 
 random.seed(11)
@@ -82,9 +83,10 @@ def js_str(s):
     return json.dumps(s)[1:-1]
 
 
-out, stats = [], {}
+out: list[dict[str, Any]] = []
+stats: dict[str, int] = {}
 for i in range(360):
-    labels = []
+    labels: list[dict[str, Any]] = []
     kind = i % 6
     if kind in (0, 1, 2):   # API JSON body: app shape + injections + decoys
         fields = [("id", uuid()), ("name", random.choice(["k6 run", "k6 simulation"])), ("params", None)]

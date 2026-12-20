@@ -168,11 +168,18 @@ func (c *Classifier) finalize(s string, out []Span) []Span {
 
 // Redact replaces every classified value by its marker. This is the seam: func(b []byte) []byte.
 func (c *Classifier) Redact(b []byte) []byte {
+	out, _ := c.RedactWithSpans(b)
+	return out
+}
+
+// RedactWithSpans runs Find once and returns both the redacted bytes and the
+// matched spans.
+func (c *Classifier) RedactWithSpans(b []byte) ([]byte, []Span) {
 	spans := c.Find(b)
 	if len(spans) == 0 {
-		return b
+		return b, nil
 	}
-	return renderRedacted(b, spans)
+	return renderRedacted(b, spans), spans
 }
 
 // hyphenGlued reports a digit run with '-' on either side: a UUID or identifier segment, not a card.

@@ -180,7 +180,7 @@ func scanJSONPairs(s string, fn func(key string, vs, ve int)) {
 // schemeValueOffset returns the byte offset inside val where the credential
 // begins after a leading "Bearer " or "Basic " authorization scheme prefix so
 // redacting JSON/form Authorization headers preserves the scheme prefix.
-func schemeValueOffset(val string) (offset int, cls string, ok bool) {
+func schemeValueOffset(val string) (int, string, bool) {
 	m := scheme.FindStringSubmatchIndex(val)
 	if m == nil || m[0] != 0 {
 		return 0, "", false

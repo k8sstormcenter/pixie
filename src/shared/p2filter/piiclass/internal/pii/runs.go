@@ -1,3 +1,6 @@
+// Copyright (c) 2026, go-llmflow
+// SPDX-License-Identifier: BSD-3-Clause
+
 package pii
 
 import (
@@ -37,8 +40,8 @@ type class struct {
 	triggers string
 }
 
-func newClass(in, trigger func(c byte) bool, min int, re *regexp.Regexp) *class {
-	c := &class{min: min, max: maxMatchLen(re)}
+func newClass(in, trigger func(c byte) bool, minLen int, re *regexp.Regexp) *class {
+	c := &class{min: minLen, max: maxMatchLen(re)}
 	for i := 0; i < 256; i++ {
 		c.in[i] = in(byte(i))
 		c.trigger[i] = in(byte(i)) && trigger(byte(i))
@@ -149,8 +152,7 @@ func anyOf(fs ...func(byte) bool) func(byte) bool {
 	}
 }
 
-func isUpper(c byte) bool { return c >= 'A' && c <= 'Z' }
-func isHex(c byte) bool   { return isDigit(c) || c|0x20 >= 'a' && c|0x20 <= 'f' }
+func isHex(c byte) bool { return isDigit(c) || c|0x20 >= 'a' && c|0x20 <= 'f' }
 
 // acceptFunc judges a candidate s[a:b]: it returns the end of the match it
 // takes (b, or less when it keeps a shorter prefix), or false to refuse it.
@@ -228,17 +230,17 @@ const window = 512
 // so it is the leftmost match and complete; otherwise the window slides.
 // And after a refusal, positions preceded by a letter or a digit are
 // skipped: every recogniser that restarts refuses those anyway.
-func scanSpan(re *regexp.Regexp, max int, s string, lo, hi int, restart bool, accept acceptFunc) {
+func scanSpan(re *regexp.Regexp, maxLen int, s string, lo, hi int, restart bool, accept acceptFunc) {
 	for pos := lo; pos < hi; {
 		w := hi
-		if max >= 0 && pos+window < hi && window > max {
+		if maxLen >= 0 && pos+window < hi && window > maxLen {
 			w = pos + window
 		}
 		loc := re.FindStringIndex(s[pos:w])
-		if w < hi && (loc == nil || pos+loc[0]+max > w) {
+		if w < hi && (loc == nil || pos+loc[0]+maxLen > w) {
 			// Nothing trustworthy in this window: no match can start
-			// before w-max that the window did not show.
-			pos = w - max
+			// before w-maxLen that the window did not show.
+			pos = w - maxLen
 			continue
 		}
 		if loc == nil {

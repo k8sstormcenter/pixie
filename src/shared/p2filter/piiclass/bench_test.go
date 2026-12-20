@@ -260,8 +260,10 @@ func TestBenchScoringCountsWhatItSays(t *testing.T) {
 	}
 	// another detector's predictions are scored by the same rule: one right, one on nothing, one of the wrong class
 	pred := dir + "/p.jsonl"
-	os.WriteFile(pred, []byte(`{"uid":1,"spans":[{"start":5,"end":20,"class":"email"},{"start":0,"end":4,"class":"name"}]}`+"\n"+
-		`{"uid":2,"spans":[{"start":4,"end":19,"class":"phone"}]}`+"\n"), 0o644)
+	if err := os.WriteFile(pred, []byte(`{"uid":1,"spans":[{"start":5,"end":20,"class":"email"},{"start":0,"end":4,"class":"name"}]}`+"\n"+
+		`{"uid":2,"spans":[{"start":4,"end":19,"class":"phone"}]}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	r, err = scoreCorpus(corpus, pred, 0)
 	if err != nil {
 		t.Fatal(err)

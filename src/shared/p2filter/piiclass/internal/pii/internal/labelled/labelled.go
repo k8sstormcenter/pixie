@@ -1,3 +1,6 @@
+// Copyright (c) 2026, go-llmflow
+// SPDX-License-Identifier: BSD-3-Clause
+
 // Package labelled reads the labelled corpus (testdata/labelled.txt) and
 // scores findings against it: precision and recall per kind.
 package labelled

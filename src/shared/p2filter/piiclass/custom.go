@@ -80,7 +80,7 @@ var internalToDataClass = map[string]string{
 // MapDataClass resolves either a piiclass internal class name ("ccn", "dob",
 // "api_key", ...) or a dotted canonical dotted data_classes name ("pii.card",
 // "pii.birth-date", "secret.cloud-key", ...) into the Span Class and Kind.
-func MapDataClass(s string) (class, kind string, ok bool) {
+func MapDataClass(s string) (string, string, bool) {
 	cf, ok := classMap[strings.ToLower(strings.TrimSpace(s))]
 	if !ok {
 		return "", "", false
@@ -131,7 +131,7 @@ func WithClassFilter(allow func(class, kind string, canary bool) bool) Option {
 	return func(c *Classifier) { c.allow = allow }
 }
 
-func (c *Classifier) classifyCustom(key, value string) (class, kind string, ok bool) {
+func (c *Classifier) classifyCustom(key, value string) (string, string, bool) {
 	if len(c.custom) == 0 || key == "" {
 		return "", "", false
 	}
@@ -192,14 +192,16 @@ func renderRedacted(b []byte, spans []Span) []byte {
 // of redacted spans, and (when WithCanary is configured) the count of raw
 // canary pattern matches that survived in out outside <pii:...>/<secret:...>
 // markers.
-func (c *Classifier) RedactStats(b []byte) (out []byte, redacted int, canaryLeaks int) {
+func (c *Classifier) RedactStats(b []byte) ([]byte, int, int) {
+	var out []byte
 	spans := c.Find(b)
 	if len(spans) == 0 {
 		out = b
 	} else {
 		out = renderRedacted(b, spans)
 	}
-	redacted = len(spans)
+	redacted := len(spans)
+	canaryLeaks := 0
 	if c.canary != nil && len(out) > 0 {
 		canaryLeaks = countCanaryOutsideMarkers(out, c.canary)
 	}

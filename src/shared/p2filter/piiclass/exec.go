@@ -57,8 +57,9 @@ func personal(cols []string) int {
 var strict = map[string]bool{"email": true, "ccn": true, "iban": true, "dob": true, "ipv4": true}
 
 // stmtColumns reads which column each placeholder of a statement is bound to, and all column names.
-func stmtColumns(stmt string) (col map[int]string, cols []string) {
-	col = map[int]string{}
+func stmtColumns(stmt string) (map[int]string, []string) {
+	col := map[int]string{}
+	var cols []string
 	if m := insertCols.FindStringSubmatch(stmt); m != nil {
 		names, vals := strings.Split(m[1], ","), strings.Split(m[2], ",")
 		for i, n := range names {
@@ -102,7 +103,7 @@ func (c *Classifier) boundClass(col, v string, among bool) (string, bool) {
 }
 
 // execStatement returns the statement text of an Execute rendering and where its parameters begin.
-func execStatement(s string) (stmt string, params int, ok bool) {
+func execStatement(s string) (string, int, bool) {
 	if !strings.HasPrefix(s, "query=[") {
 		return "", 0, false
 	}
@@ -122,10 +123,10 @@ func (c *Classifier) execSpans(s string) []Span {
 	if len(col) == 0 {
 		return nil
 	}
-	max := 0
+	maxParam := 0
 	for k := range col {
-		if k > max {
-			max = k
+		if k > maxParam {
+			maxParam = k
 		}
 	}
 	// tokens with their offsets in s
@@ -147,10 +148,11 @@ func (c *Classifier) execSpans(s string) []Span {
 	among := personal(cols) >= minPlainSiblings
 	class := func(k int, v string) (string, bool) { return c.boundClass(col[k], v, among) }
 	// assign(extra, at): parameter number `at` takes `extra` more tokens than one
-	assign := func(extra, at int) (out []Span, good bool) {
-		good = true
+	assign := func(extra, at int) ([]Span, bool) {
+		var out []Span
+		good := true
 		t := 0
-		for k := 1; k <= max && t < len(toks); k++ {
+		for k := 1; k <= maxParam && t < len(toks); k++ {
 			a, b := toks[t].a, toks[t].b
 			if k == at {
 				if t+extra >= len(toks) {
@@ -174,7 +176,7 @@ func (c *Classifier) execSpans(s string) []Span {
 		}
 		return out, good
 	}
-	extra := len(toks) - max
+	extra := len(toks) - maxParam
 	if extra <= 0 {
 		out, _ := assign(0, 0)
 		return out
@@ -185,7 +187,7 @@ func (c *Classifier) execSpans(s string) []Span {
 	// every value before it, so what all of them say is kept.
 	var common []Span
 	fits := 0
-	for at := 1; at <= max; at++ {
+	for at := 1; at <= maxParam; at++ {
 		out, good := assign(extra, at)
 		if !good {
 			continue

@@ -1,3 +1,6 @@
+// Copyright (c) 2026, go-llmflow
+// SPDX-License-Identifier: BSD-3-Clause
+
 package pii
 
 import (
@@ -57,8 +60,10 @@ func sameMatches(a, b []Match) bool {
 
 func TestFindIBANMatchesItsRegexpReference(t *testing.T) {
 	rng := rand.New(rand.NewSource(7))
-	valid := []string{"GB82WEST12345698765432", "gb82west12345698765432", "FR76 3000 6000 0112 3456 7890 189",
-		"fr7630006000011234567890189", "DE89 3704 0044 0532 0130 00", "NO9386011117947"}
+	valid := []string{
+		"GB82WEST12345698765432", "gb82west12345698765432", "FR76 3000 6000 0112 3456 7890 189",
+		"fr7630006000011234567890189", "DE89 3704 0044 0532 0130 00", "NO9386011117947",
+	}
 	alphabet := []string{" ", "  ", "A", "z", "0", "9", ".", ",", "-", "FR", "76", "GB", "82", "\n"}
 	for i := 0; i < 20000; i++ {
 		var b strings.Builder

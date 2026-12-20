@@ -301,7 +301,7 @@ func (g *Guard) redactBytes(b []byte, d *Decision) ([]byte, uint64) {
 	if len(b) == 0 {
 		return b, 0
 	}
-	spans := g.classifier.Find(b)
+	redacted, spans := g.classifier.RedactWithSpans(b)
 	if len(spans) == 0 {
 		return b, 0
 	}
@@ -312,7 +312,7 @@ func (g *Guard) redactBytes(b []byte, d *Decision) ([]byte, uint64) {
 		d.ByClass[sp.Class]++
 	}
 	d.RedactedSpans += uint64(len(spans))
-	return g.classifier.Redact(b), uint64(len(spans))
+	return redacted, uint64(len(spans))
 }
 
 func (g *Guard) evaluate(rawJWT string, allowService bool) Decision {

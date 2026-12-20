@@ -191,7 +191,7 @@ func isPlaceholderSecret(v string) bool {
 
 // classifySecret classifies a value by the name of its field. It reports false for a field that is not a
 // secret, for an empty or boolean-like value, and for a value that is a hash.
-func classifySecret(key, value string) (class, kind string, ok bool) {
+func classifySecret(key, value string) (string, string, bool) {
 	if !secretKey.MatchString(key) || notSecret.MatchString(key) {
 		return "", "", false
 	}

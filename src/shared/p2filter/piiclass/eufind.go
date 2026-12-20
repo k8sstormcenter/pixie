@@ -64,11 +64,13 @@ func hasDigit(s string) bool {
 // that are neither letter nor digit in between. The scan is a plain substring search per word; patterns with
 // many alternatives cost more than the rest of the classifier together.
 var (
-	idWords = []string{"steuer-id", "steuerid", "steueridentifikationsnummer", "steuerliche identifikationsnummer", "identifikationsnummer", "idnr", "steuernummer", "steuer-nr", "tax id", "tax number", "tax identification number", "tin",
+	idWords = []string{
+		"steuer-id", "steuerid", "steueridentifikationsnummer", "steuerliche identifikationsnummer", "identifikationsnummer", "idnr", "steuernummer", "steuer-nr", "tax id", "tax number", "tax identification number", "tin",
 		"sozialversicherungsnummer", "sozialversicherungsnr", "sv-nr", "sv-nummer", "svnr", "versicherungsnummer", "rentenversicherungsnummer", "social security number", "social security no", "ssn", "national id", "national identification number",
 		"personalausweisnummer", "personalausweis-nr", "personalausweis", "ausweisnummer", "ausweis-nr", "reisepassnummer", "reisepass-nr", "reisepass", "passnummer", "pass-nr", "passport number", "passport no", "passport", "id card number", "id card",
 		"führerscheinnummer", "driver's license", "driver license", "driving licence",
-		"bsn", "burgerservicenummer", "pesel", "personnummer", "rijksregisternummer", "numéro national", "numero national", "dni", "nie", "henkilötunnus", "ahv-nr", "ahv-nummer", "ahvn13", "ahv", "avs"}
+		"bsn", "burgerservicenummer", "pesel", "personnummer", "rijksregisternummer", "numéro national", "numero national", "dni", "nie", "henkilötunnus", "ahv-nr", "ahv-nummer", "ahvn13", "ahv", "avs",
+	}
 	cardWords  = []string{"kreditkartennummer", "kreditkarte", "kartennummer", "karten-nr", "kartennr", "card number", "card no", "credit card", "debit card", "card", "cc", "pan", "visa", "mastercard", "amex", "maestro"}
 	dobWords   = []string{"geboren am", "geboren", "geb. am", "geb.", "geburtsdatum", "geburtstag", "date of birth", "dob", "born on", "born", "né le", "née le", "nato il", "nata il", "nacido el", "nacida el"}
 	phoneWords = []string{"telefonnummer", "telefon", "tel.", "tel", "mobilnummer", "mobiltelefon", "mobil", "mobile", "handynummer", "handy", "fax", "phone number", "phone", "rufnummer", "durchwahl", "erreichbar unter", "call"}
@@ -79,7 +81,7 @@ var (
 // afterWords calls fn with the bounds of the text that follows each occurrence of one of words in ls, the
 // lower-cased body: the word must not be part of a longer word, up to six separator bytes are skipped, and
 // the value is the longest run of bytes value accepts, at most max long.
-func afterWords(ls string, words []string, max int, value func(byte) bool, fn func(a, b int)) {
+func afterWords(ls string, words []string, maxLen int, value func(byte) bool, fn func(a, b int)) {
 	for _, w := range words {
 		for from := 0; ; {
 			i := strings.Index(ls[from:], w)
@@ -99,7 +101,7 @@ func afterWords(ls string, words []string, max int, value func(byte) bool, fn fu
 				a++
 			}
 			b := a
-			for b < len(ls) && b-a < max && value(ls[b]) {
+			for b < len(ls) && b-a < maxLen && value(ls[b]) {
 				b++
 			}
 			for b > a && !isAlnum(ls[b-1]) && ls[b-1] != ')' {

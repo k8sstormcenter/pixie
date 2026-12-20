@@ -1,3 +1,6 @@
+// Copyright (c) 2026, go-llmflow
+// SPDX-License-Identifier: BSD-3-Clause
+
 package pii
 
 // Security audit 2026-11-05 (2): untracked proof tests. Each value is in a

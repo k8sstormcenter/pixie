@@ -1,3 +1,6 @@
+// Copyright (c) 2026, go-llmflow
+// SPDX-License-Identifier: BSD-3-Clause
+
 package pii
 
 import (
@@ -399,21 +402,6 @@ func findCard(s string) []Match {
 		return 0, false
 	})
 	return out
-}
-
-func validCardText(t string) bool {
-	var d [19]byte
-	n := 0
-	for i := 0; i < len(t); i++ {
-		if isDigit(t[i]) {
-			if n == len(d) {
-				return false
-			}
-			d[n] = t[i]
-			n++
-		}
-	}
-	return ValidCard(string(d[:n]))
 }
 
 // ValidCard reports whether s (digits only) has a known network's prefix and

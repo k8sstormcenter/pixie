@@ -49,7 +49,10 @@ import (
 	"px.dev/pixie/src/vizier/services/query_broker/tracker"
 )
 
-const healthCheckInterval = 5 * time.Second
+const (
+	healthCheckInterval      = 5 * time.Second
+	healthCheckRetryInterval = 1 * time.Second
+)
 
 type contextKey string
 
@@ -203,17 +206,22 @@ func (s *Server) CheckHealth(ctx context.Context) error {
 }
 
 func (s *Server) runHealthcheck() {
-	t := time.NewTicker(healthCheckInterval)
-	defer t.Stop()
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
 	for {
 		select {
 		case <-s.healthcheckQuitCh:
 			return
-		case <-t.C:
+		case <-timer.C:
 			ctx, cancel := context.WithTimeout(context.Background(), healthCheckInterval)
-			defer cancel()
 			status := s.CheckHealth(ctx)
+			cancel()
 			s.hcStatus.Store(status)
+			next := healthCheckInterval
+			if status != nil {
+				next = healthCheckRetryInterval
+			}
+			timer.Reset(next)
 		}
 	}
 }

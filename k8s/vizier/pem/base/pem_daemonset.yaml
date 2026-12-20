@@ -43,22 +43,26 @@ spec:
       - operator: Exists
         effect: NoSchedule
       initContainers:
-      - name: qb-wait
+      - name: nats-wait
         # yamllint disable-line rule:line-length
         image: ghcr.io/pixie-io/pixie-oss-pixie-dev-public-curl:8.15.0@sha256:4026b29997dc7c823b51c164b71e2b51e0fd95cce4601f78202c513d97da2922
         command: ['sh', '-c', 'set -x;
-          URL="https://${SERVICE_NAME}:${SERVICE_PORT}/healthz";
+          URL="${PROTOCOL}://${SERVICE_NAME}:${SERVICE_PORT}${HEALTH_PATH}";
           until [ $(curl -m 0.5 -s -o /dev/null -w "%{http_code}" -k ${URL}) -eq 200 ]; do
             echo "waiting for ${URL}";
-            sleep 2;
+            sleep 0.5;
           done;
           '
         ]
         env:
         - name: SERVICE_NAME
-          value: "vizier-query-broker-svc"
+          value: "pl-nats-mgmt"
         - name: SERVICE_PORT
-          value: "50300"
+          value: "8222"
+        - name: HEALTH_PATH
+          value: ""
+        - name: PROTOCOL
+          value: "http"
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:

@@ -72,10 +72,12 @@ func TestProtoToToken_User(t *testing.T) {
 	p.Scopes = []string{"user"}
 	// User claims.
 	userClaims := &jwtpb.UserJWTClaims{
-		UserID:    "user_id",
-		OrgID:     "org_id",
-		Email:     "user@email.com",
-		IsAPIUser: false,
+		UserID:                "user_id",
+		OrgID:                 "org_id",
+		Email:                 "user@email.com",
+		IsAPIUser:             false,
+		DataAccessRole:        jwtpb.DATA_ACCESS_SENSITIVE,
+		OrgP2ScrubbingEnabled: true,
 	}
 	p.CustomClaims = &jwtpb.JWTClaims_UserClaims{
 		UserClaims: userClaims,
@@ -89,6 +91,8 @@ func TestProtoToToken_User(t *testing.T) {
 	assert.Equal(t, "org_id", utils.GetOrgID(token))
 	assert.Equal(t, "user@email.com", utils.GetEmail(token))
 	assert.Equal(t, false, utils.GetIsAPIUser(token))
+	assert.Equal(t, jwtpb.DATA_ACCESS_SENSITIVE, utils.GetDataAccessRole(token))
+	assert.Equal(t, true, utils.GetOrgP2ScrubbingEnabled(token))
 }
 
 func TestProtoToToken_Service(t *testing.T) {
@@ -163,6 +167,69 @@ func TestTokenToProto_User(t *testing.T) {
 	assert.Equal(t, "org_id", customClaims.OrgID)
 	assert.Equal(t, "user@email.com", customClaims.Email)
 	assert.Equal(t, false, customClaims.IsAPIUser)
+	assert.Equal(t, jwtpb.DATA_ACCESS_EVERYDAY_DEBUG, customClaims.DataAccessRole)
+	assert.Equal(t, false, customClaims.OrgP2ScrubbingEnabled)
+}
+
+func TestJWTClaims_RoundTripRBACFields(t *testing.T) {
+	now := time.Now().Unix()
+	orig := &jwtpb.JWTClaims{
+		Audience:  "audience",
+		ExpiresAt: now + 3600,
+		JTI:       "jti",
+		IssuedAt:  now,
+		Issuer:    "PL",
+		NotBefore: now,
+		Subject:   "user_id",
+		Scopes:    []string{"user"},
+		CustomClaims: &jwtpb.JWTClaims_UserClaims{
+			UserClaims: &jwtpb.UserJWTClaims{
+				UserID:                "user_id",
+				OrgID:                 "org_id",
+				Email:                 "user@email.com",
+				IsAPIUser:             false,
+				DataAccessRole:        jwtpb.DATA_ACCESS_SENSITIVE,
+				OrgP2ScrubbingEnabled: true,
+			},
+		},
+	}
+
+	signed, err := utils.SignJWTClaims(orig, "secret-key")
+	require.NoError(t, err)
+
+	parsedToken, err := utils.ParseToken(signed, "secret-key", "audience")
+	require.NoError(t, err)
+
+	roundTripped, err := utils.TokenToProto(parsedToken)
+	require.NoError(t, err)
+	assert.Equal(t, jwtpb.DATA_ACCESS_SENSITIVE, roundTripped.GetUserClaims().DataAccessRole)
+	assert.True(t, roundTripped.GetUserClaims().OrgP2ScrubbingEnabled)
+}
+
+func TestGetDataAccessRole_FailClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		val  interface{}
+		want jwtpb.DataAccessRole
+	}{
+		{"absent", nil, jwtpb.DATA_ACCESS_EVERYDAY_DEBUG},
+		{"unknown int", float64(99), jwtpb.DATA_ACCESS_EVERYDAY_DEBUG},
+		{"unknown string", "super_admin", jwtpb.DATA_ACCESS_EVERYDAY_DEBUG},
+		{"everyday float", float64(0), jwtpb.DATA_ACCESS_EVERYDAY_DEBUG},
+		{"sensitive float", float64(1), jwtpb.DATA_ACCESS_SENSITIVE},
+		{"sensitive string", "sensitive_data_access", jwtpb.DATA_ACCESS_SENSITIVE},
+		{"sensitive enum name", "DATA_ACCESS_SENSITIVE", jwtpb.DATA_ACCESS_SENSITIVE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := getStandardClaimsBuilder().Claim("UserID", "u1")
+			if tc.val != nil {
+				b.Claim("DataAccessRole", tc.val)
+			}
+			tok, err := b.Build()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, utils.GetDataAccessRole(tok))
+		})
+	}
 }
 
 func TestTokenToProto_Service(t *testing.T) {

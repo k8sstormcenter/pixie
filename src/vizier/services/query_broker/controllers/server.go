@@ -32,6 +32,7 @@ import (
 	"github.com/lestrrat-go/jwx/jwk"
 	"github.com/nats-io/nats.go"
 	log "github.com/sirupsen/logrus"
+	"github.com/spf13/viper"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -41,6 +42,8 @@ import (
 	"px.dev/pixie/src/carnot/planner/distributedpb"
 	"px.dev/pixie/src/carnot/planner/plannerpb"
 	"px.dev/pixie/src/carnot/udfspb"
+	"px.dev/pixie/src/shared/p2filter"
+	"px.dev/pixie/src/shared/services/authcontext"
 	serviceUtils "px.dev/pixie/src/shared/services/utils"
 	"px.dev/pixie/src/utils"
 	funcs "px.dev/pixie/src/vizier/funcs/go"
@@ -75,6 +78,7 @@ type Server struct {
 	env           querybrokerenv.QueryBrokerEnv
 	agentsTracker AgentsTracker
 	dataPrivacy   DataPrivacy
+	p2Guard       *p2filter.Guard
 	natsConn      *nats.Conn
 
 	hcStatus            serviceUtils.AtomicError
@@ -123,9 +127,15 @@ func NewServerWithForwarderAndPlanner(env querybrokerenv.QueryBrokerEnv,
 	queryExecFactory QueryExecutorFactory,
 ) (*Server, error) {
 	s := &Server{
-		env:               env,
-		agentsTracker:     agentsTracker,
-		dataPrivacy:       dataPrivacy,
+		env:           env,
+		agentsTracker: agentsTracker,
+		dataPrivacy:   dataPrivacy,
+		p2Guard: p2filter.NewGuard(
+			[]byte(viper.GetString("jwt_signing_key")),
+			p2filter.WithForceScrub(viper.GetBool("p2_scrub_force_on")),
+			p2filter.WithScrubberURL(viper.GetString("p2_scrubber_url")),
+			p2filter.WithAllowedServices(p2AllowedServices()...),
+		),
 		resultForwarder:   resultForwarder,
 		natsConn:          natsConn,
 		mdtp:              mds,
@@ -307,6 +317,61 @@ func (e *encryptConsumer) Consume(result *vizierpb.ExecuteScriptResponse) error 
 	return e.c.Consume(result)
 }
 
+type p2TableMeta struct {
+	tableName string
+	colNames  []string
+}
+
+type p2FilterConsumer struct {
+	c           QueryResultConsumer
+	guard       *p2filter.Guard
+	rawJWT      string
+	tables      map[string]p2TableMeta
+	auditedOnce bool
+}
+
+func newP2FilterConsumer(c QueryResultConsumer, guard *p2filter.Guard, rawJWT string) *p2FilterConsumer {
+	return &p2FilterConsumer{
+		c:      c,
+		guard:  guard,
+		rawJWT: rawJWT,
+		tables: make(map[string]p2TableMeta),
+	}
+}
+
+func (p *p2FilterConsumer) Consume(result *vizierpb.ExecuteScriptResponse) error {
+	if meta := result.GetMetaData(); meta != nil {
+		colNames := make([]string, 0)
+		if rel := meta.GetRelation(); rel != nil {
+			colNames = make([]string, len(rel.Columns))
+			for i, col := range rel.Columns {
+				if col != nil {
+					colNames[i] = col.ColumnName
+				}
+			}
+		}
+		p.tables[meta.ID] = p2TableMeta{
+			tableName: meta.Name,
+			colNames:  colNames,
+		}
+	}
+	if data := result.GetData(); data != nil && data.Batch != nil && p.guard != nil {
+		tm := p.tables[data.Batch.TableID]
+		d := p.guard.FilterVizierRowBatch(p.rawJWT, tm.tableName, tm.colNames, data.Batch)
+		if !p.auditedOnce && d.AuditedSensitiveAccess && d.UserID != "" {
+			p.auditedOnce = true
+			log.WithFields(log.Fields{
+				"audit_event": "sensitive_data_query",
+				"user_id":     d.UserID,
+				"org_id":      d.OrgID,
+				"email":       d.Email,
+				"table":       tm.tableName,
+			}).Info("Authorized sensitive data access query")
+		}
+	}
+	return p.c.Consume(result)
+}
+
 // ExecuteScript executes the script and sends results through the gRPC stream.
 func (s *Server) ExecuteScript(req *vizierpb.ExecuteScriptRequest, srv vizierpb.VizierService_ExecuteScriptServer) error {
 	ctx := context.WithValue(srv.Context(), execStartKey, time.Now())
@@ -321,6 +386,13 @@ func (s *Server) ExecuteScript(req *vizierpb.ExecuteScriptRequest, srv vizierpb.
 			return err
 		}
 		consumer = c
+	}
+	rawJWT := ""
+	if aCtx, err := authcontext.FromContext(ctx); err == nil && aCtx != nil {
+		rawJWT = aCtx.AuthToken
+	}
+	if s.p2Guard != nil {
+		consumer = newP2FilterConsumer(consumer, s.p2Guard, rawJWT)
 	}
 	queryExec := s.queryExecFactory(s, NewMutationExecutor)
 	if err := queryExec.Run(ctx, req, consumer); err != nil {

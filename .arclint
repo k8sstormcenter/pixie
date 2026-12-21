@@ -144,7 +144,8 @@
         "(\\.go$)"
       ],
       "flags": [
-        "--timeout=5m0s",
+        "--concurrency=2",
+        "--timeout=15m0s",
         "--output.checkstyle.path=stdout"
       ]
     },

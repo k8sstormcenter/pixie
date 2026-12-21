@@ -311,6 +311,48 @@
         "src/vizier/services/agent/pem/pem_manager.h"
       ],
       "new_files": []
+    },
+    {
+      "id": "promote-aef829c5859a",
+      "upstream_pr": null,
+      "title": "Channel promotion from channel/beta (aef829c5859a)",
+      "branch": "",
+      "modified_files": [
+        "k8s/vizier/base/node_view_cluster_role.yaml",
+        "k8s/vizier/base/query_broker_deployment.yaml",
+        "k8s/vizier/base/query_broker_role.yaml",
+        "src/cloud/vzmgr/BUILD.bazel",
+        "src/cloud/vzmgr/controllers/BUILD.bazel",
+        "src/cloud/vzmgr/controllers/metadata_reader_test.go",
+        "src/cloud/vzmgr/controllers/server.go",
+        "src/cloud/vzmgr/controllers/server_test.go",
+        "src/cloud/vzmgr/controllers/status_monitor_test.go",
+        "src/cloud/vzmgr/controllers/vizier_updater_test.go",
+        "src/cloud/vzmgr/vzmgr_server.go",
+        "src/shared/metadata/cgroup_metadata_reader_test.cc",
+        "src/shared/metadata/state_manager.cc",
+        "src/shared/services/authcontext/BUILD.bazel",
+        "src/shared/services/authcontext/context.go",
+        "src/shared/services/utils/jwt.go",
+        "src/vizier/services/agent/shared/manager/ssl.cc",
+        "src/vizier/services/agent/shared/manager/ssl.h",
+        "src/vizier/services/query_broker/controllers/BUILD.bazel",
+        "src/vizier/services/query_broker/controllers/data_privacy.go",
+        "src/vizier/services/query_broker/controllers/mutation_executor.go",
+        "src/vizier/services/query_broker/controllers/server.go"
+      ],
+      "new_files": [
+        "src/shared/k8sauth/BUILD.bazel",
+        "src/shared/k8sauth/jwks.go",
+        "src/shared/k8sauth/jwks_test.go",
+        "src/shared/p2filter/BUILD.bazel",
+        "src/shared/p2filter/builtin_redact.go",
+        "src/shared/p2filter/guard.go",
+        "src/shared/p2filter/guard_test.go",
+        "src/vizier/services/query_broker/controllers/batch_chunker.go",
+        "src/vizier/services/query_broker/controllers/batch_chunker_test.go",
+        "src/vizier/services/query_broker/controllers/data_privacy_test.go"
+      ]
     }
   ]
 }

@@ -21,9 +21,11 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/gofrs/uuid"
 	log "github.com/sirupsen/logrus"
+	"github.com/spf13/viper"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 
@@ -35,6 +37,7 @@ import (
 	"px.dev/pixie/src/common/base/statuspb"
 	"px.dev/pixie/src/shared/p2filter"
 	"px.dev/pixie/src/shared/services/authcontext"
+	srvutils "px.dev/pixie/src/shared/services/utils"
 	"px.dev/pixie/src/utils"
 	"px.dev/pixie/src/vizier/services/metadata/metadatapb"
 )
@@ -125,7 +128,7 @@ func (m *MutationExecutorImpl) Execute(ctx context.Context, req *vizierpb.Execut
 	if err != nil {
 		return nil, err
 	}
-	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", fmt.Sprintf("bearer %s", aCtx.AuthToken))
+	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", fmt.Sprintf("bearer %s", outgoingMetadataAuthToken(aCtx)))
 
 	if len(mutations.Mutations) == 0 {
 		// No mutations to apply.
@@ -188,7 +191,7 @@ func (m *MutationExecutorImpl) Execute(ctx context.Context, req *vizierpb.Execut
 		if guard == nil {
 			guard = newConfiguredP2Guard()
 		}
-		if _, err := guard.AuthorizeTracepointDeployment(aCtx.AuthToken, "adaptive_export", "query_broker"); err != nil {
+		if _, err := guard.AuthorizeTracepointDeployment(aCtx.AuthToken, allowedTracepointMutationSubjects()...); err != nil {
 			log.WithError(err).Warn("Blocked dynamic tracepoint deployment for caller without sensitive_data_access or allowlisted service")
 			for _, req := range registerTracepointsReq.Requests {
 				delete(m.activeTracepoints, req.Name)
@@ -262,7 +265,7 @@ func (m *MutationExecutorImpl) MutationInfo(ctx context.Context) (*vizierpb.Muta
 	if err != nil {
 		return nil, err
 	}
-	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", fmt.Sprintf("bearer %s", aCtx.AuthToken))
+	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", fmt.Sprintf("bearer %s", outgoingMetadataAuthToken(aCtx)))
 
 	tpResp, err := m.mdtp.GetTracepointInfo(ctx, tpReq)
 	if err != nil {
@@ -302,6 +305,22 @@ func (m *MutationExecutorImpl) MutationInfo(ctx context.Context) (*vizierpb.Muta
 	return mutationInfo, nil
 }
 
+func outgoingMetadataAuthToken(aCtx *authcontext.AuthContext) string {
+	if aCtx == nil {
+		return ""
+	}
+	if aCtx.Claims != nil && aCtx.Claims.GetServiceClaims() != nil &&
+		strings.HasPrefix(aCtx.Claims.GetServiceClaims().GetServiceID(), "system:serviceaccount:") {
+		if signingKey := viper.GetString("jwt_signing_key"); signingKey != "" {
+			claims := srvutils.GenerateJWTForService("query_broker", "vizier")
+			if tok, err := srvutils.SignJWTClaims(claims, signingKey); err == nil {
+				return tok
+			}
+		}
+	}
+	return aCtx.AuthToken
+}
+
 // IsTracepointDeploymentAllowed returns true if the caller presents a
 // cryptographically verified JWT authorized to deploy dynamic BPF tracepoints.
 func IsTracepointDeploymentAllowed(aCtx *authcontext.AuthContext) bool {
@@ -311,11 +330,7 @@ func IsTracepointDeploymentAllowed(aCtx *authcontext.AuthContext) bool {
 	guard := newConfiguredP2Guard()
 	_, err := guard.AuthorizeTracepointDeployment(
 		aCtx.AuthToken,
-		"adaptive_export",
-		"dx",
-		"query_broker",
-		"system:serviceaccount:pl:pl-adaptive-export-service-account",
-		"system:serviceaccount:honey:dx-daemon",
+		allowedTracepointMutationSubjects()...,
 	)
 	return err == nil
 }

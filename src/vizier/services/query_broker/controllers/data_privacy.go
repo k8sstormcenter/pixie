@@ -34,8 +34,9 @@ import (
 )
 
 const (
-	defaultP2AllowedServices = "dx,adaptive_export,query_broker,cloud_conn"
-	defaultP2CallerTokenFile = "/var/run/secrets/px-soc/token"
+	defaultP2AllowedServices  = "dx,adaptive_export,query_broker,cloud_conn"
+	defaultP2CallerTokenFile  = "/var/run/secrets/px-soc/token"
+	defaultK8sBoundSASubjects = "system:serviceaccount:honey:dx-daemon,system:serviceaccount:pl:pl-adaptive-export-service-account"
 )
 
 func init() {
@@ -83,6 +84,32 @@ func p2CallerTokenFile() string {
 	return viper.GetString("p2_caller_token_file")
 }
 
+func p2AllowedK8sSubjects() []string {
+	raw := strings.TrimSpace(os.Getenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS"))
+	if raw == "" {
+		raw = defaultK8sBoundSASubjects
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if sub := strings.TrimSpace(p); sub != "" {
+			out = append(out, sub)
+		}
+	}
+	return out
+}
+
+func allowedTracepointMutationSubjects() []string {
+	base := []string{
+		"adaptive_export",
+		"dx",
+		"query_broker",
+		"system:serviceaccount:pl:pl-adaptive-export-service-account",
+		"system:serviceaccount:honey:dx-daemon",
+	}
+	return append(base, p2AllowedK8sSubjects()...)
+}
+
 func newConfiguredP2Guard() *p2filter.Guard {
 	return p2filter.NewGuardFromConfig(p2filter.Config{
 		SigningKey:                []byte(viper.GetString("jwt_signing_key")),
@@ -95,7 +122,7 @@ func newConfiguredP2Guard() *p2filter.Guard {
 		CloudCapabilityPubKey:     viper.GetString("p2_cloud_capability_pubkey"),
 		CloudCapabilityPubKeyFile: viper.GetString("p2_cloud_capability_pubkey_file"),
 		ClusterID:                 viper.GetString("vizier_id"),
-		K8sAllowedSubjects:        []string{os.Getenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS")},
+		K8sAllowedSubjects:        p2AllowedK8sSubjects(),
 		K8sAudience:               os.Getenv("PL_K8S_BOUND_SA_AUDIENCE"),
 		K8sJWKSFile:               os.Getenv("PL_K8S_JWKS_FILE"),
 	})

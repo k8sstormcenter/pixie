@@ -95,9 +95,8 @@ int main(int argc, char** argv) {
       if (argc > 0 && argv[0] != nullptr) {
         const std::filesystem::path bin_path(argv[0]);
         candidates.push_back(bin_path.parent_path() / "src/stirling/offsetgen_offsets.json");
-        candidates.push_back(
-            std::filesystem::path(std::string(argv[0]) +
-                                  ".runfiles/px/src/stirling/offsetgen_offsets.json"));
+        candidates.push_back(std::filesystem::path(
+            std::string(argv[0]) + ".runfiles/px/src/stirling/offsetgen_offsets.json"));
       }
       for (const auto& candidate : candidates) {
         if (std::filesystem::exists(candidate, ec) && !ec) {

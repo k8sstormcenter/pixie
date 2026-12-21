@@ -1370,8 +1370,10 @@ TEST(DirectQueryDirectiveTest, ParsesMaxOutputRowsPerTableFromLeadingComments) {
 TEST_F(DirectQueryServerExecTest, EnforcesPxSetMaxOutputRowsPerTableAndHealthCheckAndMutations) {
   // Seed 5 rows into http_events.
   ::px::table_store::schema::Relation rel = table_store_->GetTable("http_events")->GetRelation();
-  auto wrapper_batch =
-      std::make_unique<::px::types::ColumnWrapperRecordBatch>(rel.col_types().size());
+  auto wrapper_batch = std::make_unique<::px::types::ColumnWrapperRecordBatch>();
+  for (const auto& col_type : rel.col_types()) {
+    wrapper_batch->push_back(::px::types::ColumnWrapper::Make(col_type, 0));
+  }
   for (int i = 0; i < 5; ++i) {
     wrapper_batch->at(0)->Append<::px::types::Time64NSValue>(1000 + i);
     wrapper_batch->at(1)->Append<::px::types::UInt128Value>(absl::MakeUint128(1, 2));

@@ -438,11 +438,13 @@ type stubConnInfoDriver struct {
 	saltedKey string
 }
 
-type stubConn struct{ d *stubConnInfoDriver }
-type stubStmt struct {
-	d     *stubConnInfoDriver
-	query string
-}
+type (
+	stubConn struct{ d *stubConnInfoDriver }
+	stubStmt struct {
+		d     *stubConnInfoDriver
+		query string
+	}
+)
 type stubRows struct {
 	cols []string
 	vals [][]driver.Value
@@ -460,6 +462,7 @@ func (s *stubStmt) NumInput() int             { return -1 }
 func (s *stubStmt) Exec([]driver.Value) (driver.Result, error) {
 	return nil, fmt.Errorf("unsupported")
 }
+
 func (s *stubStmt) Query(args []driver.Value) (driver.Rows, error) {
 	switch {
 	case strings.Contains(s.query, "SELECT EXISTS"):

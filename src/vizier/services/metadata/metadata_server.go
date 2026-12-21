@@ -245,6 +245,9 @@ func main() {
 		namespaces = []string{v1.NamespaceAll}
 	}
 	k8sMc, err := k8smeta.NewController(namespaces, updateCh)
+	if err != nil {
+		log.WithError(err).Fatal("Failed to create K8s metadata controller")
+	}
 	defer k8sMc.Stop()
 
 	ads := agent.NewDatastore(dataStore, 24*time.Hour)

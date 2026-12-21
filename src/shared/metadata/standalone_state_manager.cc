@@ -86,6 +86,12 @@ Status StandaloneAgentMetadataStateManager::PerformMetadataStateUpdate() {
     shadow_state->k8s_metadata_state()->set_pod_cidrs({pod_cidr});
   }
 
+  // Increment epoch and update ts before periodic sweeps so epoch 0 -> 1 does not
+  // immediately reap short-lived BPF-reported PIDs queued for this update tick.
+  ++epoch_id;
+  shadow_state->set_epoch_id(epoch_id);
+  shadow_state->set_last_update_ts_ns(ts);
+
   if (epoch_id % kEpochsBetweenPIDLivenessSweep == 0) {
     shadow_state->ReapDeadPIDsByLiveness(ts, [&](const UPID& upid, const PIDInfo*) {
       auto start_or = proc_parser_.GetPIDStartTimeTicks(static_cast<int32_t>(upid.pid()));
@@ -100,11 +106,6 @@ Status StandaloneAgentMetadataStateManager::PerformMetadataStateUpdate() {
   }
   VLOG(1) << absl::Substitute("Starting update of current MDS, epoch_id=$0", epoch_id);
   VLOG(2) << "Current State: \n" << shadow_state->DebugString(1 /* indent_level */);
-
-  // Increment epoch and update ts.
-  ++epoch_id;
-  shadow_state->set_epoch_id(epoch_id);
-  shadow_state->set_last_update_ts_ns(ts);
 
   {
     absl::base_internal::SpinLockHolder lock(&agent_metadata_state_lock_);

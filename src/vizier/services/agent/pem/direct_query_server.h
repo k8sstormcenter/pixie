@@ -41,6 +41,7 @@
 
 #include "src/api/proto/vizierpb/vizierapi.grpc.pb.h"
 #include "src/api/proto/vizierpb/vizierapi.pb.h"
+#include "src/common/base/base.h"
 #include "src/common/metrics/metrics.h"
 
 DECLARE_string(standalone_otel_endpoint);

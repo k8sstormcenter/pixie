@@ -20,7 +20,7 @@ _MAX_FINDINGS = 500
 
 
 def _load_findings(start_time: str, clickhouse_dsn: str, namespace: str, pod: str):
-    df = px.DataFrame('dx_data_findings', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = px.DataFrame('dx_p2__findings', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
     df = df[px.contains(df.namespace, namespace)]
     df = df[px.contains(df.pod, pod)]
     return df
@@ -53,7 +53,7 @@ def by_class(start_time: str, clickhouse_dsn: str, namespace: str, pod: str):
     agg = df.groupby(['class_label', 'part', 'protocol']).agg(
         findings=('class_label', px.count),
         total_hits=('count', px.sum),
-        last_seen=('measured_at', px.max),
+        last_seen=('time_', px.max),
     )
     return agg[['class_label', 'part', 'protocol', 'findings', 'total_hits', 'last_seen']]
 
@@ -63,7 +63,7 @@ def by_workload(start_time: str, clickhouse_dsn: str, namespace: str, pod: str):
     agg = df.groupby(['namespace', 'pod', 'container', 'class_label']).agg(
         findings=('class_label', px.count),
         total_hits=('count', px.sum),
-        last_seen=('measured_at', px.max),
+        last_seen=('time_', px.max),
     )
     return agg[['namespace', 'pod', 'container', 'class_label', 'findings', 'total_hits', 'last_seen']]
 
@@ -73,7 +73,7 @@ def by_target(start_time: str, clickhouse_dsn: str, namespace: str, pod: str):
     agg = df.groupby(['protocol', 'part', 'remote_addr', 'remote_port', 'local_port', 'class_label']).agg(
         findings=('class_label', px.count),
         total_hits=('count', px.sum),
-        last_seen=('measured_at', px.max),
+        last_seen=('time_', px.max),
     )
     return agg[['protocol', 'part', 'remote_addr', 'remote_port', 'local_port', 'class_label',
                 'findings', 'total_hits', 'last_seen']]
@@ -81,7 +81,7 @@ def by_target(start_time: str, clickhouse_dsn: str, namespace: str, pod: str):
 
 def findings(start_time: str, clickhouse_dsn: str, namespace: str, pod: str):
     df = _load_findings(start_time, clickhouse_dsn, namespace, pod)
-    df = df[['measured_at', 'namespace', 'pod', 'container', 'protocol',
+    df = df[['time_', 'namespace', 'pod', 'container', 'protocol',
              'local_port', 'remote_addr', 'remote_port', 'part',
              'class_label', 'detector', 'count', 'hostname', 'probe_id']]
     return df.head(_MAX_FINDINGS)

@@ -1385,13 +1385,13 @@ TEST_F(DirectQueryServerExecTest, EnforcesPxSetMaxOutputRowsPerTableAndHealthChe
   event::SimulatedTimeSystem sim_time;
   event::APIImpl api(&sim_time);
   auto dispatcher = api.AllocateDispatcher("tp_test");
-  DEFER(dispatcher->Exit());
   stirling::MockStirling mock_stirling;
   RelationInfoManager rel_mgr;
   Info agent_info;
   auto tp_mgr = std::make_unique<TracepointManager>(
       dispatcher.get(), &agent_info, /*nats_conn*/ nullptr, &mock_stirling, table_store_.get(),
       &rel_mgr);
+  DEFER(dispatcher->Exit());
 
   auto ec = GenerateTestEcKeyPair("k8s-ec");
   DirectQueryOptions opts;

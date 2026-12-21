@@ -79,8 +79,6 @@ class TracepointManager : public Manager::MessageHandler {
   // The tracepoint Monitor that is responsible for watching and updating the state of
   // active tracepoints.
   void Monitor();
-  void ScheduleTTLTimer(sole::uuid id, std::chrono::seconds ttl);
-  void ExpireTracepoint(sole::uuid id);
   Status HandleRegisterTracepointRequest(const messages::RegisterTracepointRequest& req);
   Status HandleRemoveTracepointRequest(const messages::RemoveTracepointRequest& req);
   Status UpdateSchema(const stirling::stirlingpb::Publish& publish_proto);
@@ -92,7 +90,6 @@ class TracepointManager : public Manager::MessageHandler {
   RelationInfoManager* relation_info_manager_;
 
   event::TimerUPtr tracepoint_monitor_timer_;
-  absl::flat_hash_map<sole::uuid, event::TimerUPtr> ttl_timers_;
   mutable std::mutex mu_;
   // Mapping from UUIDs to tracepoint information.
   absl::flat_hash_map<sole::uuid, TracepointInfo> tracepoints_;

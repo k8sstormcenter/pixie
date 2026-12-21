@@ -108,31 +108,7 @@ Status TracepointManager::RegisterLocalTracepoint(
     std::lock_guard<std::mutex> lock(mu_);
     tracepoints_[id] = std::move(info);
   }
-
-  if (ttl.count() > 0) {
-    dispatcher_->Post([this, id, ttl]() { ScheduleTTLTimer(id, ttl); });
-  }
   return Status::OK();
-}
-
-void TracepointManager::ScheduleTTLTimer(sole::uuid id, std::chrono::seconds ttl) {
-  auto& timer_slot = ttl_timers_[id];
-  if (timer_slot == nullptr) {
-    timer_slot = dispatcher_->CreateTimer([this, id]() { ExpireTracepoint(id); });
-  }
-  timer_slot->EnableTimer(std::chrono::duration_cast<std::chrono::milliseconds>(ttl));
-}
-
-void TracepointManager::ExpireTracepoint(sole::uuid id) {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto it = tracepoints_.find(id);
-  if (it == tracepoints_.end() || it->second.expected_state == statuspb::TERMINATED_STATE) {
-    return;
-  }
-  it->second.expected_state = statuspb::TERMINATED_STATE;
-  auto s = stirling_->RemoveTracepoint(id);
-  LOG_IF(WARNING, !s.ok()) << absl::Substitute("Failed to remove expired tracepoint $0: $1",
-                                               id.str(), s.msg());
 }
 
 std::optional<TracepointInfo> TracepointManager::GetTracepointByName(std::string_view name) const {

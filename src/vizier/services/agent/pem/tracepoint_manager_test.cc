@@ -252,9 +252,13 @@ TEST_F(TracepointManagerTest, RemovePendingTracepointReportsCancelledStatus) {
 }
 
 TEST_F(TracepointManagerTest, StandaloneNullNatsAndLocalTracepointLifecycle) {
+  event::SimulatedTimeSystem local_time;
+  px::event::APIImpl local_api(&local_time);
+  auto local_dispatcher = local_api.AllocateDispatcher("standalone_manager");
   auto standalone_tp_mgr = std::make_unique<TracepointManager>(
-      dispatcher_.get(), &agent_info_, /*nats_conn*/ nullptr, &stirling_, &table_store_,
+      local_dispatcher.get(), &agent_info_, /*nats_conn*/ nullptr, &stirling_, &table_store_,
       relation_info_manager_.get());
+  DEFER(local_dispatcher->Exit());
 
   sole::uuid tp_id = sole::uuid4();
   auto program = std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>();

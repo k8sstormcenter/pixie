@@ -445,6 +445,7 @@ type (
 		query string
 	}
 )
+
 type stubRows struct {
 	cols []string
 	vals [][]driver.Value

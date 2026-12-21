@@ -24,11 +24,18 @@ package p2filter
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -39,19 +46,38 @@ import (
 	"github.com/lestrrat-go/jwx/jwt"
 
 	"px.dev/pixie/src/api/proto/vizierpb"
+	"px.dev/pixie/src/shared/k8sauth"
 	"px.dev/pixie/src/table_store/schemapb"
 	schematypes "px.dev/pixie/src/table_store/schemapb/types"
 )
 
 const (
 	defaultScrubTimeout = 2 * time.Second
-	failClosedMask      = "[REDACTED]"
+	// CloudCapabilityClaimKey is the custom JWT claim key carrying a compact
+	// Ed25519-signed capability assertion ("base64url(payload).base64url(sig)")
+	// minted by Pixie Cloud (vzmgr).
+	CloudCapabilityClaimKey = "px_cloud_cap"
 )
 
 // ErrSensitiveAccessDenied is returned by AuthorizeSensitiveMutation when the
 // caller fails to present a valid, unexpired, cryptographically verified JWT
 // granting sensitive data access with P2 scrubbing disabled.
 var ErrSensitiveAccessDenied = errors.New("p2filter: sensitive data access denied")
+
+// ErrInvalidCapabilityAssertion is returned when an Ed25519 Cloud capability
+// assertion fails format, signature, cluster binding, or expiration checks.
+var ErrInvalidCapabilityAssertion = errors.New("p2filter: invalid capability assertion")
+
+// CloudCapabilityClaims is the JSON payload signed with Pixie Cloud's Ed25519
+// private key in CloudCapabilityClaimKey ("px_cloud_cap").
+type CloudCapabilityClaims struct {
+	Sub       string `json:"sub"`
+	OrgID     string `json:"org_id"`
+	ClusterID string `json:"cluster_id"`
+	Role      string `json:"role"`
+	OrgScrub  bool   `json:"org_scrub"`
+	Exp       int64  `json:"exp"`
+}
 
 // structuralColumns lists non-sensitive metadata columns preserved intact so
 // joins, topology graphs, and service-level aggregations remain unaffected.
@@ -116,6 +142,84 @@ type scrubResponse struct {
 // Option configures a Guard.
 type Option func(*Guard)
 
+// Config holds configuration for constructing a Guard and its TLS 1.2+ remote
+// scrubber HTTP client.
+type Config struct {
+	SigningKey                []byte
+	Audience                  string
+	AllowedServices           []string
+	ForceScrub                bool
+	ScrubberURL               string
+	ScrubberCAFile            string
+	ScrubberTLSSkipVerify     bool
+	CallerTokenFile           string
+	CloudCapabilityPubKey     string
+	CloudCapabilityPubKeyFile string
+	ClusterID                 string
+	K8sAllowedSubjects        []string
+	K8sAudience               string
+	K8sJWKSFile               string
+}
+
+// NewHTTPClient constructs a 2s-timeout HTTP client with TLS 1.2+ enforced.
+// When caFile is non-empty, its PEM root CA certificates are used to verify the
+// remote scrubber server certificate (ignoring tlsSkipVerify). When caFile is
+// empty and tlsSkipVerify is true, self-signed server certificates are accepted
+// over TLS 1.2+.
+func NewHTTPClient(caFile string, tlsSkipVerify bool) (*http.Client, error) {
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	caFile = strings.TrimSpace(caFile)
+	if caFile != "" {
+		pemBytes, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("p2filter: read scrubber CA file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, errors.New("p2filter: scrubber CA file contains no valid PEM certificates")
+		}
+		tlsCfg.RootCAs = pool
+	} else if tlsSkipVerify {
+		tlsCfg.InsecureSkipVerify = true
+	}
+
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.TLSClientConfig = tlsCfg
+
+	return &http.Client{
+		Timeout:   defaultScrubTimeout,
+		Transport: transport,
+	}, nil
+}
+
+// NewGuardFromConfig constructs a Guard from Config.
+func NewGuardFromConfig(cfg Config) *Guard {
+	opts := []Option{
+		WithAudience(cfg.Audience),
+		WithAllowedServices(cfg.AllowedServices...),
+		WithForceScrub(cfg.ForceScrub),
+		WithScrubberURL(cfg.ScrubberURL),
+		WithScrubberTLS(cfg.ScrubberCAFile, cfg.ScrubberTLSSkipVerify),
+		WithCallerTokenFile(cfg.CallerTokenFile),
+		WithClusterID(cfg.ClusterID),
+		WithK8sBoundServiceAuth(cfg.K8sJWKSFile, cfg.K8sAudience, cfg.K8sAllowedSubjects...),
+	}
+	if strings.TrimSpace(cfg.CloudCapabilityPubKeyFile) != "" {
+		opts = append(opts, WithCloudCapabilityPubKeyFile(cfg.CloudCapabilityPubKeyFile))
+	}
+	if strings.TrimSpace(cfg.CloudCapabilityPubKey) != "" {
+		opts = append(opts, WithCloudCapabilityPubKeyString(cfg.CloudCapabilityPubKey))
+	}
+	return NewGuard(cfg.SigningKey, opts...)
+}
+
 // WithAllowedServices allowlists internal ServiceJWTClaims ServiceID values
 // that may read unredacted rows when ForceScrub is false. Service tokens are
 // never accepted by AuthorizeSensitiveMutation.
@@ -129,6 +233,22 @@ func WithAllowedServices(serviceIDs ...string) Option {
 			if id != "" {
 				g.allowedServices[id] = struct{}{}
 			}
+		}
+	}
+}
+
+// WithK8sBoundServiceAuth configures optional RS256/ES256 Kubernetes bound
+// ServiceAccount JWT verification for internal collector services on read and
+// allowlisted tracepoint paths. Service tokens are never accepted by AuthorizeSensitiveMutation.
+func WithK8sBoundServiceAuth(jwksFile, audience string, allowedSubjects ...string) Option {
+	return func(g *Guard) {
+		v := k8sauth.NewVerifier(k8sauth.Config{
+			JWKSFile:        jwksFile,
+			Audience:        audience,
+			AllowedSubjects: allowedSubjects,
+		})
+		if v.Enabled() {
+			g.k8sVerifier = v
 		}
 	}
 }
@@ -148,11 +268,118 @@ func WithScrubberURL(endpoint string) Option {
 	}
 }
 
+// WithScrubberTLS configures the TLS 1.2+ HTTP client transport for outbound
+// remote scrubber calls using either a custom PEM root CA bundle or (when
+// caFile is empty) tlsSkipVerify for node-local self-signed certs. If caFile is
+// non-empty and cannot be loaded, outbound scrubber calls fail closed.
+func WithScrubberTLS(caFile string, tlsSkipVerify bool) Option {
+	return func(g *Guard) {
+		hc, err := NewHTTPClient(caFile, tlsSkipVerify)
+		if err != nil {
+			g.tlsConfigErr = err
+			return
+		}
+		g.httpClient = hc
+		g.tlsConfigErr = nil
+	}
+}
+
+// WithCallerTokenFile configures the path to a projected Kubernetes
+// ServiceAccount token (e.g. "/var/run/secrets/px-soc/token"). When the file
+// exists and is non-empty, outbound remote scrubber requests read a fresh token
+// from disk and send "Authorization: Bearer <sa_token>", falling back to
+// forwarding rawJWT only when callerTokenFile is unset, absent, or empty.
+func WithCallerTokenFile(path string) Option {
+	return func(g *Guard) {
+		g.callerTokenFile = strings.TrimSpace(path)
+	}
+}
+
+// WithCloudCapabilityPublicKey configures Pixie Cloud's Ed25519 public key used
+// to verify CloudCapabilityClaimKey ("px_cloud_cap") assertions on user tokens.
+func WithCloudCapabilityPublicKey(pub ed25519.PublicKey) Option {
+	return func(g *Guard) {
+		if g.cloudPubKeyErr != nil {
+			return
+		}
+		if len(pub) == 0 {
+			return
+		}
+		if len(pub) != ed25519.PublicKeySize {
+			g.cloudPubKey = nil
+			g.cloudPubKeyErr = fmt.Errorf("p2filter: invalid ed25519 public key length %d", len(pub))
+			return
+		}
+		cp := make(ed25519.PublicKey, ed25519.PublicKeySize)
+		copy(cp, pub)
+		g.cloudPubKey = cp
+	}
+}
+
+// WithCloudCapabilityPubKeyString parses an inline PEM, base64, or hex encoded
+// Ed25519 public key from Pixie Cloud. When raw is non-empty and cannot be
+// parsed, Guard fails closed.
+func WithCloudCapabilityPubKeyString(raw string) Option {
+	return func(g *Guard) {
+		if g.cloudPubKeyErr != nil {
+			return
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		pub, err := ParseEd25519PublicKey([]byte(trimmed))
+		if err != nil {
+			g.cloudPubKey = nil
+			g.cloudPubKeyErr = err
+			return
+		}
+		g.cloudPubKey = pub
+	}
+}
+
+// WithCloudCapabilityPubKeyFile loads a PEM, base64, or hex encoded Ed25519
+// public key from path. When path is non-empty and cannot be read or parsed,
+// Guard fails closed.
+func WithCloudCapabilityPubKeyFile(path string) Option {
+	return func(g *Guard) {
+		if g.cloudPubKeyErr != nil {
+			return
+		}
+		path = strings.TrimSpace(path)
+		if path == "" {
+			return
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			g.cloudPubKey = nil
+			g.cloudPubKeyErr = fmt.Errorf("p2filter: read cloud capability pubkey file: %w", err)
+			return
+		}
+		pub, err := ParseEd25519PublicKey(raw)
+		if err != nil {
+			g.cloudPubKey = nil
+			g.cloudPubKeyErr = err
+			return
+		}
+		g.cloudPubKey = pub
+	}
+}
+
+// WithClusterID binds Cloud capability verification to a specific Vizier
+// cluster_id when non-empty.
+func WithClusterID(clusterID string) Option {
+	return func(g *Guard) {
+		g.clusterID = strings.TrimSpace(clusterID)
+	}
+}
+
 // WithHTTPClient overrides the HTTP client used for remote scrubber calls.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(g *Guard) {
 		if hc != nil {
 			g.httpClient = hc
+			g.tlsConfigErr = nil
 		}
 	}
 }
@@ -173,6 +400,207 @@ func WithForceScrub(on bool) Option {
 	}
 }
 
+// ParseEd25519PrivateKey parses an Ed25519 private key from PKCS#8 PEM, raw
+// seed/key PEM, hex (32-byte seed or 64-byte private key), base64/base64url
+// (PKCS#8 DER, 32-byte seed, or 64-byte private key), or raw bytes.
+func ParseEd25519PrivateKey(raw []byte) (ed25519.PrivateKey, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("p2filter: empty ed25519 private key")
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed != "" {
+		if strings.Contains(trimmed, "-----BEGIN") {
+			block, _ := pem.Decode([]byte(trimmed))
+			if block == nil {
+				return nil, errors.New("p2filter: failed to decode PEM ed25519 private key")
+			}
+			return parseEd25519KeyBytes(block.Bytes)
+		}
+
+		if decodedHex, err := hex.DecodeString(trimmed); err == nil {
+			if priv, keyErr := parseEd25519KeyBytes(decodedHex); keyErr == nil {
+				return priv, nil
+			}
+		}
+
+		for _, enc := range []*base64.Encoding{
+			base64.StdEncoding,
+			base64.RawStdEncoding,
+			base64.URLEncoding,
+			base64.RawURLEncoding,
+		} {
+			if decodedB64, err := enc.DecodeString(trimmed); err == nil {
+				if priv, keyErr := parseEd25519KeyBytes(decodedB64); keyErr == nil {
+					return priv, nil
+				}
+			}
+		}
+	}
+
+	if priv, keyErr := parseEd25519KeyBytes(raw); keyErr == nil {
+		return priv, nil
+	}
+
+	return nil, errors.New("p2filter: unsupported or malformed ed25519 private key encoding")
+}
+
+func parseEd25519KeyBytes(b []byte) (ed25519.PrivateKey, error) {
+	if parsed, err := x509.ParsePKCS8PrivateKey(b); err == nil {
+		priv, ok := parsed.(ed25519.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("p2filter: PKCS#8 key is %T, want ed25519.PrivateKey", parsed)
+		}
+		return priv, nil
+	}
+	switch len(b) {
+	case ed25519.SeedSize:
+		return ed25519.NewKeyFromSeed(b), nil
+	case ed25519.PrivateKeySize:
+		derived := ed25519.NewKeyFromSeed(b[:ed25519.SeedSize])
+		if !bytes.Equal(derived, b) {
+			return nil, errors.New("p2filter: 64-byte ed25519 private key public component mismatch")
+		}
+		cp := make(ed25519.PrivateKey, ed25519.PrivateKeySize)
+		copy(cp, b)
+		return cp, nil
+	default:
+		return nil, fmt.Errorf("p2filter: unexpected ed25519 key byte length %d", len(b))
+	}
+}
+
+// ParseEd25519PublicKey parses an Ed25519 public key from PKIX PEM, raw 32-byte
+// PEM, hex (32-byte public key or PKIX DER), base64/base64url (PKIX DER or
+// 32-byte public key), or raw bytes.
+func ParseEd25519PublicKey(raw []byte) (ed25519.PublicKey, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("p2filter: empty ed25519 public key")
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed != "" {
+		if strings.Contains(trimmed, "-----BEGIN") {
+			block, _ := pem.Decode([]byte(trimmed))
+			if block == nil {
+				return nil, errors.New("p2filter: failed to decode PEM ed25519 public key")
+			}
+			return parseEd25519PublicKeyBytes(block.Bytes)
+		}
+
+		if decodedHex, err := hex.DecodeString(trimmed); err == nil {
+			if pub, keyErr := parseEd25519PublicKeyBytes(decodedHex); keyErr == nil {
+				return pub, nil
+			}
+		}
+
+		for _, enc := range []*base64.Encoding{
+			base64.StdEncoding,
+			base64.RawStdEncoding,
+			base64.URLEncoding,
+			base64.RawURLEncoding,
+		} {
+			if decodedB64, err := enc.DecodeString(trimmed); err == nil {
+				if pub, keyErr := parseEd25519PublicKeyBytes(decodedB64); keyErr == nil {
+					return pub, nil
+				}
+			}
+		}
+	}
+
+	if pub, keyErr := parseEd25519PublicKeyBytes(raw); keyErr == nil {
+		return pub, nil
+	}
+
+	return nil, errors.New("p2filter: unsupported or malformed ed25519 public key encoding")
+}
+
+func parseEd25519PublicKeyBytes(b []byte) (ed25519.PublicKey, error) {
+	if parsed, err := x509.ParsePKIXPublicKey(b); err == nil {
+		pub, ok := parsed.(ed25519.PublicKey)
+		if !ok {
+			return nil, fmt.Errorf("p2filter: PKIX key is %T, want ed25519.PublicKey", parsed)
+		}
+		return pub, nil
+	}
+	if len(b) == ed25519.PublicKeySize {
+		cp := make(ed25519.PublicKey, ed25519.PublicKeySize)
+		copy(cp, b)
+		return cp, nil
+	}
+	return nil, fmt.Errorf("p2filter: unexpected ed25519 public key byte length %d", len(b))
+}
+
+// SignCloudCapability signs CloudCapabilityClaims with Pixie Cloud's Ed25519
+// private key as a compact "base64url(payload).base64url(sig)" assertion.
+func SignCloudCapability(priv ed25519.PrivateKey, claims CloudCapabilityClaims) (string, error) {
+	signingKey, err := parseEd25519KeyBytes(priv)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(claims.Sub) == "" {
+		return "", errors.New("p2filter: empty cloud capability subject")
+	}
+	if strings.TrimSpace(claims.OrgID) == "" {
+		return "", errors.New("p2filter: empty cloud capability org_id")
+	}
+	if claims.Exp <= 0 {
+		return "", errors.New("p2filter: invalid cloud capability expiration")
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return "", fmt.Errorf("p2filter: marshal cloud capability claims: %w", err)
+	}
+	sig := ed25519.Sign(signingKey, payload)
+	enc := base64.RawURLEncoding
+	return enc.EncodeToString(payload) + "." + enc.EncodeToString(sig), nil
+}
+
+// VerifyCloudCapability verifies a compact Ed25519-signed Cloud capability
+// assertion ("base64url(payload).base64url(sig)") against pub, checking non-empty
+// sub/org_id, exp > now, and (when expectedClusterID is non-empty) cluster_id match.
+func VerifyCloudCapability(assertion string, pub ed25519.PublicKey, expectedClusterID string, now time.Time) (*CloudCapabilityClaims, error) {
+	if len(pub) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("%w: invalid public key length", ErrInvalidCapabilityAssertion)
+	}
+	parts := strings.Split(strings.TrimSpace(assertion), ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return nil, fmt.Errorf("%w: malformed compact assertion", ErrInvalidCapabilityAssertion)
+	}
+	payload, err := decodeBase64URL(parts[0])
+	if err != nil {
+		return nil, fmt.Errorf("%w: decode payload: %v", ErrInvalidCapabilityAssertion, err)
+	}
+	sig, err := decodeBase64URL(parts[1])
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return nil, fmt.Errorf("%w: invalid signature encoding", ErrInvalidCapabilityAssertion)
+	}
+	if !ed25519.Verify(pub, payload, sig) {
+		return nil, fmt.Errorf("%w: signature verification failed", ErrInvalidCapabilityAssertion)
+	}
+	var capClaims CloudCapabilityClaims
+	if err := json.Unmarshal(payload, &capClaims); err != nil {
+		return nil, fmt.Errorf("%w: decode JSON payload: %v", ErrInvalidCapabilityAssertion, err)
+	}
+	if strings.TrimSpace(capClaims.Sub) == "" {
+		return nil, fmt.Errorf("%w: empty subject", ErrInvalidCapabilityAssertion)
+	}
+	if strings.TrimSpace(capClaims.OrgID) == "" {
+		return nil, fmt.Errorf("%w: empty org_id", ErrInvalidCapabilityAssertion)
+	}
+	if capClaims.Exp <= now.Unix() {
+		return nil, fmt.Errorf("%w: assertion expired", ErrInvalidCapabilityAssertion)
+	}
+	if wantCluster := strings.TrimSpace(expectedClusterID); wantCluster != "" && capClaims.ClusterID != wantCluster {
+		return nil, fmt.Errorf("%w: cluster_id mismatch", ErrInvalidCapabilityAssertion)
+	}
+	return &capClaims, nil
+}
+
+func decodeBase64URL(s string) ([]byte, error) {
+	if b, err := base64.RawURLEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	return base64.URLEncoding.DecodeString(s)
+}
+
 // Guard enforces fail-closed JWT-capability-gated PII and secret redaction.
 // There is intentionally no boolean bypass parameter or Skip method.
 type Guard struct {
@@ -181,6 +609,12 @@ type Guard struct {
 	audience        string
 	allowedServices map[string]struct{}
 	scrubberURL     string
+	callerTokenFile string
+	cloudPubKey     ed25519.PublicKey
+	cloudPubKeyErr  error
+	clusterID       string
+	k8sVerifier     *k8sauth.Verifier
+	tlsConfigErr    error
 	httpClient      *http.Client
 	now             func() time.Time
 	forceScrub      atomic.Bool
@@ -189,8 +623,9 @@ type Guard struct {
 // NewGuard constructs a Guard using the given HS256 signing key. If signingKey
 // is empty, the Guard still operates and always requires scrubbing (fail-closed).
 func NewGuard(signingKey []byte, opts ...Option) *Guard {
+	hc, _ := NewHTTPClient("", false)
 	g := &Guard{
-		httpClient: &http.Client{Timeout: defaultScrubTimeout},
+		httpClient: hc,
 		now:        time.Now,
 	}
 	if len(signingKey) > 0 {
@@ -305,7 +740,7 @@ func (g *Guard) FilterVizierRowBatch(rawJWT string, tableName string, colNames [
 
 	resp, err := g.callRemoteScrubber(rawJWT, tableName, colNames, stringCols)
 	if err != nil {
-		d.Reason = "remote_scrubber_error_fail_closed"
+		d.Reason = "remote_scrubber_error_builtin_fallback"
 		for key := range stringCols {
 			i, convErr := strconv.Atoi(key)
 			if convErr != nil {
@@ -314,8 +749,9 @@ func (g *Guard) FilterVizierRowBatch(rawJWT string, tableName string, colNames [
 			sd := rb.Cols[i].GetStringData()
 			for r, cell := range sd.Data {
 				if len(cell) > 0 {
-					sd.Data[r] = []byte(failClosedMask)
-					d.RedactedSpans++
+					redacted, n := builtinRedactString(string(cell))
+					sd.Data[r] = []byte(redacted)
+					d.RedactedSpans += n
 				}
 			}
 		}
@@ -393,8 +829,9 @@ func (g *Guard) FilterRowBatch(rawJWT string, tableName string, colNames []strin
 		if err != nil {
 			for r, cell := range origVals {
 				if cell != "" {
-					newData[r] = schematypes.StringData(failClosedMask)
-					d.RedactedSpans++
+					redacted, n := builtinRedactString(cell)
+					newData[r] = schematypes.StringData(redacted)
+					d.RedactedSpans += n
 				}
 			}
 		} else {
@@ -411,7 +848,7 @@ func (g *Guard) FilterRowBatch(rawJWT string, tableName string, colNames []strin
 	}
 
 	if err != nil {
-		d.Reason = "remote_scrubber_error_fail_closed"
+		d.Reason = "remote_scrubber_error_builtin_fallback"
 	} else {
 		d.RedactedSpans = resp.RedactedSpans
 		d.ByClass = resp.ByClass
@@ -494,8 +931,9 @@ func (g *Guard) FilterRowMaps(rawJWT string, tableName string, rows []map[string
 		if err != nil {
 			orig := stringCols[ref.colKey][ref.pos]
 			if orig != "" {
-				val = failClosedMask
-				d.RedactedSpans++
+				var n uint64
+				val, n = builtinRedactString(orig)
+				d.RedactedSpans += n
 			}
 		} else {
 			val = resp.StringCols[ref.colKey][ref.pos]
@@ -508,7 +946,7 @@ func (g *Guard) FilterRowMaps(rawJWT string, tableName string, rows []map[string
 	}
 
 	if err != nil {
-		d.Reason = "remote_scrubber_error_fail_closed"
+		d.Reason = "remote_scrubber_error_builtin_fallback"
 	} else {
 		d.RedactedSpans = resp.RedactedSpans
 		d.ByClass = resp.ByClass
@@ -520,6 +958,9 @@ func (g *Guard) FilterRowMaps(rawJWT string, tableName string, rows []map[string
 }
 
 func (g *Guard) callRemoteScrubber(rawJWT string, tableName string, colNames []string, stringCols map[string][]string) (*scrubResponse, error) {
+	if g.tlsConfigErr != nil {
+		return nil, g.tlsConfigErr
+	}
 	body, err := json.Marshal(scrubRequest{
 		TableName:  tableName,
 		ColNames:   colNames,
@@ -534,8 +975,25 @@ func (g *Guard) callRemoteScrubber(rawJWT string, tableName string, colNames []s
 		return nil, fmt.Errorf("p2filter: build scrub request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tok := strings.TrimSpace(rawJWT); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+
+	usedCallerToken := false
+	if g.callerTokenFile != "" {
+		tokenBytes, readErr := os.ReadFile(g.callerTokenFile)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return nil, fmt.Errorf("p2filter: read caller token file: %w", readErr)
+		}
+		if readErr == nil {
+			if saTok := strings.TrimSpace(string(tokenBytes)); saTok != "" {
+				req.Header.Set("Authorization", "Bearer "+saTok)
+				usedCallerToken = true
+			}
+		}
+	}
+
+	if !usedCallerToken {
+		if tok := strings.TrimSpace(rawJWT); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
 	}
 
 	hc := g.httpClient
@@ -572,19 +1030,16 @@ func mustAtoi(s string) int {
 	return n
 }
 
-func (g *Guard) evaluate(rawJWT string, allowService bool) Decision {
-	if g.forceScrub.Load() {
-		return Decision{Scrubbed: true, Reason: "force_scrub_enabled"}
-	}
+func (g *Guard) parseVerifiedToken(rawJWT string) (jwt.Token, time.Time, error) {
+	now := g.now()
 	if len(g.signingKey) == 0 || g.jwkKey == nil {
-		return Decision{Scrubbed: true, Reason: "missing_signing_key"}
+		return nil, now, errors.New("missing_signing_key")
 	}
 	rawJWT = strings.TrimSpace(rawJWT)
 	if rawJWT == "" {
-		return Decision{Scrubbed: true, Reason: "missing_token"}
+		return nil, now, errors.New("missing_token")
 	}
 
-	now := g.now()
 	parseOpts := []jwt.ParseOption{
 		jwt.WithVerify(jwa.HS256, g.jwkKey),
 		jwt.WithValidate(true),
@@ -596,14 +1051,38 @@ func (g *Guard) evaluate(rawJWT string, allowService bool) Decision {
 
 	tok, err := jwt.Parse([]byte(rawJWT), parseOpts...)
 	if err != nil {
-		return Decision{Scrubbed: true, Reason: "invalid_token"}
+		return nil, now, errors.New("invalid_token")
 	}
 
 	// Explicitly require a non-zero exp claim in the future; jwx treats a
 	// missing exp claim as valid under WithValidate(true).
 	exp := tok.Expiration()
 	if exp.IsZero() || !exp.After(now) {
-		return Decision{Scrubbed: true, Reason: "missing_or_expired_exp"}
+		return nil, now, errors.New("missing_or_expired_exp")
+	}
+	return tok, now, nil
+}
+
+func (g *Guard) evaluate(rawJWT string, allowService bool) Decision {
+	if g.forceScrub.Load() {
+		return Decision{Scrubbed: true, Reason: "force_scrub_enabled"}
+	}
+	if g.cloudPubKeyErr != nil {
+		return Decision{Scrubbed: true, Reason: "invalid_cloud_capability_pubkey"}
+	}
+	tok, now, err := g.parseVerifiedToken(rawJWT)
+	if err != nil {
+		if allowService && g.k8sVerifier != nil {
+			if sub, _, k8sErr := g.k8sVerifier.Verify(rawJWT); k8sErr == nil {
+				return Decision{
+					Scrubbed:               false,
+					AuditedSensitiveAccess: true,
+					ServiceID:              sub,
+					Reason:                 "authorized_k8s_service",
+				}
+			}
+		}
+		return Decision{Scrubbed: true, Reason: err.Error()}
 	}
 
 	claims := tok.PrivateClaims()
@@ -611,9 +1090,49 @@ func (g *Guard) evaluate(rawJWT string, allowService bool) Decision {
 	orgID := claimString(claims, "OrgID", "orgID", "org_id")
 	email := claimString(claims, "Email", "email")
 	serviceID := claimString(claims, "ServiceID", "serviceID", "service_id")
+	rawCloudCap := claimString(claims, CloudCapabilityClaimKey)
 
-	// User JWT path: requires explicit sensitive data access role AND
-	// org_p2_scrubbing_enabled == false.
+	// When a Cloud Ed25519 public key is configured, user tokens MUST carry a
+	// valid Ed25519-signed px_cloud_cap assertion from Pixie Cloud; HS256
+	// UserClaims alone cannot grant sensitive access or disable org scrubbing.
+	if len(g.cloudPubKey) == ed25519.PublicKeySize && (userID != "" || rawCloudCap != "") {
+		d := Decision{
+			Scrubbed: true,
+			UserID:   userID,
+			OrgID:    orgID,
+			Email:    email,
+		}
+		if rawCloudCap == "" {
+			d.Reason = "missing_cloud_capability"
+			return d
+		}
+		capClaims, capErr := VerifyCloudCapability(rawCloudCap, g.cloudPubKey, g.clusterID, now)
+		if capErr != nil {
+			d.Reason = "invalid_cloud_capability"
+			return d
+		}
+		if (userID != "" && userID != capClaims.Sub) || (orgID != "" && orgID != capClaims.OrgID) {
+			d.Reason = "cloud_capability_principal_mismatch"
+			return d
+		}
+		d.UserID = capClaims.Sub
+		d.OrgID = capClaims.OrgID
+		if !isSensitiveRoleString(capClaims.Role) {
+			d.Reason = "insufficient_data_access_role"
+			return d
+		}
+		if capClaims.OrgScrub {
+			d.Reason = "org_p2_scrubbing_enabled"
+			return d
+		}
+		d.Scrubbed = false
+		d.AuditedSensitiveAccess = true
+		d.Reason = "authorized_sensitive_user"
+		return d
+	}
+
+	// Fallback user JWT path when no Cloud capability public key is configured:
+	// requires explicit sensitive data access role AND org_p2_scrubbing_enabled == false.
 	if userID != "" {
 		d := Decision{
 			Scrubbed: true,
@@ -671,6 +1190,15 @@ func claimString(claims map[string]interface{}, keys ...string) string {
 	return ""
 }
 
+func isSensitiveRoleString(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "data_access_sensitive", "sensitive_data_access", "1":
+		return true
+	default:
+		return false
+	}
+}
+
 func isSensitiveRole(claims map[string]interface{}) bool {
 	for _, k := range []string{"data_access_role", "DataAccessRole", "dataAccessRole"} {
 		v, ok := claims[k]
@@ -679,8 +1207,7 @@ func isSensitiveRole(claims map[string]interface{}) bool {
 		}
 		switch tv := v.(type) {
 		case string:
-			switch strings.ToLower(strings.TrimSpace(tv)) {
-			case "data_access_sensitive", "sensitive_data_access", "1":
+			if isSensitiveRoleString(tv) {
 				return true
 			}
 		case float64:
@@ -688,6 +1215,10 @@ func isSensitiveRole(claims map[string]interface{}) bool {
 				return true
 			}
 		case int:
+			if tv == 1 {
+				return true
+			}
+		case int32:
 			if tv == 1 {
 				return true
 			}

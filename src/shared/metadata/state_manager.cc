@@ -318,22 +318,28 @@ Status ProcessPIDUpdates(
       continue;
     }
 
+    if (cid.empty()) {
+      // Container is still being created by the kubelet and has no container ID yet.
+      VLOG(1) << "Ignoring container with empty container ID for pod=" << pod_id;
+      continue;
+    }
+
     absl::flat_hash_set<uint32_t> cgroups_active_pids;
     Status s = md_reader->ReadPIDs(pod_info->qos_class(), pod_id, cid, cinfo->type(),
                                    &cgroups_active_pids);
     if (!s.ok()) {
-      // Container probably died, we will eventually get a message from MDS and everything in that
-      // container will be marked dead.
-      LOG(WARNING) << absl::Substitute("Failed to read PID info for pod=$0, cid=$1 [msg=$2]",
-                                       pod_id, cid, s.msg());
-
       // Don't wait for MDS to send the container death information; set the stop time right away.
       // This is so we stop trying to read stats for this non-existent container.
-      // NOTE: Currently, MDS sends pods that do no belong to this Agent, so this is actually
-      // required to avoid repeatedly printing out the warning message above.
+      // NOTE: MDS broadcasts pods across the cluster (including pods scheduled on other nodes and
+      // already-exited besteffort pods), so NotFound is expected and logged at VLOG(1).
       if (error::IsNotFound(s)) {
+        VLOG(1) << absl::Substitute("Failed to read PID info for pod=$0, cid=$1 [msg=$2]", pod_id,
+                                    cid, s.msg());
         cinfo->set_stop_time_ns(ts);
         StopContainerActiveUPIDs(cinfo.get(), ts, md, pid_updates);
+      } else {
+        LOG(WARNING) << absl::Substitute("Failed to read PID info for pod=$0, cid=$1 [msg=$2]",
+                                         pod_id, cid, s.msg());
       }
       continue;
     }

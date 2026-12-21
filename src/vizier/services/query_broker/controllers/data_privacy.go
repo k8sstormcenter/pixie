@@ -21,6 +21,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -32,13 +33,33 @@ import (
 	"px.dev/pixie/src/shared/services/authcontext"
 )
 
-const defaultP2AllowedServices = "dx,adaptive_export,query_broker,cloud_conn"
+const (
+	defaultP2AllowedServices  = "dx,adaptive_export,query_broker,cloud_conn"
+	defaultP2CallerTokenFile  = "/var/run/secrets/px-soc/token"
+	defaultK8sBoundSASubjects = ""
+)
 
 func init() {
 	pflag.String("data_access", "Full", "The data access level for queries. Options are 'Full' or 'Restricted' or 'PIIRestricted")
 	pflag.Bool("p2_scrub_force_on", false, "Force P2 PII scrubbing on for all queries regardless of user role or org toggle.")
 	pflag.String("p2_scrubber_url", "", "Optional cluster-internal HTTP endpoint for extended P2 payload scrubbing; falls back to built-in P2 redaction when unset.")
 	pflag.String("p2_allowed_services", defaultP2AllowedServices, "Comma-separated list of internal service IDs allowed to read unredacted payloads when P2 force-scrub is disabled.")
+	pflag.String("p2_caller_token_file", defaultP2CallerTokenFile, "Path to projected K8s ServiceAccount token sent as Bearer auth to the remote P2 scrubber; falls back to forwarding caller JWT when absent or empty.")
+	pflag.String("p2_cloud_capability_pubkey", "", "Optional inline PEM/base64/hex Ed25519 public key from Pixie Cloud used to verify px_cloud_cap assertions.")
+	pflag.String("p2_cloud_capability_pubkey_file", "", "Optional path to PEM/base64/hex Ed25519 public key file from Pixie Cloud used to verify px_cloud_cap assertions.")
+	pflag.String("vizier_id", "", "Optional Vizier cluster ID used to bind px_cloud_cap cluster_id assertions.")
+	pflag.String("p2_scrubber_ca_file", "", "Optional PEM root CA certificate file for verifying the HTTPS remote P2 scrubber.")
+	pflag.Bool("p2_scrubber_tls_skip_verify", false, "Allow TLS 1.2+ self-signed certificate on remote P2 scrubber when p2_scrubber_ca_file is unset.")
+
+	_ = viper.BindEnv("p2_scrub_force_on", "PL_P2_SCRUB_FORCE_ON")
+	_ = viper.BindEnv("p2_scrubber_url", "PL_P2_SCRUBBER_URL")
+	_ = viper.BindEnv("p2_allowed_services", "PL_P2_ALLOWED_SERVICES")
+	_ = viper.BindEnv("p2_caller_token_file", "PL_P2_CALLER_TOKEN_FILE")
+	_ = viper.BindEnv("p2_cloud_capability_pubkey", "PL_CLOUD_CAPABILITY_PUBKEY", "PL_P2_CLOUD_CAPABILITY_PUBKEY")
+	_ = viper.BindEnv("p2_cloud_capability_pubkey_file", "PL_CLOUD_CAPABILITY_PUBKEY_FILE", "PL_P2_CLOUD_CAPABILITY_PUBKEY_FILE")
+	_ = viper.BindEnv("vizier_id", "PL_VIZIER_ID")
+	_ = viper.BindEnv("p2_scrubber_ca_file", "PL_P2_SCRUBBER_CA_FILE")
+	_ = viper.BindEnv("p2_scrubber_tls_skip_verify", "PL_P2_SCRUBBER_TLS_SKIP_VERIFY")
 }
 
 func p2AllowedServices() []string {
@@ -54,6 +75,55 @@ func p2AllowedServices() []string {
 		}
 	}
 	return out
+}
+
+func p2CallerTokenFile() string {
+	if !viper.IsSet("p2_caller_token_file") {
+		return defaultP2CallerTokenFile
+	}
+	return viper.GetString("p2_caller_token_file")
+}
+
+func p2AllowedK8sSubjects() []string {
+	raw := strings.TrimSpace(os.Getenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS"))
+	if raw == "" {
+		raw = defaultK8sBoundSASubjects
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if sub := strings.TrimSpace(p); sub != "" {
+			out = append(out, sub)
+		}
+	}
+	return out
+}
+
+func allowedTracepointMutationSubjects() []string {
+	base := []string{
+		"adaptive_export",
+		"dx",
+		"query_broker",
+	}
+	return append(base, p2AllowedK8sSubjects()...)
+}
+
+func newConfiguredP2Guard() *p2filter.Guard {
+	return p2filter.NewGuardFromConfig(p2filter.Config{
+		SigningKey:                []byte(viper.GetString("jwt_signing_key")),
+		ForceScrub:                viper.GetBool("p2_scrub_force_on"),
+		ScrubberURL:               viper.GetString("p2_scrubber_url"),
+		ScrubberCAFile:            viper.GetString("p2_scrubber_ca_file"),
+		ScrubberTLSSkipVerify:     viper.GetBool("p2_scrubber_tls_skip_verify"),
+		AllowedServices:           p2AllowedServices(),
+		CallerTokenFile:           p2CallerTokenFile(),
+		CloudCapabilityPubKey:     viper.GetString("p2_cloud_capability_pubkey"),
+		CloudCapabilityPubKeyFile: viper.GetString("p2_cloud_capability_pubkey_file"),
+		ClusterID:                 viper.GetString("vizier_id"),
+		K8sAllowedSubjects:        p2AllowedK8sSubjects(),
+		K8sAudience:               os.Getenv("PL_K8S_BOUND_SA_AUDIENCE"),
+		K8sJWKSFile:               os.Getenv("PL_K8S_JWKS_FILE"),
+	})
 }
 
 type vizierCachedDataPrivacy struct {
@@ -87,11 +157,7 @@ func (dp *vizierCachedDataPrivacy) RedactionOptions(ctx context.Context) (*distr
 			rawJWT = aCtx.AuthToken
 		}
 	}
-	guard := p2filter.NewGuard(
-		[]byte(viper.GetString("jwt_signing_key")),
-		p2filter.WithForceScrub(viper.GetBool("p2_scrub_force_on")),
-		p2filter.WithAllowedServices(p2AllowedServices()...),
-	)
+	guard := newConfiguredP2Guard()
 	if !guard.Evaluate(rawJWT).Scrubbed {
 		return dp.clusterFloorRedactionOptions(), nil
 	}

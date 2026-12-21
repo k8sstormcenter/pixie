@@ -162,50 +162,68 @@ func SignJWTClaims(claims *jwtpb.JWTClaims, signingKey string) (string, error) {
 func GetScopes(t jwt.Token) []string {
 	claims := t.PrivateClaims()
 	scopes, ok := claims["Scopes"]
-	if !ok {
+	if !ok || scopes == nil {
 		return []string{}
 	}
-	return strings.Split(scopes.(string), ",")
+	switch v := scopes.(type) {
+	case string:
+		if v == "" {
+			return []string{}
+		}
+		return strings.Split(v, ",")
+	case []string:
+		return append([]string(nil), v...)
+	case []interface{}:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return []string{}
+	}
 }
 
 // GetUserID fetches the UserID from the custom claims.
 func GetUserID(t jwt.Token) string {
 	claims := t.PrivateClaims()
-	userID, ok := claims["UserID"]
+	userID, ok := claims["UserID"].(string)
 	if !ok {
 		return ""
 	}
-	return userID.(string)
+	return userID
 }
 
 // GetOrgID fetches the OrgID from the custom claims.
 func GetOrgID(t jwt.Token) string {
 	claims := t.PrivateClaims()
-	orgID, ok := claims["OrgID"]
+	orgID, ok := claims["OrgID"].(string)
 	if !ok {
 		return ""
 	}
-	return orgID.(string)
+	return orgID
 }
 
 // GetEmail fetches the Email from the custom claims.
 func GetEmail(t jwt.Token) string {
 	claims := t.PrivateClaims()
-	email, ok := claims["Email"]
+	email, ok := claims["Email"].(string)
 	if !ok {
 		return ""
 	}
-	return email.(string)
+	return email
 }
 
 // GetIsAPIUser fetches the IsAPIUser from the custom claims.
 func GetIsAPIUser(t jwt.Token) bool {
 	claims := t.PrivateClaims()
-	isAPIUser, ok := claims["IsAPIUser"]
+	isAPIUser, ok := claims["IsAPIUser"].(bool)
 	if !ok {
 		return false
 	}
-	return isAPIUser.(bool)
+	return isAPIUser
 }
 
 // GetDataAccessRole fetches the DataAccessRole from the custom claims.

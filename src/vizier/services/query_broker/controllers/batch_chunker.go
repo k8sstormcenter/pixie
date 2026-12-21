@@ -49,7 +49,7 @@ func NewBatchChunkConsumerForTest(c QueryResultConsumer, maxBytes int) QueryResu
 
 func (b *batchChunkConsumer) Consume(result *vizierpb.ExecuteScriptResponse) error {
 	data := result.GetData()
-	if data == nil || data.Batch == nil || data.Batch.NumRows <= 1 || data.Batch.Size() <= b.maxBytes {
+	if data == nil || data.EncryptedBatch != nil || data.Batch == nil || data.Batch.NumRows <= 1 || data.Batch.Size() <= b.maxBytes {
 		return b.c.Consume(result)
 	}
 
@@ -58,14 +58,18 @@ func (b *batchChunkConsumer) Consume(result *vizierpb.ExecuteScriptResponse) err
 		return b.c.Consume(result)
 	}
 
-	for _, chunk := range chunks {
+	for idx, chunk := range chunks {
+		qd := &vizierpb.QueryData{
+			Batch: chunk,
+		}
+		if idx == len(chunks)-1 {
+			qd.ExecutionStats = data.ExecutionStats
+		}
 		subResp := &vizierpb.ExecuteScriptResponse{
 			QueryID: result.QueryID,
 			Status:  result.Status,
 			Result: &vizierpb.ExecuteScriptResponse_Data{
-				Data: &vizierpb.QueryData{
-					Batch: chunk,
-				},
+				Data: qd,
 			},
 		}
 		if err := b.c.Consume(subResp); err != nil {
@@ -79,6 +83,10 @@ func (b *batchChunkConsumer) Consume(result *vizierpb.ExecuteScriptResponse) err
 // resulting RowBatchData has NumRows <= 1 or serialized Size() <= maxBytes.
 // Intermediate chunks always carry Eow=false, Eos=false; only the final chunk
 // preserves rb.Eow and rb.Eos.
+//
+// Known single-row limit: a single row (NumRows <= 1) whose serialized size
+// exceeds maxBytes cannot be split across row boundaries and is passed through
+// as-is (so a single row > 1 MiB will still hit NATS ErrMaxPayload).
 func SplitOversizedRowBatch(rb *vizierpb.RowBatchData, maxBytes int) []*vizierpb.RowBatchData {
 	if rb == nil || rb.NumRows <= 1 || maxBytes <= 0 || rb.Size() <= maxBytes {
 		return []*vizierpb.RowBatchData{rb}

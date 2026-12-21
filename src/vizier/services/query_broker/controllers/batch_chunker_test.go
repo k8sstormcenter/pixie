@@ -80,7 +80,10 @@ func TestSplitOversizedRowBatch_AllColumnTypesAndEosPreservation(t *testing.T) {
 	err := consumer.Consume(&vizierpb.ExecuteScriptResponse{
 		QueryID: "q-oversized",
 		Result: &vizierpb.ExecuteScriptResponse_Data{
-			Data: &vizierpb.QueryData{Batch: rb},
+			Data: &vizierpb.QueryData{
+				Batch:          rb,
+				ExecutionStats: &vizierpb.QueryExecutionStats{BytesProcessed: 4242},
+			},
 		},
 	})
 	require.NoError(t, err)
@@ -97,6 +100,12 @@ func TestSplitOversizedRowBatch_AllColumnTypesAndEosPreservation(t *testing.T) {
 		isLast := idx == len(sink.resps)-1
 		assert.Equal(t, isLast, chunk.Eow)
 		assert.Equal(t, isLast, chunk.Eos)
+		if isLast {
+			require.NotNil(t, r.GetData().GetExecutionStats())
+			assert.Equal(t, int64(4242), r.GetData().GetExecutionStats().GetBytesProcessed())
+		} else {
+			assert.Nil(t, r.GetData().GetExecutionStats())
+		}
 
 		for row := 0; row < int(chunk.NumRows); row++ {
 			globalIdx := totalRows + row
@@ -110,4 +119,40 @@ func TestSplitOversizedRowBatch_AllColumnTypesAndEosPreservation(t *testing.T) {
 		totalRows += int(chunk.NumRows)
 	}
 	assert.Equal(t, numRows, totalRows)
+}
+
+func TestBatchChunkConsumer_PassesThroughEncryptedBatch(t *testing.T) {
+	rb := &vizierpb.RowBatchData{
+		TableID: "tbl-enc",
+		NumRows: 4,
+		Cols: []*vizierpb.Column{
+			{
+				ColData: &vizierpb.Column_StringData{
+					StringData: &vizierpb.StringColumn{
+						Data: [][]byte{
+							bytes.Repeat([]byte("a"), 2048),
+							bytes.Repeat([]byte("b"), 2048),
+							bytes.Repeat([]byte("c"), 2048),
+							bytes.Repeat([]byte("d"), 2048),
+						},
+					},
+				},
+			},
+		},
+	}
+	orig := &vizierpb.ExecuteScriptResponse{
+		QueryID: "q-enc",
+		Result: &vizierpb.ExecuteScriptResponse_Data{
+			Data: &vizierpb.QueryData{
+				Batch:          rb,
+				EncryptedBatch: []byte("encrypted-payload"),
+			},
+		},
+	}
+
+	sink := &sliceResultConsumer{}
+	consumer := controllers.NewBatchChunkConsumerForTest(sink, 1024)
+	require.NoError(t, consumer.Consume(orig))
+	require.Len(t, sink.resps, 1)
+	assert.Same(t, orig, sink.resps[0])
 }

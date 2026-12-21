@@ -39,10 +39,13 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
 	"px.dev/pixie/src/api/proto/vizierpb"
+	"px.dev/pixie/src/carnot/carnotpb"
 	"px.dev/pixie/src/carnot/planner/distributedpb"
 	"px.dev/pixie/src/carnot/planner/dynamic_tracing/ir/logicalpb"
 	"px.dev/pixie/src/carnot/planner/plannerpb"
@@ -53,7 +56,6 @@ import (
 	srvutils "px.dev/pixie/src/shared/services/utils"
 	"px.dev/pixie/src/vizier/services/metadata/metadatapb"
 	"px.dev/pixie/src/vizier/services/query_broker/controllers"
-	"px.dev/pixie/src/vizier/services/query_broker/tracker"
 )
 
 const testSigningKey = "test-p2-signing-key-32bytes-long"
@@ -214,6 +216,14 @@ func TestIsTracepointDeploymentAllowed(t *testing.T) {
 	}))
 	assert.False(t, controllers.IsTracepointDeploymentAllowed(&authcontext.AuthContext{
 		AuthToken: signServiceJWT(t, "rogue_svc"),
+	}))
+	t.Setenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS", "")
+	assert.False(t, controllers.IsTracepointDeploymentAllowed(&authcontext.AuthContext{
+		AuthToken: signServiceJWT(t, "system:serviceaccount:honey:dx-daemon"),
+	}))
+	t.Setenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS", "system:serviceaccount:honey:dx-daemon")
+	assert.True(t, controllers.IsTracepointDeploymentAllowed(&authcontext.AuthContext{
+		AuthToken: signServiceJWT(t, "system:serviceaccount:honey:dx-daemon"),
 	}))
 	assert.True(t, controllers.IsTracepointDeploymentAllowed(&authcontext.AuthContext{
 		AuthToken: signServiceJWT(t, "adaptive_export"),
@@ -483,34 +493,78 @@ func TestBoundSATracepointDeploymentAndMetadataForwarding(t *testing.T) {
 	require.ErrorIs(t, deniedErr, controllers.ErrTracepointPermissionDenied)
 }
 
-type staticAgentsTracker struct {
-	info tracker.AgentsInfo
+type fakeTransferStream struct {
+	carnotpb.ResultSinkService_TransferResultChunkServer
+	ctx context.Context
 }
 
-func (s *staticAgentsTracker) GetAgentInfo() tracker.AgentsInfo {
-	return s.info
+func (f fakeTransferStream) Context() context.Context {
+	return f.ctx
 }
 
-func TestServer_HasHealthyPEM(t *testing.T) {
-	emptySrv, err := controllers.NewServerWithForwarderAndPlanner(
-		nil,
-		&staticAgentsTracker{info: tracker.NewTestAgentsInfo(&distributedpb.DistributedState{
-			CarnotInfo: []*distributedpb.CarnotInfo{{HasDataStore: false, HasGRPCServer: true}},
-		})},
-		nil, nil, nil, nil, nil, nil, nil,
-	)
+func TestBoundSATokenScopeRestriction(t *testing.T) {
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	defer emptySrv.Close()
-	assert.False(t, emptySrv.HasHealthyPEM())
 
-	pemSrv, err := controllers.NewServerWithForwarderAndPlanner(
-		nil,
-		&staticAgentsTracker{info: tracker.NewTestAgentsInfo(&distributedpb.DistributedState{
-			CarnotInfo: []*distributedpb.CarnotInfo{{HasDataStore: true}},
-		})},
-		nil, nil, nil, nil, nil, nil, nil,
-	)
+	enc := base64.RawURLEncoding
+	xBuf := make([]byte, 32)
+	yBuf := make([]byte, 32)
+	ecKey.PublicKey.X.FillBytes(xBuf)
+	ecKey.PublicKey.Y.FillBytes(yBuf)
+	jwksBytes, err := json.Marshal(map[string]any{
+		"keys": []map[string]string{{
+			"kty": "EC",
+			"crv": "P-256",
+			"alg": "ES256",
+			"use": "sig",
+			"kid": "k8s-sa-scope-key",
+			"x":   enc.EncodeToString(xBuf),
+			"y":   enc.EncodeToString(yBuf),
+		}},
+	})
 	require.NoError(t, err)
-	defer pemSrv.Close()
-	assert.True(t, pemSrv.HasHealthyPEM())
+
+	jwksFile := filepath.Join(t.TempDir(), "jwks.json")
+	require.NoError(t, os.WriteFile(jwksFile, jwksBytes, 0o600))
+
+	t.Setenv("PL_K8S_JWKS_FILE", jwksFile)
+	t.Setenv("PL_K8S_BOUND_SA_AUDIENCE", "px-soc")
+	t.Setenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS", "system:serviceaccount:honey:dx-daemon")
+
+	dxTok := signBoundES256JWT(t, ecKey, "k8s-sa-scope-key", "system:serviceaccount:honey:dx-daemon", "px-soc")
+
+	for _, allowedPath := range []string{
+		"/px.api.vizierpb.VizierService/ExecuteScript",
+		"/px.api.vizierpb.VizierService/HealthCheck",
+	} {
+		aCtx := authcontext.New()
+		aCtx.Path = allowedPath
+		assert.NoError(t, aCtx.UseJWTAuth(testSigningKey, dxTok, "vizier"), "path %s should allow bound SA token", allowedPath)
+	}
+
+	for _, deniedPath := range []string{
+		"/px.api.vizierpb.VizierService/GenerateOTelScript",
+		"/px.carnotpb.ResultSinkService/TransferResultChunk",
+	} {
+		aCtx := authcontext.New()
+		aCtx.Path = deniedPath
+		assert.Error(t, aCtx.UseJWTAuth(testSigningKey, dxTok, "vizier"), "path %s should reject bound SA token", deniedPath)
+	}
+
+	boundAuthCtx := authcontext.New()
+	boundAuthCtx.Path = "/px.api.vizierpb.VizierService/ExecuteScript"
+	require.NoError(t, boundAuthCtx.UseJWTAuth(testSigningKey, dxTok, "vizier"))
+	boundSACtx := authcontext.NewContext(context.Background(), boundAuthCtx)
+
+	srv, err := controllers.NewServerWithForwarderAndPlanner(nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+	defer srv.Close()
+
+	_, err = srv.GenerateOTelScript(boundSACtx, &vizierpb.GenerateOTelScriptRequest{})
+	require.Error(t, err)
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+
+	err = srv.TransferResultChunk(fakeTransferStream{ctx: boundSACtx})
+	require.Error(t, err)
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
 }

@@ -165,7 +165,8 @@ func (v *Verifier) loadRawJWKS() ([]byte, error) {
 		return os.ReadFile(v.jwksFile)
 	}
 	endpoint := v.jwksURL
-	if endpoint == "" {
+	inCluster := endpoint == ""
+	if inCluster {
 		host := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_HOST"))
 		port := strings.TrimSpace(os.Getenv("KUBERNETES_SERVICE_PORT"))
 		if host == "" {
@@ -178,7 +179,16 @@ func (v *Verifier) loadRawJWKS() ([]byte, error) {
 	}
 	if v.httpClient == nil {
 		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-		if caBytes, err := os.ReadFile(v.caCertFile); err == nil && len(caBytes) > 0 {
+		caBytes, caErr := os.ReadFile(v.caCertFile)
+		if inCluster {
+			if caErr != nil {
+				return nil, fmt.Errorf("k8sauth: failed to read in-cluster CA file %q: %w", v.caCertFile, caErr)
+			}
+			if strings.TrimSpace(string(caBytes)) == "" {
+				return nil, fmt.Errorf("k8sauth: empty in-cluster CA file %q", v.caCertFile)
+			}
+		}
+		if caErr == nil && len(caBytes) > 0 {
 			pool := x509.NewCertPool()
 			if !pool.AppendCertsFromPEM(caBytes) {
 				return nil, errors.New("k8sauth: invalid PEM in Kubernetes CA file")

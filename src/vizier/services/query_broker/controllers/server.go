@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -146,23 +147,16 @@ func NewServerWithForwarderAndPlanner(env querybrokerenv.QueryBrokerEnv,
 	return s, nil
 }
 
-// HasHealthyPEM reports whether agentsTracker currently tracks at least one
-// healthy PEM agent (Carnot instance with a local table datastore).
-func (s *Server) HasHealthyPEM() bool {
-	if s == nil || s.agentsTracker == nil {
+func isK8sBoundServiceAuth(ctx context.Context) bool {
+	if ctx == nil {
 		return false
 	}
-	info := s.agentsTracker.GetAgentInfo()
-	if info == nil {
+	aCtx, err := authcontext.FromContext(ctx)
+	if err != nil || aCtx == nil || aCtx.Claims == nil {
 		return false
 	}
-	ds := info.DistributedState()
-	for _, c := range ds.CarnotInfo {
-		if c != nil && c.HasDataStore {
-			return true
-		}
-	}
-	return false
+	svc := aCtx.Claims.GetServiceClaims()
+	return svc != nil && strings.HasPrefix(svc.GetServiceID(), "system:serviceaccount:")
 }
 
 // Close frees the planner memory in the server.
@@ -435,6 +429,9 @@ func (s *Server) ExecuteScript(req *vizierpb.ExecuteScriptRequest, srv vizierpb.
 
 // GenerateOTelScript generates an OTel script for the given DataFrame script.
 func (s *Server) GenerateOTelScript(ctx context.Context, req *vizierpb.GenerateOTelScriptRequest) (*vizierpb.GenerateOTelScriptResponse, error) {
+	if isK8sBoundServiceAuth(ctx) {
+		return nil, status.Error(codes.PermissionDenied, "bound ServiceAccount token is only permitted on ExecuteScript and HealthCheck")
+	}
 	info := s.agentsTracker.GetAgentInfo()
 	if info == nil {
 		return nil, status.Error(codes.Unavailable, "not ready yet")
@@ -460,6 +457,9 @@ func (s *Server) GenerateOTelScript(ctx context.Context, req *vizierpb.GenerateO
 // TransferResultChunk implements the API that allows the query broker receive streamed results
 // from Carnot instances.
 func (s *Server) TransferResultChunk(srv carnotpb.ResultSinkService_TransferResultChunkServer) error {
+	if isK8sBoundServiceAuth(srv.Context()) {
+		return status.Error(codes.PermissionDenied, "bound ServiceAccount token is only permitted on ExecuteScript and HealthCheck")
+	}
 	var queryID uuid.UUID
 	// will be set if this particular stream is sending the results for a table.
 	// not set if it is sending the results for exec stats.

@@ -36,7 +36,7 @@ import (
 const (
 	defaultP2AllowedServices  = "dx,adaptive_export,query_broker,cloud_conn"
 	defaultP2CallerTokenFile  = "/var/run/secrets/px-soc/token"
-	defaultK8sBoundSASubjects = "system:serviceaccount:honey:dx-daemon,system:serviceaccount:pl:pl-adaptive-export-service-account"
+	defaultK8sBoundSASubjects = ""
 )
 
 func init() {
@@ -104,8 +104,6 @@ func allowedTracepointMutationSubjects() []string {
 		"adaptive_export",
 		"dx",
 		"query_broker",
-		"system:serviceaccount:pl:pl-adaptive-export-service-account",
-		"system:serviceaccount:honey:dx-daemon",
 	}
 	return append(base, p2AllowedK8sSubjects()...)
 }

@@ -108,3 +108,37 @@ func TestVerifier_RS256AndES256(t *testing.T) {
 	_, _, err = v.Verify(expired)
 	assert.Error(t, err)
 }
+
+func TestVerifier_InClusterMissingCAFailsClosed(t *testing.T) {
+	now := time.Unix(1770000000, 0)
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	tok := signToken(t, jwa.RS256, "rsa-1", rsaPriv, "system:serviceaccount:ns:sa", []string{"px-soc"}, now.Add(5*time.Minute))
+
+	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "6443")
+
+	tmpDir := t.TempDir()
+	missingCA := filepath.Join(tmpDir, "missing-ca.crt")
+	vMissing := NewVerifier(Config{
+		CACertFile:      missingCA,
+		Audience:        "px-soc",
+		AllowedSubjects: []string{"system:serviceaccount:ns:sa"},
+		Now:             func() time.Time { return now },
+	})
+	_, _, err = vMissing.Verify(tok)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to read in-cluster CA file")
+
+	emptyCA := filepath.Join(tmpDir, "empty-ca.crt")
+	require.NoError(t, os.WriteFile(emptyCA, []byte("   \n"), 0o600))
+	vEmpty := NewVerifier(Config{
+		CACertFile:      emptyCA,
+		Audience:        "px-soc",
+		AllowedSubjects: []string{"system:serviceaccount:ns:sa"},
+		Now:             func() time.Time { return now },
+	})
+	_, _, err = vEmpty.Verify(tok)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty in-cluster CA file")
+}

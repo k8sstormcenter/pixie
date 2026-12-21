@@ -47,6 +47,19 @@ func New() *AuthContext {
 	return &AuthContext{}
 }
 
+func isAllowedK8sBoundSAPath(path string) bool {
+	if path == "" {
+		return true
+	}
+	switch path {
+	case "/px.api.vizierpb.VizierService/ExecuteScript",
+		"/px.api.vizierpb.VizierService/HealthCheck":
+		return true
+	default:
+		return false
+	}
+}
+
 // UseJWTAuth takes a token and sets claims, etc.
 func (s *AuthContext) UseJWTAuth(signingKey string, tokenString string, audience string) error {
 	var hsErr error
@@ -70,20 +83,22 @@ func (s *AuthContext) UseJWTAuth(signingKey string, tokenString string, audience
 		hsErr = errors.New("empty signing key")
 	}
 
-	if sub, exp, k8sErr := k8sauth.VerifyFromEnv(tokenString); k8sErr == nil {
-		s.Claims = &jwtpb.JWTClaims{
-			Subject:   sub,
-			Audience:  k8sauth.AudienceFromEnv(),
-			ExpiresAt: exp,
-			Scopes:    []string{"service"},
-			CustomClaims: &jwtpb.JWTClaims_ServiceClaims{
-				ServiceClaims: &jwtpb.ServiceJWTClaims{
-					ServiceID: sub,
+	if isAllowedK8sBoundSAPath(s.Path) {
+		if sub, exp, k8sErr := k8sauth.VerifyFromEnv(tokenString); k8sErr == nil {
+			s.Claims = &jwtpb.JWTClaims{
+				Subject:   sub,
+				Audience:  k8sauth.AudienceFromEnv(),
+				ExpiresAt: exp,
+				Scopes:    []string{"service"},
+				CustomClaims: &jwtpb.JWTClaims_ServiceClaims{
+					ServiceClaims: &jwtpb.ServiceJWTClaims{
+						ServiceID: sub,
+					},
 				},
-			},
+			}
+			s.AuthToken = tokenString
+			return nil
 		}
-		s.AuthToken = tokenString
-		return nil
 	}
 	return hsErr
 }

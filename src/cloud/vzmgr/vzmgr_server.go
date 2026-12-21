@@ -22,6 +22,7 @@ import (
 	"errors"
 	"net/http"
 	_ "net/http/pprof"
+	"strings"
 
 	bindata "github.com/golang-migrate/migrate/source/go_bindata"
 	"github.com/nats-io/nats.go"
@@ -39,6 +40,7 @@ import (
 	"px.dev/pixie/src/cloud/vzmgr/deploymentkey"
 	"px.dev/pixie/src/cloud/vzmgr/schema"
 	"px.dev/pixie/src/cloud/vzmgr/vzmgrpb"
+	"px.dev/pixie/src/shared/p2filter"
 	"px.dev/pixie/src/shared/services"
 	"px.dev/pixie/src/shared/services/env"
 	"px.dev/pixie/src/shared/services/healthz"
@@ -132,6 +134,11 @@ func main() {
 	dbKey := viper.GetString("database_key")
 	if dbKey == "" {
 		log.Fatal("Database encryption key is required")
+	}
+	if rawCapKey := strings.TrimSpace(viper.GetString("cloud_capability_signing_key")); rawCapKey != "" {
+		if _, err := p2filter.ParseEd25519PrivateKey([]byte(rawCapKey)); err != nil {
+			log.WithError(err).Fatal("Invalid cloud_capability_signing_key")
+		}
 	}
 
 	// Connect to NATS.

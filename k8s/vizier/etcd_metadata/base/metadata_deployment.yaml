@@ -116,11 +116,11 @@ spec:
         readinessProbe:
           httpGet:
             scheme: HTTPS
-            path: /healthz
+            path: /readyz
             port: 50400
-          initialDelaySeconds: 2
-          failureThreshold: 20
-          periodSeconds: 2
+          initialDelaySeconds: 0
+          periodSeconds: 1
+          failureThreshold: 3
       volumes:
       - name: certs
         secret:

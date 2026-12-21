@@ -251,6 +251,107 @@ TEST_F(TracepointManagerTest, RemovePendingTracepointReportsCancelledStatus) {
             update.status().msg());
 }
 
+TEST_F(TracepointManagerTest, StandaloneNullNatsAndLocalTracepointLifecycle) {
+  auto standalone_tp_mgr = std::make_unique<TracepointManager>(
+      dispatcher_.get(), &agent_info_, /*nats_conn*/ nullptr, &stirling_, &table_store_,
+      relation_info_manager_.get());
+
+  sole::uuid tp_id = sole::uuid4();
+  auto program = std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>();
+  program->set_name("standalone_probe");
+
+  EXPECT_CALL(stirling_, RegisterTracepoint(tp_id, _));
+  ASSERT_OK(standalone_tp_mgr->RegisterLocalTracepoint(tp_id, std::move(program),
+                                                       std::chrono::seconds(0)));
+  EXPECT_TRUE(standalone_tp_mgr->HasPendingTracepoints());
+
+  auto by_name = standalone_tp_mgr->GetTracepointByName("standalone_probe");
+  ASSERT_TRUE(by_name.has_value());
+  EXPECT_EQ(tp_id, by_name->id);
+  EXPECT_EQ(statuspb::PENDING_STATE, by_name->current_state);
+
+  Publish publish_pb = createTestPublishMsg();
+  EXPECT_CALL(stirling_, GetTracepointInfo(tp_id)).WillRepeatedly(Return(publish_pb));
+
+  standalone_tp_mgr->Poll();
+  EXPECT_FALSE(standalone_tp_mgr->HasPendingTracepoints());
+
+  auto entries = standalone_tp_mgr->GetTracepointEntries();
+  ASSERT_EQ(1U, entries.size());
+  EXPECT_EQ(tp_id, entries[0].id);
+  EXPECT_EQ("standalone_probe", entries[0].name);
+  EXPECT_EQ(statuspb::RUNNING_STATE, entries[0].state);
+  EXPECT_OK(entries[0].status);
+  EXPECT_NE(nullptr, table_store_.GetTable("cpu"));
+}
+
+TEST_F(TracepointManagerTest, LocalTracepointTTLRemovesProbeWhenExpired) {
+  sole::uuid tp_id = sole::uuid4();
+  auto program = std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>();
+  program->set_name("ttl_probe");
+
+  EXPECT_CALL(stirling_, RegisterTracepoint(tp_id, _));
+  ASSERT_OK(tracepoint_manager_->RegisterLocalTracepoint(tp_id, std::move(program),
+                                                         std::chrono::seconds(10)));
+
+  Publish publish_pb = createTestPublishMsg();
+  EXPECT_CALL(stirling_, GetTracepointInfo(tp_id)).WillOnce(Return(publish_pb));
+  tracepoint_manager_->Poll();
+
+  auto active = tracepoint_manager_->GetTracepointByName("ttl_probe");
+  ASSERT_TRUE(active.has_value());
+  EXPECT_EQ(statuspb::RUNNING_STATE, active->current_state);
+
+  // Advance simulated time past the 10s TTL; Poll/Monitor must remove the tracepoint cleanly.
+  time_system_->Sleep(std::chrono::seconds(12));
+  EXPECT_CALL(stirling_, RemoveTracepoint(tp_id)).WillRepeatedly(Return(Status::OK()));
+  EXPECT_CALL(stirling_, GetTracepointInfo(tp_id))
+      .WillRepeatedly(Return(error::NotFound("probe removed")));
+  dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
+  tracepoint_manager_->Poll();
+
+  auto expired = tracepoint_manager_->GetTracepointByName("ttl_probe");
+  ASSERT_TRUE(expired.has_value());
+  EXPECT_EQ(statuspb::TERMINATED_STATE, expired->current_state);
+}
+
+TEST_F(TracepointManagerTest, FM6_ReRegisteredDynamicTracepointAlwaysPushesFreshSchema) {
+  sole::uuid tp_id1 = sole::uuid4();
+  auto prog1 = std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>();
+  prog1->set_name("dyn_probe");
+
+  EXPECT_CALL(stirling_, RegisterTracepoint(tp_id1, _));
+  ASSERT_OK(tracepoint_manager_->RegisterLocalTracepoint(tp_id1, std::move(prog1)));
+
+  Publish pub1 = createTestPublishMsg();
+  EXPECT_CALL(stirling_, GetTracepointInfo(tp_id1)).WillOnce(Return(pub1));
+  tracepoint_manager_->Poll();
+  EXPECT_TRUE(relation_info_manager_->has_updates());
+
+  // Simulate heartbeat serializing & acking schema v1.
+  messages::AgentUpdateInfo hb1;
+  relation_info_manager_->AddSchemaToUpdateInfo(&hb1);
+  relation_info_manager_->AckSchemaUpdates();
+  EXPECT_FALSE(relation_info_manager_->has_updates());
+
+  // Re-register tracepoint writing to the same table with a new table_id (1).
+  sole::uuid tp_id2 = sole::uuid4();
+  auto prog2 = std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>();
+  prog2->set_name("dyn_probe");
+  EXPECT_CALL(stirling_, RegisterTracepoint(tp_id2, _));
+  ASSERT_OK(tracepoint_manager_->RegisterLocalTracepoint(tp_id2, std::move(prog2)));
+
+  Publish pub2 = createTestPublishMsg();
+  pub2.mutable_published_info_classes(0)->set_id(1);
+  EXPECT_CALL(stirling_, GetTracepointInfo(tp_id1)).WillRepeatedly(Return(pub1));
+  EXPECT_CALL(stirling_, GetTracepointInfo(tp_id2)).WillOnce(Return(pub2));
+  tracepoint_manager_->Poll();
+
+  // FM-6: relation_info_manager_ must mark has_updates() == true again!
+  EXPECT_TRUE(relation_info_manager_->has_updates());
+  EXPECT_NE(nullptr, table_store_.GetTable(1));
+}
+
 }  // namespace agent
 }  // namespace vizier
 }  // namespace px

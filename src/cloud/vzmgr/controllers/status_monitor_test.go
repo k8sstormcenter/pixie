@@ -53,7 +53,7 @@ func mustLoadStatusMonitorTestData(db *sqlx.DB) {
 }
 
 func TestStatusMonitor_Start(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 	mustLoadStatusMonitorTestData(db)
 
 	query := `SELECT vizier_cluster_id, address, status from vizier_cluster_info WHERE vizier_cluster_id=$1`

@@ -18,11 +18,16 @@
 
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 
+#include <absl/container/flat_hash_set.h>
+
 #include "src/common/base/base.h"
+#include "src/common/system/proc_parser.h"
 #include "src/shared/upid/upid.h"
 
 namespace px {
@@ -161,6 +166,30 @@ std::ostream& operator<<(std::ostream& os, const PIDStartedEvent& ev);
 
 bool operator==(const PIDStartedEvent& lhs, const PIDStartedEvent& rhs);
 bool operator==(const PIDTerminatedEvent& lhs, const PIDTerminatedEvent& rhs);
+
+/**
+ * Lists all active UPIDs currently visible under proc_path for the given ASID.
+ */
+absl::flat_hash_set<UPID> ListUPIDs(const std::filesystem::path& proc_path, uint32_t asid);
+
+/**
+ * Initializes a UPID or parent UPID from /proc/<pid>/stat.
+ */
+StatusOr<UPID> InitUPID(const px::system::ProcParser& proc_parser, uint32_t asid, uint32_t pid);
+StatusOr<UPID> InitParentUPID(const px::system::ProcParser& proc_parser, uint32_t asid,
+                              uint32_t pid);
+
+/**
+ * Extracts a 64-character hex container ID from a single cgroup path (supporting non-K8s
+ * Docker/containerd/CRI-O/Podman prefixes as well as kubepods paths). Returns "" if none found.
+ */
+std::string ExtractContainerIDFromCgroupPath(std::string_view cgroup_path);
+
+/**
+ * Reads /proc/<pid>/cgroup (respecting px::system::proc_path()) and scans lines from bottom to top
+ * for a 64-character hex container ID. Returns "" if none found.
+ */
+std::string ExtractStandaloneContainerID(const px::system::ProcParser& parser, uint32_t pid);
 
 }  // namespace md
 }  // namespace px

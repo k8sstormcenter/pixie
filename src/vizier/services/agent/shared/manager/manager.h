@@ -42,6 +42,8 @@
 
 #include "src/vizier/services/metadata/metadatapb/service.grpc.pb.h"
 
+DECLARE_bool(standalone_pem);
+
 namespace px {
 namespace vizier {
 namespace agent {

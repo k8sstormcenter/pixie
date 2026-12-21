@@ -783,18 +783,7 @@ void EmplaceBounded(absl::flat_hash_map<UPID, TValue>* values, std::deque<UPID>*
 }
 
 CID ContainerIDFromCgroupPath(std::string_view cgroup_path) {
-  if (!absl::StrContains(cgroup_path, "kubepods")) {
-    return "";
-  }
-  for (std::string_view part : absl::StrSplit(cgroup_path, '/')) {
-    absl::ConsumeSuffix(&part, ".scope");
-    part = part.substr(part.rfind('-') + 1);
-    if (part.size() == 64 && std::all_of(part.begin(), part.end(),
-                                         [](unsigned char c) { return absl::ascii_isxdigit(c); })) {
-      return CID(part);
-    }
-  }
-  return "";
+  return ExtractContainerIDFromCgroupPath(cgroup_path);
 }
 
 }  // namespace

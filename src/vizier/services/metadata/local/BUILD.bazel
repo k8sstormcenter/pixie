@@ -20,12 +20,15 @@ package(default_visibility = [
     "//src/carnot:__subpackages__",
     "//src/experimental:__subpackages__",
     "//src/vizier:__subpackages__",
+    "//src/vizier/services/agent:__subpackages__",
 ])
 
 pl_cc_library(
     name = "cc_library",
     hdrs = ["local_metadata_service.h"],
     deps = [
+        "//src/common/system:cc_library",
+        "//src/common/uuid:cc_library",
         "//src/table_store:cc_library",
         "//src/vizier/services/metadata/metadatapb:service_pl_cc_proto",
         "@com_github_grpc_grpc//:grpc++",

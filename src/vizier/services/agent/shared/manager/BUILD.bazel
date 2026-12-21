@@ -43,6 +43,7 @@ pl_cc_library(
         "//src/vizier/messages/messagespb:messages_pl_cc_proto",
         "//src/vizier/services/agent/shared/base:cc_library",
         "//third_party:natsc",
+        "@boringssl//:crypto",
         "@com_github_arun11299_cpp_jwt//:cpp_jwt",
         "@com_github_cameron314_concurrentqueue//:concurrentqueue",
         "@com_github_grpc_grpc//:grpc++",

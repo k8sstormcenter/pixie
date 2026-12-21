@@ -25,6 +25,7 @@ import (
 	"net"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1119,4 +1120,39 @@ func Test_Server_ConvertLabelsToPods(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.True(t, proto.Equal(program, expected), fmt.Sprintf("expect: %s\nactual: %s", expected, program))
+}
+
+func TestMessageBusAndServer_IsReady(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	nc, cleanup := testingutils.MustStartTestNATS(t)
+	defer cleanup()
+
+	mockAgtMgr := mock_agent.NewMockManager(ctrl)
+	mockAgtMgr.EXPECT().GetActiveAgents().Return(nil, nil).AnyTimes()
+
+	var isLeader atomic.Bool
+	mc, err := controllers.NewMessageBusController(nc, mockAgtMgr, nil, nil, &isLeader)
+	require.NoError(t, err)
+
+	mdEnv, err := metadataenv.New("vizier")
+	require.NoError(t, err)
+	svr := controllers.NewServer(mdEnv, nil, nil, mockAgtMgr, nil)
+	assert.False(t, svr.IsReady())
+
+	svr.SetReadyFunc(mc.IsReady)
+	// Not leader yet -> IsReady must be false even though NATS is connected and subscribed.
+	assert.False(t, mc.IsReady())
+	assert.False(t, svr.IsReady())
+
+	// Acquire leadership -> IsReady becomes true.
+	isLeader.Store(true)
+	assert.True(t, mc.IsReady())
+	assert.True(t, svr.IsReady())
+
+	// Closing message bus invalidates UpdateAgent subscription and NATS connection -> IsReady becomes false.
+	mc.Close()
+	assert.False(t, mc.IsReady())
+	assert.False(t, svr.IsReady())
 }

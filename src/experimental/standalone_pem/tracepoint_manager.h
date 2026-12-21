@@ -20,12 +20,14 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <sole.hpp>
 
 #include "src/stirling/source_connectors/dynamic_tracer/dynamic_tracing/ir/logicalpb/logical.pb.h"
 #include "src/stirling/stirling.h"
 #include "src/vizier/services/agent/shared/manager/manager.h"
+#include "src/vizier/services/metadata/local/local_metadata_service.h"
 
 namespace px {
 namespace vizier {
@@ -36,6 +38,7 @@ struct TracepointInfo {
   sole::uuid id;
   statuspb::LifeCycleState expected_state;
   statuspb::LifeCycleState current_state;
+  Status status = Status::OK();
   std::chrono::time_point<std::chrono::steady_clock> last_updated_at;
 };
 
@@ -55,6 +58,7 @@ class TracepointManager {
   Status RegisterTracepoint(stirling::dynamic_tracing::ir::logical::TracepointDeployment* program,
                             sole::uuid id);
   TracepointInfo* GetTracepoint(std::string name);
+  std::vector<services::metadata::TracepointStatusEntry> GetAllTracepoints() const;
 
  private:
   // The tracepoint Monitor that is responsible for watching and updating the state of

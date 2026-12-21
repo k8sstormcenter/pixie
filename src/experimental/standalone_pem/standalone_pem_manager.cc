@@ -20,6 +20,8 @@
 #include <string>
 #include <utility>
 
+#include "src/common/system/config.h"
+#include "src/common/system/kernel_version.h"
 #include "src/experimental/standalone_pem/sink_server.h"
 #include "src/experimental/standalone_pem/standalone_pem_manager.h"
 #include "src/experimental/standalone_pem/vizier_server.h"
@@ -50,6 +52,12 @@ DEFINE_int32(table_store_proc_exit_events_limit_bytes,
              gflags::Int32FromEnv("PL_TABLE_STORE_PROC_EXIT_EVENTS_LIMIT_BYTES", 10 * 1024 * 1024),
              "The maximum amount of data to store in the proc_exit_events table.");
 
+DEFINE_string(standalone_otel_endpoint, gflags::StringFromEnv("PL_STANDALONE_OTEL_ENDPOINT", ""),
+              "Optional OTel collector gRPC endpoint for standalone PEM script exports.");
+
+DEFINE_bool(standalone_otel_insecure, gflags::BoolFromEnv("PL_STANDALONE_OTEL_INSECURE", true),
+            "Whether to connect to the standalone OTel collector endpoint without TLS.");
+
 namespace px {
 namespace vizier {
 namespace agent {
@@ -73,7 +81,10 @@ StandalonePEMManager::StandalonePEMManager(sole::uuid agent_id, std::string_view
       api_(std::make_unique<px::event::APIImpl>(time_system_.get())),
       dispatcher_(api_->AllocateDispatcher("manager")),
       table_store_(std::make_shared<table_store::TableStore>()),
-      func_context_(this, /* mds_stub= */ nullptr, /* mdtp_stub= */ nullptr,
+      metadata_grpc_server_(
+          std::make_unique<services::metadata::LocalMetadataGRPCServer>(table_store_.get())),
+      func_context_(this, metadata_grpc_server_->StubGenerator(),
+                    metadata_grpc_server_->MdtpStubGenerator(""),
                     /* cronscript_stub= */ nullptr, table_store_, [](grpc::ClientContext*) {}),
       stirling_(px::stirling::Stirling::Create(px::stirling::CreateSourceRegistryFromFlag())),
       results_sink_server_(std::make_unique<StandaloneGRPCResultSinkServer>()) {
@@ -83,6 +94,18 @@ StandalonePEMManager::StandalonePEMManager(sole::uuid agent_id, std::string_view
   info_.pid = getpid();
   info_.host_ip = host_ip;
   info_.hostname = hostname_or_s.ConsumeValueOrDie();
+
+  services::metadata::LocalAgentInfo local_agent_info;
+  local_agent_info.agent_id = info_.agent_id;
+  local_agent_info.hostname = info_.hostname;
+  local_agent_info.pod_name = info_.hostname;
+  local_agent_info.host_ip = info_.host_ip;
+  auto kernel_version_or_s = px::system::GetKernelVersion();
+  if (kernel_version_or_s.ok()) {
+    local_agent_info.kernel_info.version = kernel_version_or_s.ConsumeValueOrDie();
+  }
+  local_agent_info.kernel_info.kernel_headers_installed = true;
+  metadata_grpc_server_->SetAgentInfo(std::move(local_agent_info));
 
   // Register Vizier specific and carnot builtin functions.
   auto func_registry = std::make_unique<px::carnot::udf::Registry>("vizier_func_registry");
@@ -108,6 +131,8 @@ StandalonePEMManager::StandalonePEMManager(sole::uuid agent_id, std::string_view
 
   tracepoint_manager_ =
       std::make_unique<TracepointManager>(dispatcher_.get(), stirling_.get(), table_store_.get());
+  metadata_grpc_server_->SetTracepointStatusCallback(
+      [this]() { return tracepoint_manager_->GetAllTracepoints(); });
   // Force Metadata Update.
   ECHECK_OK(mds_manager_->PerformMetadataStateUpdate());
 }
@@ -137,9 +162,31 @@ Status StandalonePEMManager::Init() {
     ECHECK_OK(mds_manager_->PerformMetadataStateUpdate());
     if (metadata_update_timer_) {
       metadata_update_timer_->EnableTimer(update_period);
+
+  // Register the clock converter update timer.
+  clock_converter_timer_ = dispatcher_->CreateTimer([this]() {
+    auto clock_converter = px::system::Config::GetInstance().clock_converter();
+    clock_converter->Update();
+    if (clock_converter_timer_) {
+      clock_converter_timer_->EnableTimer(clock_converter->UpdatePeriod());
+    }
+  });
+  clock_converter_timer_->EnableTimer(
+      px::system::Config::GetInstance().clock_converter()->UpdatePeriod());
     }
   });
   metadata_update_timer_->EnableTimer(update_period);
+
+  // Register the clock converter update timer.
+  clock_converter_timer_ = dispatcher_->CreateTimer([this]() {
+    auto clock_converter = px::system::Config::GetInstance().clock_converter();
+    clock_converter->Update();
+    if (clock_converter_timer_) {
+      clock_converter_timer_->EnableTimer(clock_converter->UpdatePeriod());
+    }
+  });
+  clock_converter_timer_->EnableTimer(
+      px::system::Config::GetInstance().clock_converter()->UpdatePeriod());
 
   carnot_->RegisterAgentMetadataCallback(
       std::bind(&px::md::AgentMetadataStateManager::CurrentAgentMetadataState, mds_manager_.get()));
@@ -251,6 +298,7 @@ Status StandalonePEMManager::Stop(std::chrono::milliseconds timeout) {
   }
 
   vizier_grpc_server_->Stop();
+  metadata_grpc_server_->Stop();
   return s;
 }
 

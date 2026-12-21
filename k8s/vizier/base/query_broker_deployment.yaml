@@ -68,6 +68,14 @@ spec:
             secretKeyRef:
               key: jwt-signing-key
               name: pl-cluster-secrets
+        - name: PL_VIZIER_ID
+          valueFrom:
+            secretKeyRef:
+              key: cluster-id
+              name: pl-cluster-secrets
+              optional: true
+        - name: PL_P2_CALLER_TOKEN_FILE
+          value: "/var/run/secrets/px-soc/token"
         - name: PL_POD_IP_ADDRESS
           valueFrom:
             fieldRef:
@@ -100,11 +108,21 @@ spec:
         - mountPath: /clickhouse-certs
           name: clickhouse-certs
           readOnly: true
+        - mountPath: /var/run/secrets/px-soc
+          name: px-soc-token
+          readOnly: true
         livenessProbe:
           httpGet:
             scheme: HTTPS
             path: /healthz
             port: 50300
+        readinessProbe:
+          httpGet:
+            scheme: HTTPS
+            path: /readyz
+            port: 50300
+          initialDelaySeconds: 1
+          periodSeconds: 2
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -128,6 +146,13 @@ spec:
         secret:
           secretName: clickhouse-client-tls
           optional: true
+      - name: px-soc-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              audience: px-soc
+              expirationSeconds: 600
+              path: token
       - name: envoy-yaml
         configMap:
           name: proxy-envoy-config

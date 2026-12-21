@@ -30,7 +30,6 @@ pl_cc_library(
         ],
     ),
     hdrs = glob(["*.h"]),
-    tags = ["manual"],
     deps = [
         "//src/api/proto/vizierpb:vizier_pl_cc_proto",
         "//src/carnot",
@@ -50,6 +49,7 @@ pl_cc_library(
         "//src/vizier/funcs:cc_library",
         "//src/vizier/funcs/context:cc_library",
         "//src/vizier/services/agent/shared/base:cc_library",
+        "//src/vizier/services/agent/shared/vizier_results:cc_library",
         "//src/vizier/services/metadata/local:cc_library",
         "@com_github_grpc_grpc//:grpc++",
     ],
@@ -59,7 +59,6 @@ pl_cc_binary(
     name = "standalone_pem",
     srcs = ["standalone_pem_main.cc"],
     stamp = -1,
-    tags = ["manual"],
     deps = [
         ":cc_library",
         "//src/common/signal:cc_library",
@@ -79,6 +78,7 @@ cc_image(
     base = ":standalone_pem_base_image",
     binary = ":standalone_pem",
     visibility = [
+        "//k8s:__subpackages__",
         "//src/vizier:__subpackages__",
     ],
 )

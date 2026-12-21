@@ -20,10 +20,17 @@ package controllers_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,7 +56,9 @@ import (
 	"px.dev/pixie/src/cloud/vzmgr/vzmgrpb"
 	"px.dev/pixie/src/shared/cvmsgspb"
 	"px.dev/pixie/src/shared/k8s/metadatapb"
+	"px.dev/pixie/src/shared/p2filter"
 	"px.dev/pixie/src/shared/services/authcontext"
+	"px.dev/pixie/src/shared/services/jwtpb"
 	"px.dev/pixie/src/shared/services/pgtest"
 	srvutils "px.dev/pixie/src/shared/services/utils"
 	"px.dev/pixie/src/utils"
@@ -97,18 +106,25 @@ func TestMain(m *testing.M) {
 	os.Exit(0)
 }
 
-var db *sqlx.DB
+var (
+	db         *sqlx.DB
+	dbSetupErr error
+)
 
 func testMain(m *testing.M) error {
 	viper.Set("jwt_signing_key", "key0")
 	s := bindata.Resource(schema.AssetNames(), schema.Asset)
 	testDB, teardown, err := pgtest.SetupTestDB(s)
 	if err != nil {
-		return fmt.Errorf("failed to start test database: %w", err)
+		if os.Getenv("CI") != "" || os.Getenv("TEST_TMPDIR") != "" {
+			return fmt.Errorf("failed to start test database: %w", err)
+		}
+		dbSetupErr = err
+		fmt.Fprintf(os.Stderr, "Skipping docker postgres test DB setup outside CI: %v\n", err)
+	} else {
+		defer teardown()
+		db = testDB
 	}
-
-	defer teardown()
-	db = testDB
 
 	if c := m.Run(); c != 0 {
 		return fmt.Errorf("some tests failed with code: %d", c)
@@ -116,7 +132,16 @@ func testMain(m *testing.M) error {
 	return nil
 }
 
-func mustLoadTestData(db *sqlx.DB) {
+func requireTestDB(t *testing.T) {
+	t.Helper()
+	if db == nil {
+		t.Skipf("postgres test DB unavailable outside CI: %v", dbSetupErr)
+	}
+}
+
+func mustLoadTestData(t *testing.T, db *sqlx.DB) {
+	t.Helper()
+	requireTestDB(t)
 	db.MustExec(`DELETE FROM vizier_cluster_info`)
 	db.MustExec(`DELETE FROM vizier_cluster`)
 
@@ -166,7 +191,7 @@ func CreateTestContext() context.Context {
 }
 
 func TestServer_GetViziersByOrg(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -229,7 +254,7 @@ func TestServer_GetViziersByOrg(t *testing.T) {
 }
 
 func TestServer_GetVizierInfo(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -264,7 +289,7 @@ func TestServer_GetVizierInfo(t *testing.T) {
 }
 
 func TestServer_GetVizierInfos(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -294,27 +319,309 @@ func TestServer_GetVizierInfos(t *testing.T) {
 }
 
 func TestServer_GetVizierConnectionInfo(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 	viper.Set("domain_name", "withpixie.ai")
+	t.Cleanup(func() {
+		viper.Set("cloud_capability_signing_key", "")
+	})
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
+	const clusterIDStr = "123e4567-e89b-12d3-a456-426655440001"
 	s := controllers.New(db, "test", nil, nil)
-	resp, err := s.GetVizierConnectionInfo(CreateTestContext(), utils.ProtoFromUUIDStrOrNil("123e4567-e89b-12d3-a456-426655440001"))
+
+	t.Run("preserves_user_claims_without_cloud_capability_key", func(t *testing.T) {
+		viper.Set("cloud_capability_signing_key", "")
+		sCtx := authcontext.New()
+		sCtx.Claims = srvutils.GenerateJWTForUser("user-sensitive-1", testAuthOrgID, "admin@test.com", time.Now().Add(time.Hour), "pixie")
+		sCtx.Claims.GetUserClaims().DataAccessRole = jwtpb.DATA_ACCESS_SENSITIVE
+		sCtx.Claims.GetUserClaims().OrgP2ScrubbingEnabled = false
+		ctx := authcontext.NewContext(context.Background(), sCtx)
+
+		resp, err := s.GetVizierConnectionInfo(ctx, utils.ProtoFromUUIDStrOrNil(clusterIDStr))
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.NotEmpty(t, resp.Token)
+
+		token, err := srvutils.ParseToken(resp.Token, "key0", "vizier")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"cluster"}, srvutils.GetScopes(token))
+		assert.Equal(t, clusterIDStr, srvutils.GetClusterID(token))
+
+		_, hasCloudCap := token.Get(p2filter.CloudCapabilityClaimKey)
+		assert.False(t, hasCloudCap)
+
+		// Verify query_broker AuthContext + ValidClaims accept the token and preserve UserClaims.
+		vzAuth := authcontext.New()
+		require.NoError(t, vzAuth.UseJWTAuth("key0", resp.Token, "vizier"))
+		assert.True(t, vzAuth.ValidClaims())
+		require.NotNil(t, vzAuth.Claims.GetUserClaims())
+		assert.Equal(t, "user-sensitive-1", vzAuth.Claims.GetUserClaims().UserID)
+		assert.Equal(t, testAuthOrgID, vzAuth.Claims.GetUserClaims().OrgID)
+		assert.Equal(t, "admin@test.com", vzAuth.Claims.GetUserClaims().Email)
+		assert.Equal(t, jwtpb.DATA_ACCESS_SENSITIVE, vzAuth.Claims.GetUserClaims().DataAccessRole)
+		assert.False(t, vzAuth.Claims.GetUserClaims().OrgP2ScrubbingEnabled)
+
+		// Fallback p2filter.Guard (no Cloud pubkey) authorizes sensitive access from preserved UserClaims.
+		fallbackGuard := p2filter.NewGuard([]byte("key0"))
+		d := fallbackGuard.Evaluate(resp.Token)
+		assert.False(t, d.Scrubbed)
+		assert.True(t, d.AuditedSensitiveAccess)
+		assert.Equal(t, "user-sensitive-1", d.UserID)
+	})
+
+	t.Run("attaches_verifiable_ed25519_px_cloud_cap_when_signing_key_configured", func(t *testing.T) {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		viper.Set("cloud_capability_signing_key", hex.EncodeToString(priv.Seed()))
+
+		// Case 1: Sensitive user with org scrubbing disabled.
+		sCtx := authcontext.New()
+		sCtx.Claims = srvutils.GenerateJWTForUser("user-forensic-1", testAuthOrgID, "forensic@test.com", time.Now().Add(time.Hour), "pixie")
+		sCtx.Claims.GetUserClaims().DataAccessRole = jwtpb.DATA_ACCESS_SENSITIVE
+		sCtx.Claims.GetUserClaims().OrgP2ScrubbingEnabled = false
+		ctx := authcontext.NewContext(context.Background(), sCtx)
+
+		resp, err := s.GetVizierConnectionInfo(ctx, utils.ProtoFromUUIDStrOrNil(clusterIDStr))
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+
+		token, err := srvutils.ParseToken(resp.Token, "key0", "vizier")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"cluster"}, srvutils.GetScopes(token))
+
+		rawCapVal, ok := token.Get(p2filter.CloudCapabilityClaimKey)
+		require.True(t, ok)
+		rawCap, ok := rawCapVal.(string)
+		require.True(t, ok)
+		require.NotEmpty(t, rawCap)
+
+		capClaims, err := p2filter.VerifyCloudCapability(rawCap, pub, clusterIDStr, time.Now())
+		require.NoError(t, err)
+		assert.Equal(t, "user-forensic-1", capClaims.Sub)
+		assert.Equal(t, testAuthOrgID, capClaims.OrgID)
+		assert.Equal(t, clusterIDStr, capClaims.ClusterID)
+		assert.Equal(t, jwtpb.DATA_ACCESS_SENSITIVE.String(), capClaims.Role)
+		assert.False(t, capClaims.OrgScrub)
+		assert.Greater(t, capClaims.Exp, time.Now().Unix())
+
+		cloudGuard := p2filter.NewGuard(
+			[]byte("key0"),
+			p2filter.WithCloudCapabilityPublicKey(pub),
+			p2filter.WithClusterID(clusterIDStr),
+		)
+		d := cloudGuard.Evaluate(resp.Token)
+		assert.False(t, d.Scrubbed)
+		assert.True(t, d.AuditedSensitiveAccess)
+		assert.Equal(t, "user-forensic-1", d.UserID)
+
+		// Case 2: Everyday debug user or org scrubbing enabled -> scrubbed even with valid Cloud signature.
+		sCtxEveryday := authcontext.New()
+		sCtxEveryday.Claims = srvutils.GenerateJWTForUser("user-dev-1", testAuthOrgID, "dev@test.com", time.Now().Add(time.Hour), "pixie")
+		sCtxEveryday.Claims.GetUserClaims().DataAccessRole = jwtpb.DATA_ACCESS_EVERYDAY_DEBUG
+		sCtxEveryday.Claims.GetUserClaims().OrgP2ScrubbingEnabled = true
+		respEveryday, err := s.GetVizierConnectionInfo(authcontext.NewContext(context.Background(), sCtxEveryday), utils.ProtoFromUUIDStrOrNil(clusterIDStr))
+		require.NoError(t, err)
+
+		dEveryday := cloudGuard.Evaluate(respEveryday.Token)
+		assert.True(t, dEveryday.Scrubbed)
+		assert.Equal(t, "insufficient_data_access_role", dEveryday.Reason)
+	})
+}
+
+var registerStubDriverOnce sync.Once
+
+type stubConnInfoDriver struct {
+	clusterID string
+	orgID     string
+	saltedKey string
+}
+
+type stubConn struct{ d *stubConnInfoDriver }
+type stubStmt struct {
+	d     *stubConnInfoDriver
+	query string
+}
+type stubRows struct {
+	cols []string
+	vals [][]driver.Value
+	idx  int
+}
+
+func (d *stubConnInfoDriver) Open(string) (driver.Conn, error) { return &stubConn{d: d}, nil }
+func (c *stubConn) Prepare(query string) (driver.Stmt, error) {
+	return &stubStmt{d: c.d, query: query}, nil
+}
+func (c *stubConn) Close() error              { return nil }
+func (c *stubConn) Begin() (driver.Tx, error) { return nil, fmt.Errorf("unsupported") }
+func (s *stubStmt) Close() error              { return nil }
+func (s *stubStmt) NumInput() int             { return -1 }
+func (s *stubStmt) Exec([]driver.Value) (driver.Result, error) {
+	return nil, fmt.Errorf("unsupported")
+}
+func (s *stubStmt) Query(args []driver.Value) (driver.Rows, error) {
+	switch {
+	case strings.Contains(s.query, "SELECT EXISTS"):
+		gotCluster := fmt.Sprint(args[0])
+		gotOrg := fmt.Sprint(args[1])
+		exists := gotCluster == s.d.clusterID && gotOrg == s.d.orgID
+		return &stubRows{cols: []string{"exists"}, vals: [][]driver.Value{{exists}}}, nil
+	case strings.Contains(s.query, "jwt_signing_key"):
+		gotCluster := fmt.Sprint(args[0])
+		if gotCluster != s.d.clusterID {
+			return &stubRows{cols: []string{"jwt_signing_key"}}, nil
+		}
+		return &stubRows{cols: []string{"jwt_signing_key"}, vals: [][]driver.Value{{s.d.saltedKey}}}, nil
+	default:
+		return nil, fmt.Errorf("unexpected query: %s", s.query)
+	}
+}
+func (r *stubRows) Columns() []string { return r.cols }
+func (r *stubRows) Close() error      { return nil }
+func (r *stubRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.vals) {
+		return io.EOF
+	}
+	copy(dest, r.vals[r.idx])
+	r.idx++
+	return nil
+}
+
+var activeStubDriver = &stubConnInfoDriver{}
+
+func newStubConnInfoSQLX(t *testing.T, clusterID, orgID, rawJWTKey string) *sqlx.DB {
+	t.Helper()
+	registerStubDriverOnce.Do(func() {
+		sql.Register("vzmgr_conninfo_stub", activeStubDriver)
+	})
+	activeStubDriver.clusterID = clusterID
+	activeStubDriver.orgID = orgID
+	activeStubDriver.saltedKey = "0123456789" + rawJWTKey
+	rawDB, err := sql.Open("vzmgr_conninfo_stub", "")
 	require.NoError(t, err)
-	require.NotNil(t, resp)
+	t.Cleanup(func() { _ = rawDB.Close() })
+	return sqlx.NewDb(rawDB, "postgres")
+}
 
-	assert.NotNil(t, resp.Token)
+func TestServer_GetVizierConnectionInfo_ChainOfTrust(t *testing.T) {
+	const (
+		clusterIDStr = "123e4567-e89b-12d3-a456-426655440001"
+		clusterKey   = "cluster-hs256-signing-key-32bytes"
+	)
+	stubDB := newStubConnInfoSQLX(t, clusterIDStr, testAuthOrgID, clusterKey)
+	s := controllers.New(stubDB, "test", nil, nil)
+	t.Cleanup(func() {
+		viper.Set("cloud_capability_signing_key", "")
+	})
 
-	token, err := srvutils.ParseToken(resp.Token, "key0", "vizier")
-	require.NoError(t, err)
+	t.Run("preserves_user_claims_for_query_broker_fallback", func(t *testing.T) {
+		viper.Set("cloud_capability_signing_key", "")
+		sCtx := authcontext.New()
+		sCtx.Claims = srvutils.GenerateJWTForUser("user-sensitive-1", testAuthOrgID, "admin@test.com", time.Now().Add(time.Hour), "pixie")
+		sCtx.Claims.GetUserClaims().DataAccessRole = jwtpb.DATA_ACCESS_SENSITIVE
+		sCtx.Claims.GetUserClaims().OrgP2ScrubbingEnabled = false
 
-	assert.Equal(t, []string{"cluster"}, srvutils.GetScopes(token))
+		resp, err := s.GetVizierConnectionInfo(authcontext.NewContext(context.Background(), sCtx), utils.ProtoFromUUIDStrOrNil(clusterIDStr))
+		require.NoError(t, err)
+		require.NotEmpty(t, resp.Token)
+
+		tok, err := srvutils.ParseToken(resp.Token, clusterKey, "vizier")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"cluster"}, srvutils.GetScopes(tok))
+		assert.Equal(t, clusterIDStr, srvutils.GetClusterID(tok))
+		_, hasCap := tok.Get(p2filter.CloudCapabilityClaimKey)
+		assert.False(t, hasCap)
+
+		vzAuth := authcontext.New()
+		require.NoError(t, vzAuth.UseJWTAuth(clusterKey, resp.Token, "vizier"))
+		assert.True(t, vzAuth.ValidClaims())
+		require.NotNil(t, vzAuth.Claims.GetUserClaims())
+		assert.Equal(t, "user-sensitive-1", vzAuth.Claims.GetUserClaims().UserID)
+		assert.Equal(t, testAuthOrgID, vzAuth.Claims.GetUserClaims().OrgID)
+		assert.Equal(t, jwtpb.DATA_ACCESS_SENSITIVE, vzAuth.Claims.GetUserClaims().DataAccessRole)
+		assert.False(t, vzAuth.Claims.GetUserClaims().OrgP2ScrubbingEnabled)
+
+		fallbackGuard := p2filter.NewGuard([]byte(clusterKey))
+		d := fallbackGuard.Evaluate(resp.Token)
+		assert.False(t, d.Scrubbed)
+		assert.True(t, d.AuditedSensitiveAccess)
+		assert.Equal(t, "user-sensitive-1", d.UserID)
+	})
+
+	t.Run("signs_ed25519_px_cloud_cap_and_defeats_hs256_forgery", func(t *testing.T) {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		viper.Set("cloud_capability_signing_key", hex.EncodeToString(priv.Seed()))
+
+		sCtx := authcontext.New()
+		sCtx.Claims = srvutils.GenerateJWTForUser("user-forensic-1", testAuthOrgID, "forensic@test.com", time.Now().Add(time.Hour), "pixie")
+		sCtx.Claims.GetUserClaims().DataAccessRole = jwtpb.DATA_ACCESS_SENSITIVE
+		sCtx.Claims.GetUserClaims().OrgP2ScrubbingEnabled = false
+
+		resp, err := s.GetVizierConnectionInfo(authcontext.NewContext(context.Background(), sCtx), utils.ProtoFromUUIDStrOrNil(clusterIDStr))
+		require.NoError(t, err)
+		require.NotEmpty(t, resp.Token)
+
+		tok, err := srvutils.ParseToken(resp.Token, clusterKey, "vizier")
+		require.NoError(t, err)
+		rawCapVal, ok := tok.Get(p2filter.CloudCapabilityClaimKey)
+		require.True(t, ok)
+		rawCap, ok := rawCapVal.(string)
+		require.True(t, ok)
+
+		verifiedCap, err := p2filter.VerifyCloudCapability(rawCap, pub, clusterIDStr, time.Now())
+		require.NoError(t, err)
+		assert.Equal(t, "user-forensic-1", verifiedCap.Sub)
+		assert.Equal(t, testAuthOrgID, verifiedCap.OrgID)
+		assert.Equal(t, clusterIDStr, verifiedCap.ClusterID)
+		assert.Equal(t, jwtpb.DATA_ACCESS_SENSITIVE.String(), verifiedCap.Role)
+		assert.False(t, verifiedCap.OrgScrub)
+
+		cloudGuard := p2filter.NewGuard(
+			[]byte(clusterKey),
+			p2filter.WithCloudCapabilityPublicKey(pub),
+			p2filter.WithClusterID(clusterIDStr),
+		)
+		d := cloudGuard.Evaluate(resp.Token)
+		assert.False(t, d.Scrubbed)
+		assert.True(t, d.AuditedSensitiveAccess)
+		assert.Equal(t, "user-forensic-1", d.UserID)
+
+		// Forged HS256 JWT signed with stolen clusterKey (pl-cluster-secrets) without Cloud Ed25519 key fails closed!
+		forgedClaims := srvutils.GenerateJWTForUser("attacker", testAuthOrgID, "evil@test.com", time.Now().Add(time.Hour), "vizier")
+		forgedClaims.GetUserClaims().DataAccessRole = jwtpb.DATA_ACCESS_SENSITIVE
+		forgedClaims.GetUserClaims().OrgP2ScrubbingEnabled = false
+		forgedTok, err := srvutils.SignJWTClaims(forgedClaims, clusterKey)
+		require.NoError(t, err)
+		forgedDecision := cloudGuard.Evaluate(forgedTok)
+		assert.True(t, forgedDecision.Scrubbed)
+		assert.Equal(t, "missing_cloud_capability", forgedDecision.Reason)
+
+		// Everyday debug user signed by Cloud still scrubs.
+		sCtxDev := authcontext.New()
+		sCtxDev.Claims = srvutils.GenerateJWTForUser("user-dev-1", testAuthOrgID, "dev@test.com", time.Now().Add(time.Hour), "pixie")
+		sCtxDev.Claims.GetUserClaims().DataAccessRole = jwtpb.DATA_ACCESS_EVERYDAY_DEBUG
+		sCtxDev.Claims.GetUserClaims().OrgP2ScrubbingEnabled = false
+		respDev, err := s.GetVizierConnectionInfo(authcontext.NewContext(context.Background(), sCtxDev), utils.ProtoFromUUIDStrOrNil(clusterIDStr))
+		require.NoError(t, err)
+		devDecision := cloudGuard.Evaluate(respDev.Token)
+		assert.True(t, devDecision.Scrubbed)
+		assert.Equal(t, "insufficient_data_access_role", devDecision.Reason)
+	})
+
+	t.Run("malformed_cloud_capability_signing_key_returns_internal_error", func(t *testing.T) {
+		viper.Set("cloud_capability_signing_key", "not-a-valid-ed25519-key")
+		sCtx := authcontext.New()
+		sCtx.Claims = srvutils.GenerateJWTForUser("user-1", testAuthOrgID, "u@test.com", time.Now().Add(time.Hour), "pixie")
+		_, err := s.GetVizierConnectionInfo(authcontext.NewContext(context.Background(), sCtx), utils.ProtoFromUUIDStrOrNil(clusterIDStr))
+		require.Error(t, err)
+		assert.Equal(t, codes.Internal, status.Code(err))
+	})
 }
 
 func TestServer_VizierConnectedHealthy(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	nc, cleanup := testingutils.MustStartTestNATS(t)
 	defer cleanup()
@@ -379,7 +686,7 @@ func TestServer_VizierConnectedHealthy(t *testing.T) {
 }
 
 func TestServer_HandleVizierHeartbeat(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -581,7 +888,7 @@ func TestServer_HandleVizierHeartbeat(t *testing.T) {
 }
 
 func TestServer_UpdateOrInstallVizier(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -619,7 +926,7 @@ func TestServer_UpdateOrInstallVizier(t *testing.T) {
 }
 
 func TestServer_GetViziersByShard(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	s := controllers.New(db, "test", nil, nil)
 
@@ -745,7 +1052,7 @@ func TestServer_GetViziersByShard(t *testing.T) {
 }
 
 func TestServer_ProvisionOrClaimVizier(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	s := controllers.New(db, "test", nil, nil)
 	// TODO(zasgar): We need to make user IDS make sense.
@@ -795,7 +1102,7 @@ func TestServer_ProvisionOrClaimVizierWIthExistingUID(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mustLoadTestData(db)
+			mustLoadTestData(t, db)
 
 			s := controllers.New(db, "test", nil, nil)
 			userID := uuid.Must(uuid.NewV4())
@@ -811,7 +1118,7 @@ func TestServer_ProvisionOrClaimVizierWIthExistingUID(t *testing.T) {
 }
 
 func TestServer_ProvisionOrClaimVizier_WithExistingActiveUID(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	s := controllers.New(db, "test", nil, nil)
 	userID := uuid.Must(uuid.NewV4())
@@ -824,7 +1131,7 @@ func TestServer_ProvisionOrClaimVizier_WithExistingActiveUID(t *testing.T) {
 }
 
 func TestServer_ProvisionOrClaimVizier_WithNewCluster(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	s := controllers.New(db, "test", nil, nil)
 	userID := uuid.Must(uuid.NewV4())
@@ -837,7 +1144,7 @@ func TestServer_ProvisionOrClaimVizier_WithNewCluster(t *testing.T) {
 }
 
 func TestServer_ProvisionOrClaimVizier_WithExistingName(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	s := controllers.New(db, "test", nil, nil)
 	userID := uuid.Must(uuid.NewV4())
@@ -851,7 +1158,7 @@ func TestServer_ProvisionOrClaimVizier_WithExistingName(t *testing.T) {
 }
 
 func TestServer_GetOrgFromVizier(t *testing.T) {
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	s := controllers.New(db, "test", nil, nil)
 	resp, err := s.GetOrgFromVizier(CreateTestContext(), utils.ProtoFromUUIDStrOrNil("123e4567-e89b-12d3-a456-426655440000"))

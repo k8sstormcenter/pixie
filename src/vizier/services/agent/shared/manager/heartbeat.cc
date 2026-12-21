@@ -53,6 +53,11 @@ HeartbeatMessageHandler::HeartbeatMessageHandler(Dispatcher* d,
 void HeartbeatMessageHandler::DisableHeartbeats() {
   last_metadata_epoch_id_ = 0;
   sent_schema_ = false;
+  pending_schema_seq_num_ = -1;
+  heartbeat_info_.last_ackd_seq_num = heartbeat_info_.last_sent_seq_num;
+  if (relation_info_manager_ != nullptr) {
+    relation_info_manager_->ResetSchemaAck();
+  }
   heartbeat_send_timer_->DisableTimer();
   heartbeat_watchdog_timer_->DisableTimer();
 }
@@ -103,6 +108,7 @@ Status HeartbeatMessageHandler::SendHeartbeatInternal() {
   if (agent_info()->capabilities.collects_data() &&
       (!sent_schema_ || relation_info_manager_->has_updates())) {
     sent_schema_ = true;
+    pending_schema_seq_num_ = heartbeat_info_.last_sent_seq_num;
     relation_info_manager_->AddSchemaToUpdateInfo(update_info);
   }
 
@@ -134,7 +140,16 @@ void HeartbeatMessageHandler::HeartbeatWatchdog() {
 Status HeartbeatMessageHandler::HandleMessage(std::unique_ptr<messages::VizierMessage> msg) {
   CHECK(msg->has_heartbeat_ack());
   auto ack = msg->heartbeat_ack();
+  if (ack.sequence_number() > heartbeat_info_.last_sent_seq_num ||
+      ack.sequence_number() < heartbeat_info_.last_ackd_seq_num) {
+    return Status::OK();
+  }
   heartbeat_info_.last_ackd_seq_num = ack.sequence_number();
+  if (pending_schema_seq_num_ >= 0 && ack.sequence_number() >= pending_schema_seq_num_ &&
+      relation_info_manager_ != nullptr) {
+    relation_info_manager_->AckSchemaUpdates();
+    pending_schema_seq_num_ = -1;
+  }
 
   auto time_delta = time_source_.MonotonicTime() - heartbeat_info_.last_heartbeat_send_time_;
   heartbeat_latency_moving_average_ =

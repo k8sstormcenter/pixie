@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <absl/base/internal/spinlock.h>
+#include "src/common/system/proc_pid_path.h"
 #include "src/shared/metadata/state_manager.h"
 
 DEFINE_int64(mds_dead_pid_retention_time_s,
@@ -101,13 +102,19 @@ Status AgentMetadataStateManagerImpl::PerformMetadataStateUpdate() {
 
   // Get timestamp so all updates happen at the same timestamp.
   int64_t ts = agent_metadata_state_->current_time();
-  PX_RETURN_IF_ERROR(
-      ApplyK8sUpdates(ts, shadow_state.get(), metadata_filter_, &incoming_k8s_updates_));
+  const bool standalone_mode = standalone_mode_.load(std::memory_order_relaxed);
+  PX_RETURN_IF_ERROR(ApplyK8sUpdates(ts, shadow_state.get(), metadata_filter_,
+                                     &incoming_k8s_updates_, standalone_mode));
 
   if (collects_data_) {
-    // Update PID information.
-    PX_RETURN_IF_ERROR(
-        ProcessPIDUpdates(ts, proc_parser_, shadow_state.get(), md_reader_.get(), &pid_updates_));
+    auto* out_pid_updates = standalone_mode ? nullptr : &pid_updates_;
+    if (standalone_mode && shadow_state->k8s_metadata_state()->containers_by_id().empty()) {
+      UpdateStandalonePIDs(ts, proc_parser_, shadow_state.get(), out_pid_updates);
+    } else {
+      // Update PID information.
+      PX_RETURN_IF_ERROR(ProcessPIDUpdates(ts, proc_parser_, shadow_state.get(), md_reader_.get(),
+                                           out_pid_updates));
+    }
   }
   ApplyProcessParents(shadow_state.get(), &process_parents_);
   ApplyProcessCgroups(shadow_state.get(), &process_cgroups_);
@@ -123,6 +130,12 @@ Status AgentMetadataStateManagerImpl::PerformMetadataStateUpdate() {
       shadow_state->k8s_metadata_state()->set_pod_cidrs(std::move(pod_cidrs_.value()));
       pod_cidrs_.reset();
     }
+  }
+
+  if (standalone_mode && shadow_state->k8s_metadata_state()->pod_cidrs().empty()) {
+    CIDRBlock fallback_pod_cidr;
+    PX_RETURN_IF_ERROR(ParseCIDRBlock("0.0.0.1/32", &fallback_pod_cidr));
+    shadow_state->k8s_metadata_state()->set_pod_cidrs({fallback_pod_cidr});
   }
 
   if (epoch_id % kEpochsBetweenPIDLivenessSweep == 0) {
@@ -171,9 +184,52 @@ Status AgentMetadataStateManagerImpl::PerformMetadataStateUpdate() {
   return Status::OK();
 }
 
+namespace {
+
+void ApplyStandaloneNodePodCIDRs(const NodeUpdate& update, AgentMetadataState* state) {
+  if (update.stop_timestamp_ns() != 0) {
+    return;
+  }
+  std::vector<CIDRBlock> node_cidrs;
+  for (const auto& cidr_str : update.pod_cidrs()) {
+    CIDRBlock cidr;
+    if (ParseCIDRBlock(cidr_str, &cidr).ok()) {
+      node_cidrs.push_back(cidr);
+    }
+  }
+  if (node_cidrs.empty() && !update.pod_cidr().empty()) {
+    CIDRBlock cidr;
+    if (ParseCIDRBlock(update.pod_cidr(), &cidr).ok()) {
+      node_cidrs.push_back(cidr);
+    }
+  }
+  if (node_cidrs.empty()) {
+    return;
+  }
+
+  CIDRBlock fallback_cidr;
+  const bool has_fallback = ParseCIDRBlock("0.0.0.1/32", &fallback_cidr).ok();
+  std::vector<CIDRBlock> merged;
+  for (const auto& existing : state->k8s_metadata_state()->pod_cidrs()) {
+    if (has_fallback && existing == fallback_cidr) {
+      continue;
+    }
+    merged.push_back(existing);
+  }
+  for (const auto& cidr : node_cidrs) {
+    if (std::find(merged.begin(), merged.end(), cidr) == merged.end()) {
+      merged.push_back(cidr);
+    }
+  }
+  state->k8s_metadata_state()->set_pod_cidrs(std::move(merged));
+}
+
+}  // namespace
+
 Status ApplyK8sUpdates(
     int64_t ts, AgentMetadataState* state, AgentMetadataFilter* metadata_filter,
-    moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>>* updates) {
+    moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>>* updates,
+    bool standalone_mode) {
   std::unique_ptr<ResourceUpdate> update(nullptr);
   PX_UNUSED(ts);
 
@@ -196,6 +252,9 @@ Status ApplyK8sUpdates(
         break;
       case ResourceUpdate::kNodeUpdate:
         PX_RETURN_IF_ERROR(HandleNodeUpdate(update->node_update(), state, metadata_filter));
+        if (standalone_mode) {
+          ApplyStandaloneNodePodCIDRs(update->node_update(), state);
+        }
         break;
       case ResourceUpdate::kReplicaSetUpdate:
         PX_RETURN_IF_ERROR(
@@ -214,16 +273,6 @@ Status ApplyK8sUpdates(
 }
 
 namespace {
-
-StatusOr<UPID> InitUPID(const system::ProcParser& proc_parser, uint32_t asid, uint32_t pid) {
-  PX_ASSIGN_OR_RETURN(int64_t pid_start_time, proc_parser.GetPIDStartTimeTicks(pid));
-  return UPID(asid, pid, pid_start_time);
-}
-
-StatusOr<UPID> InitParentUPID(const system::ProcParser& proc_parser, uint32_t asid, uint32_t pid) {
-  PX_ASSIGN_OR_RETURN(int32_t ppid, proc_parser.GetPPID(pid));
-  return InitUPID(proc_parser, asid, ppid);
-}
 
 void StopContainerActiveUPIDs(
     ContainerInfo* cinfo, int64_t stop_ts, AgentMetadataState* md,
@@ -254,7 +303,9 @@ void ProcessContainerPIDUpdates(
       md->MarkUPIDAsStopped(prev_upid, ts);
 
       // Push deletion events to the queue.
-      pid_updates->enqueue(std::make_unique<PIDTerminatedEvent>(prev_upid, ts));
+      if (pid_updates != nullptr) {
+        pid_updates->enqueue(std::make_unique<PIDTerminatedEvent>(prev_upid, ts));
+      }
 
       // Must use this style instead of `upids->erase(upids_iter++)`,
       // otherwise the iterator becomes invalid, causing potential seg-faults.
@@ -287,9 +338,47 @@ void ProcessContainerPIDUpdates(
     pid_info->set_parent_upid(InitParentUPID(proc_parser, md->asid(), upid.pid()).ValueOr(UPID()));
 
     // Push creation events to the queue.
-    pid_updates->enqueue(std::make_unique<PIDStartedEvent>(*pid_info));
+    if (pid_updates != nullptr) {
+      pid_updates->enqueue(std::make_unique<PIDStartedEvent>(*pid_info));
+    }
 
     md->AddUPID(upid, std::move(pid_info));
+  }
+}
+
+void UpdateStandalonePIDs(
+    int64_t ts, const system::ProcParser& proc_parser, AgentMetadataState* md,
+    moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>>* pid_updates) {
+  auto upids = ListUPIDs(px::system::proc_path(), md->asid());
+  std::vector<UPID> stopped_upids;
+  for (const UPID& up : md->upids()) {
+    if (!upids.contains(up)) {
+      stopped_upids.push_back(up);
+    }
+  }
+  for (const UPID& up : stopped_upids) {
+    md->MarkUPIDAsStopped(up, ts);
+    if (pid_updates != nullptr) {
+      pid_updates->enqueue(std::make_unique<PIDTerminatedEvent>(up, ts));
+    }
+  }
+
+  for (const UPID& up : upids) {
+    if (md->GetPIDByUPID(up) == nullptr) {
+      std::string exe_path = proc_parser.GetExePath(up.pid()).ValueOr("");
+      std::string cmdline = proc_parser.GetPIDCmdline(up.pid());
+      std::string cid = ExtractStandaloneContainerID(proc_parser, up.pid());
+      if (cid.empty()) {
+        cid = "unknown";
+      }
+      auto pid_info =
+          std::make_unique<PIDInfo>(up, std::move(exe_path), std::move(cmdline), std::move(cid));
+      pid_info->set_parent_upid(InitParentUPID(proc_parser, md->asid(), up.pid()).ValueOr(UPID()));
+      if (pid_updates != nullptr) {
+        pid_updates->enqueue(std::make_unique<PIDStartedEvent>(*pid_info));
+      }
+      md->AddUPID(up, std::move(pid_info));
+    }
   }
 }
 
@@ -423,20 +512,24 @@ std::string PrependK8sNamespace(std::string_view ns, std::string_view name) {
 Status HandlePodUpdate(const PodUpdate& update, AgentMetadataState* state,
                        AgentMetadataFilter* md_filter) {
   VLOG(2) << "Pod Update: " << update.DebugString();
-  PX_RETURN_IF_ERROR(md_filter->InsertEntity(MetadataType::POD_ID, update.uid()));
-  PX_RETURN_IF_ERROR(md_filter->InsertEntity(MetadataType::POD_NAME, update.name()));
-  PX_RETURN_IF_ERROR(md_filter->InsertEntity(
-      MetadataType::POD_NAME, PrependK8sNamespace(update.namespace_(), update.name())));
+  if (md_filter != nullptr) {
+    PX_RETURN_IF_ERROR(md_filter->InsertEntity(MetadataType::POD_ID, update.uid()));
+    PX_RETURN_IF_ERROR(md_filter->InsertEntity(MetadataType::POD_NAME, update.name()));
+    PX_RETURN_IF_ERROR(md_filter->InsertEntity(
+        MetadataType::POD_NAME, PrependK8sNamespace(update.namespace_(), update.name())));
+  }
   return state->k8s_metadata_state()->HandlePodUpdate(update);
 }
 
 Status HandleServiceUpdate(const ServiceUpdate& update, AgentMetadataState* state,
                            AgentMetadataFilter* md_filter) {
   VLOG(2) << "Service Update: " << update.DebugString();
-  PX_RETURN_IF_ERROR(md_filter->InsertEntity(MetadataType::SERVICE_ID, update.uid()));
-  PX_RETURN_IF_ERROR(md_filter->InsertEntity(MetadataType::SERVICE_NAME, update.name()));
-  PX_RETURN_IF_ERROR(md_filter->InsertEntity(
-      MetadataType::SERVICE_NAME, PrependK8sNamespace(update.namespace_(), update.name())));
+  if (md_filter != nullptr) {
+    PX_RETURN_IF_ERROR(md_filter->InsertEntity(MetadataType::SERVICE_ID, update.uid()));
+    PX_RETURN_IF_ERROR(md_filter->InsertEntity(MetadataType::SERVICE_NAME, update.name()));
+    PX_RETURN_IF_ERROR(md_filter->InsertEntity(
+        MetadataType::SERVICE_NAME, PrependK8sNamespace(update.namespace_(), update.name())));
+  }
 
   return state->k8s_metadata_state()->HandleServiceUpdate(update);
 }
@@ -444,7 +537,9 @@ Status HandleServiceUpdate(const ServiceUpdate& update, AgentMetadataState* stat
 Status HandleContainerUpdate(const ContainerUpdate& update, AgentMetadataState* state,
                              AgentMetadataFilter* md_filter) {
   VLOG(2) << "Container Update: " << update.DebugString();
-  PX_RETURN_IF_ERROR(md_filter->InsertEntity(MetadataType::CONTAINER_ID, update.cid()));
+  if (md_filter != nullptr) {
+    PX_RETURN_IF_ERROR(md_filter->InsertEntity(MetadataType::CONTAINER_ID, update.cid()));
+  }
   return state->k8s_metadata_state()->HandleContainerUpdate(update);
 }
 

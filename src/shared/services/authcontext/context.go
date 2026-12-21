@@ -48,9 +48,6 @@ func New() *AuthContext {
 }
 
 func isAllowedK8sBoundSAPath(path string) bool {
-	if path == "" {
-		return true
-	}
 	switch path {
 	case "/px.api.vizierpb.VizierService/ExecuteScript",
 		"/px.api.vizierpb.VizierService/HealthCheck":

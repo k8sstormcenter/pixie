@@ -28,6 +28,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,8 +42,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 
 	"px.dev/pixie/src/api/proto/vizierpb"
 	"px.dev/pixie/src/carnot/carnotpb"
@@ -52,7 +55,9 @@ import (
 	"px.dev/pixie/src/common/base/statuspb"
 	"px.dev/pixie/src/shared/p2filter"
 	"px.dev/pixie/src/shared/services/authcontext"
+	"px.dev/pixie/src/shared/services/env"
 	"px.dev/pixie/src/shared/services/jwtpb"
+	pxserver "px.dev/pixie/src/shared/services/server"
 	srvutils "px.dev/pixie/src/shared/services/utils"
 	"px.dev/pixie/src/vizier/services/metadata/metadatapb"
 	"px.dev/pixie/src/vizier/services/query_broker/controllers"
@@ -468,6 +473,7 @@ func TestBoundSATracepointDeploymentAndMetadataForwarding(t *testing.T) {
 
 	dxTok := signBoundES256JWT(t, ecKey, "k8s-sa-key", "system:serviceaccount:honey:dx-daemon", "px-soc")
 	aCtx := authcontext.New()
+	aCtx.Path = "/px.api.vizierpb.VizierService/ExecuteScript"
 	require.NoError(t, aCtx.UseJWTAuth(testSigningKey, dxTok, "vizier"))
 	assert.True(t, controllers.IsTracepointDeploymentAllowed(aCtx))
 
@@ -551,14 +557,70 @@ func TestBoundSATokenScopeRestriction(t *testing.T) {
 		assert.Error(t, aCtx.UseJWTAuth(testSigningKey, dxTok, "vizier"), "path %s should reject bound SA token", deniedPath)
 	}
 
-	boundAuthCtx := authcontext.New()
-	boundAuthCtx.Path = "/px.api.vizierpb.VizierService/ExecuteScript"
-	require.NoError(t, boundAuthCtx.UseJWTAuth(testSigningKey, dxTok, "vizier"))
-	boundSACtx := authcontext.NewContext(context.Background(), boundAuthCtx)
+	emptyPathCtx := authcontext.New()
+	assert.Error(t, emptyPathCtx.UseJWTAuth(testSigningKey, dxTok, "vizier"), "empty Path must fail closed")
+
+	prevDisableSSL := viper.GetBool("disable_ssl")
+	prevSigningKey := viper.GetString("jwt_signing_key")
+	viper.Set("disable_ssl", true)
+	viper.Set("jwt_signing_key", testSigningKey)
+	t.Cleanup(func() {
+		viper.Set("disable_ssl", prevDisableSSL)
+		viper.Set("jwt_signing_key", prevSigningKey)
+	})
 
 	srv, err := controllers.NewServerWithForwarderAndPlanner(nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	require.NoError(t, err)
 	defer srv.Close()
+
+	lis := bufconn.Listen(1024 * 1024)
+	grpcSrv := pxserver.CreateGRPCServer(env.New("vizier"), &pxserver.GRPCServerOptions{})
+	vizierpb.RegisterVizierServiceServer(grpcSrv, srv)
+	carnotpb.RegisterResultSinkServiceServer(grpcSrv, srv)
+	go func() {
+		_ = grpcSrv.Serve(lis)
+	}()
+	defer grpcSrv.GracefulStop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, err := grpc.DialContext(
+		ctx,
+		"bufnet",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+			return lis.Dial()
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	outCtx := metadata.AppendToOutgoingContext(ctx, "authorization", "bearer "+dxTok)
+
+	vzClient := vizierpb.NewVizierServiceClient(conn)
+	hcStream, err := vzClient.HealthCheck(outCtx, &vizierpb.HealthCheckRequest{})
+	require.NoError(t, err)
+	hcResp, err := hcStream.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, hcResp)
+
+	_, err = vzClient.GenerateOTelScript(outCtx, &vizierpb.GenerateOTelScriptRequest{})
+	require.Error(t, err)
+	assert.Equal(t, codes.Unauthenticated, status.Code(err))
+
+	sinkClient := carnotpb.NewResultSinkServiceClient(conn)
+	trStream, err := sinkClient.TransferResultChunk(outCtx)
+	if err == nil {
+		_, err = trStream.CloseAndRecv()
+	}
+	require.Error(t, err)
+	assert.Equal(t, codes.Unauthenticated, status.Code(err))
+
+	boundAuthCtx := authcontext.New()
+	boundAuthCtx.Path = "/px.api.vizierpb.VizierService/ExecuteScript"
+	require.NoError(t, boundAuthCtx.UseJWTAuth(testSigningKey, dxTok, "vizier"))
+	boundSACtx := authcontext.NewContext(context.Background(), boundAuthCtx)
 
 	_, err = srv.GenerateOTelScript(boundSACtx, &vizierpb.GenerateOTelScriptRequest{})
 	require.Error(t, err)

@@ -2,13 +2,13 @@ apiVersion: v1
 entries:
   vizier-chart:
   - apiVersion: v2
-    created: "2026-07-20T16:54:23.55487987Z"
-    digest: 457da545165da50bc915dc6709dea9274c0bc75de62cfbd141862b7d28179bea
+    created: "2026-12-21T20:35:16.458676193Z"
+    digest: e833fa20fc8c2e18cb290849ec477181ead96dd36d66b584e33ac8e664c8e040
     name: vizier-chart
     type: application
     urls:
-    - https://github.com/k8sstormcenter/pixie/releases/download/release/vizier/v0.14.20/vizier-chart-0.14.20.tgz
-    version: 0.14.20
+    - https://github.com/k8sstormcenter/pixie/releases/download/release/vizier/v0.14.21/vizier-chart-0.14.21.tgz
+    version: 0.14.21
   - apiVersion: v2
     created: "2025-01-24T23:51:05.887359301Z"
     digest: 612106e0521277a2cc9c859ce18fd4b5d69ecec3ca4149ed84c4c0948e8b6a8a
@@ -153,4 +153,4 @@ entries:
     urls:
     - https://github.com/releases/download/release/vizier/v0.13.8-pre-vzHelm2-3.4/vizier-chart-0.13.8-pre-vzHelm2-3.4.tgz
     version: 0.13.8-pre-vzHelm2-3.4
-generated: "2026-07-20T16:54:23.55205012Z"
+generated: "2026-12-21T20:35:16.455928579Z"

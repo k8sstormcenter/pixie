@@ -43,5 +43,12 @@ TEST_F(CGroupMetadataReaderTest, read_pid_list) {
   EXPECT_THAT(pid_set, ::testing::UnorderedElementsAre(123, 456, 789));
 }
 
+TEST_F(CGroupMetadataReaderTest, missing_cgroup_returns_not_found) {
+  absl::flat_hash_set<uint32_t> pid_set;
+  Status s = md_reader_->ReadPIDs(PodQOSClass::kBestEffort, "missing-pod", "missing-cid",
+                                  ContainerType::kDocker, &pid_set);
+  EXPECT_TRUE(error::IsNotFound(s)) << s.ToString();
+}
+
 }  // namespace md
 }  // namespace px

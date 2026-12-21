@@ -20,9 +20,18 @@ package controllers_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -31,12 +40,20 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"px.dev/pixie/src/api/proto/vizierpb"
+	"px.dev/pixie/src/carnot/planner/distributedpb"
+	"px.dev/pixie/src/carnot/planner/dynamic_tracing/ir/logicalpb"
+	"px.dev/pixie/src/carnot/planner/plannerpb"
+	"px.dev/pixie/src/common/base/statuspb"
 	"px.dev/pixie/src/shared/p2filter"
 	"px.dev/pixie/src/shared/services/authcontext"
 	"px.dev/pixie/src/shared/services/jwtpb"
 	srvutils "px.dev/pixie/src/shared/services/utils"
+	"px.dev/pixie/src/vizier/services/metadata/metadatapb"
 	"px.dev/pixie/src/vizier/services/query_broker/controllers"
+	"px.dev/pixie/src/vizier/services/query_broker/tracker"
 )
 
 const testSigningKey = "test-p2-signing-key-32bytes-long"
@@ -49,6 +66,28 @@ func signUserJWT(t *testing.T, role jwtpb.DataAccessRole, orgScrub bool) string 
 	tok, err := srvutils.SignJWTClaims(claims, testSigningKey)
 	require.NoError(t, err)
 	return tok
+}
+
+func signUserJWTWithCloudCap(t *testing.T, role jwtpb.DataAccessRole, orgScrub bool, priv ed25519.PrivateKey, clusterID string) string {
+	t.Helper()
+	claims := srvutils.GenerateJWTForUser("u1", "o1", "alice@example.com", time.Now().Add(time.Hour), "withpixie.ai")
+	claims.GetUserClaims().DataAccessRole = role
+	claims.GetUserClaims().OrgP2ScrubbingEnabled = orgScrub
+	tok, err := srvutils.ProtoToToken(claims)
+	require.NoError(t, err)
+	capAssertion, err := p2filter.SignCloudCapability(priv, p2filter.CloudCapabilityClaims{
+		Sub:       "u1",
+		OrgID:     "o1",
+		ClusterID: clusterID,
+		Role:      role.String(),
+		OrgScrub:  orgScrub,
+		Exp:       time.Now().Add(5 * time.Minute).Unix(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, tok.Set(p2filter.CloudCapabilityClaimKey, capAssertion))
+	signed, err := srvutils.SignToken(tok, testSigningKey)
+	require.NoError(t, err)
+	return signed
 }
 
 func signServiceJWT(t *testing.T, serviceID string) string {
@@ -196,7 +235,20 @@ func TestIsTracepointDeploymentAllowed(t *testing.T) {
 }
 
 func TestP2FilterGuard_RemoteScrubberVizierRowBatch(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	const clusterID = "123e4567-e89b-12d3-a456-426655440001"
+
+	tmpDir := t.TempDir()
+	saTokFile := filepath.Join(tmpDir, "token")
+	require.NoError(t, os.WriteFile(saTokFile, []byte("k8s-bound-sa-jwt"), 0o600))
+	pubKeyFile := filepath.Join(tmpDir, "cloud_cap.pub")
+	require.NoError(t, os.WriteFile(pubKeyFile, []byte(hex.EncodeToString(pub)), 0o600))
+
+	var gotAuth, gotCapHeader string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotCapHeader = r.Header.Get("X-PX-P2-Capability")
 		var req struct {
 			StringCols map[string][]string `json:"string_cols"`
 		}
@@ -223,6 +275,9 @@ func TestP2FilterGuard_RemoteScrubberVizierRowBatch(t *testing.T) {
 		[]byte(testSigningKey),
 		p2filter.WithScrubberURL(srv.URL),
 		p2filter.WithAllowedServices("dx", "adaptive_export", "query_broker", "cloud_conn"),
+		p2filter.WithCallerTokenFile(saTokFile),
+		p2filter.WithCloudCapabilityPubKeyFile(pubKeyFile),
+		p2filter.WithClusterID(clusterID),
 	)
 
 	makeBatch := func() *vizierpb.RowBatchData {
@@ -237,23 +292,60 @@ func TestP2FilterGuard_RemoteScrubberVizierRowBatch(t *testing.T) {
 	}
 	colNames := []string{"namespace", "req_headers"}
 
-	t.Run("missing JWT scrubs via remote scrubber", func(t *testing.T) {
+	t.Run("everyday JWT scrubs via remote scrubber with SA token and no outbound capability header", func(t *testing.T) {
 		rb := makeBatch()
-		d := guard.FilterVizierRowBatch("", "http_events", colNames, rb)
+		tok := signUserJWTWithCloudCap(t, jwtpb.DATA_ACCESS_EVERYDAY_DEBUG, true, priv, clusterID)
+		d := guard.FilterVizierRowBatch(tok, "http_events", colNames, rb)
 		assert.True(t, d.Scrubbed)
 		assert.Equal(t, "payments", string(rb.Cols[0].GetStringData().Data[0]))
 		assert.Equal(t, "10.244.1.5 [EMAIL]", string(rb.Cols[1].GetStringData().Data[0]))
+		assert.Equal(t, "Bearer k8s-bound-sa-jwt", gotAuth)
+		assert.Empty(t, gotCapHeader)
 	})
 
-	t.Run("sensitive JWT with org toggle off bypasses scrubber", func(t *testing.T) {
+	t.Run("forged HS256 sensitive JWT without Cloud Ed25519 px_cloud_cap fails closed", func(t *testing.T) {
 		rb := makeBatch()
-		d := guard.FilterVizierRowBatch(signUserJWT(t, jwtpb.DATA_ACCESS_SENSITIVE, false), "http_events", colNames, rb)
+		forgedHS256 := signUserJWT(t, jwtpb.DATA_ACCESS_SENSITIVE, false)
+		d := guard.FilterVizierRowBatch(forgedHS256, "http_events", colNames, rb)
+		assert.True(t, d.Scrubbed)
+		assert.Equal(t, "10.244.1.5 [EMAIL]", string(rb.Cols[1].GetStringData().Data[0]))
+
+		// Also verify RedactionOptions and IsTracepointDeploymentAllowed fail closed when Cloud pubkey is configured.
+		viper.Set("jwt_signing_key", testSigningKey)
+		viper.Set("p2_cloud_capability_pubkey", hex.EncodeToString(pub))
+		viper.Set("vizier_id", clusterID)
+		t.Cleanup(func() {
+			viper.Set("jwt_signing_key", "")
+			viper.Set("p2_cloud_capability_pubkey", "")
+			viper.Set("vizier_id", "")
+		})
+
+		assert.False(t, controllers.IsTracepointDeploymentAllowed(&authcontext.AuthContext{AuthToken: forgedHS256}))
+		validCloudTok := signUserJWTWithCloudCap(t, jwtpb.DATA_ACCESS_SENSITIVE, false, priv, clusterID)
+		assert.True(t, controllers.IsTracepointDeploymentAllowed(&authcontext.AuthContext{AuthToken: validCloudTok}))
+
+		dp, dpErr := controllers.CreateDataPrivacyManager("pl")
+		require.NoError(t, dpErr)
+		opts, optErr := dp.RedactionOptions(ctxWithJWT(forgedHS256))
+		require.NoError(t, optErr)
+		require.NotNil(t, opts)
+		assert.True(t, opts.UsePxRedactPiiBestEffort)
+
+		opts, optErr = dp.RedactionOptions(ctxWithJWT(validCloudTok))
+		require.NoError(t, optErr)
+		assert.Nil(t, opts)
+	})
+
+	t.Run("sensitive JWT with valid Cloud Ed25519 px_cloud_cap and org toggle off bypasses scrubber", func(t *testing.T) {
+		rb := makeBatch()
+		tok := signUserJWTWithCloudCap(t, jwtpb.DATA_ACCESS_SENSITIVE, false, priv, clusterID)
+		d := guard.FilterVizierRowBatch(tok, "http_events", colNames, rb)
 		assert.False(t, d.Scrubbed)
 		assert.True(t, d.AuditedSensitiveAccess)
 		assert.Contains(t, string(rb.Cols[1].GetStringData().Data[0]), "alice@example.com")
 	})
 
-	t.Run("remote scrubber error fails closed to [REDACTED]", func(t *testing.T) {
+	t.Run("remote scrubber error falls back to built-in PII redaction", func(t *testing.T) {
 		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unavailable", http.StatusInternalServerError)
 		}))
@@ -263,8 +355,162 @@ func TestP2FilterGuard_RemoteScrubberVizierRowBatch(t *testing.T) {
 		rb := makeBatch()
 		d := errGuard.FilterVizierRowBatch("", "http_events", colNames, rb)
 		assert.True(t, d.Scrubbed)
-		assert.Equal(t, "remote_scrubber_error_fail_closed", d.Reason)
+		assert.Equal(t, "remote_scrubber_error_builtin_fallback", d.Reason)
 		assert.Equal(t, "payments", string(rb.Cols[0].GetStringData().Data[0]))
-		assert.Equal(t, "[REDACTED]", string(rb.Cols[1].GetStringData().Data[0]))
+		assert.Equal(t, "<REDACTED_IPV4> <REDACTED_EMAIL>", string(rb.Cols[1].GetStringData().Data[0]))
 	})
+}
+
+type fakeMutationPlanner struct{}
+
+func (fakeMutationPlanner) Plan(*plannerpb.QueryRequest) (*distributedpb.LogicalPlannerResult, error) {
+	return nil, nil
+}
+
+func (fakeMutationPlanner) CompileMutations(*plannerpb.CompileMutationsRequest) (*plannerpb.CompileMutationsResponse, error) {
+	return &plannerpb.CompileMutationsResponse{
+		Status: &statuspb.Status{ErrCode: statuspb.OK},
+		Mutations: []*plannerpb.CompileMutation{
+			{
+				Mutation: &plannerpb.CompileMutation_Trace{
+					Trace: &logicalpb.TracepointDeployment{Name: "process_forest"},
+				},
+			},
+		},
+	}, nil
+}
+
+func (fakeMutationPlanner) GenerateOTelScript(*plannerpb.GenerateOTelScriptRequest) (*plannerpb.GenerateOTelScriptResponse, error) {
+	return nil, nil
+}
+
+func (fakeMutationPlanner) Free() {}
+
+type captureMDTPClient struct {
+	metadatapb.MetadataTracepointServiceClient
+	gotAuth string
+}
+
+func (c *captureMDTPClient) RegisterTracepoint(ctx context.Context, _ *metadatapb.RegisterTracepointRequest, _ ...grpc.CallOption) (*metadatapb.RegisterTracepointResponse, error) {
+	if md, ok := metadata.FromOutgoingContext(ctx); ok {
+		if vals := md.Get("authorization"); len(vals) > 0 {
+			c.gotAuth = vals[0]
+		}
+	}
+	return &metadatapb.RegisterTracepointResponse{
+		Status: &statuspb.Status{ErrCode: statuspb.OK},
+	}, nil
+}
+
+func signBoundES256JWT(t *testing.T, priv *ecdsa.PrivateKey, kid, sub, aud string) string {
+	t.Helper()
+	enc := base64.RawURLEncoding
+	hdrBytes, err := json.Marshal(map[string]string{"alg": "ES256", "typ": "JWT", "kid": kid})
+	require.NoError(t, err)
+	now := time.Now().Unix()
+	payBytes, err := json.Marshal(map[string]any{
+		"sub": sub,
+		"aud": []string{aud},
+		"iat": now - 5,
+		"exp": now + 600,
+	})
+	require.NoError(t, err)
+	input := enc.EncodeToString(hdrBytes) + "." + enc.EncodeToString(payBytes)
+	digest := sha256.Sum256([]byte(input))
+	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+	require.NoError(t, err)
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return input + "." + enc.EncodeToString(sig)
+}
+
+func TestBoundSATracepointDeploymentAndMetadataForwarding(t *testing.T) {
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	enc := base64.RawURLEncoding
+	xBuf := make([]byte, 32)
+	yBuf := make([]byte, 32)
+	ecKey.PublicKey.X.FillBytes(xBuf)
+	ecKey.PublicKey.Y.FillBytes(yBuf)
+	jwksBytes, err := json.Marshal(map[string]any{
+		"keys": []map[string]string{{
+			"kty": "EC",
+			"crv": "P-256",
+			"alg": "ES256",
+			"use": "sig",
+			"kid": "k8s-sa-key",
+			"x":   enc.EncodeToString(xBuf),
+			"y":   enc.EncodeToString(yBuf),
+		}},
+	})
+	require.NoError(t, err)
+
+	jwksFile := filepath.Join(t.TempDir(), "jwks.json")
+	require.NoError(t, os.WriteFile(jwksFile, jwksBytes, 0o600))
+
+	t.Setenv("PL_K8S_JWKS_FILE", jwksFile)
+	t.Setenv("PL_K8S_BOUND_SA_AUDIENCE", "px-soc")
+	t.Setenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS", "system:serviceaccount:honey:dx-daemon,system:serviceaccount:pl:pl-adaptive-export-service-account")
+	viper.Set("jwt_signing_key", testSigningKey)
+	defer viper.Set("jwt_signing_key", "")
+
+	dxTok := signBoundES256JWT(t, ecKey, "k8s-sa-key", "system:serviceaccount:honey:dx-daemon", "px-soc")
+	aCtx := authcontext.New()
+	require.NoError(t, aCtx.UseJWTAuth(testSigningKey, dxTok, "vizier"))
+	assert.True(t, controllers.IsTracepointDeploymentAllowed(aCtx))
+
+	mdtp := &captureMDTPClient{}
+	exec := controllers.NewMutationExecutor(fakeMutationPlanner{}, mdtp, nil, &distributedpb.DistributedState{})
+	st, execErr := exec.Execute(authcontext.NewContext(context.Background(), aCtx), &vizierpb.ExecuteScriptRequest{QueryStr: "import px"}, nil)
+	require.NoError(t, execErr)
+	assert.Nil(t, st)
+	require.True(t, strings.HasPrefix(mdtp.gotAuth, "bearer "))
+
+	// Verify the outgoing metadata token is a valid internal HS256 query_broker JWT (not the raw ES256 SA token).
+	mdAuthCtx := authcontext.New()
+	require.NoError(t, mdAuthCtx.UseJWTAuth(testSigningKey, strings.TrimPrefix(mdtp.gotAuth, "bearer "), "vizier"))
+	require.NotNil(t, mdAuthCtx.Claims.GetServiceClaims())
+	assert.Equal(t, "query_broker", mdAuthCtx.Claims.GetServiceClaims().GetServiceID())
+
+	// Everyday user JWT must still be denied on Execute() (fresh executor so activeTracepoints is empty).
+	everydayTok := signUserJWT(t, jwtpb.DATA_ACCESS_EVERYDAY_DEBUG, true)
+	userCtx := authcontext.New()
+	require.NoError(t, userCtx.UseJWTAuth(testSigningKey, everydayTok, "withpixie.ai"))
+	exec2 := controllers.NewMutationExecutor(fakeMutationPlanner{}, &captureMDTPClient{}, nil, &distributedpb.DistributedState{})
+	_, deniedErr := exec2.Execute(authcontext.NewContext(context.Background(), userCtx), &vizierpb.ExecuteScriptRequest{QueryStr: "import px"}, nil)
+	require.ErrorIs(t, deniedErr, controllers.ErrTracepointPermissionDenied)
+}
+
+type staticAgentsTracker struct {
+	info tracker.AgentsInfo
+}
+
+func (s *staticAgentsTracker) GetAgentInfo() tracker.AgentsInfo {
+	return s.info
+}
+
+func TestServer_HasHealthyPEM(t *testing.T) {
+	emptySrv, err := controllers.NewServerWithForwarderAndPlanner(
+		nil,
+		&staticAgentsTracker{info: tracker.NewTestAgentsInfo(&distributedpb.DistributedState{
+			CarnotInfo: []*distributedpb.CarnotInfo{{HasDataStore: false, HasGRPCServer: true}},
+		})},
+		nil, nil, nil, nil, nil, nil, nil,
+	)
+	require.NoError(t, err)
+	defer emptySrv.Close()
+	assert.False(t, emptySrv.HasHealthyPEM())
+
+	pemSrv, err := controllers.NewServerWithForwarderAndPlanner(
+		nil,
+		&staticAgentsTracker{info: tracker.NewTestAgentsInfo(&distributedpb.DistributedState{
+			CarnotInfo: []*distributedpb.CarnotInfo{{HasDataStore: true}},
+		})},
+		nil, nil, nil, nil, nil, nil, nil,
+	)
+	require.NoError(t, err)
+	defer pemSrv.Close()
+	assert.True(t, pemSrv.HasHealthyPEM())
 }

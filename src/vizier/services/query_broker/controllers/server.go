@@ -32,7 +32,6 @@ import (
 	"github.com/lestrrat-go/jwx/jwk"
 	"github.com/nats-io/nats.go"
 	log "github.com/sirupsen/logrus"
-	"github.com/spf13/viper"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -52,7 +51,10 @@ import (
 	"px.dev/pixie/src/vizier/services/query_broker/tracker"
 )
 
-const healthCheckInterval = 5 * time.Second
+const (
+	healthCheckInterval      = 5 * time.Second
+	healthCheckRetryInterval = 1 * time.Second
+)
 
 type contextKey string
 
@@ -127,15 +129,10 @@ func NewServerWithForwarderAndPlanner(env querybrokerenv.QueryBrokerEnv,
 	queryExecFactory QueryExecutorFactory,
 ) (*Server, error) {
 	s := &Server{
-		env:           env,
-		agentsTracker: agentsTracker,
-		dataPrivacy:   dataPrivacy,
-		p2Guard: p2filter.NewGuard(
-			[]byte(viper.GetString("jwt_signing_key")),
-			p2filter.WithForceScrub(viper.GetBool("p2_scrub_force_on")),
-			p2filter.WithScrubberURL(viper.GetString("p2_scrubber_url")),
-			p2filter.WithAllowedServices(p2AllowedServices()...),
-		),
+		env:               env,
+		agentsTracker:     agentsTracker,
+		dataPrivacy:       dataPrivacy,
+		p2Guard:           newConfiguredP2Guard(),
 		resultForwarder:   resultForwarder,
 		natsConn:          natsConn,
 		mdtp:              mds,
@@ -147,6 +144,25 @@ func NewServerWithForwarderAndPlanner(env querybrokerenv.QueryBrokerEnv,
 	s.hcStatus.Store(fmt.Errorf("no healthcheck has run yet"))
 	go s.runHealthcheck()
 	return s, nil
+}
+
+// HasHealthyPEM reports whether agentsTracker currently tracks at least one
+// healthy PEM agent (Carnot instance with a local table datastore).
+func (s *Server) HasHealthyPEM() bool {
+	if s == nil || s.agentsTracker == nil {
+		return false
+	}
+	info := s.agentsTracker.GetAgentInfo()
+	if info == nil {
+		return false
+	}
+	ds := info.DistributedState()
+	for _, c := range ds.CarnotInfo {
+		if c != nil && c.HasDataStore {
+			return true
+		}
+	}
+	return false
 }
 
 // Close frees the planner memory in the server.
@@ -213,17 +229,22 @@ func (s *Server) CheckHealth(ctx context.Context) error {
 }
 
 func (s *Server) runHealthcheck() {
-	t := time.NewTicker(healthCheckInterval)
-	defer t.Stop()
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
 	for {
 		select {
 		case <-s.healthcheckQuitCh:
 			return
-		case <-t.C:
+		case <-timer.C:
 			ctx, cancel := context.WithTimeout(context.Background(), healthCheckInterval)
-			defer cancel()
 			status := s.CheckHealth(ctx)
+			cancel()
 			s.hcStatus.Store(status)
+			next := healthCheckInterval
+			if status != nil {
+				next = healthCheckRetryInterval
+			}
+			timer.Reset(next)
 		}
 	}
 }
@@ -323,11 +344,12 @@ type p2TableMeta struct {
 }
 
 type p2FilterConsumer struct {
-	c           QueryResultConsumer
-	guard       *p2filter.Guard
-	rawJWT      string
-	tables      map[string]p2TableMeta
-	auditedOnce bool
+	c                  QueryResultConsumer
+	guard              *p2filter.Guard
+	rawJWT             string
+	tables             map[string]p2TableMeta
+	auditedOnce        bool
+	loggedFallbackOnce bool
 }
 
 func newP2FilterConsumer(c QueryResultConsumer, guard *p2filter.Guard, rawJWT string) *p2FilterConsumer {
@@ -358,6 +380,13 @@ func (p *p2FilterConsumer) Consume(result *vizierpb.ExecuteScriptResponse) error
 	if data := result.GetData(); data != nil && data.Batch != nil && p.guard != nil {
 		tm := p.tables[data.Batch.TableID]
 		d := p.guard.FilterVizierRowBatch(p.rawJWT, tm.tableName, tm.colNames, data.Batch)
+		if !p.loggedFallbackOnce && d.Reason == "remote_scrubber_error_builtin_fallback" {
+			p.loggedFallbackOnce = true
+			log.WithFields(log.Fields{
+				"reason": d.Reason,
+				"table":  tm.tableName,
+			}).Warn("Remote P2 scrubber unavailable; applied built-in PII redaction fallback")
+		}
 		if !p.auditedOnce && d.AuditedSensitiveAccess && d.UserID != "" {
 			p.auditedOnce = true
 			log.WithFields(log.Fields{
@@ -387,6 +416,7 @@ func (s *Server) ExecuteScript(req *vizierpb.ExecuteScriptRequest, srv vizierpb.
 		}
 		consumer = c
 	}
+	consumer = newBatchChunkConsumer(consumer)
 	rawJWT := ""
 	if aCtx, err := authcontext.FromContext(ctx); err == nil && aCtx != nil {
 		rawJWT = aCtx.AuthToken

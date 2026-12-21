@@ -20,6 +20,7 @@ load("//bazel:pl_build_system.bzl", "pl_go_test")
 go_library(
     name = "controllers",
     srcs = [
+        "batch_chunker.go",
         "data_privacy.go",
         "errors.go",
         "launch_query.go",
@@ -46,6 +47,7 @@ go_library(
         "//src/carnot/goplanner:go_default_library",
         "//src/carnot/planner/compilerpb:compiler_status_pl_go_proto",
         "//src/carnot/planner/distributedpb:distributed_plan_pl_go_proto",
+        "//src/carnot/planner/dynamic_tracing/ir/logicalpb:logical_pl_go_proto",
         "//src/carnot/planner/plannerpb:service_pl_go_proto",
         "//src/carnot/planpb:plan_pl_go_proto",
         "//src/carnot/queryresultspb:query_results_pl_go_proto",
@@ -89,6 +91,7 @@ go_library(
 pl_go_test(
     name = "controllers_test",
     srcs = [
+        "batch_chunker_test.go",
         "data_privacy_test.go",
         "launch_query_test.go",
         "mutation_executor_test.go",
@@ -106,6 +109,7 @@ pl_go_test(
         "//src/carnot/carnotpb/mock",
         "//src/carnot/planner/compilerpb:compiler_status_pl_go_proto",
         "//src/carnot/planner/distributedpb:distributed_plan_pl_go_proto",
+        "//src/carnot/planner/dynamic_tracing/ir/logicalpb:logical_pl_go_proto",
         "//src/carnot/planner/plannerpb:service_pl_go_proto",
         "//src/carnot/planpb:plan_pl_go_proto",
         "//src/carnot/queryresultspb:query_results_pl_go_proto",
@@ -130,5 +134,7 @@ pl_go_test(
         "@com_github_spf13_viper//:viper",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//metadata",
     ],
 )

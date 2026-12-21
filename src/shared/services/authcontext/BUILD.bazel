@@ -23,6 +23,7 @@ go_library(
     importpath = "px.dev/pixie/src/shared/services/authcontext",
     visibility = ["//src:__subpackages__"],
     deps = [
+        "//src/shared/k8sauth",
         "//src/shared/services/jwtpb:jwt_pl_go_proto",
         "//src/shared/services/utils",
         "@com_github_gofrs_uuid//:uuid",

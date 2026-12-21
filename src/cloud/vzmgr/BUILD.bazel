@@ -34,6 +34,7 @@ go_library(
         "//src/cloud/vzmgr/deploymentkey",
         "//src/cloud/vzmgr/schema",
         "//src/cloud/vzmgr/vzmgrpb:service_pl_go_proto",
+        "//src/shared/p2filter",
         "//src/shared/services",
         "//src/shared/services/env",
         "//src/shared/services/healthz",

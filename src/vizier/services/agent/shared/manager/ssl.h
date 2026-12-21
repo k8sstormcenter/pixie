@@ -35,8 +35,24 @@ class SSL {
   /**
    * True if SSL is enabled.
    */
-
   static bool Enabled();
+
+  /**
+   * True if configured TLS CA, cert, and key files are non-empty and readable on disk.
+   */
+  static bool HasConfiguredCerts();
+
+  /**
+   * Generates ephemeral self-signed ECDSA P-256 gRPC server credentials in memory.
+   */
+  static std::shared_ptr<grpc::ServerCredentials> EphemeralSelfSignedServerCreds();
+
+  /**
+   * Returns server credentials for the direct-query endpoint: insecure when SSL is disabled,
+   * configured cluster certs when present on disk, or ephemeral self-signed TLS otherwise.
+   */
+  static std::shared_ptr<grpc::ServerCredentials> DirectQueryServerCreds();
+
   /**
    * Returns the default SSL Client options. Only valid when SSL is enabled.
    */

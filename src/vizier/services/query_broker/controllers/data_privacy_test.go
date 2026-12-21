@@ -474,11 +474,12 @@ func TestBoundSATracepointDeploymentAndMetadataForwarding(t *testing.T) {
 	require.NotNil(t, mdAuthCtx.Claims.GetServiceClaims())
 	assert.Equal(t, "query_broker", mdAuthCtx.Claims.GetServiceClaims().GetServiceID())
 
-	// Everyday user JWT must still be denied on Execute().
+	// Everyday user JWT must still be denied on Execute() (fresh executor so activeTracepoints is empty).
 	everydayTok := signUserJWT(t, jwtpb.DATA_ACCESS_EVERYDAY_DEBUG, true)
 	userCtx := authcontext.New()
 	require.NoError(t, userCtx.UseJWTAuth(testSigningKey, everydayTok, "withpixie.ai"))
-	_, deniedErr := exec.Execute(authcontext.NewContext(context.Background(), userCtx), &vizierpb.ExecuteScriptRequest{QueryStr: "import px"}, nil)
+	exec2 := controllers.NewMutationExecutor(fakeMutationPlanner{}, &captureMDTPClient{}, nil, &distributedpb.DistributedState{})
+	_, deniedErr := exec2.Execute(authcontext.NewContext(context.Background(), userCtx), &vizierpb.ExecuteScriptRequest{QueryStr: "import px"}, nil)
 	require.ErrorIs(t, deniedErr, controllers.ErrTracepointPermissionDenied)
 }
 

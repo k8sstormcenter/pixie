@@ -222,14 +222,6 @@ func TestIsTracepointDeploymentAllowed(t *testing.T) {
 	assert.False(t, controllers.IsTracepointDeploymentAllowed(&authcontext.AuthContext{
 		AuthToken: signServiceJWT(t, "rogue_svc"),
 	}))
-	t.Setenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS", "")
-	assert.False(t, controllers.IsTracepointDeploymentAllowed(&authcontext.AuthContext{
-		AuthToken: signServiceJWT(t, "system:serviceaccount:honey:dx-daemon"),
-	}))
-	t.Setenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS", "system:serviceaccount:honey:dx-daemon")
-	assert.True(t, controllers.IsTracepointDeploymentAllowed(&authcontext.AuthContext{
-		AuthToken: signServiceJWT(t, "system:serviceaccount:honey:dx-daemon"),
-	}))
 	assert.True(t, controllers.IsTracepointDeploymentAllowed(&authcontext.AuthContext{
 		AuthToken: signServiceJWT(t, "adaptive_export"),
 	}))
@@ -467,11 +459,14 @@ func TestBoundSATracepointDeploymentAndMetadataForwarding(t *testing.T) {
 
 	t.Setenv("PL_K8S_JWKS_FILE", jwksFile)
 	t.Setenv("PL_K8S_BOUND_SA_AUDIENCE", "px-soc")
-	t.Setenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS", "system:serviceaccount:honey:dx-daemon,system:serviceaccount:pl:pl-adaptive-export-service-account")
 	viper.Set("jwt_signing_key", testSigningKey)
 	defer viper.Set("jwt_signing_key", "")
 
 	dxTok := signBoundES256JWT(t, ecKey, "k8s-sa-key", "system:serviceaccount:honey:dx-daemon", "px-soc")
+	t.Setenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS", "")
+	assert.False(t, controllers.IsTracepointDeploymentAllowed(&authcontext.AuthContext{AuthToken: dxTok}))
+
+	t.Setenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS", "system:serviceaccount:honey:dx-daemon,system:serviceaccount:pl:pl-adaptive-export-service-account")
 	aCtx := authcontext.New()
 	aCtx.Path = "/px.api.vizierpb.VizierService/ExecuteScript"
 	require.NoError(t, aCtx.UseJWTAuth(testSigningKey, dxTok, "vizier"))

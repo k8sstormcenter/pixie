@@ -100,10 +100,11 @@ func (o *OrganizationServiceServer) GetOrg(ctx context.Context, req *uuidpb.UUID
 	}
 
 	return &cloudpb.OrgInfo{
-		ID:              resp.ID,
-		OrgName:         resp.OrgName,
-		DomainName:      resp.DomainName.GetValue(),
-		EnableApprovals: resp.EnableApprovals,
+		ID:                 resp.ID,
+		OrgName:            resp.OrgName,
+		DomainName:         resp.DomainName.GetValue(),
+		EnableApprovals:    resp.EnableApprovals,
+		P2ScrubbingEnabled: resp.P2ScrubbingEnabled,
 	}, nil
 }
 
@@ -153,7 +154,7 @@ func (o *OrganizationServiceServer) CreateOrg(ctx context.Context, req *cloudpb.
 	return orgID, nil
 }
 
-// UpdateOrg will update org approval details.
+// UpdateOrg will update org settings.
 func (o *OrganizationServiceServer) UpdateOrg(ctx context.Context, req *cloudpb.UpdateOrgRequest) (*cloudpb.OrgInfo, error) {
 	ctx, err := contextWithAuthToken(ctx)
 	if err != nil {
@@ -167,19 +168,38 @@ func (o *OrganizationServiceServer) UpdateOrg(ctx context.Context, req *cloudpb.
 	if uuid.FromStringOrNil(sCtx.Claims.GetUserClaims().OrgID) != utils.UUIDFromProtoOrNil(req.ID) {
 		return nil, status.Errorf(codes.PermissionDenied, "User may only update their own org")
 	}
-	resp, err := o.OrgServiceClient.UpdateOrg(ctx, &profilepb.UpdateOrgRequest{
-		ID:              req.ID,
-		EnableApprovals: req.EnableApprovals,
-	})
-	if err != nil {
-		return nil, err
+	var resp *profilepb.OrgInfo
+	if req.EnableApprovals != nil {
+		resp, err = o.OrgServiceClient.UpdateOrg(ctx, &profilepb.UpdateOrgRequest{
+			ID:              req.ID,
+			EnableApprovals: req.EnableApprovals,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if req.P2ScrubbingEnabled != nil {
+		resp, err = o.OrgServiceClient.UpdateOrgP2Scrubbing(ctx, &profilepb.UpdateOrgP2ScrubbingRequest{
+			OrgID:              req.ID,
+			P2ScrubbingEnabled: req.P2ScrubbingEnabled.Value,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if resp == nil {
+		resp, err = o.OrgServiceClient.GetOrg(ctx, req.ID)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return &cloudpb.OrgInfo{
-		ID:              resp.ID,
-		OrgName:         resp.OrgName,
-		DomainName:      resp.DomainName.GetValue(),
-		EnableApprovals: resp.EnableApprovals,
+		ID:                 resp.ID,
+		OrgName:            resp.OrgName,
+		DomainName:         resp.DomainName.GetValue(),
+		EnableApprovals:    resp.EnableApprovals,
+		P2ScrubbingEnabled: resp.P2ScrubbingEnabled,
 	}, nil
 }
 
@@ -211,15 +231,7 @@ func (o *OrganizationServiceServer) GetUsersInOrg(ctx context.Context, req *clou
 
 	userList := make([]*cloudpb.UserInfo, len(resp.Users))
 	for idx, user := range resp.Users {
-		userList[idx] = &cloudpb.UserInfo{
-			ID:             user.ID,
-			OrgID:          user.OrgID,
-			FirstName:      user.FirstName,
-			LastName:       user.LastName,
-			Email:          user.Email,
-			ProfilePicture: user.ProfilePicture,
-			IsApproved:     user.IsApproved,
-		}
+		userList[idx] = profileUserToCloudUser(user)
 	}
 
 	return &cloudpb.GetUsersInOrgResponse{

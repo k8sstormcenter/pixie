@@ -86,6 +86,8 @@ func (q *QueryResolver) OrgUsers(ctx context.Context) ([]*UserInfoResolver, erro
 			Email:          user.Email,
 			ProfilePicture: user.ProfilePicture,
 			IsApproved:     user.IsApproved,
+			DataAccessRole: user.DataAccessRole,
+			IsOrgAdmin:     user.IsOrgAdmin,
 		}}
 	}
 
@@ -112,6 +114,11 @@ func (u *OrgInfoResolver) Name() string {
 // EnableApprovals returns whether the org requires admin approval for new users or not.
 func (u *OrgInfoResolver) EnableApprovals() bool {
 	return u.OrgInfo.EnableApprovals
+}
+
+// P2ScrubbingEnabled returns whether org-wide P2 sensitive data scrubbing is enabled.
+func (u *OrgInfoResolver) P2ScrubbingEnabled() bool {
+	return u.OrgInfo.P2ScrubbingEnabled
 }
 
 // DomainName returns the domain name (if this org is a GSuite based org) for the given org.
@@ -194,7 +201,8 @@ type updateOrgSettingsArgs struct {
 }
 
 type editableOrgSettings struct {
-	EnableApprovals *bool
+	EnableApprovals    *bool
+	P2ScrubbingEnabled *bool
 }
 
 // UpdateOrgSettings updates settings for the given org.
@@ -207,6 +215,12 @@ func (q *QueryResolver) UpdateOrgSettings(ctx context.Context, args updateOrgSet
 	if args.OrgSettings.EnableApprovals != nil {
 		req.EnableApprovals = &types.BoolValue{
 			Value: *args.OrgSettings.EnableApprovals,
+		}
+	}
+
+	if args.OrgSettings.P2ScrubbingEnabled != nil {
+		req.P2ScrubbingEnabled = &types.BoolValue{
+			Value: *args.OrgSettings.P2ScrubbingEnabled,
 		}
 	}
 

@@ -58,40 +58,98 @@ const useStyles = makeStyles((theme: Theme) => createStyles({
   },
 }), { name: 'OrgSettings' });
 
+type OrgSettingsDisplay = Pick<GQLOrgInfo, 'id' | 'name' | 'enableApprovals' | 'p2ScrubbingEnabled'>;
+
+export const GET_ORG_SETTINGS_QUERY = gql`
+  query getSettingsForCurrentOrg{
+    org {
+      id
+      name
+      enableApprovals
+      p2ScrubbingEnabled
+    }
+    user {
+      id
+      isOrgAdmin
+    }
+  }
+`;
+
+export const UPDATE_ORG_SETTINGS_MUTATION = gql`
+  mutation UpdateOrgApprovalSetting ($orgID: ID!, $enableApprovals: Boolean, $p2ScrubbingEnabled: Boolean) {
+    UpdateOrgSettings(
+      orgID: $orgID,
+      orgSettings: { enableApprovals: $enableApprovals, p2ScrubbingEnabled: $p2ScrubbingEnabled }
+    ) {
+      id
+      name
+      enableApprovals
+      p2ScrubbingEnabled
+    }
+  }
+`;
+
+const P2_SCRUB_ENABLED_DESC =
+  'Enabled (Org-Wide Override). All sensitive PII, credentials, cookies, tokens, and secret parameters ' +
+  'are scrubbed before entering ClickHouse and across all UI/CLI/API queries for every user ' +
+  '(including Sensitive Data Access). Unlocks the dx/p2_privacy view.';
+
+const P2_SCRUB_DISABLED_DESC =
+  'Disabled (default). Everyday Debug users receive P2-scrubbed query results; Sensitive Data Access ' +
+  'users can inspect unredacted payloads, and raw forensic payloads are retained in ClickHouse.';
+
 export const OrgSettings = React.memo(() => {
   const classes = useStyles();
 
   const { org: { domainName } } = React.useContext(OrgContext);
 
-  const { data, loading, error } = useQuery<{ org: Pick<GQLOrgInfo, 'id' | 'name' | 'enableApprovals'> }>(
-    gql`
-      query getSettingsForCurrentOrg{
-        org {
-          id
-          name
-          enableApprovals
-        }
-      }
-    `,
+  const { data, loading, error } = useQuery<{
+    org: OrgSettingsDisplay;
+    user: { id: string; isOrgAdmin: boolean };
+  }>(
+    GET_ORG_SETTINGS_QUERY,
     // To avoid a confusing desync, ignore the cache on first fetch.
     { pollInterval: 60000, fetchPolicy: 'network-only', nextFetchPolicy: 'cache-and-network' },
   );
   const org = data?.org;
+  const isCurrentUserOrgAdmin = data?.user?.isOrgAdmin ?? false;
 
-  const [updateOrgApprovalSetting] = useMutation<
-  { UpdateOrgSettings: Pick<GQLOrgInfo, 'id' | 'name' | 'enableApprovals'> },
-  { orgID: string, enableApprovals: boolean }
+  const [updateOrgSettings] = useMutation<
+  { UpdateOrgSettings: OrgSettingsDisplay },
+  { orgID: string; enableApprovals?: boolean; p2ScrubbingEnabled?: boolean }
   >(
-    gql`
-      mutation UpdateOrgApprovalSetting ($orgID: ID!, $enableApprovals: Boolean!) {
-        UpdateOrgSettings(orgID: $orgID, orgSettings: { enableApprovals: $enableApprovals}) {
-          id
-          name
-          enableApprovals
-        }
-      }
-    `,
+    UPDATE_ORG_SETTINGS_MUTATION,
   );
+
+  const toggleApprovals = React.useCallback(() => {
+    if (!org) return;
+    updateOrgSettings({
+      optimisticResponse: {
+        UpdateOrgSettings: {
+          id: org.id,
+          name: org.name,
+          enableApprovals: !org.enableApprovals,
+          p2ScrubbingEnabled: org.p2ScrubbingEnabled,
+        },
+      },
+      variables: { orgID: org.id, enableApprovals: !org.enableApprovals },
+    }).then();
+  }, [org, updateOrgSettings]);
+
+  const toggleP2Scrubbing = React.useCallback(() => {
+    if (!org) return;
+    updateOrgSettings({
+      optimisticResponse: {
+        UpdateOrgSettings: {
+          id: org.id,
+          name: org.name,
+          enableApprovals: org.enableApprovals,
+          p2ScrubbingEnabled: !org.p2ScrubbingEnabled,
+        },
+      },
+      variables: { orgID: org.id, p2ScrubbingEnabled: !org.p2ScrubbingEnabled },
+    }).then();
+  }, [org, updateOrgSettings]);
 
   if (loading) {
     return <div className={classes.error}>Loading...</div>;
@@ -123,23 +181,28 @@ export const OrgSettings = React.memo(() => {
             <StyledTableCell>
               <Button
                 className={classes.button}
-                // eslint-disable-next-line react-memo/require-usememo
-                onClick={() => {
-                  updateOrgApprovalSetting({
-                    optimisticResponse: {
-                      UpdateOrgSettings: {
-                        id: org.id,
-                        name: org.name,
-                        enableApprovals: !org.enableApprovals,
-                      },
-                    },
-                    variables: { orgID: org.id, enableApprovals: !org.enableApprovals },
-                  }).then();
-                }}
+                onClick={toggleApprovals}
                 variant='outlined'
                 color='primary'
               >
                 { org.enableApprovals ? 'Disable' : 'Enable' }
+              </Button>
+            </StyledTableCell>
+          </TableRow>
+          <TableRow key='p2-scrubbing'>
+            <StyledTableCell>P2 Sensitive Data Scrubbing</StyledTableCell>
+            <StyledTableCell>
+              { org.p2ScrubbingEnabled ? P2_SCRUB_ENABLED_DESC : P2_SCRUB_DISABLED_DESC }
+            </StyledTableCell>
+            <StyledTableCell>
+              <Button
+                className={classes.button}
+                onClick={toggleP2Scrubbing}
+                disabled={!isCurrentUserOrgAdmin}
+                variant='outlined'
+                color='primary'
+              >
+                { org.p2ScrubbingEnabled ? 'Disable' : 'Enable' }
               </Button>
             </StyledTableCell>
           </TableRow>

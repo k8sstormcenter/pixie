@@ -344,11 +344,12 @@ type p2TableMeta struct {
 }
 
 type p2FilterConsumer struct {
-	c           QueryResultConsumer
-	guard       *p2filter.Guard
-	rawJWT      string
-	tables      map[string]p2TableMeta
-	auditedOnce bool
+	c                  QueryResultConsumer
+	guard              *p2filter.Guard
+	rawJWT             string
+	tables             map[string]p2TableMeta
+	auditedOnce        bool
+	loggedFallbackOnce bool
 }
 
 func newP2FilterConsumer(c QueryResultConsumer, guard *p2filter.Guard, rawJWT string) *p2FilterConsumer {
@@ -379,6 +380,13 @@ func (p *p2FilterConsumer) Consume(result *vizierpb.ExecuteScriptResponse) error
 	if data := result.GetData(); data != nil && data.Batch != nil && p.guard != nil {
 		tm := p.tables[data.Batch.TableID]
 		d := p.guard.FilterVizierRowBatch(p.rawJWT, tm.tableName, tm.colNames, data.Batch)
+		if !p.loggedFallbackOnce && d.Reason == "remote_scrubber_error_builtin_fallback" {
+			p.loggedFallbackOnce = true
+			log.WithFields(log.Fields{
+				"reason": d.Reason,
+				"table":  tm.tableName,
+			}).Warn("Remote P2 scrubber unavailable; applied built-in PII redaction fallback")
+		}
 		if !p.auditedOnce && d.AuditedSensitiveAccess && d.UserID != "" {
 			p.auditedOnce = true
 			log.WithFields(log.Fields{

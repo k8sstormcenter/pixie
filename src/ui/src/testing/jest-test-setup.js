@@ -17,6 +17,7 @@
  */
 
 import { TextDecoder, TextEncoder } from 'util';
+import { deserialize, serialize } from 'v8';
 
 import { MockOAuthClient } from 'app/pages/auth/mock-oauth-provider';
 
@@ -24,6 +25,9 @@ import 'regenerator-runtime/runtime';
 
 global.TextDecoder = TextDecoder;
 global.TextEncoder = TextEncoder;
+if (typeof global.structuredClone !== 'function') {
+  global.structuredClone = (val) => deserialize(serialize(val));
+}
 
 // Setup mock object for local storage.
 const localStorageMock = (() => {

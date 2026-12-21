@@ -64,16 +64,16 @@ def _busiest(keys, shadow_id: str):
     # with no trace selected and 1000 keys for every other surface and for a selected trace.
     # head() is the hard limit behind it, for a surface whose keys all have the same count.
     st = keys.groupby(['surface']).agg(cnt=('n', px.count), q=('n', px.quantiles))
-    st.target = px.select(st.surface == 'dc_snoop', px.select(shadow_id == '', 100, 1000), 1000)
+    st.target = px.select(st.surface == 'dentry_cache', px.select(shadow_id == '', 100, 1000), 1000)
     st.floor = px.floor(px.select(st.cnt <= st.target, 0.0,
                                   px.select(st.cnt <= st.target * 10, px.pluck_float64(st.q, 'p90'),
                                             px.pluck_float64(st.q, 'p99'))))
     st = st[['surface', 'floor']]
     k = keys.merge(st, how='inner', left_on=['surface'], right_on=['surface'], suffixes=['', '_s'])
     k = k[k.n >= k.floor]
-    files = k[k.surface == 'dc_snoop']
+    files = k[k.surface == 'dentry_cache']
     files = files.head(1000)
-    rest = k[k.surface != 'dc_snoop']
+    rest = k[k.surface != 'dentry_cache']
     rest = rest.head(5000)
     return files.append(rest)
 
@@ -176,8 +176,8 @@ def _rows(start_time: str, clickhouse_dsn: str, view: str, shadow_id: str):
     return df.drop(['shadow_id', 'row_time', 'event_time', 'unique_id'])
 
 
-def dc_snoop(start_time: str, clickhouse_dsn: str, shadow_id: str):
-    return _rows(start_time, clickhouse_dsn, 'dx_shadow__dc_snoop', shadow_id)
+def dentry_cache(start_time: str, clickhouse_dsn: str, shadow_id: str):
+    return _rows(start_time, clickhouse_dsn, 'dx_shadow__dentry_cache', shadow_id)
 
 
 def http(start_time: str, clickhouse_dsn: str, shadow_id: str):

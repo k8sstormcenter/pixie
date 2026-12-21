@@ -20,6 +20,7 @@ To update this README, run `make update_readme` in this directory.
 - dx/[external_contacts](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/external_contacts): External contacts
 - dx/[fullchain](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/fullchain): SOC Full-Chain
 - dx/[kube_api](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kube_api): Shows the requests served by the Kubernetes API server and the kubelets.
+- dx/[p2_privacy](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/p2_privacy): P2 Data Privacy findings breakdown by data class, workload, and target connection part
 - dx/[process_forest](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/process_forest): SOC Process Forest
 - dx/[profile_coverage](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/profile_coverage): Profile coverage
 - dx/[rogue_state](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/rogue_state): Rogue state

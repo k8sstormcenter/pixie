@@ -1,0 +1,183 @@
+import px
+
+_PROFILE_WINDOW = '-720h'
+
+
+def _fragment_class(kind, workload_container):
+    return px.select(
+        workload_container == 'host-kernel', 'kernel',
+        px.select(
+            workload_container == 'host-runtime', 'runtime',
+            px.select(
+                workload_container == 'host-custom', 'custom',
+                px.select(
+                    workload_container == 'host-packages', 'packages',
+                    px.select(
+                        kind == 'runtime' or px.contains(workload_container, '.runtime'), 'runtime',
+                        px.select(
+                            kind == 'admission', 'admission',
+                            px.select(
+                                kind == 'overlay', 'overlay',
+                                px.select(
+                                    kind == 'base', 'base',
+                                    px.select(kind == 'user', 'bound_sbob', 'learned')
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+
+def _summary(clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
+    df = px.DataFrame('dx_profiles__entry_summary', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    df = df[px.contains(df.name, fragment_name)]
+    df = df[px.select(frag_class == '', True, df.frag_class == frag_class)]
+    df = df[px.select(surface == '', True, df.surface == surface)]
+    return df
+
+
+def _entries(clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str, status: str):
+    df = px.DataFrame('dx_profiles__entries', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    df = df[px.contains(df.name, fragment_name)]
+    df = df[px.select(frag_class == '', True, df.frag_class == frag_class)]
+    df = df[px.select(surface == '', True, df.surface == surface)]
+    df = df[px.select(status == '', True, df.status == status)]
+    return df
+
+
+def _meta(clickhouse_dsn: str, fragment_name: str, frag_class: str):
+    df = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    df.frag_class = _fragment_class(df.kind, df.workload_container)
+    df.scope = px.select(px.contains(df.workload_container, 'host-'), 'host', 'container')
+    df.base_container = px.replace('.runtime', df.workload_container, '')
+    df = df[px.contains(df.name, fragment_name)]
+    df = df[px.select(frag_class == '', True, df.frag_class == frag_class)]
+    return df
+
+
+def kpi_total(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface)
+    df.one = 'all'
+    return df.groupby('one').agg(total=('total_n', px.sum))[['total']]
+
+
+def kpi_bound(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface)
+    df.one = 'all'
+    return df.groupby('one').agg(total=('bound_n', px.sum))[['total']]
+
+
+def kpi_residual(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface)
+    df.one = 'all'
+    return df.groupby('one').agg(total=('residual_n', px.sum))[['total']]
+
+
+def kpi_signed(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str):
+    df = _meta(clickhouse_dsn, fragment_name, frag_class)
+    df.is_signed = px.select(df.signed == 1, 1, 0)
+    df.one = 'all'
+    return df.groupby('one').agg(total=('is_signed', px.sum))[['total']]
+
+
+def split_bars(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface)
+    agg = df.groupby('surface').agg(bound=('bound_n', px.sum), residual=('residual_n', px.sum))
+    b = agg[['surface', 'bound']]
+    b.bucket = 'bound'
+    b.count = b.bound
+    r = agg[['surface', 'residual']]
+    r.bucket = 'residual'
+    r.count = r.residual
+    return b[['surface', 'bucket', 'count']].append(r[['surface', 'bucket', 'count']])
+
+
+def surface_split(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface)
+    return df.groupby('surface').agg(
+        total=('total_n', px.sum),
+        bound=('bound_n', px.sum),
+        residual=('residual_n', px.sum),
+    )[['surface', 'total', 'bound', 'residual']]
+
+
+def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
+    df = _meta(clickhouse_dsn, fragment_name, frag_class)
+    s = _summary(clickhouse_dsn, fragment_name, frag_class, surface)
+    counts = s.groupby('name').agg(
+        total=('total_n', px.sum),
+        bound=('bound_n', px.sum),
+        residual=('residual_n', px.sum),
+        sbob_raw=('sbob_name', px.any),
+    )
+    df = df.merge(counts, how='left', left_on=['name'], right_on=['name'], suffixes=['', '_c'])
+    df.name = px.script_reference(df.name, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.name,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
+    df.frag_class = px.script_reference(df.frag_class, 'dx/shadow_fragments', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'workload': '',
+        'container': '',
+    })
+    df.workload = px.script_reference(df.workload_name, 'dx/shadow_sbob', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'namespace': df.namespace,
+        'workload': df.workload_name,
+        'container': '',
+    })
+    df.container = px.script_reference(df.workload_container, 'dx/shadow_sbob', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'namespace': df.namespace,
+        'workload': df.workload_name,
+        'container': df.base_container,
+    })
+    df.ns = px.script_reference(df.namespace, 'dx/shadow_sbob', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'namespace': df.namespace,
+        'workload': '',
+        'container': '',
+    })
+    df.sbob = px.script_reference(df.sbob_raw, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.sbob_raw,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
+    df.node = df.hostname
+    df.signer = df.signer_identity
+    return df[['name', 'scope', 'frag_class', 'kind', 'sbob', 'total', 'bound',
+               'residual', 'workload', 'container', 'ns', 'node', 'signed',
+               'signer', 'status', 'completion']]
+
+
+def fragment_lines(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str, status: str):
+    df = _entries(clickhouse_dsn, fragment_name, frag_class, surface, status)
+    df.sbob = df.sbob_name
+    return df[['status', 'surface', 'entry', 'matched_rule', 'sbob']]
+
+
+def trust_rules(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str):
+    sel = _meta(clickhouse_dsn, fragment_name, frag_class)
+    classes = sel.groupby('frag_class').agg(profiles=('name', px.count))
+    t = px.DataFrame('dx_trust__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    return t.merge(
+        classes,
+        how='inner',
+        left_on=['class'],
+        right_on=['frag_class'],
+        suffixes=['', '_c'],
+    )[['class', 'allowed_paths', 'signer_key']]

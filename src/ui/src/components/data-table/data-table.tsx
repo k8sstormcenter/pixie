@@ -54,6 +54,7 @@ export interface ReactTable<D extends Record<string, any> = Record<string, any>>
 }
 
 const ROW_HEIGHT_PX = 40;
+const FILTER_ROW_HEIGHT_PX = 28;
 
 const useDataTableStyles = makeStyles((theme: Theme) => createStyles({
   // Note: most display and overflow properties here are to align interactions between react-window and react-table.
@@ -67,6 +68,82 @@ const useDataTableStyles = makeStyles((theme: Theme) => createStyles({
   tableHead: {
     overflow: 'hidden',
     height: `${ROW_HEIGHT_PX}px`,
+  },
+  tableHeadWithFilters: {
+    overflow: 'hidden',
+    height: `${ROW_HEIGHT_PX + FILTER_ROW_HEIGHT_PX}px`,
+  },
+  filterRow: {
+    display: 'flex',
+    height: `${FILTER_ROW_HEIGHT_PX}px`,
+    width: '100%',
+    backgroundColor: '#151a22',
+    borderBottom: `1px ${theme.palette.background.six} solid`,
+  },
+  filterCell: {
+    position: 'relative',
+    display: 'flex',
+    alignItems: 'center',
+    padding: '2px 4px',
+    borderRight: `1px ${theme.palette.background.six} dashed`,
+    boxSizing: 'border-box',
+    '&:last-child': {
+      borderRightWidth: 0,
+    },
+  },
+  filterCellInput: {
+    flex: 1,
+    minWidth: 0,
+    height: 20,
+    backgroundColor: '#0e1217',
+    color: '#e2e8f0',
+    border: '1px solid #2b3544',
+    borderRadius: 3,
+    padding: '0 14px 0 4px',
+    fontSize: 10.5,
+    outline: 'none',
+    '&:focus': {
+      borderColor: '#38bdf8',
+    },
+  },
+  filterCellOp: {
+    height: 20,
+    backgroundColor: '#0e1217',
+    color: '#38bdf8',
+    border: '1px solid #2b3544',
+    borderRadius: 3,
+    fontSize: 10,
+    padding: '0 1px',
+    marginRight: 2,
+    outline: 'none',
+    flexShrink: 0,
+  },
+  filterCellSelect: {
+    width: '100%',
+    height: 20,
+    backgroundColor: '#0e1217',
+    color: '#e2e8f0',
+    border: '1px solid #2b3544',
+    borderRadius: 3,
+    fontSize: 10.5,
+    padding: '0 2px',
+    outline: 'none',
+  },
+  filterCellClear: {
+    position: 'absolute',
+    right: 6,
+    top: '50%',
+    transform: 'translateY(-50%)',
+    backgroundColor: 'transparent',
+    border: 'none',
+    color: '#94a3b8',
+    fontSize: 12,
+    lineHeight: 1,
+    padding: 0,
+    cursor: 'pointer',
+    '&:hover': {
+      color: '#ffffff',
+    },
   },
   headerRow: {
     display: 'flex',
@@ -225,6 +302,8 @@ export interface DataTableProps {
   updateSelection?: React.MutableRefObject<(id: string | null) => void>;
   onRowsRendered?: (rendered: ListOnItemsRenderedProps) => void;
   setExternalControls?: React.RefCallback<React.ReactNode>;
+  columnFilters?: Record<string, string>;
+  onColumnFilterChange?: (colId: string, value: string) => void;
 }
 
 interface DataTableContextProps extends Omit<DataTableProps, 'table'> {
@@ -348,10 +427,25 @@ const HeaderCell: React.FC<{ column: ColumnInstance }> = React.memo(({ column })
 });
 HeaderCell.displayName = 'HeaderCell';
 
+const NUM_OPS = ['>=', '>', '<=', '<', '=', '!='];
+
+function getFilterKind(column: ColumnInstance): 'number' | 'boolean' | 'string' {
+  const orig = (column as { original?: { getColumnType?: () => number } }).original;
+  const dt = orig?.getColumnType?.();
+  if (dt === 2 || dt === 3) return 'number';
+  if (dt === 1) return 'boolean';
+  return 'string';
+}
+
 const HeaderRow = React.memo(React.forwardRef<HTMLDivElement, { scrollbarWidth: number }>(({ scrollbarWidth }, ref) => {
   const classes = useDataTableStyles();
   const { width: containerWidth } = React.useContext(AutoSizerContext);
-  const { instance: { totalColumnsWidth, flatHeaders } } = React.useContext(DataTableContext);
+  const {
+    instance: { totalColumnsWidth, flatHeaders },
+    columnFilters,
+    onColumnFilterChange,
+  } = React.useContext(DataTableContext);
+  const showFilters = Boolean(onColumnFilterChange);
 
   const headStyle = React.useMemo(() => ({
     width: `${containerWidth - scrollbarWidth}px`,
@@ -359,15 +453,105 @@ const HeaderRow = React.memo(React.forwardRef<HTMLDivElement, { scrollbarWidth: 
   const rowStyle = React.useMemo(() => ({
     width: `${totalColumnsWidth + scrollbarWidth}px`,
   }), [totalColumnsWidth, scrollbarWidth]);
+  const visibleHeaders = flatHeaders.filter((c) => c.isVisible);
 
   return (
-    <div className={classes.tableHead} style={headStyle} ref={ref}>
+    <div className={showFilters ? classes.tableHeadWithFilters : classes.tableHead} style={headStyle} ref={ref}>
       <div role='row' className={classes.headerRow} style={rowStyle}>
-        {flatHeaders.filter((c) => c.isVisible).map((column) => (
+        {visibleHeaders.map((column) => (
           // eslint-disable-next-line react-memo/require-usememo
           <HeaderCell key={String(column.id || column.Header)} column={{ ...column }} />
         ))}
       </div>
+      {showFilters && (
+        <div role='row' className={classes.filterRow} style={rowStyle}>
+          {visibleHeaders.map((column) => {
+            const colId = String(column.id);
+            const cellWidth = Math.max(column.minWidth ?? 0, Math.min(Number(column.width), column.maxWidth ?? Infinity));
+            const rawVal = columnFilters?.[colId] || '';
+            const kind = getFilterKind(column);
+            const opMatch = kind === 'number' ? rawVal.match(/^(>=|<=|!=|>|<|=)(.*)$/) : null;
+            const curOp = opMatch ? opMatch[1] : '>=';
+            const curArg = opMatch ? opMatch[2] : rawVal;
+            return (
+              <div key={colId} className={classes.filterCell} style={{ width: `${cellWidth}px` }}>
+                {!column.isGutter && kind === 'boolean' && (
+                  <select
+                    className={classes.filterCellSelect}
+                    value={rawVal}
+                    aria-label={`Filter ${colId}`}
+                    onChange={(ev) => onColumnFilterChange?.(colId, ev.target.value)}
+                  >
+                    <option value=''>All</option>
+                    <option value='true'>true</option>
+                    <option value='false'>false</option>
+                  </select>
+                )}
+                {!column.isGutter && kind === 'number' && (
+                  <>
+                    <select
+                      className={classes.filterCellOp}
+                      value={curOp}
+                      aria-label={`Operator for ${colId}`}
+                      onChange={(ev) => {
+                        const nextOp = ev.target.value;
+                        onColumnFilterChange?.(colId, curArg ? `${nextOp}${curArg}` : '');
+                      }}
+                    >
+                      {NUM_OPS.map((op) => (
+                        <option key={op} value={op}>{op}</option>
+                      ))}
+                    </select>
+                    <input
+                      type='text'
+                      className={classes.filterCellInput}
+                      placeholder='0, 10KB, 5ms'
+                      value={curArg}
+                      aria-label={`Filter ${colId}`}
+                      onChange={(ev) => {
+                        const next = ev.target.value;
+                        onColumnFilterChange?.(colId, next ? `${curOp}${next}` : '');
+                      }}
+                    />
+                    {curArg && (
+                      <button
+                        type='button'
+                        className={classes.filterCellClear}
+                        aria-label={`Clear ${colId} filter`}
+                        onClick={() => onColumnFilterChange?.(colId, '')}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </>
+                )}
+                {!column.isGutter && kind === 'string' && (
+                  <>
+                    <input
+                      type='text'
+                      className={classes.filterCellInput}
+                      placeholder='Contains...'
+                      value={rawVal}
+                      aria-label={`Filter ${colId}`}
+                      onChange={(ev) => onColumnFilterChange?.(colId, ev.target.value)}
+                    />
+                    {rawVal && (
+                      <button
+                        type='button'
+                        className={classes.filterCellClear}
+                        aria-label={`Clear ${colId} filter`}
+                        onClick={() => onColumnFilterChange?.(colId, '')}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }));
@@ -424,7 +608,7 @@ const BodyRow = React.memo<{ index: number, style: React.CSSProperties }>(
     );
     const onClick = React.useMemo(() => enableRowSelect && ((event) => {
       // QuantilesBoxWhisker has click handlers; let it handle those instead of expanding/collapsing the row.
-      if (event.target.tagName !== 'BUTTON') {
+      if (event.target.tagName !== 'BUTTON' && !event.target.closest?.('a')) {
         toggleRowExpanded(row.id);
         onRowSelected?.(expanded === row.id ? null : row.original);
       }
@@ -542,6 +726,7 @@ const DataTableImpl = React.memo<DataTableProps>(({ table, setExternalControls, 
     instance.rows.length, instance.rows[0], // Monitoring first row's identity ensures pruning still causes updates.
     options.enableRowSelect, options.enableColumnSelect,
     options.onRowSelected, options.onRowsRendered,
+    options.columnFilters, options.onColumnFilterChange,
     colNames, expanded, toggleRowExpanded,
     /* eslint-enable react-hooks/exhaustive-deps */
   ]);
@@ -564,6 +749,8 @@ const DataTableImpl = React.memo<DataTableProps>(({ table, setExternalControls, 
   const ready = containerWidth > 0 && containerHeight > 0 && defaultWidth > 0;
   if (!ready) return null;
 
+  const headerHeightPx = ROW_HEIGHT_PX + (options.onColumnFilterChange ? FILTER_ROW_HEIGHT_PX : 0);
+
   return (
     <DataTableContext.Provider value={ctx}>
       <div role='table' className={classes.table} style={{ width: containerWidth, height: containerHeight }}>
@@ -575,7 +762,7 @@ const DataTableImpl = React.memo<DataTableProps>(({ table, setExternalControls, 
           <List
             outerRef={scrollContainerRef}
             width={containerWidth}
-            height={containerHeight - ROW_HEIGHT_PX}
+            height={Math.max(0, containerHeight - headerHeightPx)}
             itemCount={instance.rows.length}
             itemSize={ROW_HEIGHT_PX}
             onItemsRendered={options.onRowsRendered}

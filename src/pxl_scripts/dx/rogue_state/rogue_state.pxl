@@ -21,8 +21,29 @@ def _lc(start_time: str, clickhouse_dsn: str):
     return px.DataFrame('kubescape_rogue_lifecycle', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
 
 
+def _link_sbob(df, start_time: str, clickhouse_dsn: str):
+    df.namespace_link = px.script_reference(df.namespace, 'dx/shadow_sbob', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'namespace': df.namespace,
+        'workload': '',
+        'container': '',
+    })
+    df.container_link = px.script_reference(df.container_name, 'dx/shadow_sbob', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'namespace': df.namespace,
+        'workload': '',
+        'container': df.container_name,
+    })
+    df.namespace = df.namespace_link
+    df.container_name = df.container_link
+    return df
+
+
 def lifecycle(start_time: str, clickhouse_dsn: str):
     df = _lc(start_time, clickhouse_dsn)
+    df = _link_sbob(df, start_time, clickhouse_dsn)
     return df[['namespace', 'pod_name', 'container_name', 'phase', 'started_firing',
                'stopped_firing', 'snapshots']]
 
@@ -30,11 +51,13 @@ def lifecycle(start_time: str, clickhouse_dsn: str):
 def firing(start_time: str, clickhouse_dsn: str):
     df = _lc(start_time, clickhouse_dsn)
     df = df[df.phase == 'Firing']
+    df = _link_sbob(df, start_time, clickhouse_dsn)
     return df[['namespace', 'pod_name', 'container_name', 'started_firing']]
 
 
 def transitions(start_time: str, clickhouse_dsn: str):
     df = _lc(start_time, clickhouse_dsn)
+    df = _link_sbob(df, start_time, clickhouse_dsn)
     return df[['namespace', 'container_name', 'pod_name',
                'phase', 'started_firing', 'stopped_firing']]
 
@@ -44,6 +67,7 @@ def rogue(start_time: str, clickhouse_dsn: str):
     df = df[df.phase == 'Firing']
     agg = df.groupby(['namespace', 'pod_name', 'container_name']).agg(
         firing=('name', px.count))
+    agg = _link_sbob(agg, start_time, clickhouse_dsn)
     return agg[['namespace', 'pod_name', 'container_name', 'firing']]
 
 

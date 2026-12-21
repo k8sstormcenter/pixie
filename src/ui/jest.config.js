@@ -16,7 +16,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-const esModules = ['@mui/material', '@babel/runtime/helpers/esm', 'd3-interpolate', 'd3-color'].join('|');
+const esModules = [
+  '@mui/material',
+  '@babel/runtime/helpers/esm',
+  'd3-[a-z-]+',
+  'decode-uri-component',
+  'delaunator',
+  'internmap',
+  'json-stringify-pretty-compact',
+  'robust-predicates',
+  'vega(?:-[a-z-]+)?',
+].join('|');
 
 module.exports = {
   testEnvironment: 'jsdom',
@@ -40,6 +50,7 @@ module.exports = {
     'monaco-editor': require.resolve('react-monaco-editor'),
     '^configurable/(.*)': '<rootDir>/src/configurables/base/$1',
     '^app/(.*)': '<rootDir>/src/$1',
+    '^vega-canvas$': '<rootDir>/src/testing/vega-canvas-mock.js',
   },
   resolver: null,
   transform: {
@@ -51,6 +62,11 @@ module.exports = {
         target: 'node16',
       }]
     }), {}),
+    '^.+\\.mjs$': ['esbuild-jest', {
+      loaders: { '.mjs': 'js' },
+      sourcemap: true,
+      target: 'node16',
+    }],
     [`node_modules/(${esModules}).*\\.jsx?$`]: './jest-esm-transform',
     '^.+\\.toml$': 'jest-raw-loader',
   },

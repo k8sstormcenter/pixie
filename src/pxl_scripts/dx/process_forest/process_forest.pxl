@@ -56,6 +56,27 @@ def summary(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm
         first_started=('started_at', px.min),
         last_update=('event_time', px.max),
     )
+    df.ns_link = px.script_reference(df.namespace, 'dx/shadow_sbob', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'namespace': df.namespace,
+        'workload': '',
+        'container': '',
+    })
+    df.pod_link = px.script_reference(df.pod, 'px/pod', {
+        'start_time': start_time,
+        'pod': df.namespace + '/' + df.pod,
+    })
+    df.container_link = px.script_reference(df.container, 'dx/shadow_sbob', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'namespace': df.namespace,
+        'workload': '',
+        'container': df.container,
+    })
+    df.namespace = df.ns_link
+    df.pod = df.pod_link
+    df.container = df.container_link
     return df[['namespace', 'pod', 'container', 'hostname', 'processes', 'execs', 'exited', 'max_tree_depth',
                'pixie', 'cgroup', 'lineage', 'runtime', 'first_started', 'last_update']]
 

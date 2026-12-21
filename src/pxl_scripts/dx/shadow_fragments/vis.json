@@ -1,0 +1,205 @@
+{
+  "variables": [
+    {
+      "name": "start_time",
+      "type": "PX_STRING",
+      "description": "Passed through to drill-down links.",
+      "defaultValue": "-6h"
+    },
+    {
+      "name": "clickhouse_dsn",
+      "type": "PX_STRING",
+      "description": "ClickHouse DSN using TLS client certificate.",
+      "defaultValue": "forensic_analyst@clickhouse-forensic-soc-db.clickhouse.svc.cluster.local:9440/forensic_db"
+    },
+    {
+      "name": "workload",
+      "type": "PX_STRING",
+      "description": "Substring match on workload or profile name. Empty shows all.",
+      "defaultValue": ""
+    },
+    {
+      "name": "container",
+      "type": "PX_STRING",
+      "description": "Substring match on container name. Empty shows all.",
+      "defaultValue": ""
+    }
+  ],
+  "globalFuncs": [],
+  "widgets": [
+    {
+      "name": "Host Fragments",
+      "position": { "x": 0, "y": 0, "w": 3, "h": 1 },
+      "func": {
+        "name": "kpi_host",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "workload", "variable": "workload" },
+          { "name": "container", "variable": "container" }
+        ]
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Host Fragments (kernel/runtime/custom/pkg)",
+        "stat": { "value": "total" }
+      }
+    },
+    {
+      "name": "Container Fragments",
+      "position": { "x": 3, "y": 0, "w": 3, "h": 1 },
+      "func": {
+        "name": "kpi_container_frags",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "workload", "variable": "workload" },
+          { "name": "container", "variable": "container" }
+        ]
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Container Fragments (non-learned)",
+        "stat": { "value": "total" }
+      }
+    },
+    {
+      "name": "Bound SBoBs",
+      "position": { "x": 6, "y": 0, "w": 3, "h": 1 },
+      "func": {
+        "name": "kpi_bound",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "workload", "variable": "workload" },
+          { "name": "container", "variable": "container" }
+        ]
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Bound SBoB Profiles (user)",
+        "stat": { "value": "total" }
+      }
+    },
+    {
+      "name": "Signed Fragments",
+      "position": { "x": 9, "y": 0, "w": 3, "h": 1 },
+      "func": {
+        "name": "kpi_signed",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "workload", "variable": "workload" },
+          { "name": "container", "variable": "container" }
+        ]
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Signed Profiles/Fragments",
+        "stat": { "value": "total" }
+      }
+    },
+    {
+      "name": "Host Fragments by Class and Surface",
+      "position": { "x": 0, "y": 1, "w": 6, "h": 3 },
+      "func": {
+        "name": "host_bars",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "workload", "variable": "workload" },
+          { "name": "container", "variable": "container" }
+        ]
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.BarChart",
+        "bar": {
+          "value": "count",
+          "label": "frag_class",
+          "stackBy": "surface",
+          "horizontal": true
+        },
+        "xAxis": { "label": "Unique items" },
+        "yAxis": { "label": "Host fragment" }
+      }
+    },
+    {
+      "name": "Container Fragments by Class and Surface",
+      "position": { "x": 6, "y": 1, "w": 6, "h": 3 },
+      "func": {
+        "name": "container_bars",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "workload", "variable": "workload" },
+          { "name": "container", "variable": "container" }
+        ]
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.BarChart",
+        "bar": {
+          "value": "count",
+          "label": "frag_class",
+          "stackBy": "surface",
+          "horizontal": true
+        },
+        "xAxis": { "label": "Unique items" },
+        "yAxis": { "label": "Container fragment" }
+      }
+    },
+    {
+      "name": "Fragment Class Summary",
+      "position": { "x": 0, "y": 4, "w": 12, "h": 3 },
+      "func": {
+        "name": "class_summary",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "workload", "variable": "workload" },
+          { "name": "container", "variable": "container" }
+        ]
+      },
+      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+    },
+    {
+      "name": "Host Fragments (Kernel / Runtime / Custom / Packages)",
+      "position": { "x": 0, "y": 7, "w": 6, "h": 3 },
+      "func": {
+        "name": "host_table",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "workload", "variable": "workload" },
+          { "name": "container", "variable": "container" }
+        ]
+      },
+      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+    },
+    {
+      "name": "Container Fragments (Admission / Base / Overlay / Runtime / Bound SBoB)",
+      "position": { "x": 6, "y": 7, "w": 6, "h": 3 },
+      "func": {
+        "name": "container_table",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "workload", "variable": "workload" },
+          { "name": "container", "variable": "container" }
+        ]
+      },
+      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+    },
+    {
+      "name": "Fragment Trust Matrix",
+      "position": { "x": 0, "y": 10, "w": 12, "h": 2 },
+      "func": {
+        "name": "trust_matrix",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" }
+        ]
+      },
+      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+    }
+  ]
+}

@@ -15,6 +15,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//bazel:pl_build_system.bzl", "pl_go_test")
 
 go_library(
     name = "cmd",
@@ -32,6 +33,7 @@ go_library(
         "deployment_key.go",
         "get.go",
         "live.go",
+        "org.go",
         "root.go",
         "run.go",
         "script_utils.go",
@@ -43,6 +45,7 @@ go_library(
     visibility = ["//src:__subpackages__"],
     deps = [
         "//src/api/proto/cloudpb:cloudapi_pl_go_proto",
+        "//src/api/proto/uuidpb:uuid_pl_go_proto",
         "//src/api/proto/vizierpb:vizier_pl_go_proto",
         "//src/cloud/api/ptproxy",
         "//src/operator/apis/px.dev/v1alpha1",
@@ -70,6 +73,7 @@ go_library(
         "@com_github_dustin_go_humanize//:go-humanize",
         "@com_github_fatih_color//:color",
         "@com_github_gofrs_uuid//:uuid",
+        "@com_github_gogo_protobuf//types",
         "@com_github_lestrrat_go_jwx//jwt",
         "@com_github_manifoldco_promptui//:promptui",
         "@com_github_mattn_go_isatty//:go-isatty",
@@ -86,5 +90,17 @@ go_library(
         "@org_golang_google_grpc//:grpc",
         "@org_golang_x_exp//slices",
         "@org_golang_x_term//:term",
+    ],
+)
+
+pl_go_test(
+    name = "cmd_test",
+    srcs = [
+        "org_test.go",
+    ],
+    embed = [":cmd"],
+    deps = [
+        "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
     ],
 )

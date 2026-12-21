@@ -1,0 +1,405 @@
+import px
+
+_PROFILE_WINDOW = '-720h'
+
+_COLS = [
+    'row_kind',
+    'src_entity',
+    'src_kind',
+    'src_ns',
+    'src_container',
+    'src_fragment',
+    'src_sbob',
+    'src_workload_kind',
+    'src_signed',
+    'src_egress',
+    'src_ingress',
+    'dst_entity',
+    'dst_kind',
+    'dst_ns',
+    'dst_container',
+    'dst_fragment',
+    'dst_sbob',
+    'dst_workload_kind',
+    'protocol',
+    'port',
+    'ssl',
+    'conn_open',
+    'bytes_sent',
+    'bytes_recv',
+    'direction',
+    'tls_version',
+    'tls_cipher',
+    'tls_group',
+    'pq_ready',
+]
+
+
+def _resolve_peer(df):
+    df.r_pod = px.pod_id_to_pod_name(px.ip_to_pod_id(df.remote_addr))
+    df.r_svc = px.select(df.r_pod != '', '', px.service_id_to_service_name(px.ip_to_service_id(df.remote_addr)))
+    df.r_ns_pod = px.select(df.r_pod != '', px.pluck_array(px.split(df.r_pod, '/'), 0), '')
+    df.r_ns_svc = px.select(df.r_svc != '', px.pluck_array(px.split(df.r_svc, '/'), 0), '')
+    df.remote_ns = px.select(df.r_ns_pod != '', df.r_ns_pod, df.r_ns_svc)
+    df.remote_entity = px.select(
+        df.r_pod != '', df.r_pod,
+        px.select(df.r_svc != '', df.r_svc, df.remote_addr)
+    )
+    df.remote_kind = px.select(
+        df.r_pod != '', 'workload',
+        px.select(df.r_svc != '', 'workload', 'external')
+    )
+    df.local_node = px.select(df.hostname != '', 'node:' + df.hostname, 'node:host')
+    df.local_entity = px.select(df.pod != '', df.pod, df.local_node)
+    df.local_kind = px.select(df.pod != '', 'workload', 'node')
+    df.src_entity = px.select(df.is_client, df.local_entity, df.remote_entity)
+    df.src_kind = px.select(df.is_client, df.local_kind, df.remote_kind)
+    df.src_ns = px.select(df.is_client, df.namespace, df.remote_ns)
+    df.dst_entity = px.select(df.is_client, df.remote_entity, df.local_entity)
+    df.dst_kind = px.select(df.is_client, df.remote_kind, df.local_kind)
+    df.dst_ns = px.select(df.is_client, df.remote_ns, df.namespace)
+    df.direction = px.select(df.is_client, 'egress', 'ingress')
+    return df
+
+
+def _finalize_observed(df):
+    df.row_kind = 'observed'
+    df.src_container = ''
+    df.src_fragment = ''
+    df.src_sbob = ''
+    df.src_workload_kind = ''
+    df.src_signed = 0
+    df.src_egress = ''
+    df.src_ingress = ''
+    df.dst_container = ''
+    df.dst_fragment = ''
+    df.dst_sbob = ''
+    df.dst_workload_kind = ''
+    df.tls_version = ''
+    df.tls_cipher = ''
+    df.tls_group = ''
+    df.pq_ready = -1
+    return df[_COLS]
+
+
+def _ch_conn(start_time: str, clickhouse_dsn: str, namespace: str):
+    df = px.DataFrame('dx_ord__conn_stats', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = df[df.remote_addr != '127.0.0.1']
+    df = df[df.remote_addr != '0.0.0.0']
+    df = df[df.remote_addr != '::1']
+    df = df[df.remote_addr != '']
+    df = df[df.remote_addr != '-']
+    df = df[px.select(namespace == '', True, df.namespace == namespace)]
+    df.proto = px.select(
+        df.remote_port == 53, 'DNS',
+        px.select(
+            df.remote_port == 5432, 'PGSQL',
+            px.select(
+                df.remote_port == 9200, 'HTTP',
+                px.select(
+                    df.remote_port == 4222, 'NATS',
+                    px.select(
+                        df.remote_port == 443, 'TLS',
+                        px.select(
+                            df.remote_port == 4433, 'HTTP',
+                            px.select(
+                                df.remote_port == 4434, 'HTTP',
+                                'TCP'
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    df.is_ssl = px.select(df.remote_port == 443, 1, 0)
+    df.is_client = df.trace_role == 1
+    df = _resolve_peer(df)
+    df = df.groupby([
+        'src_entity', 'src_kind', 'src_ns',
+        'dst_entity', 'dst_kind', 'dst_ns',
+        'proto', 'remote_port', 'is_ssl', 'direction',
+    ]).agg(
+        conn_open=('conn_open', px.sum),
+        bytes_sent=('bytes_sent', px.sum),
+    )
+    df.protocol = df.proto
+    df.port = df.remote_port
+    df.ssl = df.is_ssl
+    df.bytes_recv = 0
+    return _finalize_observed(df.head(50))
+
+
+def _ch_dns(start_time: str, clickhouse_dsn: str, namespace: str):
+    df = px.DataFrame('dx_ord__dns_events', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = df[df.remote_addr != '127.0.0.1']
+    df = df[df.remote_addr != '']
+    df = df[df.remote_addr != '-']
+    df = df[df.remote_port == 53]
+    df = df[px.select(namespace == '', True, df.namespace == namespace)]
+    df.is_client = True
+    df = _resolve_peer(df)
+    df = df.groupby([
+        'src_entity', 'src_kind', 'src_ns',
+        'dst_entity', 'dst_kind', 'dst_ns',
+        'remote_port', 'direction',
+    ]).agg(
+        conn_open=('latency', px.count),
+    )
+    df.protocol = 'DNS'
+    df.port = df.remote_port
+    df.ssl = 0
+    df.bytes_sent = 0
+    df.bytes_recv = 0
+    return _finalize_observed(df.head(30))
+
+
+def _ch_pgsql(start_time: str, clickhouse_dsn: str, namespace: str):
+    df = px.DataFrame('dx_ord__pgsql_events', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = df[px.select(namespace == '', True, df.namespace == namespace)]
+    df.port_clean = px.select(df.remote_port > 0, df.remote_port, 5432)
+    df.remote_addr_clean = px.select(df.remote_addr == '-', 'psql-clients', df.remote_addr)
+    df.remote_addr = df.remote_addr_clean
+    df.is_client = df.remote_port > 0
+    df = _resolve_peer(df)
+    df = df.groupby([
+        'src_entity', 'src_kind', 'src_ns',
+        'dst_entity', 'dst_kind', 'dst_ns',
+        'port_clean', 'direction',
+    ]).agg(
+        conn_open=('latency', px.count),
+    )
+    df.protocol = 'PGSQL'
+    df.port = df.port_clean
+    df.ssl = 0
+    df.bytes_sent = 0
+    df.bytes_recv = 0
+    return _finalize_observed(df.head(20))
+
+
+def _ch_tls(start_time: str, clickhouse_dsn: str, namespace: str):
+    df = px.DataFrame('dx_ord__tls_events', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = df[df.remote_addr != '127.0.0.1']
+    df = df[df.remote_addr != '']
+    df = df[df.remote_addr != '-']
+    df = df[df.remote_port > 0]
+    df = df[px.select(namespace == '', True, df.namespace == namespace)]
+    df.version_id = px.pluck_int64(df.resp_body, 'version')
+    df.cipher_id = px.pluck_int64(df.resp_body, 'cipher_suite')
+    df.group_id = px.pluck_int64(df.resp_body, 'group')
+    df.tls_version = px.select(
+        df.version_id == 772, 'TLS 1.3',
+        px.select(
+            df.version_id == 771, 'TLS 1.2',
+            px.select(
+                df.version_id == 770, 'TLS 1.1',
+                px.select(df.version_id == 769, 'TLS 1.0', '')
+            )
+        )
+    )
+    df.tls_cipher = px.select(
+        df.cipher_id == 4865, 'TLS_AES_128_GCM_SHA256',
+        px.select(
+            df.cipher_id == 4866, 'TLS_AES_256_GCM_SHA384',
+            px.select(
+                df.cipher_id == 4867, 'TLS_CHACHA20_POLY1305_SHA256',
+                px.select(
+                    df.cipher_id == 49195, 'ECDHE_ECDSA_AES_128_GCM_SHA256',
+                    px.select(
+                        df.cipher_id == 49196, 'ECDHE_ECDSA_AES_256_GCM_SHA384',
+                        px.select(
+                            df.cipher_id == 49199, 'ECDHE_RSA_AES_128_GCM_SHA256',
+                            px.select(
+                                df.cipher_id == 49200, 'ECDHE_RSA_AES_256_GCM_SHA384',
+                                px.select(
+                                    df.cipher_id == 52392, 'ECDHE_RSA_CHACHA20_POLY1305_SHA256',
+                                    px.select(
+                                        df.cipher_id == 52393, 'ECDHE_ECDSA_CHACHA20_POLY1305_SHA256',
+                                        px.select(
+                                            df.cipher_id == 156, 'RSA_AES_128_GCM_SHA256',
+                                            px.select(df.cipher_id == 157, 'RSA_AES_256_GCM_SHA384', '')
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    df.tls_group = px.select(
+        df.group_id == 4588, 'X25519MLKEM768',
+        px.select(
+            df.group_id == 4587, 'SecP256r1MLKEM768',
+            px.select(
+                df.group_id == 4589, 'SecP384r1MLKEM1024',
+                px.select(
+                    df.group_id == 29, 'x25519',
+                    px.select(
+                        df.group_id == 23, 'secp256r1',
+                        px.select(
+                            df.group_id == 24, 'secp384r1',
+                            px.select(
+                                df.group_id == 25, 'secp521r1',
+                                px.select(df.group_id == 30, 'x448', '')
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    df.pq_ready = px.select(
+        df.group_id == 4588, 1,
+        px.select(
+            df.group_id == 4587, 1,
+            px.select(
+                df.group_id == 4589, 1,
+                px.select(df.version_id > 0, 0, -1)
+            )
+        )
+    )
+    df.is_client = df.trace_role == 1
+    df = _resolve_peer(df)
+    df = df.groupby([
+        'src_entity', 'src_kind', 'src_ns',
+        'dst_entity', 'dst_kind', 'dst_ns',
+        'remote_port', 'direction',
+        'tls_version', 'tls_cipher', 'tls_group', 'pq_ready',
+    ]).agg(
+        conn_open=('trace_role', px.count),
+    )
+    df.row_kind = 'observed'
+    df.src_container = ''
+    df.src_fragment = ''
+    df.src_sbob = ''
+    df.src_workload_kind = ''
+    df.src_signed = 0
+    df.src_egress = ''
+    df.src_ingress = ''
+    df.dst_container = ''
+    df.dst_fragment = ''
+    df.dst_sbob = ''
+    df.dst_workload_kind = ''
+    df.protocol = 'TLS'
+    df.port = df.remote_port
+    df.ssl = 1
+    df.bytes_sent = 0
+    df.bytes_recv = 0
+    return df[_COLS].head(120)
+
+
+def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
+    c = _ch_conn(start_time, clickhouse_dsn, namespace)
+    d = _ch_dns(start_time, clickhouse_dsn, namespace)
+    p = _ch_pgsql(start_time, clickhouse_dsn, namespace)
+    t = _ch_tls(start_time, clickhouse_dsn, namespace)
+    return c.append(d).append(p).append(t)
+
+
+def _declared(clickhouse_dsn: str, namespace: str):
+    df = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    df = df[df.kind == 'user']
+    df = df[px.select(namespace == '', True, df.namespace == namespace)]
+    df.row_kind = 'declared'
+    df.src_entity = df.name
+    df.src_kind = 'sbob'
+    df.src_ns = df.namespace
+    df.src_container = df.workload_container
+    df.src_fragment = df.name
+    df.src_sbob = df.name
+    df.src_workload_kind = df.workload_kind
+    df.src_signed = df.signed
+    df.src_egress = df.egress
+    df.src_ingress = df.ingress
+    df.dst_entity = ''
+    df.dst_kind = ''
+    df.dst_ns = ''
+    df.dst_container = ''
+    df.dst_fragment = ''
+    df.dst_sbob = ''
+    df.dst_workload_kind = ''
+    df.protocol = ''
+    df.port = 0
+    df.ssl = 0
+    df.conn_open = 0
+    df.bytes_sent = 0
+    df.bytes_recv = 0
+    df.direction = 'declared'
+    df.tls_version = ''
+    df.tls_cipher = ''
+    df.tls_group = ''
+    df.pq_ready = -1
+    return df[_COLS]
+
+
+def topology(start_time: str, clickhouse_dsn: str, namespace: str):
+    obs = _observed(start_time, clickhouse_dsn, namespace)
+    decl = _declared(clickhouse_dsn, namespace)
+    return obs.append(decl)
+
+
+def kpi_observed(start_time: str, clickhouse_dsn: str, namespace: str):
+    df = _observed(start_time, clickhouse_dsn, namespace)
+    df.one = 'all'
+    return df.groupby('one').agg(total=('port', px.count))[['total']]
+
+
+def kpi_protocols(start_time: str, clickhouse_dsn: str, namespace: str):
+    df = _observed(start_time, clickhouse_dsn, namespace)
+    df = df.groupby('protocol').agg()
+    df.one = 'all'
+    return df.groupby('one').agg(total=('protocol', px.count))[['total']]
+
+
+def kpi_nodes(start_time: str, clickhouse_dsn: str, namespace: str):
+    df = _observed(start_time, clickhouse_dsn, namespace)
+    df = df[df.src_kind == 'node' or df.dst_kind == 'node']
+    df.one = 'all'
+    return df.groupby('one').agg(total=('port', px.count))[['total']]
+
+
+def kpi_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
+    df = _declared(clickhouse_dsn, namespace)
+    df.one = 'all'
+    return df.groupby('one').agg(total=('src_sbob', px.count))[['total']]
+
+
+def edge_table(start_time: str, clickhouse_dsn: str, namespace: str):
+    df = _observed(start_time, clickhouse_dsn, namespace)
+    df.src = df.src_entity
+    df.dst = df.dst_entity
+    df.proto = df.protocol
+    df.conns = df.conn_open
+    df.quantum_ready = px.select(
+        df.pq_ready == 1, 'yes',
+        px.select(df.pq_ready == 0, 'no', '')
+    )
+    return df[['src', 'src_kind', 'dst', 'dst_kind', 'proto', 'port', 'ssl',
+               'tls_version', 'tls_cipher', 'tls_group', 'quantum_ready',
+               'direction', 'conns', 'bytes_sent', 'bytes_recv']]
+
+
+def bound_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
+    df = _declared(clickhouse_dsn, namespace)
+    df.sbob = px.script_reference(df.src_sbob, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.src_sbob,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
+    df.ns = px.script_reference(df.src_ns, 'dx/shadow_sbob', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'namespace': df.src_ns,
+        'workload': '',
+        'container': '',
+    })
+    df.container = df.src_container
+    df.signed = df.src_signed
+    df.egress = df.src_egress
+    df.ingress = df.src_ingress
+    return df[['sbob', 'ns', 'container', 'signed', 'egress', 'ingress']]

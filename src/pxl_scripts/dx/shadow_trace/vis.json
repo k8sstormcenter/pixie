@@ -10,7 +10,7 @@
       "name": "clickhouse_dsn",
       "type": "PX_STRING",
       "description": "ClickHouse DSN. user@host:9440/db logs in over TLS with the client certificate of the vizier.",
-      "defaultValue": "forensic_analyst:changeme-analyst@clickhouse-forensic-soc-db.clickhouse.svc.cluster.local:9000/forensic_db"
+      "defaultValue": "forensic_analyst@clickhouse-forensic-soc-db.clickhouse.svc.cluster.local:9440/forensic_db"
     },
     {
       "name": "container",
@@ -21,7 +21,7 @@
     {
       "name": "shadow_id",
       "type": "PX_STRING",
-      "description": "The sixteen per-protocol tabs fill only after a trace is selected: click a shadow_id in the traces table, or paste one here. They match this id exactly, so they are empty while it is. The summary tables above them \u2014 traces, graph, timeline, keys, reconciliation, processes, forest \u2014 match on substring and are always populated. Note what the tabs mean: the dark surfaces (dc_snoop, creds_change, stack_trace) hold FIRST-APPEARANCE content, one row per distinct key per session, so a long-open trace shows none of them in a recent window however busy it is. They answer what this trace has ever seen. For whether a surface is still collecting, read the timeline and keys tables, which come from the per-epoch activity and count recurrences.",
+      "description": "The sixteen per-protocol tabs fill only after a trace is selected: click a shadow_id in the traces table, or paste one here. They match this id exactly, so they are empty while it is. The summary tables above them \u2014 traces, graph, timeline, keys, reconciliation, processes, forest \u2014 match on substring and are always populated. Note what the tabs mean: the dark surfaces (dentry_cache, creds_change, stack_trace) hold FIRST-APPEARANCE content, one row per distinct key per session, so a long-open trace shows none of them in a recent window however busy it is. They answer what this trace has ever seen. For whether a surface is still collecting, read the timeline and keys tables, which come from the per-epoch activity and count recurrences.",
       "defaultValue": ""
     },
     {
@@ -344,7 +344,7 @@
       }
     },
     {
-      "name": "dc_snoop",
+      "name": "dentry_cache",
       "position": {
         "x": 0,
         "y": 19,
@@ -352,7 +352,7 @@
         "h": 3
       },
       "func": {
-        "name": "dc_snoop",
+        "name": "dentry_cache",
         "args": [
           {
             "name": "start_time",

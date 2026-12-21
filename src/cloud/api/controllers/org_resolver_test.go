@@ -573,3 +573,48 @@ func TestOrgSettingsResolver_RemoveUserFromOrg(t *testing.T) {
 		})
 	}
 }
+
+func TestOrgSettingsResolver_UpdateOrg_P2Scrubbing(t *testing.T) {
+	gqlEnv, mockClients, cleanup := gqltestutils.CreateTestGraphQLEnv(t)
+	defer cleanup()
+	ctx := CreateTestContext()
+
+	idPb := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c9")
+
+	mockClients.MockOrg.EXPECT().UpdateOrg(gomock.Any(), &cloudpb.UpdateOrgRequest{
+		ID:                 idPb,
+		P2ScrubbingEnabled: &types.BoolValue{Value: true},
+	}).Return(nil, nil)
+
+	mockClients.MockOrg.EXPECT().
+		GetOrg(gomock.Any(), idPb).
+		Return(&cloudpb.OrgInfo{
+			P2ScrubbingEnabled: true,
+			OrgName:            "testOrg.com",
+			ID:                 idPb,
+		}, nil)
+
+	gqlSchema := LoadSchema(gqlEnv)
+	gqltesting.RunTests(t, []*gqltesting.Test{
+		{
+			Schema:  gqlSchema,
+			Context: ctx,
+			Query: `
+				mutation {
+					UpdateOrgSettings(orgID: "6ba7b810-9dad-11d1-80b4-00c04fd430c9", orgSettings: { p2ScrubbingEnabled: true }) {
+						name
+						p2ScrubbingEnabled
+					}
+				}
+			`,
+			ExpectedResult: `
+				{
+					"UpdateOrgSettings": {
+						"name": "testOrg.com",
+						"p2ScrubbingEnabled": true
+					}
+				}
+			`,
+		},
+	})
+}

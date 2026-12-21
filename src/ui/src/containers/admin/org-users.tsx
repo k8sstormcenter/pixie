@@ -23,6 +23,9 @@ import {
   Alert,
   Button,
   Dialog, DialogContent, DialogTitle,
+  MenuItem,
+  Select,
+  SelectChangeEvent,
   Table,
   TableBody,
   TableHead,
@@ -43,12 +46,58 @@ import {
   AdminTooltip, StyledTableCell, StyledTableHeaderCell, StyledRightTableCell,
 } from './utils';
 
-type UserDisplay = Pick<GQLUserInfo, 'id' | 'name' | 'email' | 'isApproved'>;
+export type UserDisplay = Pick<
+GQLUserInfo,
+'id' | 'name' | 'email' | 'isApproved' | 'dataAccessRole' | 'isOrgAdmin'
+>;
+
+export const GET_USERS_FOR_CURRENT_ORG_QUERY = gql`
+  query getUsersForCurrentOrg{
+    user {
+      id
+      isOrgAdmin
+    }
+    orgUsers {
+      id
+      name
+      email
+      isApproved
+      dataAccessRole
+      isOrgAdmin
+    }
+  }
+`;
+
+export const UPDATE_USER_PERMISSIONS_MUTATION = gql`
+  mutation UpdateUserPermissions (
+    $id: ID!,
+    $isApproved: Boolean,
+    $dataAccessRole: String,
+    $isOrgAdmin: Boolean
+  ) {
+    UpdateUserPermissions(
+      userID: $id,
+      userPermissions: {
+        isApproved: $isApproved,
+        dataAccessRole: $dataAccessRole,
+        isOrgAdmin: $isOrgAdmin
+      }
+    ) {
+      id
+      name
+      email
+      isApproved
+      dataAccessRole
+      isOrgAdmin
+    }
+  }
+`;
 
 interface UserRowProps {
   user: UserDisplay;
   numUsers: number;
   domainName: string;
+  isCurrentUserOrgAdmin: boolean;
 }
 
 const useStyles = makeStyles((theme: Theme) => createStyles({
@@ -70,6 +119,12 @@ const useStyles = makeStyles((theme: Theme) => createStyles({
     gap: theme.spacing(1),
   },
   approveButton: {
+    width: theme.spacing(12),
+  },
+  roleSelect: {
+    minWidth: theme.spacing(24),
+  },
+  adminButton: {
     width: theme.spacing(12),
   },
   inviteButtonWrapper: {
@@ -179,20 +234,59 @@ const RemoveUserButton = React.memo<UserRowProps>(({ user, numUsers }) => {
 });
 RemoveUserButton.displayName = 'RemoveUserButton';
 
-export const UserRow = React.memo<UserRowProps>(({ user, numUsers, domainName }) => {
+export const UserRow = React.memo<UserRowProps>(({
+  user, numUsers, domainName, isCurrentUserOrgAdmin,
+}) => {
   const classes = useStyles();
 
-  const [updateUserInfo] = useMutation<{ UpdateUserPermissions: UserDisplay }, { id: string, isApproved: boolean }>(
-    gql`
-      mutation UpdateUserApproval ($id: ID!, $isApproved: Boolean) {
-        UpdateUserPermissions(userID: $id, userPermissions: {isApproved: $isApproved}) {
-          id
-          name
-          email
-          isApproved
-        }
-      }
-    `,
+  const [updateUserInfo] = useMutation<
+  { UpdateUserPermissions: UserDisplay },
+  { id: string; isApproved?: boolean; dataAccessRole?: string; isOrgAdmin?: boolean }
+  >(
+    UPDATE_USER_PERMISSIONS_MUTATION,
+  );
+
+  const onApprove = React.useCallback(() => {
+    updateUserInfo({
+      optimisticResponse: {
+        UpdateUserPermissions: {
+          ...user,
+          isApproved: true,
+        },
+      },
+      variables: { id: user.id, isApproved: true },
+    }).then();
+  }, [updateUserInfo, user]);
+
+  const onRoleChange = React.useCallback((e: SelectChangeEvent<string>) => {
+    const nextRole = e.target.value;
+    updateUserInfo({
+      optimisticResponse: {
+        UpdateUserPermissions: {
+          ...user,
+          dataAccessRole: nextRole,
+        },
+      },
+      variables: { id: user.id, dataAccessRole: nextRole },
+    }).then();
+  }, [updateUserInfo, user]);
+
+  const onToggleOrgAdmin = React.useCallback(() => {
+    const nextAdmin = !user.isOrgAdmin;
+    updateUserInfo({
+      optimisticResponse: {
+        UpdateUserPermissions: {
+          ...user,
+          isOrgAdmin: nextAdmin,
+        },
+      },
+      variables: { id: user.id, isOrgAdmin: nextAdmin },
+    }).then();
+  }, [updateUserInfo, user]);
+
+  const roleSelectInputProps = React.useMemo(
+    () => ({ 'aria-label': `Data access role for ${user.email}` }),
+    [user.email],
   );
 
   const removeTooltip = domainName ?
@@ -203,25 +297,36 @@ export const UserRow = React.memo<UserRowProps>(({ user, numUsers, domainName })
     <TableRow key={user.email}>
       <StyledTableCell>{user.name}</StyledTableCell>
       <StyledTableCell>{user.email}</StyledTableCell>
+      <StyledTableCell>
+        <Select
+          size='small'
+          className={classes.roleSelect}
+          value={user.dataAccessRole || 'every_day_debug'}
+          onChange={onRoleChange}
+          disabled={!isCurrentUserOrgAdmin}
+          inputProps={roleSelectInputProps}
+        >
+          <MenuItem value='every_day_debug'>Every Day Debug</MenuItem>
+          <MenuItem value='sensitive_data_access'>Sensitive Data Access</MenuItem>
+        </Select>
+      </StyledTableCell>
+      <StyledTableCell>
+        <Button
+          className={classes.adminButton}
+          onClick={onToggleOrgAdmin}
+          disabled={!isCurrentUserOrgAdmin}
+          variant='outlined'
+          color='primary'
+        >
+          {user.isOrgAdmin ? 'Admin' : 'Member'}
+        </Button>
+      </StyledTableCell>
       <StyledRightTableCell>
         <div className={classes.buttonContainer}>
           <AdminTooltip title='Approved users are users who can login and use Pixie.'>
             <div>
               <Button
-                // eslint-disable-next-line react-memo/require-usememo
-                onClick={() => {
-                  updateUserInfo({
-                    optimisticResponse: {
-                      UpdateUserPermissions: {
-                        id: user.id,
-                        name: user.name,
-                        email: user.email,
-                        isApproved: true,
-                      },
-                    },
-                    variables: { id: user.id, isApproved: true },
-                  }).then();
-                }}
+                onClick={onApprove}
                 className={classes.approveButton}
                 disabled={user.isApproved}
                 variant='outlined'
@@ -234,7 +339,12 @@ export const UserRow = React.memo<UserRowProps>(({ user, numUsers, domainName })
           {OAUTH_PROVIDER !== 'hydra' && (
             <AdminTooltip title={removeTooltip}>
               <div>
-                <RemoveUserButton user={user} numUsers={numUsers} domainName={domainName} />
+                <RemoveUserButton
+                  user={user}
+                  numUsers={numUsers}
+                  domainName={domainName}
+                  isCurrentUserOrgAdmin={isCurrentUserOrgAdmin}
+                />
               </div>
             </AdminTooltip>
           )}
@@ -262,21 +372,16 @@ export const UsersTable = React.memo(() => {
   );
   const enableApprovals = settings?.org.enableApprovals ?? false;
 
-  const { data, error } = useQuery<{ orgUsers: UserDisplay[] }>(
-    gql`
-      query getUsersForCurrentOrg{
-        orgUsers {
-          id
-          name
-          email
-          isApproved
-        }
-      }
-    `,
+  const { data, error } = useQuery<{
+    user: { id: string; isOrgAdmin: boolean };
+    orgUsers: UserDisplay[];
+  }>(
+    GET_USERS_FOR_CURRENT_ORG_QUERY,
     { pollInterval: 60000, fetchPolicy: 'cache-and-network' },
   );
 
   const users = data?.orgUsers || [];
+  const isCurrentUserOrgAdmin = data?.user?.isOrgAdmin ?? false;
   const classes = useStyles();
 
   const history = useHistory();
@@ -324,12 +429,20 @@ export const UsersTable = React.memo(() => {
           <TableRow className={classes.tableHeadRow}>
             <StyledTableHeaderCell>Name</StyledTableHeaderCell>
             <StyledTableHeaderCell>Email</StyledTableHeaderCell>
+            <StyledTableHeaderCell>Data Access Role</StyledTableHeaderCell>
+            <StyledTableHeaderCell>Org Admin</StyledTableHeaderCell>
             <StyledTableHeaderCell />
           </TableRow>
         </TableHead>
         <TableBody>
           {users.map((user: UserDisplay) => (
-            <UserRow key={user.email} user={user} numUsers={users.length} domainName={domainName}/>
+            <UserRow
+              key={user.email}
+              user={user}
+              numUsers={users.length}
+              domainName={domainName}
+              isCurrentUserOrgAdmin={isCurrentUserOrgAdmin}
+            />
           ))}
         </TableBody>
       </Table>

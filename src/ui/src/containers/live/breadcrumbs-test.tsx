@@ -27,7 +27,7 @@ import { MockLiveRouteContextProvider } from 'app/testing/mocks/live-routing-moc
 import { MockScriptContextProvider } from 'app/testing/mocks/script-context-mock';
 import { MockScriptsContextProvider } from 'app/testing/mocks/scripts-context-mock';
 
-import { LiveViewBreadcrumbs } from './breadcrumbs';
+import { LiveViewBreadcrumbs, PRESET_ARG_VALUES } from './breadcrumbs';
 
 describe('Live view breadcrumbs', () => {
   it('renders', async () => {
@@ -45,5 +45,29 @@ describe('Live view breadcrumbs', () => {
       </ThemeProvider>,
     );
     await waitFor(() => {}); // So that useEffect can settle down (otherwise we get "use act()" complaints)
+  });
+
+  it('defines exact preset lists for frag_class, status, and scope', () => {
+    expect(PRESET_ARG_VALUES.frag_class.map((p) => p.value)).toEqual([
+      'bound_sbob',
+      'learned',
+      'runtime',
+      'kernel',
+      'custom',
+      'packages',
+      'admission',
+      'overlay',
+      'base',
+    ]);
+    expect(PRESET_ARG_VALUES.status.map((p) => p.value)).toEqual([
+      'bound',
+      'residual',
+      'sbob_entry',
+      'runtime_entry',
+    ]);
+    expect(PRESET_ARG_VALUES.scope.map((p) => p.value)).toEqual([
+      'pods',
+      'all',
+    ]);
   });
 });

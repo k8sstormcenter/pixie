@@ -75,6 +75,10 @@ message UpdateUserRequest {
   px.uuidpb.UUID id = 1 [ (gogoproto.customname) = "ID" ];
   google.protobuf.StringValue display_picture = 2;
   google.protobuf.BoolValue is_approved = 3;
+  // Data access role for RBAC ("every_day_debug" or "sensitive_data_access").
+  google.protobuf.StringValue data_access_role = 4;
+  // Whether the user is an org admin allowed to manage RBAC roles and P2 scrubbing settings.
+  google.protobuf.BoolValue is_org_admin = 5;
 }
 
 // DeleteUserRequest is a request to delete a user. This request must be made with the user's
@@ -828,6 +832,8 @@ message OrgInfo {
   string domain_name = 3;
   // Whether this org requires admin approval to authorize new users.
   bool enable_approvals = 4;
+  // Whether P2 PII scrubbing is enforced org-wide (overrides sensitive_data_access role).
+  bool p2_scrubbing_enabled = 5;
 }
 
 message CreateOrgRequest {
@@ -839,6 +845,8 @@ message UpdateOrgRequest {
   px.uuidpb.UUID id = 1 [ (gogoproto.customname) = "ID" ];
   // Whether to enable/disable the requirement for admins to approve new users.
   google.protobuf.BoolValue enable_approvals = 2;
+  // Whether to enforce P2 PII scrubbing org-wide (overrides sensitive_data_access role).
+  google.protobuf.BoolValue p2_scrubbing_enabled = 3;
 }
 
 // A request to get all users in the given org. This org must match the user's org,
@@ -935,6 +943,10 @@ message UserInfo {
   string email = 6;
   string profile_picture = 7;
   bool is_approved = 8;
+  // Data access role for RBAC ("every_day_debug" or "sensitive_data_access").
+  string data_access_role = 9;
+  // Whether the user is an org admin allowed to manage RBAC roles and P2 scrubbing settings.
+  bool is_org_admin = 10;
 
   reserved 3;
 }

@@ -46,6 +46,7 @@ import (
 	"github.com/lestrrat-go/jwx/jwt"
 
 	"px.dev/pixie/src/api/proto/vizierpb"
+	"px.dev/pixie/src/shared/k8sauth"
 	"px.dev/pixie/src/table_store/schemapb"
 	schematypes "px.dev/pixie/src/table_store/schemapb/types"
 )
@@ -156,6 +157,9 @@ type Config struct {
 	CloudCapabilityPubKey     string
 	CloudCapabilityPubKeyFile string
 	ClusterID                 string
+	K8sAllowedSubjects        []string
+	K8sAudience               string
+	K8sJWKSFile               string
 }
 
 // NewHTTPClient constructs a 2s-timeout HTTP client with TLS 1.2+ enforced.
@@ -206,6 +210,7 @@ func NewGuardFromConfig(cfg Config) *Guard {
 		WithScrubberTLS(cfg.ScrubberCAFile, cfg.ScrubberTLSSkipVerify),
 		WithCallerTokenFile(cfg.CallerTokenFile),
 		WithClusterID(cfg.ClusterID),
+		WithK8sBoundServiceAuth(cfg.K8sJWKSFile, cfg.K8sAudience, cfg.K8sAllowedSubjects...),
 	}
 	if strings.TrimSpace(cfg.CloudCapabilityPubKeyFile) != "" {
 		opts = append(opts, WithCloudCapabilityPubKeyFile(cfg.CloudCapabilityPubKeyFile))
@@ -229,6 +234,22 @@ func WithAllowedServices(serviceIDs ...string) Option {
 			if id != "" {
 				g.allowedServices[id] = struct{}{}
 			}
+		}
+	}
+}
+
+// WithK8sBoundServiceAuth configures optional RS256/ES256 Kubernetes bound
+// ServiceAccount JWT verification for internal collector services on read and
+// allowlisted tracepoint paths. Service tokens are never accepted by AuthorizeSensitiveMutation.
+func WithK8sBoundServiceAuth(jwksFile, audience string, allowedSubjects ...string) Option {
+	return func(g *Guard) {
+		v := k8sauth.NewVerifier(k8sauth.Config{
+			JWKSFile:        jwksFile,
+			Audience:        audience,
+			AllowedSubjects: allowedSubjects,
+		})
+		if v.Enabled() {
+			g.k8sVerifier = v
 		}
 	}
 }
@@ -593,6 +614,7 @@ type Guard struct {
 	cloudPubKey     ed25519.PublicKey
 	cloudPubKeyErr  error
 	clusterID       string
+	k8sVerifier     *k8sauth.Verifier
 	tlsConfigErr    error
 	httpClient      *http.Client
 	now             func() time.Time
@@ -1048,6 +1070,16 @@ func (g *Guard) evaluate(rawJWT string, allowService bool) Decision {
 	}
 	tok, now, err := g.parseVerifiedToken(rawJWT)
 	if err != nil {
+		if allowService && g.k8sVerifier != nil {
+			if sub, _, k8sErr := g.k8sVerifier.Verify(rawJWT); k8sErr == nil {
+				return Decision{
+					Scrubbed:               false,
+					AuditedSensitiveAccess: true,
+					ServiceID:              sub,
+					Reason:                 "authorized_k8s_service",
+				}
+			}
+		}
 		return Decision{Scrubbed: true, Reason: err.Error()}
 	}
 

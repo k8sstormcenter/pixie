@@ -309,7 +309,14 @@ func IsTracepointDeploymentAllowed(aCtx *authcontext.AuthContext) bool {
 		return false
 	}
 	guard := newConfiguredP2Guard()
-	_, err := guard.AuthorizeTracepointDeployment(aCtx.AuthToken, "adaptive_export", "query_broker")
+	_, err := guard.AuthorizeTracepointDeployment(
+		aCtx.AuthToken,
+		"adaptive_export",
+		"dx",
+		"query_broker",
+		"system:serviceaccount:pl:pl-adaptive-export-service-account",
+		"system:serviceaccount:honey:dx-daemon",
+	)
 	return err == nil
 }
 

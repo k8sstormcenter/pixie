@@ -282,8 +282,8 @@ class LocalMetadataGRPCServer {
                           TracepointStatusCallback tracepoint_status_cb = {})
       : metadata_service_(
             std::make_unique<LocalMetadataServiceImpl>(table_store, std::move(agent_info))),
-        tracepoint_service_(std::make_unique<LocalMetadataTracepointServiceImpl>(
-            std::move(tracepoint_status_cb))) {
+        tracepoint_service_(
+            std::make_unique<LocalMetadataTracepointServiceImpl>(std::move(tracepoint_status_cb))) {
     grpc::ServerBuilder builder;
 
     builder.RegisterService(metadata_service_.get());

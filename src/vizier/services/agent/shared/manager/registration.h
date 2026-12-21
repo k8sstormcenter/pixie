@@ -72,7 +72,7 @@ class RegistrationHandler : public Manager::MessageHandler {
   static constexpr int32_t kRetryMaxBackoffMillis = 10000;
   // Min wait time, in ms, to wait before registering. Max is controlled by
   // --agent_reg_max_wait_ms / PL_AGENT_REG_MAX_WAIT_MS.
-  static const int32_t kMinWaitTimeMillis = 10;
+  static constexpr int32_t kMinWaitTimeMillis = 10;
 };
 
 }  // namespace agent

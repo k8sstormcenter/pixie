@@ -246,9 +246,10 @@ TEST_F(TracepointManagerTest, RemovePendingTracepointReportsCancelledStatus) {
   auto update = extractTracepointInfoUpdate(nats_conn_->published_msgs()[0]);
   EXPECT_EQ(statuspb::TERMINATED_STATE, update.state());
   EXPECT_EQ(statuspb::CANCELLED, update.status().err_code());
-  EXPECT_EQ("Tracepoint terminated before reaching RUNNING_STATE "
-            "(queued behind PEM initialization or prior compilation)",
-            update.status().msg());
+  EXPECT_EQ(
+      "Tracepoint terminated before reaching RUNNING_STATE "
+      "(queued behind PEM initialization or prior compilation)",
+      update.status().msg());
 }
 
 TEST_F(TracepointManagerTest, StandaloneNullNatsAndLocalTracepointLifecycle) {

@@ -106,7 +106,7 @@ spec:
           value: "px-soc"
         - name: PL_PEM_DIRECT_QUERY_ALLOWED_SUBJECTS
           # yamllint disable-line rule:line-length
-          value: "system:serviceaccount:honey:dx-daemon,system:serviceaccount:pl:pl-adaptive-export-service-account,system:serviceaccount:pl:vizier-query-broker-service-account,system:serviceaccount:pl:default"
+          value: "system:serviceaccount:honey:dx-daemon,system:serviceaccount:pl:pl-adaptive-export-service-account,system:serviceaccount:pl:query-broker-service-account,system:serviceaccount:pl:vizier-query-broker-service-account,system:serviceaccount:pl:default"
         - name: PL_PEM_DIRECT_QUERY_BIND_ADDRESS
           value: "0.0.0.0"
         resources: {}

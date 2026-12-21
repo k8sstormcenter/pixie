@@ -26,6 +26,9 @@
 #include <openssl/nid.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <cstdlib>
 
 #include <filesystem>
 #include <fstream>
@@ -122,8 +125,28 @@ std::shared_ptr<grpc::ServerCredentials> SSL::EphemeralSelfSignedServerCreds() {
       X509_NAME_add_entry_by_txt(subject_name, "CN", MBSTRING_ASC,
                                  reinterpret_cast<const unsigned char*>(kCommonName), -1, -1,
                                  0) != 1 ||
-      X509_set_issuer_name(x509.get(), subject_name) != 1 ||
-      X509_sign(x509.get(), pkey.get(), EVP_sha256()) <= 0) {
+      X509_set_issuer_name(x509.get(), subject_name) != 1) {
+    LOG(ERROR) << "Failed to set subject/issuer on ephemeral self-signed X509 certificate";
+    return nullptr;
+  }
+
+  std::string san_value = "DNS:localhost,IP:127.0.0.1";
+  if (const char* host_ip = std::getenv("PL_HOST_IP"); host_ip != nullptr && host_ip[0] != '\0') {
+    std::string hip(host_ip);
+    if (hip != "127.0.0.1") {
+      san_value += ",IP:" + hip;
+    }
+  }
+  X509V3_CTX v3_ctx;
+  X509V3_set_ctx_nodb(&v3_ctx);
+  X509V3_set_ctx(&v3_ctx, x509.get(), x509.get(), nullptr, nullptr, 0);
+  bssl::UniquePtr<X509_EXTENSION> san_ext(
+      X509V3_EXT_conf_nid(nullptr, &v3_ctx, NID_subject_alt_name, san_value.c_str()));
+  if (san_ext != nullptr) {
+    X509_add_ext(x509.get(), san_ext.get(), -1);
+  }
+
+  if (X509_sign(x509.get(), pkey.get(), EVP_sha256()) <= 0) {
     LOG(ERROR) << "Failed to sign ephemeral self-signed X509 certificate";
     return nullptr;
   }

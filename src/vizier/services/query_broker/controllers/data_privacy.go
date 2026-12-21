@@ -21,6 +21,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -94,6 +95,9 @@ func newConfiguredP2Guard() *p2filter.Guard {
 		CloudCapabilityPubKey:     viper.GetString("p2_cloud_capability_pubkey"),
 		CloudCapabilityPubKeyFile: viper.GetString("p2_cloud_capability_pubkey_file"),
 		ClusterID:                 viper.GetString("vizier_id"),
+		K8sAllowedSubjects:        []string{os.Getenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS")},
+		K8sAudience:               os.Getenv("PL_K8S_BOUND_SA_AUDIENCE"),
+		K8sJWKSFile:               os.Getenv("PL_K8S_JWKS_FILE"),
 	})
 }
 

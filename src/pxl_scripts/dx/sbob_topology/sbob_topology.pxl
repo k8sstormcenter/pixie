@@ -83,7 +83,12 @@ def _finalize_observed(df):
 
 
 def _ch_conn(start_time: str, clickhouse_dsn: str, namespace: str):
-    df = px.DataFrame('dx_ord__conn_stats', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = px.DataFrame(
+        'dx_ord__conn_stats',
+        select=['namespace', 'pod', 'remote_addr', 'remote_port', 'trace_role', 'conn_open', 'bytes_sent'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+    )
     df = df[df.remote_addr != '127.0.0.1']
     df = df[df.remote_addr != '0.0.0.0']
     df = df[df.remote_addr != '::1']
@@ -131,7 +136,12 @@ def _ch_conn(start_time: str, clickhouse_dsn: str, namespace: str):
 
 
 def _ch_dns(start_time: str, clickhouse_dsn: str, namespace: str):
-    df = px.DataFrame('dx_ord__dns_events', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = px.DataFrame(
+        'dx_ord__dns_events',
+        select=['namespace', 'pod', 'remote_addr', 'remote_port', 'latency'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+    )
     df = df[df.remote_addr != '127.0.0.1']
     df = df[df.remote_addr != '']
     df = df[df.remote_addr != '-']
@@ -155,7 +165,12 @@ def _ch_dns(start_time: str, clickhouse_dsn: str, namespace: str):
 
 
 def _ch_pgsql(start_time: str, clickhouse_dsn: str, namespace: str):
-    df = px.DataFrame('dx_ord__pgsql_events', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = px.DataFrame(
+        'dx_ord__pgsql_events',
+        select=['namespace', 'pod', 'remote_addr', 'remote_port', 'latency'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+    )
     df = df[px.select(namespace == '', True, df.namespace == namespace)]
     df.port_clean = px.select(df.remote_port > 0, df.remote_port, 5432)
     df.remote_addr_clean = px.select(df.remote_addr == '-', 'psql-clients', df.remote_addr)
@@ -178,7 +193,12 @@ def _ch_pgsql(start_time: str, clickhouse_dsn: str, namespace: str):
 
 
 def _ch_tls(start_time: str, clickhouse_dsn: str, namespace: str):
-    df = px.DataFrame('dx_ord__tls_events', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = px.DataFrame(
+        'dx_ord__tls_events',
+        select=['namespace', 'pod', 'remote_addr', 'remote_port', 'trace_role', 'resp_body'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+    )
     df = df[df.remote_addr != '127.0.0.1']
     df = df[df.remote_addr != '']
     df = df[df.remote_addr != '-']
@@ -299,7 +319,12 @@ def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
 
 
 def _declared(clickhouse_dsn: str, namespace: str):
-    df = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    df = px.DataFrame(
+        'dx_profiles__latest',
+        select=['kind', 'namespace', 'name', 'workload_container', 'workload_kind', 'signed', 'egress', 'ingress'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
     df = df[df.kind == 'user']
     df = df[px.select(namespace == '', True, df.namespace == namespace)]
     df.row_kind = 'declared'

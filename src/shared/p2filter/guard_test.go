@@ -311,24 +311,26 @@ func TestGuardRemoteScrubber_FailClosedOnError(t *testing.T) {
 	cols, rb := sampleBatch()
 	out, d := g.FilterRowBatch("", "http_events", cols, rb)
 	assert.True(t, d.Scrubbed)
-	assert.Equal(t, "remote_scrubber_error_fail_closed", d.Reason)
+	assert.Equal(t, "remote_scrubber_error_builtin_fallback", d.Reason)
 	assert.Equal(t, []string{"prod"}, colStrings(out.Cols[0]))
 	assert.Equal(t, []string{"checkout-7f9b"}, colStrings(out.Cols[1]))
 	assert.Equal(t, []string{"200"}, colStrings(out.Cols[2]))
-	assert.Equal(t, []string{"[REDACTED]"}, colStrings(out.Cols[3]))
+	assert.Equal(t, []string{`{"email":"<REDACTED_EMAIL>","token":"secret-value"}`}, colStrings(out.Cols[3]))
 
 	vrb := &vizierpb.RowBatchData{
 		NumRows: 1,
 		Cols: []*vizierpb.Column{
 			{ColData: &vizierpb.Column_StringData{StringData: &vizierpb.StringColumn{Data: [][]byte{[]byte("prod")}}}},
-			{ColData: &vizierpb.Column_StringData{StringData: &vizierpb.StringColumn{Data: [][]byte{[]byte("secret-payload")}}}},
+			{ColData: &vizierpb.Column_StringData{StringData: &vizierpb.StringColumn{Data: [][]byte{[]byte("/api/login")}}}},
+			{ColData: &vizierpb.Column_StringData{StringData: &vizierpb.StringColumn{Data: [][]byte{[]byte(`{"email":"alice@example.com","iban":"DE89370400440532013000","password":"top-secret-pw"}`)}}}},
 		},
 	}
-	vd := g.FilterVizierRowBatch("", "http_events", []string{"namespace", "req_body"}, vrb)
+	vd := g.FilterVizierRowBatch("", "http_events", []string{"namespace", "req_path", "req_body"}, vrb)
 	assert.True(t, vd.Scrubbed)
-	assert.Equal(t, "remote_scrubber_error_fail_closed", vd.Reason)
+	assert.Equal(t, "remote_scrubber_error_builtin_fallback", vd.Reason)
 	assert.Equal(t, "prod", string(vrb.Cols[0].GetStringData().Data[0]))
-	assert.Equal(t, "[REDACTED]", string(vrb.Cols[1].GetStringData().Data[0]))
+	assert.Equal(t, "/api/login", string(vrb.Cols[1].GetStringData().Data[0]))
+	assert.Equal(t, `{"email":"<REDACTED_EMAIL>","iban":"<REDACTED_IBAN>","password":"<REDACTED_SECRET>"}`, string(vrb.Cols[2].GetStringData().Data[0]))
 }
 
 func TestGuardAuthorizeTracepointDeployment(t *testing.T) {
@@ -772,7 +774,7 @@ func TestGuard_ScrubberTLS_CustomCAAndSkipVerify(t *testing.T) {
 
 	cols, rb := sampleBatch()
 
-	t.Run("default_tls_rejects_untrusted_cert_and_fails_closed", func(t *testing.T) {
+	t.Run("default_tls_rejects_untrusted_cert_and_falls_back_to_builtin", func(t *testing.T) {
 		g := NewGuard(
 			testSigningKey,
 			WithClock(func() time.Time { return fixedNow }),
@@ -780,8 +782,8 @@ func TestGuard_ScrubberTLS_CustomCAAndSkipVerify(t *testing.T) {
 		)
 		out, d := g.FilterRowBatch("", "http_events", cols, rb)
 		assert.True(t, d.Scrubbed)
-		assert.Equal(t, "remote_scrubber_error_fail_closed", d.Reason)
-		assert.Equal(t, []string{"[REDACTED]"}, colStrings(out.Cols[3]))
+		assert.Equal(t, "remote_scrubber_error_builtin_fallback", d.Reason)
+		assert.Equal(t, []string{`{"email":"<REDACTED_EMAIL>","token":"secret-value"}`}, colStrings(out.Cols[3]))
 	})
 
 	t.Run("custom_ca_file_verifies_tls_server_cert", func(t *testing.T) {
@@ -812,7 +814,7 @@ func TestGuard_ScrubberTLS_CustomCAAndSkipVerify(t *testing.T) {
 		assert.Equal(t, []string{`{"email":"[TLS_SCRUBBED_EMAIL]","token":"secret-value"}`}, colStrings(out.Cols[3]))
 	})
 
-	t.Run("invalid_ca_file_fails_closed", func(t *testing.T) {
+	t.Run("invalid_ca_file_falls_back_to_builtin", func(t *testing.T) {
 		badCA := filepath.Join(t.TempDir(), "bad-ca.pem")
 		require.NoError(t, os.WriteFile(badCA, []byte("not-a-pem-cert"), 0o600))
 
@@ -824,7 +826,7 @@ func TestGuard_ScrubberTLS_CustomCAAndSkipVerify(t *testing.T) {
 		})
 		out, d := g.FilterRowBatch("", "http_events", cols, rb)
 		assert.True(t, d.Scrubbed)
-		assert.Equal(t, "remote_scrubber_error_fail_closed", d.Reason)
-		assert.Equal(t, []string{"[REDACTED]"}, colStrings(out.Cols[3]))
+		assert.Equal(t, "remote_scrubber_error_builtin_fallback", d.Reason)
+		assert.Equal(t, []string{`{"email":"<REDACTED_EMAIL>","token":"secret-value"}`}, colStrings(out.Cols[3]))
 	})
 }

@@ -19,7 +19,10 @@ load("//bazel:pl_build_system.bzl", "pl_go_test")
 
 go_library(
     name = "p2filter",
-    srcs = ["guard.go"],
+    srcs = [
+        "builtin_redact.go",
+        "guard.go",
+    ],
     importpath = "px.dev/pixie/src/shared/p2filter",
     visibility = ["//src:__subpackages__"],
     deps = [

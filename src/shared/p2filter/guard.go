@@ -53,7 +53,6 @@ import (
 
 const (
 	defaultScrubTimeout = 2 * time.Second
-	failClosedMask      = "[REDACTED]"
 	// CloudCapabilityClaimKey is the custom JWT claim key carrying a compact
 	// Ed25519-signed capability assertion ("base64url(payload).base64url(sig)")
 	// minted by Pixie Cloud (vzmgr).
@@ -741,7 +740,7 @@ func (g *Guard) FilterVizierRowBatch(rawJWT string, tableName string, colNames [
 
 	resp, err := g.callRemoteScrubber(rawJWT, tableName, colNames, stringCols)
 	if err != nil {
-		d.Reason = "remote_scrubber_error_fail_closed"
+		d.Reason = "remote_scrubber_error_builtin_fallback"
 		for key := range stringCols {
 			i, convErr := strconv.Atoi(key)
 			if convErr != nil {
@@ -750,8 +749,9 @@ func (g *Guard) FilterVizierRowBatch(rawJWT string, tableName string, colNames [
 			sd := rb.Cols[i].GetStringData()
 			for r, cell := range sd.Data {
 				if len(cell) > 0 {
-					sd.Data[r] = []byte(failClosedMask)
-					d.RedactedSpans++
+					redacted, n := builtinRedactString(string(cell))
+					sd.Data[r] = []byte(redacted)
+					d.RedactedSpans += n
 				}
 			}
 		}
@@ -829,8 +829,9 @@ func (g *Guard) FilterRowBatch(rawJWT string, tableName string, colNames []strin
 		if err != nil {
 			for r, cell := range origVals {
 				if cell != "" {
-					newData[r] = schematypes.StringData(failClosedMask)
-					d.RedactedSpans++
+					redacted, n := builtinRedactString(cell)
+					newData[r] = schematypes.StringData(redacted)
+					d.RedactedSpans += n
 				}
 			}
 		} else {
@@ -847,7 +848,7 @@ func (g *Guard) FilterRowBatch(rawJWT string, tableName string, colNames []strin
 	}
 
 	if err != nil {
-		d.Reason = "remote_scrubber_error_fail_closed"
+		d.Reason = "remote_scrubber_error_builtin_fallback"
 	} else {
 		d.RedactedSpans = resp.RedactedSpans
 		d.ByClass = resp.ByClass
@@ -930,8 +931,9 @@ func (g *Guard) FilterRowMaps(rawJWT string, tableName string, rows []map[string
 		if err != nil {
 			orig := stringCols[ref.colKey][ref.pos]
 			if orig != "" {
-				val = failClosedMask
-				d.RedactedSpans++
+				var n uint64
+				val, n = builtinRedactString(orig)
+				d.RedactedSpans += n
 			}
 		} else {
 			val = resp.StringCols[ref.colKey][ref.pos]
@@ -944,7 +946,7 @@ func (g *Guard) FilterRowMaps(rawJWT string, tableName string, rows []map[string
 	}
 
 	if err != nil {
-		d.Reason = "remote_scrubber_error_fail_closed"
+		d.Reason = "remote_scrubber_error_builtin_fallback"
 	} else {
 		d.RedactedSpans = resp.RedactedSpans
 		d.ByClass = resp.ByClass

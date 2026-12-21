@@ -44,6 +44,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"px.dev/pixie/src/api/proto/vizierpb"
 	"px.dev/pixie/src/carnot/planner/distributedpb"
+	"px.dev/pixie/src/carnot/planner/dynamic_tracing/ir/logicalpb"
 	"px.dev/pixie/src/carnot/planner/plannerpb"
 	"px.dev/pixie/src/common/base/statuspb"
 	"px.dev/pixie/src/shared/p2filter"
@@ -372,11 +373,15 @@ func (fakeMutationPlanner) CompileMutations(*plannerpb.CompileMutationsRequest) 
 		Mutations: []*plannerpb.CompileMutation{
 			{
 				Mutation: &plannerpb.CompileMutation_Trace{
-					Trace: &plannerpb.TracepointDeployment{Name: "process_forest"},
+					Trace: &logicalpb.TracepointDeployment{Name: "process_forest"},
 				},
 			},
 		},
 	}, nil
+}
+
+func (fakeMutationPlanner) GenerateOTelScript(*plannerpb.GenerateOTelScriptRequest) (*plannerpb.GenerateOTelScriptResponse, error) {
+	return nil, nil
 }
 
 func (fakeMutationPlanner) Free() {}

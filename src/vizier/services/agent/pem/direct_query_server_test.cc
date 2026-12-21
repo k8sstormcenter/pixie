@@ -31,6 +31,7 @@
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/nid.h>
 #include <openssl/rsa.h>
 
@@ -1303,7 +1304,17 @@ TEST(DirectQueryJwksAuthTest, EmptyAllowedSubjectsFailClosedAndHs256DisabledWhen
   DirectQueryAuthenticator jwks_only_auth(jwks_only_opts);
 
   EXPECT_TRUE(jwks_only_auth.AuthenticateToken(valid_es256).ok());
-  auto hs256_empty_secret = MakeBearerToken("", TokenKind::kValid);
+  const std::string hs_hdr = absl::WebSafeBase64Escape(R"({"alg":"HS256","typ":"JWT"})");
+  const std::string hs_pay = absl::WebSafeBase64Escape(
+      absl::Substitute(R"({"aud":"vizier","sub":"service","exp":$0})", now + 300));
+  const std::string hs_input = absl::StrCat(hs_hdr, ".", hs_pay);
+  unsigned int mac_len = 0;
+  uint8_t mac[EVP_MAX_MD_SIZE];
+  HMAC(EVP_sha256(), "", 0, reinterpret_cast<const uint8_t*>(hs_input.data()), hs_input.size(), mac,
+       &mac_len);
+  const std::string hs256_empty_secret = absl::StrCat(
+      hs_input, ".",
+      absl::WebSafeBase64Escape(absl::string_view(reinterpret_cast<const char*>(mac), mac_len)));
   EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED,
             jwks_only_auth.AuthenticateToken(hs256_empty_secret).error_code());
   auto hs256_test_secret = MakeBearerToken(kTestSigningKey, TokenKind::kValid);

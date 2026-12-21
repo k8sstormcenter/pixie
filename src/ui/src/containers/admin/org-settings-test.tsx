@@ -78,6 +78,7 @@ describe('OrgSettings', () => {
     expect(buttons).toHaveLength(2);
     expect(buttons[0].disabled).toBe(false);
     expect(buttons[1].disabled).toBe(true);
+    expect(screen.queryByRole('link', { name: 'Open dx/p2_privacy view' })).toBeNull();
   });
 
   it('enables P2 scrubbing toggle for org admins and shows override description', async () => {
@@ -108,5 +109,7 @@ describe('OrgSettings', () => {
 
     const disableBtn = screen.getByRole('button', { name: 'Disable' }) as HTMLButtonElement;
     expect(disableBtn.disabled).toBe(false);
+    const privacyLink = screen.getByRole('link', { name: 'Open dx/p2_privacy view' }) as HTMLAnchorElement;
+    expect(privacyLink.getAttribute('href')).toBe('/live?script=dx%2Fp2_privacy');
   });
 });

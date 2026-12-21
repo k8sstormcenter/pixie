@@ -22,7 +22,7 @@ import { useQuery, gql } from '@apollo/client';
 import { Box, Button, Tooltip, Typography } from '@mui/material';
 
 import { PixienautBox } from 'app/components';
-import { GQLUserInfo } from 'app/types/schema';
+import { GQLOrgInfo, GQLUserInfo } from 'app/types/schema';
 import { makeCancellable } from 'app/utils/cancellable-promise';
 import { WithChildren } from 'app/utils/react-boilerplate';
 import { GetPxScripts, Script } from 'app/utils/script-bundle';
@@ -36,6 +36,29 @@ export interface ScriptsContextProps {
 
 export const ScriptsContext = React.createContext<ScriptsContextProps>(null);
 ScriptsContext.displayName = 'ScriptsContext';
+
+export const P2_PRIVACY_SCRIPT_ID = 'dx/p2_privacy';
+
+export const USER_ORG_INFO_FOR_SCRIPTS_QUERY = gql`
+  query userOrgInfoForScripts{
+    user {
+      id
+      orgName
+      orgID
+    }
+    org {
+      id
+      p2ScrubbingEnabled
+    }
+  }
+`;
+
+export function filterScriptsForOrg(list: Script[], p2ScrubbingEnabled: boolean): Script[] {
+  if (p2ScrubbingEnabled) {
+    return list;
+  }
+  return list.filter((script) => script.id !== P2_PRIVACY_SCRIPT_ID);
+}
 
 export const SCRATCH_SCRIPT: Script = {
   id: 'Scratch Pad',
@@ -56,16 +79,10 @@ export const SCRATCH_SCRIPT: Script = {
 export const ScriptsContextProvider = React.memo<WithChildren>(({ children }) => {
   const { data, loading, error } = useQuery<{
     user: Pick<GQLUserInfo, 'orgName' | 'orgID' >,
-  }>(gql`
-    query userOrgInfoForScripts{
-      user {
-        id
-        orgName
-        orgID
-      }
-    }
-  `, {});
+    org?: Pick<GQLOrgInfo, 'id' | 'p2ScrubbingEnabled'>,
+  }>(USER_ORG_INFO_FOR_SCRIPTS_QUERY, {});
   const user = data?.user;
+  const p2ScrubbingEnabled = data?.org?.p2ScrubbingEnabled ?? false;
 
   const [scripts, setScripts] = React.useState<Map<string, Script>>(new Map([['initial', {} as Script]]));
   const [scriptLoading, setScriptLoading] = React.useState<boolean>(true);
@@ -78,7 +95,8 @@ export const ScriptsContextProvider = React.memo<WithChildren>(({ children }) =>
     const promise = makeCancellable(GetPxScripts(user.orgID, user.orgName));
     promise
       .then((list) => {
-        const availableScripts = new Map<string, Script>(list.map((script) => [script.id, script]));
+        const filteredList = filterScriptsForOrg(list, p2ScrubbingEnabled);
+        const availableScripts = new Map<string, Script>(filteredList.map((script) => [script.id, script]));
         const scratchScript = scripts.get(SCRATCH_SCRIPT.id) ?? SCRATCH_SCRIPT;
         availableScripts.set(SCRATCH_SCRIPT.id, scratchScript);
         setScripts(availableScripts);
@@ -91,9 +109,9 @@ export const ScriptsContextProvider = React.memo<WithChildren>(({ children }) =>
         setScriptError(listError.message);
       });
     return () => promise.cancel();
-    // Monitoring the user's ID and their org rather than the whole object, to avoid excess renders.
+    // Monitoring the user's ID, org, and P2 toggle rather than the whole object, to avoid excess renders.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.orgID, user?.orgName, loading, error]);
+  }, [user?.orgID, user?.orgName, p2ScrubbingEnabled, loading, error]);
 
   const setScratchScript = React.useCallback((script: Script) => {
     setScripts((currScripts) => {

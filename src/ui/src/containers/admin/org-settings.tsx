@@ -20,8 +20,9 @@ import * as React from 'react';
 
 import { gql, useMutation, useQuery } from '@apollo/client';
 import {
-  Table,
   Button,
+  Link,
+  Table,
   TableBody,
   TableHead,
   TableRow,
@@ -193,6 +194,14 @@ export const OrgSettings = React.memo(() => {
             <StyledTableCell>P2 Sensitive Data Scrubbing</StyledTableCell>
             <StyledTableCell>
               { org.p2ScrubbingEnabled ? P2_SCRUB_ENABLED_DESC : P2_SCRUB_DISABLED_DESC }
+              {org.p2ScrubbingEnabled && (
+                <>
+                  {' '}
+                  <Link href='/live?script=dx%2Fp2_privacy' color='secondary' underline='hover'>
+                    Open dx/p2_privacy view
+                  </Link>
+                </>
+              )}
             </StyledTableCell>
             <StyledTableCell>
               <Button

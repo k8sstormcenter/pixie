@@ -60,6 +60,10 @@ type UserDatastore interface {
 	CreateUserAndOrg(*datastore.OrgInfo, *datastore.UserInfo) (orgID uuid.UUID, userID uuid.UUID, err error)
 	// UpdateUser updates the user info.
 	UpdateUser(*datastore.UserInfo) error
+	// UpdateUserDataAccessRole updates a user's data access role with an audit log entry.
+	UpdateUserDataAccessRole(orgID, actorUserID, targetUserID uuid.UUID, newRole string) (*datastore.UserInfo, error)
+	// UpdateUserOrgAdmin updates a user's org admin flag with an audit log entry.
+	UpdateUserOrgAdmin(orgID, actorUserID, targetUserID uuid.UUID, isOrgAdmin bool) (*datastore.UserInfo, error)
 	// DeleteUser deletes the user.
 	DeleteUser(uuid.UUID) error
 }
@@ -70,6 +74,8 @@ type OrgDatastore interface {
 	ApproveAllOrgUsers(uuid.UUID) error
 	// UpdateOrg updates the orgs info.
 	UpdateOrg(*datastore.OrgInfo) error
+	// UpdateOrgP2Scrubbing updates an org's P2 scrubbing toggle with an audit log entry.
+	UpdateOrgP2Scrubbing(orgID, actorUserID uuid.UUID, enabled bool) (*datastore.OrgInfo, error)
 	// CreateOrg creates a new org.
 	CreateOrg(*datastore.OrgInfo) (uuid.UUID, error)
 	// GetOrgs gets all the orgs.
@@ -140,6 +146,10 @@ func userInfoToProto(u *datastore.UserInfo) *profilepb.UserInfo {
 	if u.OrgID != nil {
 		orgID = utils.ProtoFromUUID(*u.OrgID)
 	}
+	role := u.DataAccessRole
+	if role == "" {
+		role = datastore.DataAccessRoleEverydayDebug
+	}
 	return &profilepb.UserInfo{
 		ID:               utils.ProtoFromUUID(u.ID),
 		OrgID:            orgID,
@@ -150,6 +160,8 @@ func userInfoToProto(u *datastore.UserInfo) *profilepb.UserInfo {
 		IsApproved:       u.IsApproved,
 		IdentityProvider: u.IdentityProvider,
 		AuthProviderID:   u.AuthProviderID,
+		DataAccessRole:   role,
+		IsOrgAdmin:       u.IsOrgAdmin,
 	}
 }
 
@@ -159,10 +171,11 @@ func orgInfoToProto(o *datastore.OrgInfo) *profilepb.OrgInfo {
 		domainName = &types.StringValue{Value: o.GetDomainName()}
 	}
 	return &profilepb.OrgInfo{
-		ID:              utils.ProtoFromUUID(o.ID),
-		OrgName:         o.OrgName,
-		DomainName:      domainName,
-		EnableApprovals: o.EnableApprovals,
+		ID:                 utils.ProtoFromUUID(o.ID),
+		OrgName:            o.OrgName,
+		DomainName:         domainName,
+		EnableApprovals:    o.EnableApprovals,
+		P2ScrubbingEnabled: o.P2ScrubbingEnabled,
 	}
 }
 
@@ -172,6 +185,14 @@ func toExternalError(err error) error {
 		return status.Error(codes.NotFound, "no such org")
 	case datastore.ErrUserNotFound:
 		return status.Error(codes.NotFound, "no such user")
+	case datastore.ErrInvalidDataAccessRole:
+		return status.Error(codes.InvalidArgument, err.Error())
+	case datastore.ErrCrossOrgAccess:
+		return status.Error(codes.PermissionDenied, err.Error())
+	case datastore.ErrNotOrgAdmin:
+		return status.Error(codes.PermissionDenied, err.Error())
+	case datastore.ErrCannotDemoteLastOrgAdmin:
+		return status.Error(codes.FailedPrecondition, err.Error())
 	default:
 		return err
 	}
@@ -406,6 +427,116 @@ func (s *Server) UpdateUser(ctx context.Context, req *profilepb.UpdateUserReques
 	}
 
 	return userInfoToProto(userInfo), nil
+}
+
+// UpdateUserDataAccessRole updates a user's RBAC data access role and logs an audit event.
+func (s *Server) UpdateUserDataAccessRole(ctx context.Context, req *profilepb.UpdateUserDataAccessRoleRequest) (*profilepb.UserInfo, error) {
+	targetUserID := utils.UUIDFromProtoOrNil(req.UserID)
+	if targetUserID == uuid.Nil {
+		return nil, status.Error(codes.InvalidArgument, "user ID improperly formatted")
+	}
+	if req.DataAccessRole != datastore.DataAccessRoleEverydayDebug && req.DataAccessRole != datastore.DataAccessRoleSensitive {
+		return nil, status.Error(codes.InvalidArgument, "invalid data access role")
+	}
+	sCtx, err := authcontext.FromContext(ctx)
+	if err != nil {
+		return nil, status.Error(codes.Unauthenticated, "missing auth context")
+	}
+	var orgID uuid.UUID
+	var actorUserID uuid.UUID
+	switch claimsutils.GetClaimsType(sCtx.Claims) {
+	case claimsutils.UserClaimType:
+		userClaims := sCtx.Claims.GetUserClaims()
+		if userClaims.IsAPIUser {
+			return nil, status.Error(codes.PermissionDenied, "API users cannot modify RBAC roles or P2 scrubbing settings")
+		}
+		orgID = uuid.FromStringOrNil(userClaims.OrgID)
+		actorUserID = uuid.FromStringOrNil(userClaims.UserID)
+		if orgID == uuid.Nil || actorUserID == uuid.Nil {
+			return nil, status.Error(codes.PermissionDenied, "caller has no org or user ID")
+		}
+	case claimsutils.ServiceClaimType:
+		// Internal service calls are allowed across orgs.
+	default:
+		return nil, status.Error(codes.PermissionDenied, "unauthorized claim type")
+	}
+
+	updated, err := s.uds.UpdateUserDataAccessRole(orgID, actorUserID, targetUserID, req.DataAccessRole)
+	if err != nil {
+		return nil, toExternalError(err)
+	}
+	return userInfoToProto(updated), nil
+}
+
+// UpdateUserOrgAdmin updates a user's org admin flag and logs an audit event.
+func (s *Server) UpdateUserOrgAdmin(ctx context.Context, req *profilepb.UpdateUserOrgAdminRequest) (*profilepb.UserInfo, error) {
+	targetUserID := utils.UUIDFromProtoOrNil(req.UserID)
+	if targetUserID == uuid.Nil {
+		return nil, status.Error(codes.InvalidArgument, "user ID improperly formatted")
+	}
+	sCtx, err := authcontext.FromContext(ctx)
+	if err != nil {
+		return nil, status.Error(codes.Unauthenticated, "missing auth context")
+	}
+	var orgID uuid.UUID
+	var actorUserID uuid.UUID
+	switch claimsutils.GetClaimsType(sCtx.Claims) {
+	case claimsutils.UserClaimType:
+		userClaims := sCtx.Claims.GetUserClaims()
+		if userClaims.IsAPIUser {
+			return nil, status.Error(codes.PermissionDenied, "API users cannot modify RBAC roles or P2 scrubbing settings")
+		}
+		orgID = uuid.FromStringOrNil(userClaims.OrgID)
+		actorUserID = uuid.FromStringOrNil(userClaims.UserID)
+		if orgID == uuid.Nil || actorUserID == uuid.Nil {
+			return nil, status.Error(codes.PermissionDenied, "caller has no org or user ID")
+		}
+	case claimsutils.ServiceClaimType:
+		// Internal service calls are allowed across orgs.
+	default:
+		return nil, status.Error(codes.PermissionDenied, "unauthorized claim type")
+	}
+
+	updated, err := s.uds.UpdateUserOrgAdmin(orgID, actorUserID, targetUserID, req.IsOrgAdmin)
+	if err != nil {
+		return nil, toExternalError(err)
+	}
+	return userInfoToProto(updated), nil
+}
+
+// UpdateOrgP2Scrubbing updates an org's P2 scrubbing toggle and logs an audit event.
+func (s *Server) UpdateOrgP2Scrubbing(ctx context.Context, req *profilepb.UpdateOrgP2ScrubbingRequest) (*profilepb.OrgInfo, error) {
+	orgID := utils.UUIDFromProtoOrNil(req.OrgID)
+	if orgID == uuid.Nil {
+		return nil, status.Error(codes.InvalidArgument, "org ID improperly formatted")
+	}
+	sCtx, err := authcontext.FromContext(ctx)
+	if err != nil {
+		return nil, status.Error(codes.Unauthenticated, "missing auth context")
+	}
+	var actorUserID uuid.UUID
+	switch claimsutils.GetClaimsType(sCtx.Claims) {
+	case claimsutils.UserClaimType:
+		userClaims := sCtx.Claims.GetUserClaims()
+		if userClaims.IsAPIUser {
+			return nil, status.Error(codes.PermissionDenied, "API users cannot modify RBAC roles or P2 scrubbing settings")
+		}
+		claimsOrgID := uuid.FromStringOrNil(userClaims.OrgID)
+		actorUserID = uuid.FromStringOrNil(userClaims.UserID)
+		if claimsOrgID == uuid.Nil || actorUserID == uuid.Nil || orgID != claimsOrgID {
+			return nil, status.Error(codes.PermissionDenied, "user does not have permissions to update org field")
+		}
+	case claimsutils.ServiceClaimType:
+		// Internal service calls are allowed.
+	default:
+		return nil, status.Error(codes.PermissionDenied, "unauthorized claim type")
+	}
+
+	updated, err := s.ods.UpdateOrgP2Scrubbing(orgID, actorUserID, req.P2ScrubbingEnabled)
+	if err != nil {
+		return nil, toExternalError(err)
+	}
+	return orgInfoToProto(updated), nil
 }
 
 // DeleteUser deletes a user. If they are the last user in the org, also deletes the org.

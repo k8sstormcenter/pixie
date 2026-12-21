@@ -139,6 +139,36 @@ func (mr *MockUserDatastoreMockRecorder) UpdateUser(arg0 interface{}) *gomock.Ca
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateUser", reflect.TypeOf((*MockUserDatastore)(nil).UpdateUser), arg0)
 }
 
+// UpdateUserDataAccessRole mocks base method.
+func (m *MockUserDatastore) UpdateUserDataAccessRole(orgID, actorUserID, targetUserID uuid.UUID, newRole string) (*datastore.UserInfo, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateUserDataAccessRole", orgID, actorUserID, targetUserID, newRole)
+	ret0, _ := ret[0].(*datastore.UserInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateUserDataAccessRole indicates an expected call of UpdateUserDataAccessRole.
+func (mr *MockUserDatastoreMockRecorder) UpdateUserDataAccessRole(orgID, actorUserID, targetUserID, newRole interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateUserDataAccessRole", reflect.TypeOf((*MockUserDatastore)(nil).UpdateUserDataAccessRole), orgID, actorUserID, targetUserID, newRole)
+}
+
+// UpdateUserOrgAdmin mocks base method.
+func (m *MockUserDatastore) UpdateUserOrgAdmin(orgID, actorUserID, targetUserID uuid.UUID, isOrgAdmin bool) (*datastore.UserInfo, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateUserOrgAdmin", orgID, actorUserID, targetUserID, isOrgAdmin)
+	ret0, _ := ret[0].(*datastore.UserInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateUserOrgAdmin indicates an expected call of UpdateUserOrgAdmin.
+func (mr *MockUserDatastoreMockRecorder) UpdateUserOrgAdmin(orgID, actorUserID, targetUserID, isOrgAdmin interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateUserOrgAdmin", reflect.TypeOf((*MockUserDatastore)(nil).UpdateUserOrgAdmin), orgID, actorUserID, targetUserID, isOrgAdmin)
+}
+
 // MockOrgDatastore is a mock of OrgDatastore interface.
 type MockOrgDatastore struct {
 	ctrl     *gomock.Controller
@@ -337,6 +367,21 @@ func (m *MockOrgDatastore) UpdateOrg(arg0 *datastore.OrgInfo) error {
 func (mr *MockOrgDatastoreMockRecorder) UpdateOrg(arg0 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateOrg", reflect.TypeOf((*MockOrgDatastore)(nil).UpdateOrg), arg0)
+}
+
+// UpdateOrgP2Scrubbing mocks base method.
+func (m *MockOrgDatastore) UpdateOrgP2Scrubbing(orgID, actorUserID uuid.UUID, enabled bool) (*datastore.OrgInfo, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateOrgP2Scrubbing", orgID, actorUserID, enabled)
+	ret0, _ := ret[0].(*datastore.OrgInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateOrgP2Scrubbing indicates an expected call of UpdateOrgP2Scrubbing.
+func (mr *MockOrgDatastoreMockRecorder) UpdateOrgP2Scrubbing(orgID, actorUserID, enabled interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateOrgP2Scrubbing", reflect.TypeOf((*MockOrgDatastore)(nil).UpdateOrgP2Scrubbing), orgID, actorUserID, enabled)
 }
 
 // MockUserSettingsDatastore is a mock of UserSettingsDatastore interface.

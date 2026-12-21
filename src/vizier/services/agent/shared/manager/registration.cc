@@ -27,8 +27,10 @@
 #include "src/vizier/services/agent/shared/base/info.h"
 #include "src/vizier/services/agent/shared/manager/manager.h"
 
-DEFINE_int32(agent_reg_max_wait_ms, gflags::Int32FromEnv("PL_AGENT_REG_MAX_WAIT_MS", 2000),
+DEFINE_int32(agent_reg_max_wait_ms, gflags::Int32FromEnv("PL_AGENT_REG_MAX_WAIT_MS", 250),
              "Max random jitter in ms before sending initial agent registration.");
+DEFINE_int32(agent_reg_max_retries, gflags::Int32FromEnv("PL_AGENT_REG_MAX_RETRIES", 20),
+             "Maximum number of registration ACK timeout retries before aborting.");
 
 namespace px {
 namespace vizier {
@@ -45,14 +47,30 @@ RegistrationHandler::RegistrationHandler(px::event::Dispatcher* dispatcher, Info
       post_registration_hook_(post_registration_hook),
       post_reregistration_hook_(post_reregistration_hook) {
   registration_timeout_ = dispatcher->CreateTimer([this] {
-    absl::base_internal::SpinLockHolder lock(&registration_lock_);
-    registration_timeout_.release();
-    registration_wait_.release();
-
-    if (!registration_in_progress_) {
-      return;
+    bool should_reregister = false;
+    int32_t retry_attempt = 0;
+    const int32_t max_retries = std::max<int32_t>(0, FLAGS_agent_reg_max_retries);
+    {
+      absl::base_internal::SpinLockHolder lock(&registration_lock_);
+      if (!registration_in_progress_) {
+        return;
+      }
+      registration_timeout_->DisableTimer();
+      if (consecutive_timeouts_ >= max_retries) {
+        registration_timeout_.release();
+        registration_wait_.release();
+        LOG(FATAL) << "Timeout waiting for registration ack";
+      }
+      ++consecutive_timeouts_;
+      retry_attempt = consecutive_timeouts_;
+      registration_in_progress_ = false;
+      should_reregister = ever_registered_;
     }
-    LOG(FATAL) << "Timeout waiting for registration ack";
+
+    LOG(WARNING) << absl::Substitute(
+        "Timeout waiting for registration ack (retry $0/$1), retrying registration...",
+        retry_attempt, max_retries);
+    RegisterAgent(should_reregister, retry_attempt);
   });
 
   registration_wait_ = dispatcher->CreateTimer([this] {
@@ -106,7 +124,7 @@ Status RegistrationHandler::DispatchRegistration() {
   return Status::OK();
 }
 
-void RegistrationHandler::RegisterAgent(bool reregister) {
+void RegistrationHandler::RegisterAgent(bool reregister, int32_t retry_attempt) {
   {
     absl::base_internal::SpinLockHolder lock(&registration_lock_);
     if (registration_in_progress_) {
@@ -114,21 +132,28 @@ void RegistrationHandler::RegisterAgent(bool reregister) {
       return;
     }
     registration_in_progress_ = true;
+    if (retry_attempt == 0) {
+      consecutive_timeouts_ = 0;
+    }
     LOG_IF(FATAL, reregister != ever_registered_)
         << (reregister ? "Re-registering agent that does not exist"
                        : "Registering already registered agent");
   }
 
-  // Send the agent info.
-
   // Wait a random amount of time before registering. This is so the agents don't swarm the
-  // metadata service all at the same time when Vizier first starts up.
+  // metadata service all at the same time when Vizier first starts up. On retries, apply bounded
+  // exponential backoff plus random jitter.
   std::random_device rnd_device;
   std::mt19937_64 eng{rnd_device()};
   const int32_t max_wait_ms = std::max<int32_t>(kMinWaitTimeMillis, FLAGS_agent_reg_max_wait_ms);
-  std::uniform_int_distribution<> dist{kMinWaitTimeMillis, max_wait_ms};
+  std::uniform_int_distribution<int32_t> dist{kMinWaitTimeMillis, max_wait_ms};
+  int32_t backoff_ms = 0;
+  if (retry_attempt > 0) {
+    const int32_t shift = std::min<int32_t>(retry_attempt - 1, 6);
+    backoff_ms = std::min<int32_t>(kRetryBaseBackoffMillis << shift, kRetryMaxBackoffMillis);
+  }
 
-  registration_wait_->EnableTimer(std::chrono::milliseconds{dist(eng)});
+  registration_wait_->EnableTimer(std::chrono::milliseconds{backoff_ms + dist(eng)});
 }
 
 Status RegistrationHandler::HandleMessage(std::unique_ptr<messages::VizierMessage> msg) {
@@ -143,6 +168,7 @@ Status RegistrationHandler::HandleMessage(std::unique_ptr<messages::VizierMessag
   }
   registration_timeout_->DisableTimer();
   registration_in_progress_ = false;
+  consecutive_timeouts_ = 0;
 
   if (!ever_registered_) {
     ever_registered_ = true;

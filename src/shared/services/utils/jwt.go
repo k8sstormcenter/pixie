@@ -61,7 +61,9 @@ func ProtoToToken(pb *jwtpb.JWTClaims) (jwt.Token, error) {
 			Claim("UserID", m.UserClaims.UserID).
 			Claim("OrgID", m.UserClaims.OrgID).
 			Claim("Email", m.UserClaims.Email).
-			Claim("IsAPIUser", m.UserClaims.IsAPIUser)
+			Claim("IsAPIUser", m.UserClaims.IsAPIUser).
+			Claim("DataAccessRole", int32(m.UserClaims.DataAccessRole)).
+			Claim("OrgP2ScrubbingEnabled", m.UserClaims.OrgP2ScrubbingEnabled)
 	case *jwtpb.JWTClaims_ServiceClaims:
 		builder.Claim("ServiceID", m.ServiceClaims.ServiceID)
 	case *jwtpb.JWTClaims_ClusterClaims:
@@ -95,10 +97,12 @@ func TokenToProto(token jwt.Token) (*jwtpb.JWTClaims, error) {
 	case HasUserClaims(token):
 		p.CustomClaims = &jwtpb.JWTClaims_UserClaims{
 			UserClaims: &jwtpb.UserJWTClaims{
-				UserID:    GetUserID(token),
-				OrgID:     GetOrgID(token),
-				Email:     GetEmail(token),
-				IsAPIUser: GetIsAPIUser(token),
+				UserID:                GetUserID(token),
+				OrgID:                 GetOrgID(token),
+				Email:                 GetEmail(token),
+				IsAPIUser:             GetIsAPIUser(token),
+				DataAccessRole:        GetDataAccessRole(token),
+				OrgP2ScrubbingEnabled: GetOrgP2ScrubbingEnabled(token),
 			},
 		}
 	case HasServiceClaims(token):
@@ -158,50 +162,120 @@ func SignJWTClaims(claims *jwtpb.JWTClaims, signingKey string) (string, error) {
 func GetScopes(t jwt.Token) []string {
 	claims := t.PrivateClaims()
 	scopes, ok := claims["Scopes"]
-	if !ok {
+	if !ok || scopes == nil {
 		return []string{}
 	}
-	return strings.Split(scopes.(string), ",")
+	switch v := scopes.(type) {
+	case string:
+		if v == "" {
+			return []string{}
+		}
+		return strings.Split(v, ",")
+	case []string:
+		return append([]string(nil), v...)
+	case []interface{}:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return []string{}
+	}
 }
 
 // GetUserID fetches the UserID from the custom claims.
 func GetUserID(t jwt.Token) string {
 	claims := t.PrivateClaims()
-	userID, ok := claims["UserID"]
+	userID, ok := claims["UserID"].(string)
 	if !ok {
 		return ""
 	}
-	return userID.(string)
+	return userID
 }
 
 // GetOrgID fetches the OrgID from the custom claims.
 func GetOrgID(t jwt.Token) string {
 	claims := t.PrivateClaims()
-	orgID, ok := claims["OrgID"]
+	orgID, ok := claims["OrgID"].(string)
 	if !ok {
 		return ""
 	}
-	return orgID.(string)
+	return orgID
 }
 
 // GetEmail fetches the Email from the custom claims.
 func GetEmail(t jwt.Token) string {
 	claims := t.PrivateClaims()
-	email, ok := claims["Email"]
+	email, ok := claims["Email"].(string)
 	if !ok {
 		return ""
 	}
-	return email.(string)
+	return email
 }
 
 // GetIsAPIUser fetches the IsAPIUser from the custom claims.
 func GetIsAPIUser(t jwt.Token) bool {
 	claims := t.PrivateClaims()
-	isAPIUser, ok := claims["IsAPIUser"]
+	isAPIUser, ok := claims["IsAPIUser"].(bool)
 	if !ok {
 		return false
 	}
-	return isAPIUser.(bool)
+	return isAPIUser
+}
+
+// GetDataAccessRole fetches the DataAccessRole from the custom claims.
+// Defaults to DATA_ACCESS_EVERYDAY_DEBUG (fail-closed) when absent or invalid.
+func GetDataAccessRole(t jwt.Token) jwtpb.DataAccessRole {
+	claims := t.PrivateClaims()
+	raw, ok := claims["DataAccessRole"]
+	if !ok || raw == nil {
+		return jwtpb.DATA_ACCESS_EVERYDAY_DEBUG
+	}
+	switch v := raw.(type) {
+	case jwtpb.DataAccessRole:
+		if v == jwtpb.DATA_ACCESS_SENSITIVE {
+			return jwtpb.DATA_ACCESS_SENSITIVE
+		}
+	case float64:
+		if int32(v) == int32(jwtpb.DATA_ACCESS_SENSITIVE) {
+			return jwtpb.DATA_ACCESS_SENSITIVE
+		}
+	case int:
+		if int32(v) == int32(jwtpb.DATA_ACCESS_SENSITIVE) {
+			return jwtpb.DATA_ACCESS_SENSITIVE
+		}
+	case int32:
+		if v == int32(jwtpb.DATA_ACCESS_SENSITIVE) {
+			return jwtpb.DATA_ACCESS_SENSITIVE
+		}
+	case int64:
+		if int32(v) == int32(jwtpb.DATA_ACCESS_SENSITIVE) {
+			return jwtpb.DATA_ACCESS_SENSITIVE
+		}
+	case string:
+		if v == "DATA_ACCESS_SENSITIVE" || v == "sensitive_data_access" {
+			return jwtpb.DATA_ACCESS_SENSITIVE
+		}
+	}
+	return jwtpb.DATA_ACCESS_EVERYDAY_DEBUG
+}
+
+// GetOrgP2ScrubbingEnabled fetches the OrgP2ScrubbingEnabled flag from the custom claims.
+// Defaults to false when absent or invalid.
+func GetOrgP2ScrubbingEnabled(t jwt.Token) bool {
+	claims := t.PrivateClaims()
+	raw, ok := claims["OrgP2ScrubbingEnabled"]
+	if !ok || raw == nil {
+		return false
+	}
+	enabled, ok := raw.(bool)
+	if !ok {
+		return false
+	}
+	return enabled
 }
 
 // GetServiceID fetches the ServiceID from the custom claims.

@@ -11,8 +11,8 @@ spec:
     protocol: TCP
     targetPort: 50300
   - name: tcp-grpc-web
-    port: 50305
+    port: 50306
     protocol: TCP
-    targetPort: 50305
+    targetPort: 50306
   selector:
     name: vizier-query-broker

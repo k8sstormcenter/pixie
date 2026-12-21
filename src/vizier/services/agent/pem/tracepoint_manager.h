@@ -18,14 +18,20 @@
 
 #pragma once
 
+#include <chrono>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <sole.hpp>
 
 #include "src/stirling/source_connectors/dynamic_tracer/dynamic_tracing/ir/logicalpb/logical.pb.h"
 #include "src/stirling/stirling.h"
 #include "src/vizier/services/agent/shared/manager/manager.h"
+#include "src/vizier/services/metadata/local/local_metadata_service.h"
 
 namespace px {
 namespace vizier {
@@ -34,9 +40,11 @@ namespace agent {
 struct TracepointInfo {
   std::string name;
   sole::uuid id;
-  statuspb::LifeCycleState expected_state;
-  statuspb::LifeCycleState current_state;
+  statuspb::LifeCycleState expected_state = statuspb::UNKNOWN_STATE;
+  statuspb::LifeCycleState current_state = statuspb::UNKNOWN_STATE;
+  Status status = Status::OK();
   std::chrono::time_point<std::chrono::steady_clock> last_updated_at;
+  std::optional<std::chrono::time_point<std::chrono::steady_clock>> expires_at;
 };
 
 /**
@@ -54,6 +62,17 @@ class TracepointManager : public Manager::MessageHandler {
                     RelationInfoManager* relation_info_manager);
 
   Status HandleMessage(std::unique_ptr<messages::VizierMessage> msg) override;
+
+  Status RegisterLocalTracepoint(
+      sole::uuid id,
+      std::unique_ptr<stirling::dynamic_tracing::ir::logical::TracepointDeployment> program,
+      std::chrono::seconds ttl = std::chrono::seconds(0));
+
+  std::optional<TracepointInfo> GetTracepointByName(std::string_view name) const;
+  std::vector<services::metadata::TracepointStatusEntry> GetTracepointEntries() const;
+  bool HasPendingTracepoints() const;
+  void Poll();
+
   std::string DebugString() const;
 
  private:

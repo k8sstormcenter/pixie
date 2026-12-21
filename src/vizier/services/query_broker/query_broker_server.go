@@ -20,7 +20,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -33,6 +32,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"google.golang.org/grpc"
+	grpcbackoff "google.golang.org/grpc/backoff"
 
 	"px.dev/pixie/src/api/proto/vizierpb"
 	"px.dev/pixie/src/carnot/carnotpb"
@@ -118,10 +118,19 @@ func main() {
 		log.WithError(err).Fatal("Could not get dial opts.")
 	}
 	dialOpts = append(dialOpts, grpc.WithBlock())
+	dialOpts = append(dialOpts, grpc.WithConnectParams(grpc.ConnectParams{
+		Backoff: grpcbackoff.Config{
+			BaseDelay:  250 * time.Millisecond,
+			Multiplier: 1.6,
+			Jitter:     0.2,
+			MaxDelay:   2 * time.Second,
+		},
+		MinConnectTimeout: 3 * time.Second,
+	}))
 	dialOpts = append(dialOpts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(8*1024*1024)))
 
 	bOpts := backoff.NewExponentialBackOff()
-	bOpts.InitialInterval = 1 * time.Second
+	bOpts.InitialInterval = 500 * time.Millisecond
 	bOpts.MaxInterval = 2 * time.Second
 	bOpts.MaxElapsedTime = 5 * time.Minute
 
@@ -130,12 +139,13 @@ func main() {
 	err = backoff.Retry(func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		mdsConn, err = grpc.DialContext(ctx, mdsAddr, dialOpts...)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			// Any errors that aren't timeouts are treated as permanent errors.
-			return backoff.Permanent(err)
+		var dialErr error
+		mdsConn, dialErr = grpc.DialContext(ctx, mdsAddr, dialOpts...)
+		if dialErr != nil {
+			log.WithError(dialErr).Warn("Transient error connecting to Metadata Service, retrying...")
+			return dialErr
 		}
-		return err
+		return nil
 	}, bOpts)
 	if err != nil {
 		log.WithError(err).Fatal("Failed to connect to Metadata Service.")
@@ -179,6 +189,15 @@ func main() {
 		log.WithError(err).Fatal("Failed to initialize GRPC server funcs.")
 	}
 	defer svr.Close()
+
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if mdsConn == nil || !agentTracker.IsConnected() || !svr.HasHealthyPEM() {
+			http.Error(w, "service unavailable: waiting for metadata service and >= 1 healthy PEM agent", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK\n"))
+	})
 
 	// For query broker we bump up the max message size since resuls might be larger than 4mb.
 	maxMsgSize := grpc.MaxRecvMsgSize(8 * 1024 * 1024)

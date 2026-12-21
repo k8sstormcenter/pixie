@@ -38,6 +38,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/segmentio/analytics-go/v3"
 	log "github.com/sirupsen/logrus"
+	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -49,12 +50,19 @@ import (
 	"px.dev/pixie/src/cloud/vzmgr/vzerrors"
 	"px.dev/pixie/src/cloud/vzmgr/vzmgrpb"
 	"px.dev/pixie/src/shared/cvmsgspb"
+	"px.dev/pixie/src/shared/p2filter"
 	"px.dev/pixie/src/shared/services/authcontext"
 	"px.dev/pixie/src/shared/services/events"
+	"px.dev/pixie/src/shared/services/jwtpb"
 	jwtutils "px.dev/pixie/src/shared/services/utils"
 	"px.dev/pixie/src/utils"
 	"px.dev/pixie/src/utils/namesgenerator"
 )
+
+func init() {
+	pflag.String("cloud_capability_signing_key", "", "Optional raw/PEM/base64/hex Ed25519 private key used to sign px_cloud_cap capability assertions on Vizier connection tokens.")
+	_ = viper.BindEnv("cloud_capability_signing_key", "PL_CLOUD_CAPABILITY_SIGNING_KEY")
+}
 
 // SaltLength is the length of the salt used when encrypting the jwt signing key.
 const SaltLength int = 10
@@ -459,10 +467,48 @@ func (s *Server) GetVizierConnectionInfo(ctx context.Context, req *uuidpb.UUID) 
 		return nil, err
 	}
 
-	// Generate a signed token for this cluster.
+	// Generate a signed token for this cluster, preserving verified caller UserClaims
+	// and optionally attaching an Ed25519-signed px_cloud_cap capability assertion.
 	jwtKey := info.JWTSigningKey[SaltLength:]
-	claims := jwtutils.GenerateJWTForCluster("vizier_cluster", "vizier")
-	tokenString, err := jwtutils.SignJWTClaims(claims, jwtKey)
+	claims := jwtutils.GenerateJWTForCluster(clusterID.String(), "vizier")
+	var cloudCapAssertion string
+	if sCtx, authErr := authcontext.FromContext(ctx); authErr == nil && sCtx != nil && sCtx.Claims != nil && sCtx.Claims.GetUserClaims() != nil {
+		userClaims := proto.Clone(sCtx.Claims.GetUserClaims()).(*jwtpb.UserJWTClaims)
+		claims.CustomClaims = &jwtpb.JWTClaims_UserClaims{
+			UserClaims: userClaims,
+		}
+		if rawCapKey := strings.TrimSpace(viper.GetString("cloud_capability_signing_key")); rawCapKey != "" {
+			privKey, keyErr := p2filter.ParseEd25519PrivateKey([]byte(rawCapKey))
+			if keyErr != nil {
+				return nil, status.Errorf(codes.Internal, "failed to parse cloud capability signing key: %s", keyErr.Error())
+			}
+			cloudCapAssertion, err = p2filter.SignCloudCapability(privKey, p2filter.CloudCapabilityClaims{
+				Sub:       userClaims.UserID,
+				OrgID:     userClaims.OrgID,
+				ClusterID: clusterID.String(),
+				Role:      userClaims.DataAccessRole.String(),
+				OrgScrub:  userClaims.OrgP2ScrubbingEnabled,
+				Exp:       time.Now().Add(5 * time.Minute).Unix(),
+			})
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "failed to sign cloud capability: %s", err.Error())
+			}
+		}
+	}
+
+	token, err := jwtutils.ProtoToToken(claims)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to build token: %s", err.Error())
+	}
+	if err := token.Set("ClusterID", clusterID.String()); err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to set cluster id claim: %s", err.Error())
+	}
+	if cloudCapAssertion != "" {
+		if err := token.Set(p2filter.CloudCapabilityClaimKey, cloudCapAssertion); err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to attach cloud capability claim: %s", err.Error())
+		}
+	}
+	tokenString, err := jwtutils.SignToken(token, jwtKey)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to sign token: %s", err.Error())
 	}

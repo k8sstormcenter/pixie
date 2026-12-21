@@ -18,13 +18,22 @@
 
 #pragma once
 
-#include <absl/container/flat_hash_map.h>
 #include <grpcpp/grpcpp.h>
+
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <queue>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
+
+#include <absl/container/flat_hash_map.h>
+#include <absl/strings/ascii.h>
+#include <absl/strings/numbers.h>
+#include <absl/strings/str_split.h>
+#include <absl/strings/strip.h>
 
 #include "src/api/proto/vizierpb/vizierapi.grpc.pb.h"
 #include "src/api/proto/vizierpb/vizierapi.pb.h"
@@ -32,30 +41,48 @@
 #include "src/carnot/engine_state.h"
 #include "src/carnot/planner/compiler/compiler.h"
 #include "src/carnot/planner/probes/tracepoint_generator.h"
-#include "src/experimental/standalone_pem/tracepoint_manager.h"
-
 #include "src/carnot/planpb/plan.pb.h"
 #include "src/common/base/base.h"
 #include "src/common/base/statuspb/status.pb.h"
 #include "src/experimental/standalone_pem/sink_server.h"
+#include "src/experimental/standalone_pem/tracepoint_manager.h"
 #include "src/shared/tracepoint_translation/translation.h"
 #include "src/shared/types/typespb/wrapper/types_pb_wrapper.h"
 #include "src/table_store/table_store.h"
+#include "src/vizier/services/agent/shared/vizier_results/result_conversion.h"
+
+DECLARE_string(standalone_otel_endpoint);
+DECLARE_bool(standalone_otel_insecure);
 
 namespace px {
 namespace vizier {
 namespace agent {
 
+constexpr int64_t kDefaultMaxOutputRowsPerTable = 10000;
+constexpr int64_t kMaxOutputRowsPerTableCap = 1000000;
+constexpr std::string_view kMaxOutputRowsDirective = "#px:set max_output_rows_per_table=";
+
+inline int64_t ParseMaxOutputRowsPerTable(std::string_view query_str) {
+  int64_t max_rows = kDefaultMaxOutputRowsPerTable;
+  for (std::string_view line : absl::StrSplit(query_str, '\n')) {
+    std::string_view trimmed = absl::StripAsciiWhitespace(line);
+    if (!absl::ConsumePrefix(&trimmed, kMaxOutputRowsDirective)) {
+      continue;
+    }
+    int64_t parsed = 0;
+    if (absl::SimpleAtoi(absl::StripAsciiWhitespace(trimmed), &parsed) && parsed > 0) {
+      max_rows = std::min(parsed, kMaxOutputRowsPerTableCap);
+    }
+  }
+  return max_rows;
+}
+
 class VizierServer final : public api::vizierpb::VizierService::Service {
  public:
   VizierServer() = delete;
   VizierServer(carnot::Carnot* carnot, px::vizier::agent::StandaloneGRPCResultSinkServer* svr,
-               px::carnot::EngineState* engine_state, TracepointManager* tp_manager) {
-    carnot_ = carnot;
-    sink_server_ = svr;
-    engine_state_ = engine_state;
-    tp_manager_ = tp_manager;
-  }
+               px::carnot::EngineState* engine_state, TracepointManager* tp_manager)
+      : carnot_(carnot), sink_server_(svr), engine_state_(engine_state), tp_manager_(tp_manager) {}
 
   ::grpc::Status ExecuteScript(
       ::grpc::ServerContext*, const ::px::api::vizierpb::ExecuteScriptRequest* reader,
@@ -63,8 +90,29 @@ class VizierServer final : public api::vizierpb::VizierService::Service {
     LOG(INFO) << "Executing Script";
 
     auto query_id = sole::uuid4();
+    auto time_now = ::px::CurrentTimeNS();
+    auto max_output_rows = ParseMaxOutputRowsPerTable(reader->query_str());
 
-    auto compiler_state = engine_state_->CreateLocalExecutionCompilerState(0);
+    std::unique_ptr<carnot::planpb::OTelEndpointConfig> otel_endpoint_config;
+    std::unique_ptr<carnot::planner::PluginConfig> plugin_config;
+    if (!FLAGS_standalone_otel_endpoint.empty()) {
+      otel_endpoint_config = std::make_unique<carnot::planpb::OTelEndpointConfig>();
+      otel_endpoint_config->set_url(FLAGS_standalone_otel_endpoint);
+      otel_endpoint_config->set_insecure(FLAGS_standalone_otel_insecure);
+      plugin_config = std::make_unique<carnot::planner::PluginConfig>();
+      plugin_config->start_time_ns = time_now;
+      plugin_config->end_time_ns = time_now;
+    }
+
+    auto base_compiler_state = engine_state_->CreateLocalExecutionCompilerState(time_now);
+    auto rel_map =
+        std::make_unique<carnot::planner::RelationMap>(*base_compiler_state->relation_map());
+    auto compiler_state = std::make_unique<carnot::planner::CompilerState>(
+        std::move(rel_map), carnot::planner::SensitiveColumnMap{},
+        base_compiler_state->registry_info(), time_now, max_output_rows,
+        base_compiler_state->result_address(), base_compiler_state->result_ssl_targetname(),
+        base_compiler_state->redaction_options(), std::move(otel_endpoint_config),
+        std::move(plugin_config), base_compiler_state->debug_info());
 
     // Handle mutations.
     if (reader->mutation()) {
@@ -97,8 +145,8 @@ class VizierServer final : public api::vizierpb::VizierService::Service {
         auto tp_info = tp_manager_->GetTracepoint(stirling_tp.name());
         if (tp_info == nullptr) {
           auto tp_id = sole::uuid4();
-          auto s = tp_manager_->RegisterTracepoint(&stirling_tp, tp_id);
-          if (!s.ok()) {
+          auto reg_s = tp_manager_->RegisterTracepoint(&stirling_tp, tp_id);
+          if (!reg_s.ok()) {
             return ::grpc::Status(grpc::StatusCode::INTERNAL, "Failed to register tracepoint");
           }
           ntp_info.name = stirling_tp.name();
@@ -117,7 +165,12 @@ class VizierServer final : public api::vizierpb::VizierService::Service {
         response->Write(mutation_resp);
         return ::grpc::Status::CANCELLED;
       }
+
+      auto m_info = mutation_resp.mutable_mutation_info();
+      m_info->mutable_status()->set_code(0);
+      response->Write(mutation_resp);
     }
+
     LOG(INFO) << "Compiling and running query";
     // Send schema before sending query results.
     auto s_or_plan = px::carnot::planner::compiler::Compiler().Compile(reader->query_str(),
@@ -129,51 +182,10 @@ class VizierServer final : public api::vizierpb::VizierService::Service {
       return ::grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, error_msg);
     }
     auto plan = s_or_plan.ConsumeValueOrDie();
-    for (auto f : plan.nodes()) {
-      for (auto n : f.nodes()) {
-        if (n.op().op_type() == carnot::planpb::OperatorType::GRPC_SINK_OPERATOR) {
-          auto output_table_info = n.op().grpc_sink_op();
-          if (!output_table_info.has_output_table()) {
-            continue;
-          }
-          ::px::api::vizierpb::ExecuteScriptResponse schema_resp;
-          auto metadata = schema_resp.mutable_meta_data();
-          metadata->set_name(output_table_info.output_table().table_name());
-          metadata->set_id(output_table_info.output_table().table_name());
-          auto rel = metadata->mutable_relation();
-          for (int i = 0; i < output_table_info.output_table().column_names().size(); i++) {
-            auto col = rel->add_columns();
-            col->set_column_name(output_table_info.output_table().column_names()[i]);
-            switch (output_table_info.output_table().column_types()[i]) {
-              case types::BOOLEAN:
-                col->set_column_type(px::api::vizierpb::BOOLEAN);
-                break;
-              case types::INT64:
-                col->set_column_type(px::api::vizierpb::INT64);
-                break;
-              case types::UINT128:
-                col->set_column_type(px::api::vizierpb::UINT128);
-                break;
-              case types::FLOAT64:
-                col->set_column_type(px::api::vizierpb::FLOAT64);
-                break;
-              case types::STRING:
-                col->set_column_type(px::api::vizierpb::STRING);
-                break;
-              case types::TIME64NS:
-                col->set_column_type(px::api::vizierpb::TIME64NS);
-                break;
-              default:
-                break;
-            }
-          }
-          response->Write(schema_resp);
-        }
-      }
-    }
+    EmitSchemaResponses(plan, query_id.str(), response);
 
     sink_server_->AddConsumer(query_id, response);
-    auto s = carnot_->ExecuteQuery(reader->query_str(), query_id, px::CurrentTimeNS());
+    auto s = carnot_->ExecuteQuery(reader->query_str(), query_id, time_now);
     if (s != Status::OK()) {
       return ::grpc::Status::CANCELLED;
     }
@@ -216,10 +228,15 @@ class VizierGRPCServer {
     grpc_server_ = builder.BuildAndStart();
     CHECK(grpc_server_ != nullptr);
 
+    grpc::ChannelArguments args;
+    inproc_channel_ = grpc_server_->InProcessChannel(args);
+    CHECK(inproc_channel_ != nullptr);
+
     LOG(INFO) << "Starting Vizier service: " << uri;
   }
 
   void Stop() {
+    inproc_channel_.reset();
     if (grpc_server_) {
       grpc_server_->Shutdown();
     }
@@ -230,12 +247,12 @@ class VizierGRPCServer {
 
   std::unique_ptr<api::vizierpb::VizierService::StubInterface> StubGenerator(
       const std::string&) const {
-    grpc::ChannelArguments args;
-    return px::api::vizierpb::VizierService::NewStub(grpc_server_->InProcessChannel(args));
+    return px::api::vizierpb::VizierService::NewStub(inproc_channel_);
   }
 
  private:
   std::unique_ptr<grpc::Server> grpc_server_;
+  std::shared_ptr<grpc::Channel> inproc_channel_;
   std::unique_ptr<VizierServer> vizier_server_;
 };
 

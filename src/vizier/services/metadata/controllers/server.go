@@ -64,6 +64,7 @@ type Server struct {
 	// The current cursor that is actively running the GetAgentsUpdate stream. Only one GetAgentsUpdate
 	// stream should be running at a time.
 	getAgentsCursor uuid.UUID
+	readyFn         func() bool
 	mu              sync.Mutex
 }
 
@@ -76,6 +77,25 @@ func NewServer(env metadataenv.MetadataEnv, ds datastore.MultiGetterSetterDelete
 		agtMgr: agtMgr,
 		tpMgr:  tpMgr,
 	}
+}
+
+// SetReadyFunc configures the readiness predicate for the metadata server.
+func (s *Server) SetReadyFunc(fn func() bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.readyFn = fn
+}
+
+// IsReady reports whether the metadata server has acquired leadership and its
+// NATS agent registration subscription is active.
+func (s *Server) IsReady() bool {
+	s.mu.Lock()
+	fn := s.readyFn
+	s.mu.Unlock()
+	if fn == nil {
+		return false
+	}
+	return fn()
 }
 
 func convertToRelationMap(computedSchema *storepb.ComputedSchema) (*schemapb.Schema, error) {

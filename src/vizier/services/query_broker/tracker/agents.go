@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gogo/protobuf/types"
@@ -33,7 +34,7 @@ import (
 )
 
 const (
-	updateIntervalSeconds = 5
+	updateIntervalSeconds = 1
 	maxUpdatesPerResponse = 100
 )
 
@@ -44,8 +45,9 @@ type Agents struct {
 	mdsClient  metadatapb.MetadataServiceClient
 	signingKey string
 
-	done chan bool
-	wg   sync.WaitGroup
+	done      chan bool
+	wg        sync.WaitGroup
+	connected atomic.Bool
 
 	agentsInfo AgentsInfo
 }
@@ -81,9 +83,9 @@ func (a *Agents) Start() {
 			if doneCalled {
 				return
 			}
-			log.WithError(err).Info("Received error running agent tracker loop. Retrying in 5 seconds.")
-			// If we encounter an error, wait 5 seconds then try again.
-			time.Sleep(5 * time.Second)
+			log.WithError(err).Info("Received error running agent tracker loop. Retrying in 1 second.")
+			// If we encounter an error, wait 1 second then try again.
+			time.Sleep(1 * time.Second)
 		}
 	}()
 }
@@ -101,12 +103,26 @@ func (a *Agents) GetAgentInfo() AgentsInfo {
 	return a.agentsInfo
 }
 
+// IsConnected reports whether the agent tracker currently holds an active
+// GetAgentUpdates stream to the metadata service.
+func (a *Agents) IsConnected() bool {
+	if a == nil {
+		return false
+	}
+	return a.connected.Load()
+}
+
 func (a *Agents) runLoop() (bool, error) {
 	respCh, cancel, err := a.streamUpdates()
 	if err != nil {
+		a.connected.Store(false)
 		return false, err
 	}
-	defer cancel()
+	a.connected.Store(true)
+	defer func() {
+		a.connected.Store(false)
+		cancel()
+	}()
 	for {
 		select {
 		case <-a.done:

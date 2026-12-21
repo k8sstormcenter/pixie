@@ -58,6 +58,9 @@ px::StatusOr<std::string> GetHostname() {
 
 }  // namespace
 
+DEFINE_bool(standalone_pem, gflags::BoolFromEnv("PL_STANDALONE_PEM", false),
+            "If true, run PEM in standalone mode without Vizier NATS or cloud control plane.");
+
 DEFINE_string(jwt_signing_key, gflags::StringFromEnv("PL_JWT_SIGNING_KEY", ""),
               "The JWT signing key for outgoing requests");
 
@@ -107,28 +110,32 @@ Manager::Manager(sole::uuid agent_id, std::string_view pod_name, std::string_vie
       nats_addr_(nats_url),
       table_store_(std::make_shared<table_store::TableStore>()),
       relation_info_manager_(std::make_unique<RelationInfoManager>()),
-      mds_channel_(grpc::CreateChannel(std::string(mds_url), grpc_channel_creds_)),
+      mds_channel_(FLAGS_standalone_pem
+                       ? nullptr
+                       : grpc::CreateChannel(std::string(mds_url), grpc_channel_creds_)),
       func_context_(this, CreateMDSStub(mds_channel_), CreateMDTPStub(mds_channel_),
                     CreateCronScriptStub(mds_channel_), table_store_,
                     [](grpc::ClientContext* ctx) { AddServiceTokenToClientContext(ctx); }),
       memory_metrics_(&GetMetricsRegistry(), "agent_id", agent_id.str()) {
-  // Register Vizier specific and carnot builtin functions.
-  auto func_registry = std::make_unique<px::carnot::udf::Registry>("vizier_func_registry");
-  ::px::vizier::funcs::RegisterFuncsOrDie(func_context_, func_registry.get());
+  if (!FLAGS_standalone_pem) {
+    // Register Vizier specific and carnot builtin functions.
+    auto func_registry = std::make_unique<px::carnot::udf::Registry>("vizier_func_registry");
+    ::px::vizier::funcs::RegisterFuncsOrDie(func_context_, func_registry.get());
 
-  auto clients_config =
-      std::make_unique<px::carnot::Carnot::ClientsConfig>(px::carnot::Carnot::ClientsConfig{
-          [this](const std::string& address, const std::string& ssl_targetname) {
-            return ResultSinkStubGenerator(address, ssl_targetname);
-          },
-          [](grpc::ClientContext* ctx) { AddServiceTokenToClientContext(ctx); }});
-  auto server_config = std::make_unique<px::carnot::Carnot::ServerConfig>();
-  server_config->grpc_server_creds = SSL::DefaultGRPCServerCreds();
-  server_config->grpc_server_port = grpc_server_port;
+    auto clients_config =
+        std::make_unique<px::carnot::Carnot::ClientsConfig>(px::carnot::Carnot::ClientsConfig{
+            [this](const std::string& address, const std::string& ssl_targetname) {
+              return ResultSinkStubGenerator(address, ssl_targetname);
+            },
+            [](grpc::ClientContext* ctx) { AddServiceTokenToClientContext(ctx); }});
+    auto server_config = std::make_unique<px::carnot::Carnot::ServerConfig>();
+    server_config->grpc_server_creds = SSL::DefaultGRPCServerCreds();
+    server_config->grpc_server_port = grpc_server_port;
 
-  carnot_ = px::carnot::Carnot::Create(agent_id, std::move(func_registry), table_store_,
-                                       std::move(clients_config), std::move(server_config))
-                .ConsumeValueOrDie();
+    carnot_ = px::carnot::Carnot::Create(agent_id, std::move(func_registry), table_store_,
+                                         std::move(clients_config), std::move(server_config))
+                  .ConsumeValueOrDie();
+  }
 
   info_.agent_id = agent_id;
   info_.capabilities = std::move(capabilities);
@@ -153,6 +160,12 @@ Status Manager::Init() {
   info_.pid = getpid();
 
   LOG(INFO) << "Hostname: " << info_.hostname;
+
+  if (FLAGS_standalone_pem) {
+    PX_RETURN_IF_ERROR(InitImpl());
+    PX_RETURN_IF_ERROR(PostRegisterHook(/*asid=*/1));
+    return Status::OK();
+  }
 
   // Set up the agent NATS connector.
   agent_nats_connector_ = std::make_unique<Manager::VizierNATSConnector>(
@@ -226,25 +239,27 @@ Status Manager::RegisterBackgroundHelpers() {
   });
   chan_cache_garbage_collect_timer_->EnableTimer(kChanCacheCleanupChansionPeriod);
 
-  // Add Heartbeat and execute query handlers.
-  heartbeat_handler_ = std::make_shared<HeartbeatMessageHandler>(
-      dispatcher_.get(), mds_manager_.get(), relation_info_manager_.get(), &info_,
-      agent_nats_connector_.get());
+  if (!FLAGS_standalone_pem) {
+    // Add Heartbeat and execute query handlers.
+    heartbeat_handler_ = std::make_shared<HeartbeatMessageHandler>(
+        dispatcher_.get(), mds_manager_.get(), relation_info_manager_.get(), &info_,
+        agent_nats_connector_.get());
 
-  auto heartbeat_nack_handler = std::make_shared<HeartbeatNackMessageHandler>(
-      dispatcher_.get(), &info_, agent_nats_connector_.get(),
-      std::bind(&Manager::ReregisterHook, this));
+    auto heartbeat_nack_handler = std::make_shared<HeartbeatNackMessageHandler>(
+        dispatcher_.get(), &info_, agent_nats_connector_.get(),
+        std::bind(&Manager::ReregisterHook, this));
 
-  PX_CHECK_OK(
-      RegisterMessageHandler(messages::VizierMessage::MsgCase::kHeartbeatAck, heartbeat_handler_));
-  PX_CHECK_OK(RegisterMessageHandler(messages::VizierMessage::MsgCase::kHeartbeatNack,
-                                     heartbeat_nack_handler));
+    PX_CHECK_OK(RegisterMessageHandler(messages::VizierMessage::MsgCase::kHeartbeatAck,
+                                       heartbeat_handler_));
+    PX_CHECK_OK(RegisterMessageHandler(messages::VizierMessage::MsgCase::kHeartbeatNack,
+                                       heartbeat_nack_handler));
 
-  // Attach message handler for config updates.
-  auto config_manager =
-      std::make_shared<ConfigManager>(dispatcher_.get(), &info_, agent_nats_connector_.get());
-  PX_RETURN_IF_ERROR(RegisterMessageHandler(messages::VizierMessage::MsgCase::kConfigUpdateMessage,
-                                            config_manager));
+    // Attach message handler for config updates.
+    auto config_manager =
+        std::make_shared<ConfigManager>(dispatcher_.get(), &info_, agent_nats_connector_.get());
+    PX_RETURN_IF_ERROR(RegisterMessageHandler(
+        messages::VizierMessage::MsgCase::kConfigUpdateMessage, config_manager));
+  }
 
   return Status::OK();
 }
@@ -294,37 +309,45 @@ Status Manager::PostRegisterHook(uint32_t asid) {
       info_.capabilities.collects_data(), px::system::Config::GetInstance(),
       agent_metadata_filter_.get(), sole::rebuild(FLAGS_vizier_id), FLAGS_vizier_name,
       FLAGS_vizier_namespace, time_system_.get());
-  // Register the Carnot callback for metadata.
-  carnot_->RegisterAgentMetadataCallback(
-      std::bind(&px::md::AgentMetadataStateManager::CurrentAgentMetadataState, mds_manager_.get()));
+  if (FLAGS_standalone_pem) {
+    mds_manager_->SetStandaloneMode(true);
+    ECHECK_OK(mds_manager_->PerformMetadataStateUpdate());
+  }
+  if (carnot_ != nullptr) {
+    // Register the Carnot callback for metadata.
+    carnot_->RegisterAgentMetadataCallback(std::bind(
+        &px::md::AgentMetadataStateManager::CurrentAgentMetadataState, mds_manager_.get()));
+  }
 
   // Call the derived class post-register hook.
   PX_CHECK_OK(PostRegisterHookImpl());
   PX_CHECK_OK(RegisterBackgroundHelpers());
 
-  k8s_nats_connector_ = std::make_unique<Manager::VizierNATSConnector>(
-      nats_addr_, kK8sPubTopic /*pub_topic*/,
-      absl::Substitute(kK8sSubTopicPattern, k8s_update_selector()) /*sub topic*/,
-      SSL::DefaultNATSCreds());
+  if (!FLAGS_standalone_pem) {
+    k8s_nats_connector_ = std::make_unique<Manager::VizierNATSConnector>(
+        nats_addr_, kK8sPubTopic /*pub_topic*/,
+        absl::Substitute(kK8sSubTopicPattern, k8s_update_selector()) /*sub topic*/,
+        SSL::DefaultNATSCreds());
 
-  PX_RETURN_IF_ERROR(k8s_nats_connector_->Connect(dispatcher_.get()));
+    PX_RETURN_IF_ERROR(k8s_nats_connector_->Connect(dispatcher_.get()));
 
-  auto k8s_update_handler =
-      std::make_shared<K8sUpdateHandler>(dispatcher_.get(), mds_manager_.get(), &info_,
-                                         k8s_nats_connector_.get(), k8s_update_selector());
+    auto k8s_update_handler =
+        std::make_shared<K8sUpdateHandler>(dispatcher_.get(), mds_manager_.get(), &info_,
+                                           k8s_nats_connector_.get(), k8s_update_selector());
 
-  PX_CHECK_OK(RegisterMessageHandler(messages::VizierMessage::MsgCase::kK8SMetadataMessage,
-                                     k8s_update_handler));
+    PX_CHECK_OK(RegisterMessageHandler(messages::VizierMessage::MsgCase::kK8SMetadataMessage,
+                                       k8s_update_handler));
 
-  // Attach the message handler for k8s nats:
-  k8s_nats_connector_->RegisterMessageHandler(
-      std::bind(&Manager::NATSMessageHandler, this, std::placeholders::_1));
+    // Attach the message handler for k8s nats:
+    k8s_nats_connector_->RegisterMessageHandler(
+        std::bind(&Manager::NATSMessageHandler, this, std::placeholders::_1));
 
-  // Create a NATS connector for the metrics topic.
-  metrics_nats_connector_ = std::make_unique<px::event::NATSConnector<messages::MetricsMessage>>(
-      nats_addr_, kMetricsPubTopic /*pub topic*/, "" /*sub topic*/, SSL::DefaultNATSCreds());
+    // Create a NATS connector for the metrics topic.
+    metrics_nats_connector_ = std::make_unique<px::event::NATSConnector<messages::MetricsMessage>>(
+        nats_addr_, kMetricsPubTopic /*pub topic*/, "" /*sub topic*/, SSL::DefaultNATSCreds());
 
-  PX_RETURN_IF_ERROR(metrics_nats_connector_->Connect(dispatcher_.get()));
+    PX_RETURN_IF_ERROR(metrics_nats_connector_->Connect(dispatcher_.get()));
+  }
 
   tablestore_compaction_timer_ = dispatcher()->CreateTimer([this]() {
     // TODO(james): when we change ExecState::exec_mem_pool to not return just the default pool, we
@@ -347,36 +370,38 @@ Status Manager::PostRegisterHook(uint32_t asid) {
   });
   memory_metrics_timer_->EnableTimer(kMemoryMetricsCollectPeriod);
 
-  metrics_push_timer_ = dispatcher()->CreateTimer([this]() {
-    if (!metrics_nats_connector_) {
-      LOG(ERROR) << "No NATS connection to send metrics on. Disabling metrics push timer.";
-      // Returning without calling EnableTimer to prevent future timer calls.
-      return;
-    }
-    auto& registry = GetMetricsRegistry();
-    auto metrics = registry.Collect();
-    int64_t timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::system_clock::now().time_since_epoch())
-                               .count();
-    for (auto& family : metrics) {
-      for (auto& metric : family.metric) {
-        metric.timestamp_ms = timestamp_ms;
+  if (!FLAGS_standalone_pem) {
+    metrics_push_timer_ = dispatcher()->CreateTimer([this]() {
+      if (!metrics_nats_connector_) {
+        LOG(ERROR) << "No NATS connection to send metrics on. Disabling metrics push timer.";
+        // Returning without calling EnableTimer to prevent future timer calls.
+        return;
       }
-    }
-    auto metrics_text = prometheus::TextSerializer().Serialize(metrics);
+      auto& registry = GetMetricsRegistry();
+      auto metrics = registry.Collect();
+      int64_t timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+      for (auto& family : metrics) {
+        for (auto& metric : family.metric) {
+          metric.timestamp_ms = timestamp_ms;
+        }
+      }
+      auto metrics_text = prometheus::TextSerializer().Serialize(metrics);
 
-    messages::MetricsMessage msg;
-    msg.set_prom_metrics_text(metrics_text);
-    msg.set_pod_name(info_.pod_name);
+      messages::MetricsMessage msg;
+      msg.set_prom_metrics_text(metrics_text);
+      msg.set_pod_name(info_.pod_name);
 
-    auto s = metrics_nats_connector_->Publish(msg);
-    LOG_IF(ERROR, !s.ok()) << s.msg();
+      auto s = metrics_nats_connector_->Publish(msg);
+      LOG_IF(ERROR, !s.ok()) << s.msg();
 
-    if (metrics_push_timer_) {
-      metrics_push_timer_->EnableTimer(kMetricsPushPeriod);
-    }
-  });
-  metrics_push_timer_->EnableTimer(kMetricsPushPeriod);
+      if (metrics_push_timer_) {
+        metrics_push_timer_->EnableTimer(kMetricsPushPeriod);
+      }
+    });
+    metrics_push_timer_->EnableTimer(kMetricsPushPeriod);
+  }
 
   return Status::OK();
 }

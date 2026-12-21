@@ -19,6 +19,9 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <absl/base/internal/spinlock.h>
@@ -50,19 +53,33 @@ class StandaloneAgentMetadataStateManager : public AgentMetadataStateManager {
     return px::error::Unimplemented("k8s not available in standalone context");
   };
 
-  void AddProcessParent(UPID, UPID) override{/* empty */};
-  void AddProcessCgroup(UPID, uint64_t, std::string) override{/* empty */};
-  void SetServiceCIDR(CIDRBlock) override{/* empty */};
-  void SetPodCIDR(std::vector<CIDRBlock>) override{/* empty */};
+  void AddProcessParent(UPID upid, UPID parent_upid) override;
+  void AddProcessCgroup(UPID upid, uint64_t cgroup_id, std::string cgroup_path) override;
+  void SetServiceCIDR(CIDRBlock cidr) override {
+    absl::base_internal::SpinLockHolder lock(&cidr_lock_);
+    service_cidr_ = std::move(cidr);
+  }
+  void SetPodCIDR(std::vector<CIDRBlock> cidrs) override {
+    absl::base_internal::SpinLockHolder lock(&cidr_lock_);
+    pod_cidrs_ = std::move(cidrs);
+  }
   std::unique_ptr<PIDStatusEvent> GetNextPIDStatusEvent() override { return nullptr; };
 
  private:
+  system::ProcParser proc_parser_;
   // The metadata state stored here is immutable so that we can easily share a read only
   // copy across threads. The pointer is atomically updated in PerformMetadataStateUpdate(),
   // which is responsible for applying the queued updates.
   std::shared_ptr<const AgentMetadataState> agent_metadata_state_;
   absl::base_internal::SpinLock agent_metadata_state_lock_;
   std::mutex metadata_state_update_lock_;
+
+  moodycamel::BlockingConcurrentQueue<std::pair<UPID, UPID>> process_parents_;
+  moodycamel::BlockingConcurrentQueue<ProcessCgroup> process_cgroups_;
+
+  absl::base_internal::SpinLock cidr_lock_;
+  std::optional<CIDRBlock> service_cidr_;
+  std::optional<std::vector<CIDRBlock>> pod_cidrs_;
 };
 
 }  // namespace md

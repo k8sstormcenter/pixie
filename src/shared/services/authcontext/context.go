@@ -28,6 +28,7 @@ import (
 	"github.com/lestrrat-go/jwx/jwk"
 	"github.com/lestrrat-go/jwx/jwt"
 
+	"px.dev/pixie/src/shared/k8sauth"
 	"px.dev/pixie/src/shared/services/jwtpb"
 	"px.dev/pixie/src/shared/services/utils"
 )
@@ -48,21 +49,43 @@ func New() *AuthContext {
 
 // UseJWTAuth takes a token and sets claims, etc.
 func (s *AuthContext) UseJWTAuth(signingKey string, tokenString string, audience string) error {
-	key, err := jwk.New([]byte(signingKey))
-	if err != nil {
-		return err
-	}
-	token, err := jwt.Parse([]byte(tokenString), jwt.WithVerify(jwa.HS256, key), jwt.WithAudience(audience), jwt.WithValidate(true))
-	if err != nil {
-		return err
+	var hsErr error
+	if len(signingKey) > 0 {
+		key, err := jwk.New([]byte(signingKey))
+		if err != nil {
+			hsErr = err
+		} else {
+			token, err := jwt.Parse([]byte(tokenString), jwt.WithVerify(jwa.HS256, key), jwt.WithAudience(audience), jwt.WithValidate(true))
+			if err == nil {
+				s.Claims, err = utils.TokenToProto(token)
+				if err != nil {
+					return err
+				}
+				s.AuthToken = tokenString
+				return nil
+			}
+			hsErr = err
+		}
+	} else {
+		hsErr = errors.New("empty signing key")
 	}
 
-	s.Claims, err = utils.TokenToProto(token)
-	if err != nil {
-		return err
+	if sub, exp, k8sErr := k8sauth.VerifyFromEnv(tokenString); k8sErr == nil {
+		s.Claims = &jwtpb.JWTClaims{
+			Subject:   sub,
+			Audience:  k8sauth.AudienceFromEnv(),
+			ExpiresAt: exp,
+			Scopes:    []string{"service"},
+			CustomClaims: &jwtpb.JWTClaims_ServiceClaims{
+				ServiceClaims: &jwtpb.ServiceJWTClaims{
+					ServiceID: sub,
+				},
+			},
+		}
+		s.AuthToken = tokenString
+		return nil
 	}
-	s.AuthToken = tokenString
-	return nil
+	return hsErr
 }
 
 // ValidClaims returns true if the user is logged in and valid.

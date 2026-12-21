@@ -64,6 +64,7 @@ class HeartbeatMessageHandler : public Manager::MessageHandler {
   std::unique_ptr<px::vizier::messages::VizierMessage> last_sent_hb_;
   int64_t last_metadata_epoch_id_ = 0;
   bool sent_schema_ = false;
+  int64_t pending_schema_seq_num_ = -1;
 
   HeartbeatInfo heartbeat_info_;
   const px::event::TimeSource& time_source_;

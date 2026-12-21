@@ -20,6 +20,9 @@
 #include <google/protobuf/text_format.h>
 #include <gtest/gtest.h>
 
+#include "src/common/base/file.h"
+#include "src/common/system/proc_pid_path.h"
+#include "src/common/testing/testing.h"
 #include "src/shared/metadata/pids.h"
 
 namespace px {
@@ -80,6 +83,46 @@ TEST(PIDTerminatedEvent, CheckUPIDAndStopTime) {
   EXPECT_EQ(UPID(1, 2, 3), ev.upid);
   EXPECT_EQ(100, ev.stop_time_ns);
   EXPECT_EQ(PIDStatusEventType::kTerminated, ev.type);
+}
+
+TEST(ExtractStandaloneContainerIDTest, VariousCgroupFormats) {
+  testing::TempDir tmp_proc;
+  PX_SET_FOR_SCOPE(FLAGS_proc_path, tmp_proc.path().string());
+  px::system::ProcParser parser;
+
+  auto write_cgroup = [&](uint32_t pid, std::string_view content) {
+    const auto dir = tmp_proc.path() / std::to_string(pid);
+    std::filesystem::create_directories(dir);
+    ASSERT_OK(WriteFileFromString((dir / "cgroup").string(), content));
+  };
+
+  const std::string cid_lower =
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const std::string cid_upper =
+      "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210";
+
+  write_cgroup(101, "0::/system.slice/docker-" + cid_lower + ".scope\n");
+  EXPECT_EQ(cid_lower, ExtractStandaloneContainerID(parser, 101));
+
+  write_cgroup(102, "12:pids:/user.slice\n10:devices:/docker/" + cid_upper + "\n0::/\n");
+  EXPECT_EQ(cid_upper, ExtractStandaloneContainerID(parser, 102));
+
+  write_cgroup(103,
+               "1:name=systemd:/user.slice\n0::/system.slice/cri-containerd-" + cid_lower +
+                   ".scope\n");
+  EXPECT_EQ(cid_lower, ExtractStandaloneContainerID(parser, 103));
+
+  write_cgroup(104, "0::/machine.slice/libpod-" + cid_lower + ".scope\n");
+  EXPECT_EQ(cid_lower, ExtractStandaloneContainerID(parser, 104));
+
+  write_cgroup(105, "0::/containers/" + cid_lower + "/init.scope\n");
+  EXPECT_EQ(cid_lower, ExtractStandaloneContainerID(parser, 105));
+
+  write_cgroup(106, "0::/user.slice/user-1000.slice/session-1.scope\n");
+  EXPECT_EQ("", ExtractStandaloneContainerID(parser, 106));
+
+  write_cgroup(107, "0::/user.slice/" + cid_lower + "\n");
+  EXPECT_EQ("", ExtractStandaloneContainerID(parser, 107));
 }
 }  // namespace md
 }  // namespace px

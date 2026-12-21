@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
 #include <utility>
 
 #include "src/vizier/services/agent/shared/manager/relation_info_manager.h"
@@ -26,12 +27,9 @@ namespace agent {
 
 Status RelationInfoManager::AddRelationInfo(RelationInfo relation_info) {
   absl::base_internal::SpinLockHolder lock(&relation_info_map_lock_);
-  if (relation_info_map_.contains(relation_info.name)) {
-    return error::AlreadyExists("Relation '$0' already exists", relation_info.name);
-  }
   std::string name = relation_info.name;
-  relation_info_map_[name] = std::move(relation_info);
-  has_updates_ = true;
+  relation_info_map_.insert_or_assign(name, std::move(relation_info));
+  ++schema_version_;
   return Status::OK();
 }
 
@@ -63,7 +61,33 @@ void RelationInfoManager::AddSchemaToUpdateInfo(messages::AgentUpdateInfo* updat
       column->set_pattern_type(relation.GetColumnPatternType(i));
     }
   }
-  has_updates_ = false;
+  pending_sent_version_ = schema_version_;
+}
+
+void RelationInfoManager::AckSchemaUpdates() {
+  absl::base_internal::SpinLockHolder lock(&relation_info_map_lock_);
+  acked_version_ = std::max(acked_version_, pending_sent_version_);
+}
+
+void RelationInfoManager::ResetSchemaAck() {
+  absl::base_internal::SpinLockHolder lock(&relation_info_map_lock_);
+  pending_sent_version_ = 0;
+  acked_version_ = 0;
+}
+
+bool RelationInfoManager::has_updates() const {
+  absl::base_internal::SpinLockHolder lock(&relation_info_map_lock_);
+  return schema_version_ > acked_version_;
+}
+
+uint64_t RelationInfoManager::schema_version() const {
+  absl::base_internal::SpinLockHolder lock(&relation_info_map_lock_);
+  return schema_version_;
+}
+
+uint64_t RelationInfoManager::acked_version() const {
+  absl::base_internal::SpinLockHolder lock(&relation_info_map_lock_);
+  return acked_version_;
 }
 
 }  // namespace agent

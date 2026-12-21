@@ -45,7 +45,7 @@ import (
 func setUpUpdater(t *testing.T) (*controllers.Updater, *nats.Conn, *sqlx.DB, *mock_artifacttrackerpb.MockArtifactTrackerClient, func()) {
 	viper.Set("jwt_signing_key", "jwtkey")
 
-	mustLoadTestData(db)
+	mustLoadTestData(t, db)
 
 	ctrl := gomock.NewController(t)
 

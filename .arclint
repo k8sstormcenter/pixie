@@ -28,6 +28,7 @@
     "(^src/stirling/offsetgen_offsets.json$)",
     "(^src/stirling/source_connectors/socket_tracer/protocols/http2/testing/go_grpc_client/main.go$)",
     "(^src/stirling/source_connectors/socket_tracer/protocols/http2/testing/go_grpc_server/main.go$)",
+    "(^src/stirling/testing/demo_apps/go_grpc_h2c/)",
     "(^src/stirling/utils/testdata/config$)",
     "(^src/ui/\\.pnp.*)",
     "(^src/ui/\\.yarn/)",
@@ -145,7 +146,8 @@
         "(\\.go$)"
       ],
       "flags": [
-        "--timeout=5m0s",
+        "--concurrency=2",
+        "--timeout=15m0s",
         "--output.checkstyle.path=stdout"
       ]
     },

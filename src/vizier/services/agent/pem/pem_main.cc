@@ -16,6 +16,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
+
 #include <sole.hpp>
 
 #include "src/integrations/grpc_clocksync/grpc_clock_converter.h"
@@ -27,6 +32,9 @@
 #include "src/common/system/kernel_version.h"
 #include "src/common/system/linux_headers_utils.h"
 #include "src/shared/version/version.h"
+
+DECLARE_int32(stirling_enable_tls_tracing);
+DECLARE_string(offsetgen_filepath);
 
 DEFINE_string(nats_url, gflags::StringFromEnv("PL_NATS_URL", "pl-nats"),
               "The host address of the nats cluster");
@@ -65,6 +73,38 @@ int main(int argc, char** argv) {
   if (FLAGS_clock_converter == "grpc") {
     px::system::Config::ResetInstance(
         std::make_unique<px::integrations::grpc_clocksync::GRPCClockConverter>());
+  }
+
+  if (FLAGS_standalone_pem) {
+    if (FLAGS_host_ip.empty()) {
+      FLAGS_host_ip = "127.0.0.1";
+    }
+    gflags::CommandLineFlagInfo tls_flag_info;
+    if (std::getenv("PX_STIRLING_ENABLE_TLS_TRACING") == nullptr &&
+        gflags::GetCommandLineFlagInfo("stirling_enable_tls_tracing", &tls_flag_info) &&
+        tls_flag_info.is_default) {
+      constexpr int32_t kStirlingTraceModeOn = 1;
+      FLAGS_stirling_enable_tls_tracing = kStirlingTraceModeOn;
+    }
+    std::error_code ec;
+    if (!FLAGS_offsetgen_filepath.empty() &&
+        !std::filesystem::exists(FLAGS_offsetgen_filepath, ec)) {
+      std::vector<std::filesystem::path> candidates = {
+          std::filesystem::path("src/stirling/offsetgen_offsets.json"),
+      };
+      if (argc > 0 && argv[0] != nullptr) {
+        const std::filesystem::path bin_path(argv[0]);
+        candidates.push_back(bin_path.parent_path() / "src/stirling/offsetgen_offsets.json");
+        candidates.push_back(std::filesystem::path(
+            std::string(argv[0]) + ".runfiles/px/src/stirling/offsetgen_offsets.json"));
+      }
+      for (const auto& candidate : candidates) {
+        if (std::filesystem::exists(candidate, ec) && !ec) {
+          FLAGS_offsetgen_filepath = candidate.string();
+          break;
+        }
+      }
+    }
   }
 
   if (FLAGS_host_ip.length() == 0) {

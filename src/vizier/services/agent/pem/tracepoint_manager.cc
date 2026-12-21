@@ -73,17 +73,33 @@ Status TracepointManager::HandleMessage(std::unique_ptr<messages::VizierMessage>
 
 Status TracepointManager::HandleRegisterTracepointRequest(
     const messages::RegisterTracepointRequest& req) {
-  const std::string& name = req.tracepoint_deployment().name();
   PX_ASSIGN_OR_RETURN(auto id, ParseUUID(req.id()));
   auto program = std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>();
   ::px::tracepoint::ConvertPlannerTracepointToStirlingTracepoint(req.tracepoint_deployment(),
                                                                  program.get());
+  return RegisterLocalTracepoint(id, std::move(program), std::chrono::seconds(0));
+}
+
+Status TracepointManager::RegisterLocalTracepoint(
+    sole::uuid id,
+    std::unique_ptr<stirling::dynamic_tracing::ir::logical::TracepointDeployment> program,
+    std::chrono::seconds ttl) {
+  if (program == nullptr) {
+    return error::InvalidArgument("Tracepoint deployment cannot be null");
+  }
+  const std::string name = program->name();
+  const auto now = dispatcher_->GetTimeSource().MonotonicTime();
 
   TracepointInfo info;
   info.name = name;
+  info.id = id;
   info.current_state = statuspb::PENDING_STATE;
   info.expected_state = statuspb::RUNNING_STATE;
-  info.last_updated_at = dispatcher_->GetTimeSource().MonotonicTime();
+  info.status = Status::OK();
+  info.last_updated_at = now;
+  if (ttl.count() > 0) {
+    info.expires_at = now + ttl;
+  }
 
   // Poke Stirling to actually add the tracepoint.
   stirling_->RegisterTracepoint(id, std::move(program));
@@ -93,6 +109,49 @@ Status TracepointManager::HandleRegisterTracepointRequest(
     tracepoints_[id] = std::move(info);
   }
   return Status::OK();
+}
+
+std::optional<TracepointInfo> TracepointManager::GetTracepointByName(std::string_view name) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  std::optional<TracepointInfo> fallback;
+  for (const auto& [id, tp] : tracepoints_) {
+    if (tp.name != name) {
+      continue;
+    }
+    if (tp.expected_state != statuspb::TERMINATED_STATE &&
+        tp.current_state != statuspb::TERMINATED_STATE) {
+      return tp;
+    }
+    fallback = tp;
+  }
+  return fallback;
+}
+
+std::vector<services::metadata::TracepointStatusEntry> TracepointManager::GetTracepointEntries()
+    const {
+  std::lock_guard<std::mutex> lock(mu_);
+  std::vector<services::metadata::TracepointStatusEntry> entries;
+  entries.reserve(tracepoints_.size());
+  for (const auto& [id, tp] : tracepoints_) {
+    entries.push_back(services::metadata::TracepointStatusEntry{
+        id,
+        tp.name,
+        tp.current_state,
+        tp.status,
+    });
+  }
+  return entries;
+}
+
+bool TracepointManager::HasPendingTracepoints() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  for (const auto& [id, tp] : tracepoints_) {
+    if (tp.current_state == statuspb::PENDING_STATE &&
+        tp.expected_state == statuspb::RUNNING_STATE) {
+      return true;
+    }
+  }
+  return false;
 }
 
 Status TracepointManager::HandleRemoveTracepointRequest(
@@ -126,9 +185,23 @@ std::string TracepointManager::DebugString() const {
 }
 
 void TracepointManager::Monitor() {
+  Poll();
+  tracepoint_monitor_timer_->EnableTimer(kUpdateInterval);
+}
+
+void TracepointManager::Poll() {
   std::lock_guard<std::mutex> lock(mu_);
+  const auto now = dispatcher_->GetTimeSource().MonotonicTime();
 
   for (auto& [id, tracepoint] : tracepoints_) {
+    if (tracepoint.expires_at.has_value() &&
+        tracepoint.expected_state != statuspb::TERMINATED_STATE && now >= *tracepoint.expires_at) {
+      tracepoint.expected_state = statuspb::TERMINATED_STATE;
+      auto rm_s = stirling_->RemoveTracepoint(id);
+      LOG_IF(WARNING, !rm_s.ok()) << absl::Substitute("Failed to remove expired tracepoint $0: $1",
+                                                      id.str(), rm_s.msg());
+    }
+
     auto s_or_publish = stirling_->GetTracepointInfo(id);
     statuspb::LifeCycleState current_state;
     // Get the latest current state according to stirling.
@@ -203,20 +276,23 @@ void TracepointManager::Monitor() {
     }
 
     tracepoint.current_state = current_state;
-    // Update MDS with the latest status.
-    px::vizier::messages::VizierMessage msg;
-    auto tracepoint_msg = msg.mutable_tracepoint_message();
-    auto update_msg = tracepoint_msg->mutable_tracepoint_info_update();
-    ToProto(agent_info()->agent_id, update_msg->mutable_agent_id());
-    ToProto(id, update_msg->mutable_id());
-    update_msg->set_state(tracepoint.current_state);
-    probe_status.ToProto(update_msg->mutable_status());
-    auto s = nats_conn_->Publish(msg);
-    if (!s.ok()) {
-      LOG(ERROR) << "Failed to update nats";
+    tracepoint.status = probe_status;
+    tracepoint.last_updated_at = now;
+    if (nats_conn_ != nullptr) {
+      // Update MDS with the latest status.
+      px::vizier::messages::VizierMessage msg;
+      auto tracepoint_msg = msg.mutable_tracepoint_message();
+      auto update_msg = tracepoint_msg->mutable_tracepoint_info_update();
+      ToProto(agent_info()->agent_id, update_msg->mutable_agent_id());
+      ToProto(id, update_msg->mutable_id());
+      update_msg->set_state(tracepoint.current_state);
+      probe_status.ToProto(update_msg->mutable_status());
+      auto s = nats_conn_->Publish(msg);
+      if (!s.ok()) {
+        LOG(ERROR) << "Failed to update nats";
+      }
     }
   }
-  tracepoint_monitor_timer_->EnableTimer(kUpdateInterval);
 }
 
 Status TracepointManager::UpdateSchema(const stirling::stirlingpb::Publish& publish_pb) {
@@ -225,18 +301,21 @@ Status TracepointManager::UpdateSchema(const stirling::stirlingpb::Publish& publ
   // TODO(zasgar): Failure here can lead to an inconsistent schema state. We should
   // figure out how to handle this as part of the data model refactor project.
   for (const auto& relation_info : relation_info_vec) {
-    if (!relation_info_manager_->HasRelation(relation_info.name)) {
+    auto* existing_table = table_store_->GetTable(relation_info.name);
+    if (existing_table == nullptr) {
       table_store_->AddTable(table_store::Table::Create(relation_info.name, relation_info.relation),
                              relation_info.name, relation_info.id);
-      PX_RETURN_IF_ERROR(relation_info_manager_->AddRelationInfo(relation_info));
     } else {
-      if (relation_info.relation != table_store_->GetTable(relation_info.name)->GetRelation()) {
+      if (relation_info.relation != existing_table->GetRelation()) {
         return error::Internal(
             "Tracepoint is not compatible with the schema of the specified output table. "
             "[table_name=$0]",
             relation_info.name);
       }
       PX_RETURN_IF_ERROR(table_store_->AddTableAlias(relation_info.id, relation_info.name));
+    }
+    if (relation_info_manager_ != nullptr) {
+      PX_RETURN_IF_ERROR(relation_info_manager_->AddRelationInfo(relation_info));
     }
   }
   return Status::OK();

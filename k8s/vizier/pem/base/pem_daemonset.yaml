@@ -42,30 +42,6 @@ spec:
         effect: NoExecute
       - operator: Exists
         effect: NoSchedule
-      initContainers:
-      - name: mds-wait
-        # yamllint disable-line rule:line-length
-        image: ghcr.io/pixie-io/pixie-oss-pixie-dev-public-curl:8.15.0@sha256:4026b29997dc7c823b51c164b71e2b51e0fd95cce4601f78202c513d97da2922
-        command: ['sh', '-c', 'set -x;
-          URL="https://${SERVICE_NAME}:${SERVICE_PORT}/healthz";
-          until [ $(curl -m 0.5 -s -o /dev/null -w "%{http_code}" -k ${URL}) -eq 200 ]; do
-            echo "waiting for ${URL}";
-            sleep 0.5;
-          done;
-          '
-        ]
-        env:
-        - name: SERVICE_NAME
-          value: "vizier-metadata-svc"
-        - name: SERVICE_PORT
-          value: "50400"
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-          seccompProfile:
-            type: RuntimeDefault
       containers:
       - name: pem
         image: vizier-pem_image:latest
@@ -126,7 +102,21 @@ spec:
           value: /clickhouse-certs/tls.crt
         - name: PL_CLICKHOUSE_TLS_KEY
           value: /clickhouse-certs/tls.key
+        - name: PL_PEM_DIRECT_QUERY_AUDIENCE
+          value: "px-soc"
+        - name: PL_PEM_DIRECT_QUERY_ALLOWED_SUBJECTS
+          # yamllint disable-line rule:line-length
+          value: "system:serviceaccount:honey:dx-daemon,system:serviceaccount:pl:pl-adaptive-export-service-account,system:serviceaccount:pl:query-broker-service-account,system:serviceaccount:pl:vizier-query-broker-service-account,system:serviceaccount:pl:default"
+        - name: PL_PEM_DIRECT_QUERY_BIND_ADDRESS
+          value: "0.0.0.0"
         resources: {}
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8090
+          initialDelaySeconds: 1
+          periodSeconds: 2
+          failureThreshold: 3
         securityContext:
           capabilities:
             add:

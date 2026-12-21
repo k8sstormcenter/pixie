@@ -238,6 +238,46 @@ func (mr *MockProfileServiceClientMockRecorder) UpdateUser(ctx, in interface{}, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateUser", reflect.TypeOf((*MockProfileServiceClient)(nil).UpdateUser), varargs...)
 }
 
+// UpdateUserDataAccessRole mocks base method.
+func (m *MockProfileServiceClient) UpdateUserDataAccessRole(ctx context.Context, in *profilepb.UpdateUserDataAccessRoleRequest, opts ...grpc.CallOption) (*profilepb.UserInfo, error) {
+	m.ctrl.T.Helper()
+	varargs := []interface{}{ctx, in}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "UpdateUserDataAccessRole", varargs...)
+	ret0, _ := ret[0].(*profilepb.UserInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateUserDataAccessRole indicates an expected call of UpdateUserDataAccessRole.
+func (mr *MockProfileServiceClientMockRecorder) UpdateUserDataAccessRole(ctx, in interface{}, opts ...interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]interface{}{ctx, in}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateUserDataAccessRole", reflect.TypeOf((*MockProfileServiceClient)(nil).UpdateUserDataAccessRole), varargs...)
+}
+
+// UpdateUserOrgAdmin mocks base method.
+func (m *MockProfileServiceClient) UpdateUserOrgAdmin(ctx context.Context, in *profilepb.UpdateUserOrgAdminRequest, opts ...grpc.CallOption) (*profilepb.UserInfo, error) {
+	m.ctrl.T.Helper()
+	varargs := []interface{}{ctx, in}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "UpdateUserOrgAdmin", varargs...)
+	ret0, _ := ret[0].(*profilepb.UserInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateUserOrgAdmin indicates an expected call of UpdateUserOrgAdmin.
+func (mr *MockProfileServiceClientMockRecorder) UpdateUserOrgAdmin(ctx, in interface{}, opts ...interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]interface{}{ctx, in}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateUserOrgAdmin", reflect.TypeOf((*MockProfileServiceClient)(nil).UpdateUserOrgAdmin), varargs...)
+}
+
 // UpdateUserSettings mocks base method.
 func (m *MockProfileServiceClient) UpdateUserSettings(ctx context.Context, in *profilepb.UpdateUserSettingsRequest, opts ...grpc.CallOption) (*profilepb.UpdateUserSettingsResponse, error) {
 	m.ctrl.T.Helper()
@@ -429,6 +469,36 @@ func (m *MockProfileServiceServer) UpdateUser(arg0 context.Context, arg1 *profil
 func (mr *MockProfileServiceServerMockRecorder) UpdateUser(arg0, arg1 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateUser", reflect.TypeOf((*MockProfileServiceServer)(nil).UpdateUser), arg0, arg1)
+}
+
+// UpdateUserDataAccessRole mocks base method.
+func (m *MockProfileServiceServer) UpdateUserDataAccessRole(arg0 context.Context, arg1 *profilepb.UpdateUserDataAccessRoleRequest) (*profilepb.UserInfo, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateUserDataAccessRole", arg0, arg1)
+	ret0, _ := ret[0].(*profilepb.UserInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateUserDataAccessRole indicates an expected call of UpdateUserDataAccessRole.
+func (mr *MockProfileServiceServerMockRecorder) UpdateUserDataAccessRole(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateUserDataAccessRole", reflect.TypeOf((*MockProfileServiceServer)(nil).UpdateUserDataAccessRole), arg0, arg1)
+}
+
+// UpdateUserOrgAdmin mocks base method.
+func (m *MockProfileServiceServer) UpdateUserOrgAdmin(arg0 context.Context, arg1 *profilepb.UpdateUserOrgAdminRequest) (*profilepb.UserInfo, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateUserOrgAdmin", arg0, arg1)
+	ret0, _ := ret[0].(*profilepb.UserInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateUserOrgAdmin indicates an expected call of UpdateUserOrgAdmin.
+func (mr *MockProfileServiceServerMockRecorder) UpdateUserOrgAdmin(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateUserOrgAdmin", reflect.TypeOf((*MockProfileServiceServer)(nil).UpdateUserOrgAdmin), arg0, arg1)
 }
 
 // UpdateUserSettings mocks base method.
@@ -709,6 +779,26 @@ func (mr *MockOrgServiceClientMockRecorder) UpdateOrg(ctx, in interface{}, opts 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateOrg", reflect.TypeOf((*MockOrgServiceClient)(nil).UpdateOrg), varargs...)
 }
 
+// UpdateOrgP2Scrubbing mocks base method.
+func (m *MockOrgServiceClient) UpdateOrgP2Scrubbing(ctx context.Context, in *profilepb.UpdateOrgP2ScrubbingRequest, opts ...grpc.CallOption) (*profilepb.OrgInfo, error) {
+	m.ctrl.T.Helper()
+	varargs := []interface{}{ctx, in}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "UpdateOrgP2Scrubbing", varargs...)
+	ret0, _ := ret[0].(*profilepb.OrgInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateOrgP2Scrubbing indicates an expected call of UpdateOrgP2Scrubbing.
+func (mr *MockOrgServiceClientMockRecorder) UpdateOrgP2Scrubbing(ctx, in interface{}, opts ...interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]interface{}{ctx, in}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateOrgP2Scrubbing", reflect.TypeOf((*MockOrgServiceClient)(nil).UpdateOrgP2Scrubbing), varargs...)
+}
+
 // VerifyInviteToken mocks base method.
 func (m *MockOrgServiceClient) VerifyInviteToken(ctx context.Context, in *profilepb.InviteToken, opts ...grpc.CallOption) (*profilepb.VerifyInviteTokenResponse, error) {
 	m.ctrl.T.Helper()
@@ -930,6 +1020,21 @@ func (m *MockOrgServiceServer) UpdateOrg(arg0 context.Context, arg1 *profilepb.U
 func (mr *MockOrgServiceServerMockRecorder) UpdateOrg(arg0, arg1 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateOrg", reflect.TypeOf((*MockOrgServiceServer)(nil).UpdateOrg), arg0, arg1)
+}
+
+// UpdateOrgP2Scrubbing mocks base method.
+func (m *MockOrgServiceServer) UpdateOrgP2Scrubbing(arg0 context.Context, arg1 *profilepb.UpdateOrgP2ScrubbingRequest) (*profilepb.OrgInfo, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateOrgP2Scrubbing", arg0, arg1)
+	ret0, _ := ret[0].(*profilepb.OrgInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateOrgP2Scrubbing indicates an expected call of UpdateOrgP2Scrubbing.
+func (mr *MockOrgServiceServerMockRecorder) UpdateOrgP2Scrubbing(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateOrgP2Scrubbing", reflect.TypeOf((*MockOrgServiceServer)(nil).UpdateOrgP2Scrubbing), arg0, arg1)
 }
 
 // VerifyInviteToken mocks base method.

@@ -29,4 +29,6 @@ var (
 	ErrTracepointPending = errors.New("tracepoints are still pending")
 	// ErrConfigUpdateFailed failed to send the config update request to an agent.
 	ErrConfigUpdateFailed = errors.New("failed to update config")
+	// ErrTracepointPermissionDenied is returned when a caller is not authorized to deploy dynamic tracepoints.
+	ErrTracepointPermissionDenied = errors.New("permission denied: dynamic tracepoint deployment requires sensitive_data_access role with P2 scrubbing disabled")
 )

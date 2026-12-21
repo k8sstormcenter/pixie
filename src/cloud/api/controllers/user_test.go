@@ -278,3 +278,50 @@ func TestServer_DeleteUser(t *testing.T) {
 		})
 	}
 }
+
+func TestServer_UpdateUser_RoleAndOrgAdmin(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	_, mockClients, cleanup := testutils.CreateTestAPIEnv(t)
+	defer cleanup()
+
+	reqUserID := uuid.FromStringOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+	reqOrgID := uuid.FromStringOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+	ctx := CreateTestContext()
+
+	mockClients.MockProfile.EXPECT().GetUser(gomock.Any(), utils.ProtoFromUUID(reqUserID)).
+		Return(&profilepb.UserInfo{
+			ID:    utils.ProtoFromUUID(reqUserID),
+			OrgID: utils.ProtoFromUUID(reqOrgID),
+		}, nil)
+
+	mockClients.MockProfile.EXPECT().UpdateUserDataAccessRole(gomock.Any(), &profilepb.UpdateUserDataAccessRoleRequest{
+		UserID:         utils.ProtoFromUUID(reqUserID),
+		DataAccessRole: "sensitive_data_access",
+	}).Return(&profilepb.UserInfo{
+		ID:             utils.ProtoFromUUID(reqUserID),
+		OrgID:          utils.ProtoFromUUID(reqOrgID),
+		DataAccessRole: "sensitive_data_access",
+	}, nil)
+
+	mockClients.MockProfile.EXPECT().UpdateUserOrgAdmin(gomock.Any(), &profilepb.UpdateUserOrgAdminRequest{
+		UserID:     utils.ProtoFromUUID(reqUserID),
+		IsOrgAdmin: true,
+	}).Return(&profilepb.UserInfo{
+		ID:             utils.ProtoFromUUID(reqUserID),
+		OrgID:          utils.ProtoFromUUID(reqOrgID),
+		DataAccessRole: "sensitive_data_access",
+		IsOrgAdmin:     true,
+	}, nil)
+
+	userServer := &controllers.UserServiceServer{mockClients.MockProfile, mockClients.MockOrg}
+	resp, err := userServer.UpdateUser(ctx, &cloudpb.UpdateUserRequest{
+		ID:             utils.ProtoFromUUID(reqUserID),
+		DataAccessRole: &types.StringValue{Value: "sensitive_data_access"},
+		IsOrgAdmin:     &types.BoolValue{Value: true},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "sensitive_data_access", resp.DataAccessRole)
+	assert.True(t, resp.IsOrgAdmin)
+}

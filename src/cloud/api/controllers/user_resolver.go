@@ -92,6 +92,19 @@ func (u *UserInfoResolver) IsApproved() bool {
 	return u.UserInfo.IsApproved
 }
 
+// DataAccessRole returns the user's data access role, defaulting to every_day_debug.
+func (u *UserInfoResolver) DataAccessRole() string {
+	if u.UserInfo.DataAccessRole == "" {
+		return "every_day_debug"
+	}
+	return u.UserInfo.DataAccessRole
+}
+
+// IsOrgAdmin returns whether the user is an org admin.
+func (u *UserInfoResolver) IsOrgAdmin() bool {
+	return u.UserInfo.IsOrgAdmin
+}
+
 // UserSettingsResolver resolves user settings.
 type UserSettingsResolver struct {
 	AnalyticsOptout bool
@@ -157,7 +170,9 @@ type updateUserPermissionsArgs struct {
 }
 
 type editableUserPermissions struct {
-	IsApproved *bool
+	IsApproved     *bool
+	DataAccessRole *string
+	IsOrgAdmin     *bool
 }
 
 // UpdateUserPermissions updates user permissions.
@@ -169,6 +184,12 @@ func (q *QueryResolver) UpdateUserPermissions(ctx context.Context, args *updateU
 
 	if args.UserPermissions.IsApproved != nil {
 		req.IsApproved = &types.BoolValue{Value: *args.UserPermissions.IsApproved}
+	}
+	if args.UserPermissions.DataAccessRole != nil {
+		req.DataAccessRole = &types.StringValue{Value: *args.UserPermissions.DataAccessRole}
+	}
+	if args.UserPermissions.IsOrgAdmin != nil {
+		req.IsOrgAdmin = &types.BoolValue{Value: *args.UserPermissions.IsOrgAdmin}
 	}
 
 	_, err := q.Env.UserServer.UpdateUser(ctx, req)

@@ -21,30 +21,83 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 
 	"px.dev/pixie/src/carnot/planner/distributedpb"
 	pixie "px.dev/pixie/src/operator/apis/px.dev/v1alpha1"
+	"px.dev/pixie/src/shared/p2filter"
+	"px.dev/pixie/src/shared/services/authcontext"
 )
+
+const defaultP2AllowedServices = "dx,adaptive_export,query_broker,cloud_conn"
 
 func init() {
 	pflag.String("data_access", "Full", "The data access level for queries. Options are 'Full' or 'Restricted' or 'PIIRestricted")
+	pflag.Bool("p2_scrub_force_on", false, "Force P2 PII scrubbing on for all queries regardless of user role or org toggle.")
+	pflag.String("p2_scrubber_url", "", "Optional cluster-internal HTTP endpoint for extended P2 payload scrubbing; falls back to built-in P2 redaction when unset.")
+	pflag.String("p2_allowed_services", defaultP2AllowedServices, "Comma-separated list of internal service IDs allowed to read unredacted payloads when P2 force-scrub is disabled.")
+}
+
+func p2AllowedServices() []string {
+	raw := viper.GetString("p2_allowed_services")
+	if strings.TrimSpace(raw) == "" {
+		raw = defaultP2AllowedServices
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if id := strings.TrimSpace(p); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 type vizierCachedDataPrivacy struct {
 	dataAccess pixie.DataAccessLevel
 }
 
-// RedactionOptions returns the proto message containing options for redaction based on the cached data privacy level.
-func (dp *vizierCachedDataPrivacy) RedactionOptions(ctx context.Context) (*distributedpb.RedactionOptions, error) {
+func (dp *vizierCachedDataPrivacy) clusterFloorRedactionOptions() *distributedpb.RedactionOptions {
 	if dp.dataAccess == pixie.DataAccessFull {
-		return nil, nil
+		return nil
 	}
 	return &distributedpb.RedactionOptions{
 		UseFullRedaction:         dp.dataAccess == pixie.DataAccessRestricted,
 		UsePxRedactPiiBestEffort: dp.dataAccess == pixie.DataAccessPIIRestricted,
+	}
+}
+
+// RedactionOptions returns the planner RedactionOptions for the query.
+// When p2_scrubber_url is configured, this returns the cluster-level Vizier CRD
+// data_access floor so raw columns reach query_broker's p2filter.Guard for
+// extended P2 scrubbing. When p2_scrubber_url is unset, this falls back to
+// Pixie's built-in P2 redaction (UsePxRedactPiiBestEffort) for callers that do
+// not present an authorized sensitive-access or allowlisted service JWT.
+func (dp *vizierCachedDataPrivacy) RedactionOptions(ctx context.Context) (*distributedpb.RedactionOptions, error) {
+	if strings.TrimSpace(viper.GetString("p2_scrubber_url")) != "" {
+		return dp.clusterFloorRedactionOptions(), nil
+	}
+
+	rawJWT := ""
+	if ctx != nil {
+		if aCtx, err := authcontext.FromContext(ctx); err == nil && aCtx != nil {
+			rawJWT = aCtx.AuthToken
+		}
+	}
+	guard := p2filter.NewGuard(
+		[]byte(viper.GetString("jwt_signing_key")),
+		p2filter.WithForceScrub(viper.GetBool("p2_scrub_force_on")),
+		p2filter.WithAllowedServices(p2AllowedServices()...),
+	)
+	if !guard.Evaluate(rawJWT).Scrubbed {
+		return dp.clusterFloorRedactionOptions(), nil
+	}
+	return &distributedpb.RedactionOptions{
+		UseFullRedaction:         dp.dataAccess == pixie.DataAccessRestricted,
+		UsePxRedactPiiBestEffort: true,
 	}, nil
 }
 
@@ -54,7 +107,9 @@ func CreateDataPrivacyManager(ns string) (DataPrivacy, error) {
 	dataAccess := pixie.DataAccessLevel(dataAccessStr)
 	switch dataAccess {
 	case pixie.DataAccessFull, pixie.DataAccessRestricted, pixie.DataAccessPIIRestricted:
-		return &vizierCachedDataPrivacy{dataAccess}, nil
+		return &vizierCachedDataPrivacy{
+			dataAccess: dataAccess,
+		}, nil
 	default:
 		return nil, fmt.Errorf("Invalid DataAccess: '%s'", dataAccessStr)
 	}

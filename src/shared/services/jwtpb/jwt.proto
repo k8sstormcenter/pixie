@@ -46,6 +46,14 @@ message JWTClaims {
   }
 }
 
+// DataAccessRole controls whether a user JWT may access sensitive unredacted data.
+enum DataAccessRole {
+  // Secure default (fail-closed): everyday debugging with P2 PII scrubbing enforced.
+  DATA_ACCESS_EVERYDAY_DEBUG = 0;
+  // Explicit privileged forensic access to sensitive payloads when org P2 scrubbing is disabled.
+  DATA_ACCESS_SENSITIVE = 1;
+}
+
 // Claims for User JWTs.
 message UserJWTClaims {
   string user_id = 1 [ (gogoproto.customname) = "UserID", (gogoproto.jsontag) = "userID" ];
@@ -53,6 +61,8 @@ message UserJWTClaims {
   string org_id = 2 [ (gogoproto.customname) = "OrgID", (gogoproto.jsontag) = "orgID" ];
   string email = 3;
   bool is_api_user = 4 [ (gogoproto.customname) = "IsAPIUser", (gogoproto.jsontag) = "isAPIUser" ];
+  DataAccessRole data_access_role = 5 [ (gogoproto.jsontag) = "dataAccessRole" ];
+  bool org_p2_scrubbing_enabled = 6 [ (gogoproto.jsontag) = "orgP2ScrubbingEnabled" ];
 }
 
 // Claims for Service JWTs.

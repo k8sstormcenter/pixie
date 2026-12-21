@@ -43,6 +43,8 @@ service ProfileService {
   rpc GetUserAttributes(GetUserAttributesRequest) returns (GetUserAttributesResponse);
   rpc SetUserAttributes(SetUserAttributesRequest) returns (SetUserAttributesResponse);
   rpc DeleteUser(DeleteUserRequest) returns (DeleteUserResponse);
+  rpc UpdateUserDataAccessRole(UpdateUserDataAccessRoleRequest) returns (UserInfo);
+  rpc UpdateUserOrgAdmin(UpdateUserOrgAdminRequest) returns (UserInfo);
 }
 
 // Org service tracks organization information.
@@ -61,6 +63,7 @@ service OrgService {
   rpc CreateInviteToken(CreateInviteTokenRequest) returns (InviteToken);
   rpc RevokeAllInviteTokens(px.uuidpb.UUID) returns (google.protobuf.Empty);
   rpc VerifyInviteToken(InviteToken) returns (VerifyInviteTokenResponse);
+  rpc UpdateOrgP2Scrubbing(UpdateOrgP2ScrubbingRequest) returns (OrgInfo);
 }
 
 // UserInfo has information about a single end user in our system.
@@ -78,6 +81,10 @@ message UserInfo {
   // The auth_provider_id is the user ID that an auth_provider uses for an ID of the corresponding
   // user.
   string auth_provider_id = 10 [ (gogoproto.customname) = "AuthProviderID" ];
+  // Data access role for RBAC ("every_day_debug" or "sensitive_data_access").
+  string data_access_role = 11;
+  // Whether the user is an org admin allowed to manage RBAC roles and P2 scrubbing settings.
+  bool is_org_admin = 12;
 
   reserved 3;
 }
@@ -104,6 +111,8 @@ message OrgInfo {
   google.protobuf.StringValue domain_name = 3;
   // Whether this org requires admin approval to authorize new users.
   bool enable_approvals = 4;
+  // Whether P2 PII scrubbing is enforced org-wide (overrides sensitive_data_access role).
+  bool p2_scrubbing_enabled = 5;
 }
 
 message CreateUserRequest {
@@ -320,4 +329,19 @@ message VerifyInviteTokenResponse {
   bool valid = 1;
   // If valid, the org that this invite belongs to.
   px.uuidpb.UUID org_id = 2 [ (gogoproto.customname) = "OrgID" ];
+}
+
+message UpdateUserDataAccessRoleRequest {
+  px.uuidpb.UUID user_id = 1 [ (gogoproto.customname) = "UserID" ];
+  string data_access_role = 2;
+}
+
+message UpdateOrgP2ScrubbingRequest {
+  px.uuidpb.UUID org_id = 1 [ (gogoproto.customname) = "OrgID" ];
+  bool p2_scrubbing_enabled = 2;
+}
+
+message UpdateUserOrgAdminRequest {
+  px.uuidpb.UUID user_id = 1 [ (gogoproto.customname) = "UserID" ];
+  bool is_org_admin = 2;
 }

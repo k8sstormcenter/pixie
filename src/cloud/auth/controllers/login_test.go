@@ -40,6 +40,7 @@ import (
 	"px.dev/pixie/src/cloud/profile/profilepb"
 	mock_profile "px.dev/pixie/src/cloud/profile/profilepb/mock"
 	"px.dev/pixie/src/shared/services/authcontext"
+	"px.dev/pixie/src/shared/services/jwtpb"
 	srvutils "px.dev/pixie/src/shared/services/utils"
 	"px.dev/pixie/src/utils"
 	"px.dev/pixie/src/utils/testingutils"
@@ -879,6 +880,9 @@ func TestServer_GetAugmentedToken_EmptyOrg(t *testing.T) {
 	// Make sure expiry time is in the future & > 0.
 	assert.True(t, resp.ExpiresAt > time.Now().Unix() && resp.ExpiresAt <= time.Now().Add(90*time.Minute).Unix())
 	verifyToken(t, resp.Token, testingutils.TestUserID, "", resp.ExpiresAt, "jwtkey")
+	parsed, err := srvutils.ParseToken(resp.Token, "jwtkey", "withpixie.ai")
+	require.NoError(t, err)
+	assert.True(t, srvutils.GetOrgP2ScrubbingEnabled(parsed))
 }
 
 func TestServer_GetAugmentedToken_OrgDoesntExist(t *testing.T) {
@@ -1070,6 +1074,13 @@ func TestServer_GetAugmentedTokenAPIUser(t *testing.T) {
 	a := mock_controllers.NewMockAuthProvider(ctrl)
 
 	mockProfile := mock_profile.NewMockProfileServiceClient(ctrl)
+	mockProfile.EXPECT().
+		GetUser(gomock.Any(), utils.ProtoFromUUIDStrOrNil(testingutils.TestUserID)).
+		Return(&profilepb.UserInfo{
+			ID:             utils.ProtoFromUUIDStrOrNil(testingutils.TestUserID),
+			OrgID:          utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID),
+			DataAccessRole: "every_day_debug",
+		}, nil)
 	mockOrg := mock_profile.NewMockOrgServiceClient(ctrl)
 	mockOrgInfo := &profilepb.OrgInfo{
 		ID: utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID),
@@ -1110,6 +1121,8 @@ func TestServer_GetAugmentedTokenAPIUser(t *testing.T) {
 	assert.Equal(t, testingutils.TestUserID, srvutils.GetUserID(parsed))
 	assert.Equal(t, resp.ExpiresAt, parsed.Expiration().Unix())
 	assert.True(t, srvutils.GetIsAPIUser(parsed))
+	assert.Equal(t, jwtpb.DATA_ACCESS_EVERYDAY_DEBUG, srvutils.GetDataAccessRole(parsed))
+	assert.False(t, srvutils.GetOrgP2ScrubbingEnabled(parsed))
 }
 
 func TestServer_GetAugmentedTokenFromAPIKey(t *testing.T) {
@@ -1119,9 +1132,17 @@ func TestServer_GetAugmentedTokenFromAPIKey(t *testing.T) {
 	apiKeyServer.EXPECT().FetchOrgUserIDUsingAPIKey(gomock.Any(), "test_api").Return(uuid.FromStringOrNil(testingutils.TestOrgID), uuid.FromStringOrNil(testingutils.TestUserID), nil)
 
 	mockProfile := mock_profile.NewMockProfileServiceClient(ctrl)
+	mockProfile.EXPECT().
+		GetUser(gomock.Any(), utils.ProtoFromUUIDStrOrNil(testingutils.TestUserID)).
+		Return(&profilepb.UserInfo{
+			ID:             utils.ProtoFromUUIDStrOrNil(testingutils.TestUserID),
+			OrgID:          utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID),
+			DataAccessRole: "sensitive_data_access",
+		}, nil)
 	mockOrg := mock_profile.NewMockOrgServiceClient(ctrl)
 	mockOrgInfo := &profilepb.OrgInfo{
-		ID: utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID),
+		ID:                 utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID),
+		P2ScrubbingEnabled: true,
 	}
 	mockOrg.EXPECT().
 		GetOrg(gomock.Any(), utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID)).
@@ -1155,6 +1176,121 @@ func TestServer_GetAugmentedTokenFromAPIKey(t *testing.T) {
 	assert.Equal(t, testingutils.TestOrgID, srvutils.GetOrgID(parsed))
 	assert.Equal(t, resp.ExpiresAt, parsed.Expiration().Unix())
 	assert.True(t, srvutils.GetIsAPIUser(parsed))
+	assert.Equal(t, jwtpb.DATA_ACCESS_SENSITIVE, srvutils.GetDataAccessRole(parsed))
+	assert.True(t, srvutils.GetOrgP2ScrubbingEnabled(parsed))
+}
+
+func TestServer_GetAugmentedToken_RBACStamping(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	a := mock_controllers.NewMockAuthProvider(ctrl)
+
+	mockProfile := mock_profile.NewMockProfileServiceClient(ctrl)
+	mockOrg := mock_profile.NewMockOrgServiceClient(ctrl)
+	mockProfile.EXPECT().
+		GetUser(gomock.Any(), utils.ProtoFromUUIDStrOrNil(testingutils.TestUserID)).
+		Return(&profilepb.UserInfo{
+			ID:             utils.ProtoFromUUIDStrOrNil(testingutils.TestUserID),
+			OrgID:          utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID),
+			DataAccessRole: "sensitive_data_access",
+		}, nil)
+	mockOrg.EXPECT().
+		GetOrg(gomock.Any(), utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID)).
+		Return(&profilepb.OrgInfo{
+			ID:                 utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID),
+			P2ScrubbingEnabled: true,
+		}, nil)
+
+	viper.Set("jwt_signing_key", "jwtkey")
+	viper.Set("domain_name", "withpixie.ai")
+
+	env, err := authenv.New(mockProfile, mockOrg)
+	require.NoError(t, err)
+	s, err := controllers.NewServer(env, a, nil)
+	require.NoError(t, err)
+
+	claims := testingutils.GenerateTestClaims(t)
+	token := testingutils.SignPBClaims(t, claims, "jwtkey")
+	resp, err := s.GetAugmentedToken(context.Background(), &authpb.GetAugmentedAuthTokenRequest{Token: token})
+	require.NoError(t, err)
+
+	parsed, err := srvutils.ParseToken(resp.Token, "jwtkey", "withpixie.ai")
+	require.NoError(t, err)
+	assert.Equal(t, jwtpb.DATA_ACCESS_SENSITIVE, srvutils.GetDataAccessRole(parsed))
+	assert.True(t, srvutils.GetOrgP2ScrubbingEnabled(parsed))
+}
+
+func TestServer_GetAugmentedToken_NilOrgFailsClosed(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	a := mock_controllers.NewMockAuthProvider(ctrl)
+
+	mockProfile := mock_profile.NewMockProfileServiceClient(ctrl)
+	mockOrg := mock_profile.NewMockOrgServiceClient(ctrl)
+	mockProfile.EXPECT().
+		GetUser(gomock.Any(), utils.ProtoFromUUIDStrOrNil(testingutils.TestUserID)).
+		Return(&profilepb.UserInfo{
+			ID:             utils.ProtoFromUUIDStrOrNil(testingutils.TestUserID),
+			OrgID:          utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID),
+			DataAccessRole: "sensitive_data_access",
+		}, nil)
+	mockOrg.EXPECT().
+		GetOrg(gomock.Any(), utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID)).
+		Return(nil, nil)
+
+	viper.Set("jwt_signing_key", "jwtkey")
+	viper.Set("domain_name", "withpixie.ai")
+
+	env, err := authenv.New(mockProfile, mockOrg)
+	require.NoError(t, err)
+	s, err := controllers.NewServer(env, a, nil)
+	require.NoError(t, err)
+
+	claims := testingutils.GenerateTestClaims(t)
+	token := testingutils.SignPBClaims(t, claims, "jwtkey")
+	resp, err := s.GetAugmentedToken(context.Background(), &authpb.GetAugmentedAuthTokenRequest{Token: token})
+	require.NoError(t, err)
+
+	parsed, err := srvutils.ParseToken(resp.Token, "jwtkey", "withpixie.ai")
+	require.NoError(t, err)
+	assert.Equal(t, jwtpb.DATA_ACCESS_SENSITIVE, srvutils.GetDataAccessRole(parsed))
+	assert.True(t, srvutils.GetOrgP2ScrubbingEnabled(parsed))
+}
+
+func TestServer_GetAugmentedTokenForAPIKey_NilOrgFailsClosed(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	a := mock_controllers.NewMockAuthProvider(ctrl)
+	mockAPIKeyMgr := mock_controllers.NewMockAPIKeyMgr(ctrl)
+	mockAPIKeyMgr.EXPECT().
+		FetchOrgUserIDUsingAPIKey(gomock.Any(), "test-api-key").
+		Return(uuid.FromStringOrNil(testingutils.TestOrgID), uuid.FromStringOrNil(testingutils.TestUserID), nil)
+
+	mockProfile := mock_profile.NewMockProfileServiceClient(ctrl)
+	mockOrg := mock_profile.NewMockOrgServiceClient(ctrl)
+	mockOrg.EXPECT().
+		GetOrg(gomock.Any(), utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID)).
+		Return(nil, nil)
+	mockProfile.EXPECT().
+		GetUser(gomock.Any(), utils.ProtoFromUUIDStrOrNil(testingutils.TestUserID)).
+		Return(&profilepb.UserInfo{
+			ID:             utils.ProtoFromUUIDStrOrNil(testingutils.TestUserID),
+			OrgID:          utils.ProtoFromUUIDStrOrNil(testingutils.TestOrgID),
+			DataAccessRole: "sensitive_data_access",
+		}, nil)
+
+	viper.Set("jwt_signing_key", "jwtkey")
+	viper.Set("domain_name", "withpixie.ai")
+
+	env, err := authenv.New(mockProfile, mockOrg)
+	require.NoError(t, err)
+	s, err := controllers.NewServer(env, a, mockAPIKeyMgr)
+	require.NoError(t, err)
+
+	resp, err := s.GetAugmentedTokenForAPIKey(context.Background(), &authpb.GetAugmentedTokenForAPIKeyRequest{APIKey: "test-api-key"})
+	require.NoError(t, err)
+
+	parsed, err := srvutils.ParseToken(resp.Token, "jwtkey", "withpixie.ai")
+	require.NoError(t, err)
+	assert.Equal(t, jwtpb.DATA_ACCESS_SENSITIVE, srvutils.GetDataAccessRole(parsed))
+	assert.True(t, srvutils.GetOrgP2ScrubbingEnabled(parsed))
 }
 
 func TestServer_Signup_LookupHostedDomain(t *testing.T) {

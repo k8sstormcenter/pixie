@@ -36,6 +36,7 @@ import (
 	"px.dev/pixie/src/cloud/auth/authpb"
 	"px.dev/pixie/src/cloud/profile/profilepb"
 	"px.dev/pixie/src/shared/services/authcontext"
+	"px.dev/pixie/src/shared/services/jwtpb"
 	srvutils "px.dev/pixie/src/shared/services/utils"
 	"px.dev/pixie/src/utils"
 )
@@ -484,6 +485,13 @@ func (s *Server) createUser(ctx context.Context, userInfo *UserInfo, orgID *uuid
 	return userInfo, nil
 }
 
+func dataAccessRoleFromProfile(role string) jwtpb.DataAccessRole {
+	if role == "sensitive_data_access" {
+		return jwtpb.DATA_ACCESS_SENSITIVE
+	}
+	return jwtpb.DATA_ACCESS_EVERYDAY_DEBUG
+}
+
 // GetAugmentedTokenForAPIKey produces an augmented token for the user given a API key.
 func (s *Server) GetAugmentedTokenForAPIKey(ctx context.Context, in *authpb.GetAugmentedTokenForAPIKeyRequest) (*authpb.GetAugmentedTokenForAPIKeyResponse, error) {
 	// Find the org/user associated with the token.
@@ -501,14 +509,27 @@ func (s *Server) GetAugmentedTokenForAPIKey(ctx context.Context, in *authpb.GetA
 	ctxWithSvcCreds := metadata.AppendToOutgoingContext(ctx, "authorization",
 		fmt.Sprintf("bearer %s", svcClaims))
 
-	// Fetch org to validate it exists.
-	_, err = s.env.OrgClient().GetOrg(ctxWithSvcCreds, utils.ProtoFromUUID(orgID))
+	// Fetch org to validate it exists and read P2 scrubbing policy.
+	orgInfo, err := s.env.OrgClient().GetOrg(ctxWithSvcCreds, utils.ProtoFromUUID(orgID))
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "Failed to generate auth token")
 	}
 
+	// Look up owning user's data_access_role; fail closed to EVERYDAY_DEBUG if unavailable.
+	dataAccessRole := jwtpb.DATA_ACCESS_EVERYDAY_DEBUG
+	if userID != uuid.Nil {
+		if userInfo, err := s.env.ProfileClient().GetUser(ctxWithSvcCreds, utils.ProtoFromUUID(userID)); err == nil && userInfo != nil {
+			dataAccessRole = dataAccessRoleFromProfile(userInfo.DataAccessRole)
+		}
+	}
+
 	// Create JWT for user/org.
 	claims := srvutils.GenerateJWTForAPIUser(userID.String(), orgID.String(), time.Now().Add(AugmentedTokenValidDuration), viper.GetString("domain_name"))
+	claims.GetUserClaims().DataAccessRole = dataAccessRole
+	claims.GetUserClaims().OrgP2ScrubbingEnabled = true
+	if orgInfo != nil {
+		claims.GetUserClaims().OrgP2ScrubbingEnabled = orgInfo.P2ScrubbingEnabled
+	}
 	token, err := srvutils.SignJWTClaims(claims, s.env.JWTSigningKey())
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "Failed to generate auth token")
@@ -537,8 +558,11 @@ func (s *Server) GetAugmentedToken(
 		return nil, status.Error(codes.Unauthenticated, "Invalid auth/user")
 	}
 
-	// We perform extra checks for user tokens.
-	if srvutils.GetClaimsType(aCtx.Claims) == srvutils.UserClaimType {
+	// We perform extra checks for user tokens and stamp RBAC / P2 scrubbing claims.
+	dataAccessRole := jwtpb.DATA_ACCESS_EVERYDAY_DEBUG
+	orgP2ScrubbingEnabled := true
+	isUserClaim := srvutils.GetClaimsType(aCtx.Claims) == srvutils.UserClaimType
+	if isUserClaim {
 		// Check to make sure that the org and user exist in the system.
 		pc := s.env.ProfileClient()
 
@@ -549,14 +573,17 @@ func (s *Server) GetAugmentedToken(
 		// functionality in Pixie.
 		orgIDstr := aCtx.Claims.GetUserClaims().OrgID
 		if uuid.FromStringOrNil(orgIDstr) != uuid.Nil {
-			_, err := s.env.OrgClient().GetOrg(ctx, utils.ProtoFromUUIDStrOrNil(orgIDstr))
+			orgInfo, err := s.env.OrgClient().GetOrg(ctx, utils.ProtoFromUUIDStrOrNil(orgIDstr))
 			if err != nil {
 				return nil, status.Error(codes.Unauthenticated, "Invalid auth/org")
 			}
+			if orgInfo != nil {
+				orgP2ScrubbingEnabled = orgInfo.P2ScrubbingEnabled
+			}
 		}
 
+		userIDstr := aCtx.Claims.GetUserClaims().UserID
 		if !aCtx.Claims.GetUserClaims().IsAPIUser {
-			userIDstr := aCtx.Claims.GetUserClaims().UserID
 			userInfo, err := pc.GetUser(ctx, utils.ProtoFromUUIDStrOrNil(userIDstr))
 			if err != nil || userInfo == nil {
 				return nil, status.Error(codes.Unauthenticated, "Invalid auth/user")
@@ -565,11 +592,24 @@ func (s *Server) GetAugmentedToken(
 			if uuid.FromStringOrNil(orgIDstr) != utils.UUIDFromProtoOrNil(userInfo.OrgID) {
 				return nil, status.Error(codes.Unauthenticated, "Mismatched org")
 			}
+			dataAccessRole = dataAccessRoleFromProfile(userInfo.DataAccessRole)
+		} else if uuid.FromStringOrNil(userIDstr) != uuid.Nil {
+			if userInfo, err := pc.GetUser(ctx, utils.ProtoFromUUIDStrOrNil(userIDstr)); err == nil && userInfo != nil {
+				dataAccessRole = dataAccessRoleFromProfile(userInfo.DataAccessRole)
+			}
 		}
 	}
 
 	// TODO(zasgar): This step should be to generate a new token base on what we get from a database.
 	claims := *aCtx.Claims
+	if isUserClaim && claims.GetUserClaims() != nil {
+		userClaims := *claims.GetUserClaims()
+		userClaims.DataAccessRole = dataAccessRole
+		userClaims.OrgP2ScrubbingEnabled = orgP2ScrubbingEnabled
+		claims.CustomClaims = &jwtpb.JWTClaims_UserClaims{
+			UserClaims: &userClaims,
+		}
+	}
 	claims.IssuedAt = time.Now().Unix()
 	claims.ExpiresAt = time.Now().Add(AugmentedTokenValidDuration).Unix()
 

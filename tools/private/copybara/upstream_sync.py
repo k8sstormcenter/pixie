@@ -435,17 +435,34 @@ def _parse_approver_allowlist(raw: Optional[str] = None) -> Set[str]:
     return allowed
 
 
-def _flatten_reviews_payload(parsed: object) -> List[Dict[str, Any]]:
+def _parse_paginated_reviews_json(raw_text: str) -> Optional[List[Dict[str, Any]]]:
+    """Parse gh api --paginate output (single JSON array or concatenated page arrays)."""
+    text = raw_text.strip()
+    if not text:
+        return []
+    decoder = json.JSONDecoder()
+    idx = 0
+    n = len(text)
     out: List[Dict[str, Any]] = []
-    if not isinstance(parsed, list):
-        return out
-    for item in parsed:
-        if isinstance(item, list):
-            for sub in item:
-                if isinstance(sub, dict):
-                    out.append(sub)
-        elif isinstance(item, dict):
-            out.append(item)
+    while idx < n:
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        try:
+            chunk, end_idx = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            return None
+        idx = end_idx
+        if not isinstance(chunk, list):
+            return None
+        for item in chunk:
+            if isinstance(item, list):
+                for sub in item:
+                    if isinstance(sub, dict):
+                        out.append(sub)
+            elif isinstance(item, dict):
+                out.append(item)
     return out
 
 
@@ -745,7 +762,6 @@ def dispatch_and_gate_pr(
                     [
                         "api",
                         "--paginate",
-                        "--slurp",
                         f"repos/{repo_slug}/pulls/{resolved_num}/reviews?per_page=100",
                     ],
                     cwd=repo_root,
@@ -753,9 +769,8 @@ def dispatch_and_gate_pr(
                 )
                 if revs_res.returncode != 0 or not revs_res.stdout.strip():
                     return ("CI green; unable to query PR reviews", False)
-                try:
-                    reviews_list = _flatten_reviews_payload(json.loads(revs_res.stdout))
-                except (json.JSONDecodeError, TypeError):
+                reviews_list = _parse_paginated_reviews_json(revs_res.stdout)
+                if reviews_list is None:
                     return ("CI green; unable to parse PR reviews", False)
                 approved, review_status = _check_pr_approval(pr_info, reviews_list, head_sha)
                 if not approved:

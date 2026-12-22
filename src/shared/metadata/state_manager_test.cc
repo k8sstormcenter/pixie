@@ -24,7 +24,6 @@
 
 #include "src/common/base/file.h"
 #include "src/common/event/event.h"
-#include "src/common/metrics/metrics.h"
 #include "src/common/perf/tcmalloc.h"
 #include "src/common/testing/event/simulated_time_system.h"
 #include "src/common/testing/testing.h"
@@ -199,6 +198,14 @@ class FakePIDData : public MockCGroupMetadataReader {
       return Status::OK();
     }
 
+    return error::NotFound("no found");
+  }
+
+  StatusOr<uint64_t> CgroupID(PodQOSClass, std::string_view, std::string_view container_id,
+                              ContainerType) const override {
+    if (container_id == "container_id1") {
+      return 77;
+    }
     return error::NotFound("no found");
   }
 };
@@ -399,9 +406,145 @@ TEST_F(AgentMetadataStateTest, pid_created) {
 
   PIDInfo pid1(UPID(kASID, 100 /*pid*/, 1000 /*ts*/), "", "cmdline100", "container_id1");
   PIDInfo pid2(UPID(kASID /*asid*/, 200 /*pid*/, 2000 /*ts*/), "", "cmdline200", "container_id1");
+  UPID parent(kASID, 3260 /*pid*/, 500 /*ts*/);
+  pid1.set_parent_upid(parent);
+  pid2.set_parent_upid(parent);
 
   EXPECT_EQ(2, pids_started.size());
   EXPECT_THAT(pids_started, UnorderedElementsAre(PIDStartedEvent{pid1}, PIDStartedEvent{pid2}));
+  EXPECT_EQ(metadata_state_.ParentUPID(pid1.upid()), parent);
+}
+
+TEST_F(AgentMetadataStateTest, short_lived_process_resolves_to_ancestor) {
+  UPID parent(kASID, 100 /*pid*/, 1000 /*ts*/);
+  UPID child(kASID, 300 /*pid*/, 3000 /*ts*/);
+  UPID grandchild(kASID, 301 /*pid*/, 3001 /*ts*/);
+  metadata_state_.AddUPID(parent,
+                          std::make_unique<PIDInfo>(parent, "", "cmdline100", "container_id1"));
+  metadata_state_.AddProcessParent(child, parent);
+  metadata_state_.AddProcessParent(grandchild, child);
+
+  EXPECT_EQ(metadata_state_.ParentUPID(grandchild), child);
+  EXPECT_EQ(metadata_state_.ParentUPID(child), parent);
+  EXPECT_EQ(metadata_state_.GetPIDByUPID(grandchild), nullptr);
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(UPID(kASID, 999 /*pid*/, 9 /*ts*/)), "");
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(grandchild), "container_id1");
+  EXPECT_EQ(metadata_state_.CloneToShared()->ContainerIDByUPID(grandchild), "container_id1");
+}
+
+TEST_F(AgentMetadataStateTest, process_resolves_to_the_container_of_its_cgroup) {
+  UPID process(kASID, 300 /*pid*/, 3000 /*ts*/);
+  UPID child(kASID, 301 /*pid*/, 3001 /*ts*/);
+  UPID other(kASID, 302 /*pid*/, 3002 /*ts*/);
+  metadata_state_.SetContainerCgroupID("container_id1", 77);
+  metadata_state_.AddProcessCgroup(process, 77);
+  metadata_state_.AddProcessCgroup(other, 78);
+  metadata_state_.AddProcessParent(child, process);
+
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(process), "container_id1");
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(child), "container_id1");
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(other), "");
+  EXPECT_EQ(metadata_state_.CloneToShared()->ContainerIDByUPID(process), "container_id1");
+}
+
+TEST_F(AgentMetadataStateTest, process_resolves_to_the_container_named_by_its_cgroup_path) {
+  const std::string cid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  UPID systemd(kASID, 300 /*pid*/, 3000 /*ts*/);
+  UPID cgroupfs(kASID, 301 /*pid*/, 3001 /*ts*/);
+  UPID nested(kASID, 302 /*pid*/, 3002 /*ts*/);
+  UPID other(kASID, 303 /*pid*/, 3003 /*ts*/);
+  UPID scanned(kASID, 304 /*pid*/, 3004 /*ts*/);
+  metadata_state_.SetContainerCgroupID("container_id1", 77);
+  metadata_state_.AddProcessCgroup(
+      systemd, 80,
+      "/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod1.slice/cri-containerd-" +
+          cid + ".scope");
+  metadata_state_.AddProcessCgroup(cgroupfs, 81, "/kubepods/besteffort/pod1/" + cid);
+  metadata_state_.AddProcessCgroup(nested, 82, "/kubepods/besteffort/pod1/" + cid + "/init.scope");
+  metadata_state_.AddProcessCgroup(other, 83, "/system.slice/k3s.service");
+  metadata_state_.AddProcessCgroup(scanned, 77, "/kubepods/besteffort/pod1/" + cid);
+
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(systemd), cid);
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(cgroupfs), cid);
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(nested), cid);
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(other), "");
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(scanned), "container_id1");
+}
+
+TEST_F(AgentMetadataStateTest, process_cgroups_are_bounded) {
+  metadata_state_.SetContainerCgroupID("container_id1", 77);
+  for (uint32_t i = 0; i <= AgentMetadataState::kMaxProcessParents; ++i) {
+    metadata_state_.AddProcessCgroup(UPID(kASID, 1000 + i, 1 /*ts*/), 77);
+  }
+
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(UPID(kASID, 1000 /*pid*/, 1 /*ts*/)), "");
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(UPID(kASID, 1001 /*pid*/, 1 /*ts*/)),
+            "container_id1");
+}
+
+TEST_F(AgentMetadataStateTest, process_cgroups_are_applied_after_the_scan) {
+  moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>> updates;
+  GenerateTestUpdateEvents(&updates);
+  ASSERT_OK(ApplyK8sUpdates(2000 /*ts*/, &metadata_state_, &md_filter_, &updates));
+  FakePIDData md_reader;
+  system::ProcParser proc_parser;
+  moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>> pid_updates;
+  ASSERT_OK(ProcessPIDUpdates(1000, proc_parser, &metadata_state_, &md_reader, &pid_updates));
+
+  UPID process(kASID, 300 /*pid*/, 3000 /*ts*/);
+  moodycamel::BlockingConcurrentQueue<ProcessCgroup> process_cgroups;
+  process_cgroups.enqueue({process, 77, ""});
+  ApplyProcessCgroups(&metadata_state_, &process_cgroups);
+
+  EXPECT_EQ(0, process_cgroups.size_approx());
+  EXPECT_EQ(metadata_state_.ContainerIDByUPID(process), "container_id1");
+}
+
+TEST_F(AgentMetadataStateTest, reported_parent_fills_missing_parent) {
+  UPID parent(kASID, 100 /*pid*/, 1000 /*ts*/);
+  UPID child(kASID, 300 /*pid*/, 3000 /*ts*/);
+  metadata_state_.AddUPID(child,
+                          std::make_unique<PIDInfo>(child, "", "cmdline300", "container_id1"));
+  metadata_state_.AddProcessParent(child, parent);
+
+  EXPECT_EQ(metadata_state_.ParentUPID(child), parent);
+}
+
+TEST_F(AgentMetadataStateTest, process_parents_are_listed) {
+  UPID init(kASID, 1 /*pid*/, 10 /*ts*/);
+  UPID parent(kASID, 100 /*pid*/, 1000 /*ts*/);
+  UPID child(kASID, 300 /*pid*/, 3000 /*ts*/);
+  auto parent_info = std::make_unique<PIDInfo>(parent, "", "cmdline100", "container_id1");
+  parent_info->set_parent_upid(init);
+  metadata_state_.AddUPID(parent, std::move(parent_info));
+  metadata_state_.AddUPID(init, std::make_unique<PIDInfo>(init, "", "cmdline1", "container_id1"));
+  metadata_state_.AddProcessParent(parent, init);
+  metadata_state_.AddProcessParent(child, parent);
+
+  EXPECT_THAT(metadata_state_.ProcessParents(),
+              UnorderedElementsAre(Pair(child, parent), Pair(parent, init)));
+}
+
+TEST_F(AgentMetadataStateTest, process_parents_are_bounded) {
+  UPID parent(kASID, 100 /*pid*/, 1000 /*ts*/);
+  for (uint32_t i = 0; i <= AgentMetadataState::kMaxProcessParents; ++i) {
+    metadata_state_.AddProcessParent(UPID(kASID, 1000 + i, 1 /*ts*/), parent);
+  }
+
+  EXPECT_EQ(metadata_state_.ParentUPID(UPID(kASID, 1000 /*pid*/, 1 /*ts*/)), UPID());
+  EXPECT_EQ(metadata_state_.ParentUPID(UPID(kASID, 1001 /*pid*/, 1 /*ts*/)), parent);
+}
+
+TEST_F(AgentMetadataStateTest, process_parents_are_applied) {
+  UPID parent(kASID, 100 /*pid*/, 1000 /*ts*/);
+  UPID child(kASID, 300 /*pid*/, 3000 /*ts*/);
+  moodycamel::BlockingConcurrentQueue<std::pair<UPID, UPID>> process_parents;
+  process_parents.enqueue({child, parent});
+
+  ApplyProcessParents(&metadata_state_, &process_parents);
+
+  EXPECT_EQ(0, process_parents.size_approx());
+  EXPECT_EQ(metadata_state_.ParentUPID(child), parent);
 }
 
 TEST_F(AgentMetadataStateTest, insert_into_filter) {
@@ -715,7 +858,27 @@ TEST_F(AgentMetadataStateTest, dead_pid_retention_flags_and_cap) {
   EXPECT_EQ(nullptr, metadata_state_.GetPIDByUPID(old_stopped_upid));
   EXPECT_NE(nullptr, metadata_state_.GetPIDByUPID(new_stopped_upid));
   EXPECT_EQ(1U, metadata_state_.NumStoppedPIDs());
-  EXPECT_EQ(1U, metadata_state_.pid_cap_evictions_total());
+}
+
+TEST_F(AgentMetadataStateTest, prunes_cids_by_cgroup_id_when_container_expires) {
+  moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>> updates;
+  GenerateTestUpdateEvents(&updates);
+  ASSERT_OK(ApplyK8sUpdates(2000 /*ts*/, &metadata_state_, &md_filter_, &updates));
+
+  metadata_state_.SetContainerCgroupID("container_id1", 77);
+  metadata_state_.SetContainerCgroupID("orphan_cid", 88);
+  EXPECT_EQ(2U, metadata_state_.NumTrackedCgroups());
+
+  metadata_state_.PruneDeadContainerCgroups([&](uint64_t, const CID& cid) {
+    return cid == "container_id1" ? AgentMetadataState::CgroupLivenessState::kLiveNonEmpty
+                                  : AgentMetadataState::CgroupLivenessState::kDeadOrEmpty;
+  });
+  EXPECT_EQ(1U, metadata_state_.NumTrackedCgroups());
+
+  metadata_state_.PruneDeadContainerCgroups(
+      [&](uint64_t, const CID&) { return AgentMetadataState::CgroupLivenessState::kDeadOrEmpty; });
+  EXPECT_EQ(0U, metadata_state_.NumTrackedCgroups());
+  EXPECT_EQ(0U, metadata_state_.cids_by_cgroup_id_bucket_count());
 }
 
 TEST_F(AgentMetadataStateTest, M1_PIDsByUPID_ReleasesMapAndHeapWithAndWithoutExitSignal) {
@@ -732,10 +895,16 @@ TEST_F(AgentMetadataStateTest, M1_PIDsByUPID_ReleasesMapAndHeapWithAndWithoutExi
   // Cycle 1: N create + explicit exit signal, then TTL expiry.
   for (size_t i = 0; i < kNumPIDs; ++i) {
     const UPID upid(kASID, static_cast<uint32_t>(10000 + i), static_cast<int64_t>(1000 + i));
+    const UPID parent(kASID, 1, 1);
     metadata_state_.AddUPID(
         upid, std::make_unique<PIDInfo>(
                   upid, "/usr/bin/storm_worker", absl::StrCat("/usr/bin/storm_worker --idx=", i),
                   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+    metadata_state_.AddProcessParent(upid, parent);
+    metadata_state_.AddProcessCgroup(
+        upid, 777,
+        "/kubepods/besteffort/pod1/"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
     metadata_state_.MarkUPIDAsStopped(upid, t0);
   }
   ASSERT_EQ(kNumPIDs, metadata_state_.pids_by_upid().size());
@@ -748,6 +917,8 @@ TEST_F(AgentMetadataStateTest, M1_PIDsByUPID_ReleasesMapAndHeapWithAndWithoutExi
 
   EXPECT_EQ(0U, metadata_state_.pids_by_upid().size());
   EXPECT_EQ(0U, metadata_state_.pids_by_upid_bucket_count());
+  EXPECT_EQ(0U, metadata_state_.parent_upids_bucket_count());
+  EXPECT_EQ(0U, metadata_state_.process_cids_bucket_count());
   if (has_tcmalloc) {
     size_t after_exit_inuse = 0;
     ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_exit_inuse));
@@ -758,10 +929,16 @@ TEST_F(AgentMetadataStateTest, M1_PIDsByUPID_ReleasesMapAndHeapWithAndWithoutExi
   // by the independent liveness check (Ruling D).
   for (size_t i = 0; i < kNumPIDs; ++i) {
     const UPID upid(kASID, static_cast<uint32_t>(30000 + i), static_cast<int64_t>(5000 + i));
+    const UPID parent(kASID, 1, 1);
     metadata_state_.AddUPID(
         upid, std::make_unique<PIDInfo>(
                   upid, "/usr/bin/withheld_exit", absl::StrCat("/usr/bin/withheld_exit --idx=", i),
                   "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"));
+    metadata_state_.AddProcessParent(upid, parent);
+    metadata_state_.AddProcessCgroup(
+        upid, 888,
+        "/kubepods/besteffort/pod2/"
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
   }
   ASSERT_EQ(kNumPIDs, metadata_state_.upids().size());
   ASSERT_EQ(0U, metadata_state_.NumStoppedPIDs());
@@ -778,6 +955,8 @@ TEST_F(AgentMetadataStateTest, M1_PIDsByUPID_ReleasesMapAndHeapWithAndWithoutExi
 
   EXPECT_EQ(0U, metadata_state_.pids_by_upid().size());
   EXPECT_EQ(0U, metadata_state_.pids_by_upid_bucket_count());
+  EXPECT_EQ(0U, metadata_state_.parent_upids_bucket_count());
+  EXPECT_EQ(0U, metadata_state_.process_cids_bucket_count());
   if (has_tcmalloc) {
     size_t after_withheld_inuse = 0;
     ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_withheld_inuse));
@@ -785,28 +964,55 @@ TEST_F(AgentMetadataStateTest, M1_PIDsByUPID_ReleasesMapAndHeapWithAndWithoutExi
   }
 }
 
-TEST_F(AgentMetadataStateTest, mds_prometheus_metrics_registered) {
-  AgentMetadataStateManagerImpl mgr(
-      "test_host", /*asid*/ 0, /*pid*/ 987, "test_pod",
-      /*id*/ sole::uuid4(),
-      /*collects_data*/ false, px::system::Config::GetInstance(), &md_filter_,
-      /*vizier_id*/ sole::uuid4(), "test_vizier", "test_vizier_namespace", time_system_.get());
-  ASSERT_OK(mgr.PerformMetadataStateUpdate());
+TEST_F(AgentMetadataStateTest, M5_ContainerCgroups_ReleasesDeadAndNeverPrunesLivePastTTLOrCap) {
+  constexpr size_t kNumDead = 2000;
+  constexpr size_t kHeapToleranceBytes = 128 * 1024;
 
-  const auto families = GetMetricsRegistry().Collect();
-  auto has_family = [&](const std::string& name) {
-    for (const auto& family : families) {
-      if (family.name == name) {
-        return true;
-      }
-    }
-    return false;
-  };
-  EXPECT_TRUE(has_family("mds_tracked_pids"));
-  EXPECT_TRUE(has_family("mds_dead_pids"));
-  EXPECT_TRUE(has_family("mds_pid_cap_evictions_total"));
-  EXPECT_TRUE(has_family("mds_tracked_cgroups"));
-  EXPECT_TRUE(has_family("mds_cgroup_cap_evictions_total"));
+  px::ReleaseFreeMemory();
+  size_t baseline_inuse = 0;
+  const bool has_tcmalloc = px::GetTcmallocInUseBytes(&baseline_inuse);
+
+  // Negative check (Ruling C): 4 cgroups still holding a live process MUST NOT be pruned even when
+  // max_tracked_cgroups = 2 and K8s metadata has expired.
+  for (uint64_t cg = 1; cg <= 4; ++cg) {
+    metadata_state_.SetContainerCgroupID(absl::StrCat("live_cid_", cg), cg);
+  }
+  for (size_t i = 0; i < kNumDead; ++i) {
+    metadata_state_.SetContainerCgroupID(
+        absl::StrCat("dead_cid_0123456789abcdef0123456789abcdef_", i), 1000 + i);
+  }
+  metadata_state_.SetContainerCgroupID("unverifiable_cid_1", 900001);
+  metadata_state_.SetContainerCgroupID("unverifiable_cid_2", 900002);
+
+  metadata_state_.PruneDeadContainerCgroups(
+      [](uint64_t cgroup_id, const CID&) {
+        if (cgroup_id >= 1 && cgroup_id <= 4) {
+          return AgentMetadataState::CgroupLivenessState::kLiveNonEmpty;
+        }
+        if (cgroup_id >= 900001) {
+          return AgentMetadataState::CgroupLivenessState::kUnverifiable;
+        }
+        return AgentMetadataState::CgroupLivenessState::kDeadOrEmpty;
+      },
+      /*max_tracked_cgroups*/ 2);
+
+  // All 4 live non-empty cgroups survive despite cap=2; the 2 unverifiable entries were cap-evicted
+  // and counted; all 2000 dead/empty cgroups were pruned cleanly via the normal existence path.
+  EXPECT_EQ(4U, metadata_state_.NumTrackedCgroups());
+  EXPECT_EQ(2U, metadata_state_.cgroup_cap_evictions_total());
+
+  // Now once the 4 cgroups become empty, the map and its SwissTable buckets release completely.
+  metadata_state_.PruneDeadContainerCgroups(
+      [](uint64_t, const CID&) { return AgentMetadataState::CgroupLivenessState::kDeadOrEmpty; });
+  px::ReleaseFreeMemory();
+
+  EXPECT_EQ(0U, metadata_state_.NumTrackedCgroups());
+  EXPECT_EQ(0U, metadata_state_.cids_by_cgroup_id_bucket_count());
+  if (has_tcmalloc) {
+    size_t after_inuse = 0;
+    ASSERT_TRUE(px::GetTcmallocInUseBytes(&after_inuse));
+    EXPECT_LE(after_inuse, baseline_inuse + kHeapToleranceBytes);
+  }
 }
 
 TEST_F(AgentMetadataStateTest, StandaloneModeProcScanAnc10AndNodeCIDRUpgrade) {

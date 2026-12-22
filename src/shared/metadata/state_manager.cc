@@ -66,6 +66,15 @@ Status AgentMetadataStateManagerImpl::AddK8sUpdate(std::unique_ptr<ResourceUpdat
   return Status::OK();
 }
 
+void AgentMetadataStateManagerImpl::AddProcessParent(UPID upid, UPID parent_upid) {
+  process_parents_.enqueue({upid, parent_upid});
+}
+
+void AgentMetadataStateManagerImpl::AddProcessCgroup(UPID upid, uint64_t cgroup_id,
+                                                     std::string cgroup_path) {
+  process_cgroups_.enqueue({upid, cgroup_id, std::move(cgroup_path)});
+}
+
 Status AgentMetadataStateManagerImpl::PerformMetadataStateUpdate() {
   // There should never be more than one update, but this just here for safety.
   std::lock_guard<std::mutex> state_update_lock(metadata_state_update_lock_);
@@ -107,6 +116,8 @@ Status AgentMetadataStateManagerImpl::PerformMetadataStateUpdate() {
                                            out_pid_updates));
     }
   }
+  ApplyProcessParents(shadow_state.get(), &process_parents_);
+  ApplyProcessCgroups(shadow_state.get(), &process_cgroups_);
 
   // Update the pod/service CIDRs if they have been updated.
   {
@@ -145,11 +156,16 @@ Status AgentMetadataStateManagerImpl::PerformMetadataStateUpdate() {
 
   mds_tracked_pids_gauge_.Set(static_cast<double>(shadow_state->pids_by_upid().size()));
   mds_dead_pids_gauge_.Set(static_cast<double>(shadow_state->NumStoppedPIDs()));
-  mds_tracked_cgroups_gauge_.Set(0.0);
+  mds_tracked_cgroups_gauge_.Set(static_cast<double>(shadow_state->NumTrackedCgroups()));
   if (shadow_state->pid_cap_evictions_total() > last_pid_cap_evictions_) {
     mds_pid_cap_evictions_counter_.Increment(
         static_cast<double>(shadow_state->pid_cap_evictions_total() - last_pid_cap_evictions_));
     last_pid_cap_evictions_ = shadow_state->pid_cap_evictions_total();
+  }
+  if (shadow_state->cgroup_cap_evictions_total() > last_cgroup_cap_evictions_) {
+    mds_cgroup_cap_evictions_counter_.Increment(static_cast<double>(
+        shadow_state->cgroup_cap_evictions_total() - last_cgroup_cap_evictions_));
+    last_cgroup_cap_evictions_ = shadow_state->cgroup_cap_evictions_total();
   }
 
   // Increment epoch and update ts.
@@ -258,10 +274,6 @@ Status ApplyK8sUpdates(
 
 namespace {
 
-StatusOr<UPID> InitUPID(const system::ProcParser& proc_parser, uint32_t asid, uint32_t pid) {
-  PX_ASSIGN_OR_RETURN(int64_t pid_start_time, proc_parser.GetPIDStartTimeTicks(pid));
-  return UPID(asid, pid, pid_start_time);
-}
 void StopContainerActiveUPIDs(
     ContainerInfo* cinfo, int64_t stop_ts, AgentMetadataState* md,
     moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>>* pid_updates) {
@@ -323,6 +335,7 @@ void ProcessContainerPIDUpdates(
     std::string cmdline = proc_parser.GetPIDCmdline(upid.pid());
     auto pid_info =
         std::make_unique<PIDInfo>(upid, std::move(exe_path), std::move(cmdline), CID(cid));
+    pid_info->set_parent_upid(InitParentUPID(proc_parser, md->asid(), upid.pid()).ValueOr(UPID()));
 
     // Push creation events to the queue.
     if (pid_updates != nullptr) {
@@ -374,6 +387,8 @@ Status ProcessPIDUpdates(
     CGroupMetadataReader* md_reader,
     moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>>* pid_updates) {
   const auto& k8s_md_state = md->k8s_metadata_state();
+  absl::flat_hash_set<CID> live_non_empty_cids;
+  absl::flat_hash_set<CID> dead_or_empty_cids;
 
   for (const auto& [cid, cinfo] : k8s_md_state->containers_by_id()) {
     if (cinfo->stop_time_ns() != 0) {
@@ -416,37 +431,70 @@ Status ProcessPIDUpdates(
       continue;
     }
 
-    if (cid.empty()) {
-      // Container is still being created by the kubelet and has no container ID yet.
-      VLOG(1) << "Ignoring container with empty container ID for pod=" << pod_id;
-      continue;
-    }
-
     absl::flat_hash_set<uint32_t> cgroups_active_pids;
     Status s = md_reader->ReadPIDs(pod_info->qos_class(), pod_id, cid, cinfo->type(),
                                    &cgroups_active_pids);
     if (!s.ok()) {
+      // Container probably died, we will eventually get a message from MDS and everything in that
+      // container will be marked dead.
+      LOG(WARNING) << absl::Substitute("Failed to read PID info for pod=$0, cid=$1 [msg=$2]",
+                                       pod_id, cid, s.msg());
+
       // Don't wait for MDS to send the container death information; set the stop time right away.
       // This is so we stop trying to read stats for this non-existent container.
-      // NOTE: MDS broadcasts pods across the cluster (including pods scheduled on other nodes and
-      // already-exited besteffort pods), so NotFound is expected and logged at VLOG(1).
+      // NOTE: Currently, MDS sends pods that do no belong to this Agent, so this is actually
+      // required to avoid repeatedly printing out the warning message above.
       if (error::IsNotFound(s)) {
-        VLOG(1) << absl::Substitute("Failed to read PID info for pod=$0, cid=$1 [msg=$2]", pod_id,
-                                    cid, s.msg());
         cinfo->set_stop_time_ns(ts);
         StopContainerActiveUPIDs(cinfo.get(), ts, md, pid_updates);
-      } else {
-        LOG(WARNING) << absl::Substitute("Failed to read PID info for pod=$0, cid=$1 [msg=$2]",
-                                         pod_id, cid, s.msg());
+        dead_or_empty_cids.insert(cid);
       }
       continue;
+    }
+
+    if (cgroups_active_pids.empty()) {
+      dead_or_empty_cids.insert(cid);
+    } else {
+      live_non_empty_cids.insert(cid);
+      auto cgroup_id = md_reader->CgroupID(pod_info->qos_class(), pod_id, cid, cinfo->type());
+      if (cgroup_id.ok()) {
+        md->SetContainerCgroupID(cid, cgroup_id.ValueOrDie());
+      }
     }
 
     ProcessContainerPIDUpdates(cid, ts, proc_parser, md, cinfo->mutable_active_upids(),
                                &cgroups_active_pids, pid_updates);
   }
 
+  md->PruneDeadContainerCgroups([&](uint64_t, const CID& cid) {
+    if (live_non_empty_cids.contains(cid)) {
+      return AgentMetadataState::CgroupLivenessState::kLiveNonEmpty;
+    }
+    if (dead_or_empty_cids.contains(cid)) {
+      return AgentMetadataState::CgroupLivenessState::kDeadOrEmpty;
+    }
+    return AgentMetadataState::CgroupLivenessState::kUnverifiable;
+  });
+
   return Status::OK();
+}
+
+void ApplyProcessParents(
+    AgentMetadataState* state,
+    moodycamel::BlockingConcurrentQueue<std::pair<UPID, UPID>>* process_parents) {
+  std::pair<UPID, UPID> process_parent;
+  while (process_parents->try_dequeue(process_parent)) {
+    state->AddProcessParent(process_parent.first, process_parent.second);
+  }
+}
+
+void ApplyProcessCgroups(AgentMetadataState* state,
+                         moodycamel::BlockingConcurrentQueue<ProcessCgroup>* process_cgroups) {
+  ProcessCgroup process_cgroup;
+  while (process_cgroups->try_dequeue(process_cgroup)) {
+    state->AddProcessCgroup(process_cgroup.upid, process_cgroup.cgroup_id,
+                            process_cgroup.cgroup_path);
+  }
 }
 
 Status DeleteMetadataForDeadObjects(AgentMetadataState* state, int64_t retention_time) {

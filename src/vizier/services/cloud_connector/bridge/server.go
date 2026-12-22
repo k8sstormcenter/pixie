@@ -127,8 +127,10 @@ spec:
 const (
 	heartbeatIntervalS = 5 * time.Second
 	// HeartbeatTopic is the topic that heartbeats are written to.
-	HeartbeatTopic                = "heartbeat"
-	bridgeKeepaliveInterval       = 25 * time.Second
+	HeartbeatTopic = "heartbeat"
+	// Fallback C2V echo threshold (>25s Cloud heartbeatAck, <60s NGINX grpc_read_timeout) so
+	// updated Clouds never hit cron_script while older Clouds still stay alive across proxies.
+	bridgeKeepaliveInterval       = 40 * time.Second
 	bridgeKeepaliveTopic          = "bridge-keepalive"
 	bridgeKeepaliveResponseTopic  = "GetCronScriptsCheckSumResponse:" + bridgeKeepaliveTopic
 	registrationTimeout           = 30 * time.Second
@@ -436,10 +438,6 @@ func (s *Bridge) RunStream() {
 }
 
 func (s *Bridge) handleUpdateMessage(msg *types.Any) error {
-	if viper.GetBool("disable_auto_update") {
-		log.Info("Ignoring Cloud VizierUpdate request because disable_auto_update is enabled")
-		return nil
-	}
 	pb := &cvmsgspb.UpdateOrInstallVizierRequest{}
 	err := types.UnmarshalAny(msg, pb)
 	if err != nil {
@@ -1159,9 +1157,6 @@ func (s *Bridge) generateHeartbeats(done <-chan bool) chan *cvmsgspb.VizierHeart
 			// We always override our status if the Reconciler is still in the updating phase.
 			if vz.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseUpdating {
 				status = cvmsgspb.VZ_ST_UPDATING
-			} else if vz.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseReady ||
-				vz.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseFailed {
-				s.updateRunning.Store(false)
 			}
 			operatorVersion = vz.Status.OperatorVersion
 		} else if status == cvmsgspb.VZ_ST_HEALTHY && !crdSeen {

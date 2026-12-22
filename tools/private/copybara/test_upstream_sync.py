@@ -631,9 +631,13 @@ class UpstreamSyncTest(unittest.TestCase):
             }
             stirling_call = wf_calls["stirling_test.yaml"]
             self.assertIn("config=clang", stirling_call)
+            self.assertIn("targets=auto", stirling_call)
+            self.assertIn("base_ref=main", stirling_call)
             stirling_ref = [a for a in stirling_call if a.startswith("ref=")]
             self.assertEqual(len(stirling_ref), 1)
             self.assertRegex(stirling_ref[0], r"^ref=[0-9a-f]{40}$")
+            sync_head = _git(["rev-parse", "HEAD"], self.work)
+            self.assertIn(f"ref={sync_head}", stirling_call)
             pem_call = wf_calls["pem_kpi.yaml"]
             self.assertIn("suite=smoke", pem_call)
             pem_ref = [a for a in pem_call if a.startswith("ref=")]
@@ -819,6 +823,124 @@ class UpstreamSyncTest(unittest.TestCase):
             with mock.patch.object(upstream_sync, "run_gh", gh_promo):
                 self.assertEqual(upstream_sync.cmd_promote_main(promo_args), 0)
         _lint("promote-main", _last_pr_body(gh_promo))
+
+    def test_resolve_bazel_test_targets_rdeps_cap_and_fallback(self) -> None:
+        base_sha = _git(["rev-parse", "origin/main"], self.work)
+
+        def _commit_files(branch: str, files: Dict[str, str], ts: int) -> str:
+            _git(["checkout", "-B", branch, base_sha], self.work)
+            for rel, content in files.items():
+                fp = self.work / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(content, encoding="utf-8")
+                _git(["add", rel], self.work)
+            _git(["commit", "-m", f"change {branch}"], self.work, env=_commit_env(ts))
+            return _git(["rev-parse", "HEAD"], self.work)
+
+        # Subcase A: no src/ changes (only docs/foo.md) -> exact MIN_STIRLING_GATE_TARGETS, 0 bazel calls.
+        head_a = _commit_files("case-a", {"docs/foo.md": "# docs\n"}, 1700001000)
+        bazel_calls_a: List[List[str]] = []
+
+        def _bazel_a(args: List[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+            bazel_calls_a.append(list(args))
+            return subprocess.CompletedProcess(["bazel", *args], 0, "", "")
+
+        with mock.patch.object(upstream_sync, "run_bazel", _bazel_a):
+            res_a = upstream_sync.resolve_bazel_test_targets(self.work, base_ref=base_sha, head_ref=head_a)
+        self.assertEqual(res_a, list(upstream_sync.MIN_STIRLING_GATE_TARGETS))
+        self.assertEqual(bazel_calls_a, [])
+
+        # Subcase B: src/carnot/foo.cc + src/cloud/bar.go -> rdeps query, min targets first, cap=8.
+        head_b = _commit_files(
+            "case-b",
+            {
+                "src/carnot/foo.cc": "// carnot\n",
+                "src/cloud/bar.go": "package cloud\n",
+            },
+            1700001100,
+        )
+        derived_targets = [
+            "//src/carnot:carnot_test",
+            "//src/cloud:cloud_test",
+            *[f"//src/extra:t{i}" for i in range(8)],
+        ]
+        bazel_calls_b: List[List[str]] = []
+
+        def _bazel_b(args: List[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+            bazel_calls_b.append(list(args))
+            if args[-1].startswith("kind("):
+                return subprocess.CompletedProcess(["bazel", *args], 0, "\n".join(derived_targets) + "\n", "")
+            return subprocess.CompletedProcess(["bazel", *args], 0, f"//{args[-1]}\n", "")
+
+        with mock.patch.object(upstream_sync, "run_bazel", _bazel_b):
+            res_b = upstream_sync.resolve_bazel_test_targets(
+                self.work, base_ref=base_sha, head_ref=head_b, max_targets=8
+            )
+        rdeps_queries = [c[-1] for c in bazel_calls_b if c[-1].startswith("kind(")]
+        self.assertEqual(len(rdeps_queries), 1)
+        self.assertIn("rdeps(//src/..., set(src/carnot/foo.cc src/cloud/bar.go))", rdeps_queries[0])
+        self.assertEqual(len(res_b), 8)
+        self.assertEqual(
+            res_b[: len(upstream_sync.MIN_STIRLING_GATE_TARGETS)],
+            list(upstream_sync.MIN_STIRLING_GATE_TARGETS),
+        )
+        self.assertIn("//src/carnot:carnot_test", res_b)
+        self.assertIn("//src/cloud:cloud_test", res_b)
+
+        # Subcase C: bazel query fails (returncode=1 or returncode=2) -> fail safe to //src/...
+        for rc in (1, 2):
+            def _bazel_fail(args: List[str], cwd: Path, _rc: int = rc) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(["bazel", *args], _rc, "", "ERROR: loading failed")
+
+            with mock.patch.object(upstream_sync, "run_bazel", _bazel_fail):
+                res_c = upstream_sync.resolve_bazel_test_targets(self.work, base_ref=base_sha, head_ref=head_b)
+            self.assertEqual(res_c, ["//src/..."])
+
+        # Subcase D: poison file (go.mod / WORKSPACE) modified -> immediate //src/... with 0 bazel calls.
+        for poison in ("go.mod", "WORKSPACE"):
+            head_d = _commit_files(f"case-d-{poison.lower()}", {poison: "# poison\n"}, 1700001200)
+            bazel_calls_d: List[List[str]] = []
+
+            def _bazel_d(args: List[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+                bazel_calls_d.append(list(args))
+                return subprocess.CompletedProcess(["bazel", *args], 0, "", "")
+
+            with mock.patch.object(upstream_sync, "run_bazel", _bazel_d):
+                res_d = upstream_sync.resolve_bazel_test_targets(self.work, base_ref=base_sha, head_ref=head_d)
+            self.assertEqual(res_d, ["//src/..."])
+            self.assertEqual(bazel_calls_d, [])
+
+        # Subcase E: non-target asset returning "not declared in package" is skipped cleanly.
+        head_e = _commit_files(
+            "case-e",
+            {
+                "src/carnot/foo.cc": "// carnot\n",
+                "src/carnot/asset.txt": "asset\n",
+            },
+            1700001300,
+        )
+        bazel_calls_e: List[List[str]] = []
+
+        def _bazel_e(args: List[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+            bazel_calls_e.append(list(args))
+            target = args[-1]
+            if target == "src/carnot/asset.txt":
+                return subprocess.CompletedProcess(
+                    ["bazel", *args],
+                    1,
+                    "",
+                    "ERROR: target 'asset.txt' not declared in package 'src/carnot'",
+                )
+            if target.startswith("kind("):
+                return subprocess.CompletedProcess(["bazel", *args], 0, "//src/carnot:carnot_test\n", "")
+            return subprocess.CompletedProcess(["bazel", *args], 0, f"//{target}\n", "")
+
+        with mock.patch.object(upstream_sync, "run_bazel", _bazel_e):
+            res_e = upstream_sync.resolve_bazel_test_targets(self.work, base_ref=base_sha, head_ref=head_e)
+        rdeps_e = [c[-1] for c in bazel_calls_e if c[-1].startswith("kind(")]
+        self.assertEqual(len(rdeps_e), 1)
+        self.assertIn("rdeps(//src/..., set(src/carnot/foo.cc))", rdeps_e[0])
+        self.assertIn("//src/carnot:carnot_test", res_e)
 
 
 if __name__ == "__main__":

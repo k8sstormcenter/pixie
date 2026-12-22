@@ -49,6 +49,11 @@ on:
         required: false
         default: ''
         type: string
+      base_ref:
+        description: "Base branch for targets=auto diff derivation"
+        required: false
+        default: 'main'
+        type: string
   workflow_call:
     inputs:
       ref:
@@ -68,6 +73,10 @@ on:
       args:
         required: false
         default: ''
+        type: string
+      base_ref:
+        required: false
+        default: 'main'
         type: string
       label:
         description: "Suffix that keeps artifact names unique within one run"
@@ -105,10 +114,12 @@ jobs:
         ${{ inputs.targets
         || '//src/stirling/source_connectors/socket_tracer/protocols/kafka:parse_test' }}
       EXTRA_ARGS: ${{ inputs.args }}
+      BASE_REF: ${{ inputs.base_ref || 'main' }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
         ref: ${{ inputs.ref }}
+        fetch-depth: ${{ inputs.targets == 'auto' && 0 || 1 }}
     - name: Add pwd to git safe dir
       run: git config --global --add safe.directory `pwd`
     - name: get bazel config
@@ -176,6 +187,16 @@ jobs:
             bazel_args+=("--config=${CONFIG}" "--compilation_mode=opt")
             ;;
         esac
+
+        if [[ "${TARGETS}" == "auto" ]]; then
+          git fetch origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          TARGETS="$(python3 tools/private/copybara/upstream_sync.py resolve-bazel-targets \
+            --base-ref "origin/${BASE_REF}")"
+          echo "Resolved auto test targets: ${TARGETS}"
+          if [[ "${CONFIG}" != "qemu-bpf"* && "${CONFIG}" != "bpf"* ]]; then
+            bazel_args+=("--test_tag_filters=-requires_bpf,-requires_root,-manual,-disabled_flaky_test")
+          fi
+        fi
 
         read -r -a extra_args <<< "${EXTRA_ARGS}"
         read -r -a targets <<< "${TARGETS}"

@@ -27,7 +27,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -46,14 +46,131 @@ DEFAULT_TARGET_BRANCH = "main"
 DEFAULT_CHANNEL_BETA = "channel/beta"
 DEFAULT_CHANNEL_ALPHA = "channel/alpha"
 DEFAULT_CI_TIMEOUT_SEC = 14400.0
-DEFAULT_STIRLING_GATE_TARGETS = " ".join([
+MIN_STIRLING_GATE_TARGETS: Tuple[str, ...] = (
     "//src/shared/k8sauth:k8sauth_test",
     "//src/shared/p2filter:p2filter_test",
     "//src/shared/services/authcontext:authcontext_test",
     "//src/vizier/services/query_broker/controllers:controllers_test",
     "//src/vizier/services/agent/pem:tracepoint_manager_test",
     "//src/vizier/services/agent/pem:direct_query_server_test",
-])
+)
+DEFAULT_MAX_DERIVED_TESTS = 64
+_POISON_BUILD_FILES: Tuple[str, ...] = (
+    "WORKSPACE",
+    ".bazelrc",
+    "BUILD.bazel",
+    "go.mod",
+    "go.sum",
+    "go_deps.bzl",
+    "docker.properties",
+)
+
+
+def run_bazel(
+    args: List[str],
+    cwd: Path,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bazel", *args],
+        cwd=str(cwd),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def resolve_bazel_test_targets(
+    repo_root: Path,
+    base_ref: str = "origin/main",
+    head_ref: str = "HEAD",
+    max_targets: int = DEFAULT_MAX_DERIVED_TESTS,
+) -> List[str]:
+    mb_res = run_git(["merge-base", base_ref, head_ref], cwd=repo_root, check=False)
+    if mb_res.returncode != 0 or not mb_res.stdout.strip():
+        print(
+            f"warning: git merge-base {base_ref} {head_ref} failed, falling back to //src/...",
+            file=sys.stderr,
+        )
+        return ["//src/..."]
+
+    diff_res = run_git(
+        ["diff", "--name-only", mb_res.stdout.strip(), head_ref],
+        cwd=repo_root,
+        check=False,
+    )
+    if diff_res.returncode != 0:
+        print("warning: git diff failed, falling back to //src/...", file=sys.stderr)
+        return ["//src/..."]
+
+    changed = [p.strip() for p in diff_res.stdout.splitlines() if p.strip()]
+    for path in changed:
+        if path in _POISON_BUILD_FILES or path.startswith("bazel/"):
+            return ["//src/..."]
+
+    def _nearest_bazel_pkg(rel_path: str) -> Optional[str]:
+        cur = Path(rel_path).parent
+        while cur.as_posix() not in ("", "."):
+            top = cur.parts[0] if cur.parts else ""
+            if top not in ("src", "third_party"):
+                break
+            if (repo_root / cur / "BUILD.bazel").is_file():
+                return f"//{cur.as_posix()}:all"
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        return None
+
+    seeds: Set[str] = set()
+    for p in changed:
+        if not (p.startswith("src/") or p.startswith("third_party/")):
+            continue
+        name = Path(p).name
+        if p.endswith(".md") or name == "OWNERS" or name.startswith("LICENSE"):
+            continue
+        fp = repo_root / p
+        if p.endswith("/BUILD.bazel") or p.endswith(".bzl") or not fp.is_file():
+            pkg = _nearest_bazel_pkg(p)
+            if pkg:
+                seeds.add(pkg)
+        else:
+            q_file = run_bazel(["query", "--noshow_progress", p], cwd=repo_root)
+            if q_file.returncode == 0:
+                seeds.add(p)
+            else:
+                combined_err = (q_file.stderr or "") + (q_file.stdout or "")
+                is_untracked_file = (
+                    "not declared in package" in combined_err or "no such target" in combined_err
+                )
+                has_pkg_error = "contains errors" in combined_err or "syntax error" in combined_err
+                if is_untracked_file and not has_pkg_error:
+                    continue
+                print(f"warning: bazel query failed on {p}, falling back to //src/...", file=sys.stderr)
+                return ["//src/..."]
+
+    if not seeds:
+        return list(MIN_STIRLING_GATE_TARGETS)
+
+    seed_expr = " ".join(sorted(seeds))
+    query_expr = (
+        f"kind('.*_test rule', rdeps(//src/..., set({seed_expr}))) "
+        "except attr('tags', 'requires_bpf|requires_root|manual|disabled_flaky_test', //src/...)"
+    )
+    rdeps_res = run_bazel(["query", "--noshow_progress", query_expr], cwd=repo_root)
+    if rdeps_res.returncode != 0:
+        print("warning: bazel rdeps query failed, falling back to //src/...", file=sys.stderr)
+        return ["//src/..."]
+
+    derived = sorted({line.strip() for line in rdeps_res.stdout.splitlines() if line.strip().startswith("//")})
+    cap = max(max_targets, len(MIN_STIRLING_GATE_TARGETS))
+    merged = list(MIN_STIRLING_GATE_TARGETS)
+    seen = set(merged)
+    for target in derived:
+        if len(merged) >= cap:
+            break
+        if target not in seen:
+            merged.append(target)
+            seen.add(target)
+    return merged
 
 
 def run_git(
@@ -214,7 +331,9 @@ def select_ci_workflows(
                 "-f",
                 "config=clang",
                 "-f",
-                f"targets={DEFAULT_STIRLING_GATE_TARGETS}",
+                "targets=auto",
+                "-f",
+                f"base_ref={base_branch}",
             ],
         ),
         (
@@ -1331,6 +1450,18 @@ def cmd_promote_main(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_resolve_bazel_targets(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo_root).resolve()
+    targets = resolve_bazel_test_targets(
+        repo_root,
+        base_ref=args.base_ref,
+        head_ref=args.head_ref,
+        max_targets=args.max_targets,
+    )
+    print(" ".join(targets))
+    return 0
+
+
 def _add_common_subparser_args(parser: argparse.ArgumentParser, default_repo_root: str) -> None:
     parser.add_argument(
         "--repo-root",
@@ -1386,6 +1517,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_prom.add_argument("--source-ref", default="origin/channel/beta")
     p_prom.add_argument("--target-branch", default=DEFAULT_TARGET_BRANCH)
     p_prom.set_defaults(func=cmd_promote_main)
+
+    p_rbt = sub.add_parser(
+        "resolve-bazel-targets",
+        help="Resolve Bazel test targets via rdeps for changed files",
+    )
+    _add_common_subparser_args(p_rbt, default_repo_root)
+    p_rbt.add_argument("--base-ref", default="origin/main")
+    p_rbt.add_argument("--head-ref", default="HEAD")
+    p_rbt.add_argument("--max-targets", type=int, default=DEFAULT_MAX_DERIVED_TESTS)
+    p_rbt.set_defaults(func=cmd_resolve_bazel_targets)
 
     return parser
 

@@ -18,6 +18,9 @@
 
 #include "src/carnot/exec/clickhouse_source_node.h"
 
+#include <arrow/array.h>
+#include <arrow/builder.h>
+#include <clickhouse/columns/lowcardinality.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -27,9 +30,6 @@
 
 #include <absl/strings/str_join.h>
 #include <absl/strings/substitute.h>
-#include <arrow/array.h>
-#include <arrow/builder.h>
-#include <clickhouse/columns/lowcardinality.h>
 
 #include "src/carnot/plan/clickhouse_dsn.h"
 #include "src/carnot/planpb/plan.pb.h"

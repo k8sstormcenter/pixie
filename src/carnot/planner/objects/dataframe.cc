@@ -18,6 +18,9 @@
 
 #include "src/carnot/planner/objects/dataframe.h"
 
+#include <absl/strings/numbers.h>
+#include <absl/strings/str_split.h>
+
 #include <algorithm>
 
 #include "src/carnot/planner/ast/ast_visitor.h"
@@ -31,9 +34,6 @@
 #include "src/carnot/planner/objects/pixie_module.h"
 #include "src/carnot/planner/objects/time.h"
 #include "src/common/base/statusor.h"
-
-#include <absl/strings/str_split.h>
-#include <absl/strings/numbers.h>
 
 namespace px {
 namespace carnot {
@@ -67,7 +67,7 @@ StatusOr<ClickHouseDSN> ParseClickHouseDSN(const std::string& dsn_str) {
   }
 
   // Parse user:password@ if present
-  size_t at_pos = remaining.find('@');
+  size_t at_pos = remaining.rfind('@');
   if (at_pos != std::string::npos) {
     std::string auth_part = remaining.substr(0, at_pos);
     remaining = remaining.substr(at_pos + 1);
@@ -190,7 +190,19 @@ StatusOr<QLObjectPtr> DataFrameConstructor(CompilerState* compiler_state, IR* gr
   if (!NoneObject::IsNoneObject(args.GetArg("clickhouse_dsn"))) {
     is_clickhouse = true;
     PX_ASSIGN_OR_RETURN(StringIR * dsn_ir, GetArgAs<StringIR>(ast, args, "clickhouse_dsn"));
-    PX_ASSIGN_OR_RETURN(dsn, ParseClickHouseDSN(dsn_ir->str()));
+    auto* ch_config = compiler_state->clickhouse_config();
+    if (ch_config != nullptr && !ch_config->host().empty()) {
+      // Server-configured ClickHouse endpoint and credentials are authoritative.
+      // Ignore caller-supplied clickhouse_dsn connection parameters to prevent SSRF
+      // and credential override.
+      dsn.host = ch_config->host();
+      dsn.port = ch_config->port() > 0 ? ch_config->port() : 9000;
+      dsn.username = ch_config->username();
+      dsn.password = ch_config->password();
+      dsn.database = ch_config->database();
+    } else {
+      PX_ASSIGN_OR_RETURN(dsn, ParseClickHouseDSN(dsn_ir->str()));
+    }
 
     // Get timestamp column if specified
     if (!NoneObject::IsNoneObject(args.GetArg("clickhouse_ts_col"))) {

@@ -23,6 +23,7 @@
 #include <arrow/memory_pool.h>
 #include <chrono>
 #include <memory>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -44,6 +45,10 @@
 #include "src/shared/types/types.h"
 #include "src/shared/types/typespb/types.pb.h"
 
+DECLARE_string(clickhouse_dsn);
+DECLARE_string(clickhouse_everyday_dsn);
+DECLARE_bool(allow_unrestricted_clickhouse_dsn);
+
 namespace px {
 namespace carnot {
 namespace exec {
@@ -61,6 +66,11 @@ class ClickHouseSourceNodeTest : public ::testing::Test {
   static constexpr int kClickHousePort = 9000;
 
   void SetUp() override {
+    flag_saver_ = std::make_unique<gflags::FlagSaver>();
+    FLAGS_clickhouse_dsn = "";
+    FLAGS_clickhouse_everyday_dsn = "";
+    FLAGS_allow_unrestricted_clickhouse_dsn = true;
+
     // Set up function registry and exec state
     func_registry_ = std::make_unique<udf::Registry>("test_registry");
     auto table_store = std::make_shared<table_store::TableStore>();
@@ -94,6 +104,7 @@ class ClickHouseSourceNodeTest : public ::testing::Test {
     if (client_) {
       client_.reset();
     }
+    flag_saver_.reset();
   }
 
   void SetupClickHouseClient() {
@@ -181,6 +192,7 @@ class ClickHouseSourceNodeTest : public ::testing::Test {
     }
   }
 
+  std::unique_ptr<gflags::FlagSaver> flag_saver_;
   std::unique_ptr<ContainerRunner> clickhouse_server_;
   std::unique_ptr<clickhouse::Client> client_;
   std::unique_ptr<ExecState> exec_state_;
@@ -335,6 +347,111 @@ TEST_F(ClickHouseSourceNodeTest, FilteredQuery) {
 
   EXPECT_EQ(2, tester.node()->RowsProcessed());
   EXPECT_GT(tester.node()->BytesProcessed(), 0);
+}
+
+namespace {
+
+class TestableClickHouseSourceNode : public ClickHouseSourceNode {
+ public:
+  using ClickHouseSourceNode::database;
+  using ClickHouseSourceNode::host;
+  using ClickHouseSourceNode::password;
+  using ClickHouseSourceNode::port;
+  using ClickHouseSourceNode::username;
+};
+
+std::unique_ptr<plan::Operator> MakeClickHousePlanNode(const std::string& host, int port,
+                                                       const std::string& username,
+                                                       const std::string& password,
+                                                       const std::string& database) {
+  planpb::Operator op;
+  op.set_op_type(planpb::OperatorType::CLICKHOUSE_SOURCE_OPERATOR);
+  auto* ch_op = op.mutable_clickhouse_source_op();
+  ch_op->set_host(host);
+  ch_op->set_port(port);
+  ch_op->set_username(username);
+  ch_op->set_password(password);
+  ch_op->set_database(database);
+  ch_op->set_query("SELECT id FROM test_table");
+  ch_op->set_batch_size(1024);
+  ch_op->add_column_names("id");
+  ch_op->add_column_types(types::DataType::INT64);
+  return plan::ClickHouseSourceOperator::FromProto(op, 1);
+}
+
+}  // namespace
+
+TEST(ClickHouseSourceNodeLockdownTest, FailClosedWhenUnconfigured) {
+  gflags::FlagSaver saver;
+  FLAGS_clickhouse_dsn = "";
+  FLAGS_clickhouse_everyday_dsn = "";
+  FLAGS_allow_unrestricted_clickhouse_dsn = false;
+
+  auto plan_node = MakeClickHousePlanNode("localhost", 9000, "default", "secret", "default");
+  RowDescriptor output_rd({types::DataType::INT64});
+  TestableClickHouseSourceNode node;
+  Status status = node.Init(*plan_node, output_rd, {});
+  ASSERT_NOT_OK(status);
+  EXPECT_EQ(status.code(), statuspb::Code::PERMISSION_DENIED);
+}
+
+TEST(ClickHouseSourceNodeLockdownTest, RejectsSSRFEndpointOverride) {
+  gflags::FlagSaver saver;
+  FLAGS_clickhouse_dsn = "admin:server_pass@clickhouse.internal:9000/pixie";
+  FLAGS_clickhouse_everyday_dsn = "";
+  FLAGS_allow_unrestricted_clickhouse_dsn = false;
+
+  RowDescriptor output_rd({types::DataType::INT64});
+
+  for (const auto& evil_host : std::vector<std::string>{"169.254.169.254", "evil.internal"}) {
+    auto plan_node = MakeClickHousePlanNode(evil_host, 9000, "admin", "forged_pass", "pixie");
+    TestableClickHouseSourceNode node;
+    Status status = node.Init(*plan_node, output_rd, {});
+    ASSERT_NOT_OK(status) << "Expected SSRF rejection for host: " << evil_host;
+    EXPECT_EQ(status.code(), statuspb::Code::PERMISSION_DENIED);
+  }
+}
+
+TEST(ClickHouseSourceNodeLockdownTest, DualCredentialsAllowsEverydayDSN) {
+  gflags::FlagSaver saver;
+  FLAGS_clickhouse_dsn = "admin:adm@in_secret@clickhouse.internal:9000/pixie";
+  FLAGS_clickhouse_everyday_dsn = "everyday:every@day_secret@clickhouse.internal:9000/pixie";
+  FLAGS_allow_unrestricted_clickhouse_dsn = false;
+
+  RowDescriptor output_rd({types::DataType::INT64});
+
+  // Matching everyday endpoint selects server-configured everyday credentials.
+  auto everyday_plan =
+      MakeClickHousePlanNode("clickhouse.internal", 9000, "everyday", "forged_pass", "pixie");
+  TestableClickHouseSourceNode everyday_node;
+  ASSERT_OK(everyday_node.Init(*everyday_plan, output_rd, {}));
+  EXPECT_EQ(everyday_node.host(), "clickhouse.internal");
+  EXPECT_EQ(everyday_node.port(), 9000);
+  EXPECT_EQ(everyday_node.username(), "everyday");
+  EXPECT_EQ(everyday_node.password(), "every@day_secret");
+  EXPECT_EQ(everyday_node.database(), "pixie");
+
+  // Unauthenticated plan claiming primary user or default user downgrades to everyday role
+  // (never escalates to admin_secret).
+  for (const auto& unauth_user : std::vector<std::string>{"default", "admin"}) {
+    auto unauth_plan =
+        MakeClickHousePlanNode("clickhouse.internal", 9000, unauth_user, "forged_pass", "pixie");
+    TestableClickHouseSourceNode unauth_node;
+    ASSERT_OK(unauth_node.Init(*unauth_plan, output_rd, {}));
+    EXPECT_EQ(unauth_node.username(), "everyday");
+    EXPECT_EQ(unauth_node.password(), "every@day_secret");
+  }
+
+  // Server-authorized plan carrying primary credentials receives primary role.
+  auto primary_plan =
+      MakeClickHousePlanNode("clickhouse.internal", 9000, "admin", "adm@in_secret", "pixie");
+  TestableClickHouseSourceNode primary_node;
+  ASSERT_OK(primary_node.Init(*primary_plan, output_rd, {}));
+  EXPECT_EQ(primary_node.host(), "clickhouse.internal");
+  EXPECT_EQ(primary_node.port(), 9000);
+  EXPECT_EQ(primary_node.username(), "admin");
+  EXPECT_EQ(primary_node.password(), "adm@in_secret");
+  EXPECT_EQ(primary_node.database(), "pixie");
 }
 
 }  // namespace exec

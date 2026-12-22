@@ -18,6 +18,11 @@
 
 #include "src/carnot/planner/logical_planner.h"
 
+#include <absl/strings/match.h>
+#include <absl/strings/numbers.h>
+
+#include <cstdlib>
+#include <string>
 #include <utility>
 
 #include "src/carnot/planner/compiler_state/compiler_state.h"
@@ -62,6 +67,60 @@ static inline RedactionOptions RedactionOptionsFromPb(
   return options;
 }
 
+static StatusOr<planpb::ClickHouseConfig> ParseClickHouseDSNForPlanner(const std::string& dsn_str) {
+  planpb::ClickHouseConfig config;
+  config.set_host("localhost");
+  config.set_port(9000);
+  config.set_username("default");
+  config.set_password("");
+  config.set_database("default");
+
+  std::string remaining = dsn_str;
+  if (absl::StartsWith(remaining, "clickhouse://")) {
+    remaining = remaining.substr(13);
+  }
+
+  size_t at_pos = remaining.rfind('@');
+  if (at_pos != std::string::npos) {
+    std::string auth_part = remaining.substr(0, at_pos);
+    remaining = remaining.substr(at_pos + 1);
+    size_t colon_pos = auth_part.find(':');
+    if (colon_pos != std::string::npos) {
+      config.set_username(auth_part.substr(0, colon_pos));
+      config.set_password(auth_part.substr(colon_pos + 1));
+    } else {
+      config.set_username(auth_part);
+    }
+  }
+
+  size_t slash_pos = remaining.find('/');
+  std::string host_port;
+  if (slash_pos != std::string::npos) {
+    host_port = remaining.substr(0, slash_pos);
+    config.set_database(remaining.substr(slash_pos + 1));
+  } else {
+    host_port = remaining;
+  }
+
+  size_t colon_pos = host_port.find(':');
+  if (colon_pos != std::string::npos) {
+    config.set_host(host_port.substr(0, colon_pos));
+    std::string port_str = host_port.substr(colon_pos + 1);
+    int port = 0;
+    if (!absl::SimpleAtoi(port_str, &port) || port <= 0 || port > 65535) {
+      return error::InvalidArgument("Invalid port in ClickHouse DSN: $0", port_str);
+    }
+    config.set_port(port);
+  } else if (!host_port.empty()) {
+    config.set_host(host_port);
+  }
+
+  if (config.host().empty()) {
+    return error::InvalidArgument("Empty host in ClickHouse DSN.");
+  }
+  return config;
+}
+
 StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
     const distributedpb::LogicalPlannerState& logical_state, RegistryInfo* registry_info,
     int64_t max_output_rows_per_table) {
@@ -103,6 +162,9 @@ StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
     debug_info.otel_debug_attrs.push_back({debug_info_pb.name(), debug_info_pb.value()});
   }
 
+  const RedactionOptions redaction_options =
+      RedactionOptionsFromPb(logical_state.redaction_options());
+
   std::unique_ptr<planpb::ClickHouseConfig> clickhouse_config = nullptr;
   if (logical_state.has_clickhouse_config()) {
     clickhouse_config = std::make_unique<planpb::ClickHouseConfig>();
@@ -112,6 +174,29 @@ StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
     clickhouse_config->set_username(logical_state.clickhouse_config().username());
     clickhouse_config->set_password(logical_state.clickhouse_config().password());
     clickhouse_config->set_database(logical_state.clickhouse_config().database());
+  } else {
+    const char* primary_dsn_env = std::getenv("PL_CLICKHOUSE_DSN");
+    if (primary_dsn_env != nullptr && primary_dsn_env[0] != '\0') {
+      PX_ASSIGN_OR_RETURN(planpb::ClickHouseConfig primary_cfg,
+                          ParseClickHouseDSNForPlanner(primary_dsn_env));
+      clickhouse_config = std::make_unique<planpb::ClickHouseConfig>(std::move(primary_cfg));
+    }
+  }
+
+  if (redaction_options.use_full_redaction || redaction_options.use_px_redact_pii_best_effort) {
+    const char* everyday_dsn_env = std::getenv("PL_CLICKHOUSE_EVERYDAY_DSN");
+    if (everyday_dsn_env != nullptr && everyday_dsn_env[0] != '\0') {
+      PX_ASSIGN_OR_RETURN(planpb::ClickHouseConfig everyday_cfg,
+                          ParseClickHouseDSNForPlanner(everyday_dsn_env));
+      if (clickhouse_config == nullptr) {
+        clickhouse_config = std::make_unique<planpb::ClickHouseConfig>();
+      }
+      clickhouse_config->set_host(everyday_cfg.host());
+      clickhouse_config->set_port(everyday_cfg.port());
+      clickhouse_config->set_username(everyday_cfg.username());
+      clickhouse_config->set_password(everyday_cfg.password());
+      clickhouse_config->set_database(everyday_cfg.database());
+    }
   }
 
   // Create a CompilerState obj using the relation map and grabbing the current time.
@@ -120,7 +205,7 @@ StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
       max_output_rows_per_table, logical_state.result_address(),
       logical_state.result_ssl_targetname(),
       // TODO(philkuz) add an endpoint config to logical_state and pass that in here.
-      RedactionOptionsFromPb(logical_state.redaction_options()), std::move(otel_endpoint_config),
+      redaction_options, std::move(otel_endpoint_config),
       // TODO(philkuz) propagate the otel debug attributes here.
       std::move(plugin_config), debug_info, std::move(clickhouse_config));
 }

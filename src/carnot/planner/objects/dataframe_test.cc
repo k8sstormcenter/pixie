@@ -16,11 +16,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <gtest/gtest.h>
-#include <memory>
-
 #include <absl/container/flat_hash_map.h>
+#include <gtest/gtest.h>
 
+#include <memory>
+#include <utility>
+
+#include "src/carnot/planner/ir/clickhouse_source_ir.h"
 #include "src/carnot/planner/objects/dataframe.h"
 #include "src/carnot/planner/objects/expr_object.h"
 #include "src/carnot/planner/objects/metadata_object.h"
@@ -374,6 +376,40 @@ TEST_F(DataframeTest, StreamTest) {
   auto streamdf = static_cast<Dataframe*>(var.get());
   ASSERT_MATCH(streamdf->op(), Stream());
   EXPECT_THAT(streamdf->op()->parents(), ElementsAre(src));
+}
+
+TEST_F(DataframeTest, ClickHouseDSNServerConfigOverridesCallerDSN) {
+  auto ch_config = std::make_unique<planpb::ClickHouseConfig>();
+  ch_config->set_host("server-clickhouse.internal");
+  ch_config->set_port(9440);
+  ch_config->set_username("server_user");
+  ch_config->set_password("server_secret");
+  ch_config->set_database("server_db");
+
+  auto locked_compiler_state = std::make_unique<CompilerState>(
+      std::make_unique<RelationMap>(), SensitiveColumnMap{}, info.get(),
+      /* time_now */ 0, /* max_output_rows_per_table */ 0, "result_addr", "result_ssl_targetname",
+      RedactionOptions{}, nullptr, nullptr, planner::DebugInfo{}, std::move(ch_config));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<Dataframe> df_ctor,
+      Dataframe::Create(locked_compiler_state.get(), graph.get(), ast_visitor.get()));
+  var_table->Add("DataFrame", df_ctor);
+
+  ASSERT_OK(ParseScript(var_table, "ch = DataFrame('events', clickhouse_dsn='attacker:9000/db')"));
+  auto var = var_table->Lookup("ch");
+
+  ASSERT_EQ(var->type_descriptor().type(), QLObjectType::kDataframe);
+  auto df_obj = static_cast<Dataframe*>(var.get());
+
+  ASSERT_MATCH(df_obj->op(), ClickHouseSource());
+  auto* ch_src = static_cast<ClickHouseSourceIR*>(df_obj->op());
+  EXPECT_EQ(ch_src->table_name(), "events");
+  EXPECT_EQ(ch_src->host(), "server-clickhouse.internal");
+  EXPECT_EQ(ch_src->port(), 9440);
+  EXPECT_EQ(ch_src->username(), "server_user");
+  EXPECT_EQ(ch_src->password(), "server_secret");
+  EXPECT_EQ(ch_src->database(), "server_db");
 }
 
 }  // namespace compiler

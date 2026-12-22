@@ -55,7 +55,16 @@ class ClickHouseSourceNode : public SourceNode {
   Status CloseImpl(ExecState* exec_state) override;
   Status GenerateNextImpl(ExecState* exec_state) override;
 
+  const std::string& host() const { return host_; }
+  int port() const { return port_; }
+  const std::string& username() const { return username_; }
+  const std::string& password() const { return password_; }
+  const std::string& database() const { return database_; }
+
  private:
+  // Validate and resolve connection parameters against server-configured DSN flags.
+  Status ResolveAndValidateConnectionConfig(const plan::ClickHouseSourceOperator& plan_node);
+
   // Convert ClickHouse column types to Pixie data types
   StatusOr<types::DataType> ClickHouseTypeToPixieType(const clickhouse::TypeRef& ch_type);
 

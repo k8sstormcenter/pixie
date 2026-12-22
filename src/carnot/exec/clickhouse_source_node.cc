@@ -22,7 +22,11 @@
 #include <arrow/builder.h>
 #include <algorithm>
 #include <cctype>
+#include <optional>
+#include <string>
 
+#include <absl/strings/match.h>
+#include <absl/strings/numbers.h>
 #include <absl/strings/str_join.h>
 #include <absl/strings/substitute.h>
 
@@ -31,9 +35,167 @@
 #include "src/shared/types/arrow_adapter.h"
 #include "src/shared/types/types.h"
 
+DEFINE_string(clickhouse_dsn, gflags::StringFromEnv("PL_CLICKHOUSE_DSN", ""),
+              "Authoritative ClickHouse DSN for ClickHouseSourceNode connections. "
+              "Format: [clickhouse://][user[:password]@]host[:port][/database].");
+DEFINE_string(clickhouse_everyday_dsn, gflags::StringFromEnv("PL_CLICKHOUSE_EVERYDAY_DSN", ""),
+              "Optional ClickHouse DSN for redacted/everyday queries. "
+              "Format: [clickhouse://][user[:password]@]host[:port][/database].");
+DEFINE_bool(allow_unrestricted_clickhouse_dsn,
+            gflags::BoolFromEnv("PL_ALLOW_UNRESTRICTED_CLICKHOUSE_DSN", false),
+            "If true, allows ClickHouseSourceNode to use plan-supplied DSN parameters when "
+            "neither PL_CLICKHOUSE_DSN nor PL_CLICKHOUSE_EVERYDAY_DSN is configured.");
+
 namespace px {
 namespace carnot {
 namespace exec {
+
+namespace {
+
+struct ParsedClickHouseDSN {
+  std::string host = "localhost";
+  int port = 9000;
+  std::string username = "default";
+  std::string password = "";
+  std::string database = "default";
+};
+
+StatusOr<ParsedClickHouseDSN> ParseClickHouseDSN(const std::string& dsn_str) {
+  ParsedClickHouseDSN dsn;
+  std::string remaining = dsn_str;
+
+  if (absl::StartsWith(remaining, "clickhouse://")) {
+    remaining = remaining.substr(13);
+  }
+
+  size_t at_pos = remaining.rfind('@');
+  if (at_pos != std::string::npos) {
+    std::string auth_part = remaining.substr(0, at_pos);
+    remaining = remaining.substr(at_pos + 1);
+
+    size_t colon_pos = auth_part.find(':');
+    if (colon_pos != std::string::npos) {
+      dsn.username = auth_part.substr(0, colon_pos);
+      dsn.password = auth_part.substr(colon_pos + 1);
+    } else {
+      dsn.username = auth_part;
+    }
+  }
+
+  size_t slash_pos = remaining.find('/');
+  std::string host_port;
+  if (slash_pos != std::string::npos) {
+    host_port = remaining.substr(0, slash_pos);
+    dsn.database = remaining.substr(slash_pos + 1);
+  } else {
+    host_port = remaining;
+  }
+
+  size_t colon_pos = host_port.find(':');
+  if (colon_pos != std::string::npos) {
+    dsn.host = host_port.substr(0, colon_pos);
+    std::string port_str = host_port.substr(colon_pos + 1);
+    if (!absl::SimpleAtoi(port_str, &dsn.port) || dsn.port <= 0 || dsn.port > 65535) {
+      return error::InvalidArgument("Invalid port in ClickHouse DSN: $0", port_str);
+    }
+  } else if (!host_port.empty()) {
+    dsn.host = host_port;
+  }
+
+  if (dsn.host.empty()) {
+    return error::InvalidArgument("Empty host in ClickHouse DSN.");
+  }
+
+  return dsn;
+}
+
+}  // namespace
+
+Status ClickHouseSourceNode::ResolveAndValidateConnectionConfig(
+    const plan::ClickHouseSourceOperator& plan_node) {
+  const bool has_primary = !FLAGS_clickhouse_dsn.empty();
+  const bool has_everyday = !FLAGS_clickhouse_everyday_dsn.empty();
+
+  if (!has_primary && !has_everyday) {
+    if (!FLAGS_allow_unrestricted_clickhouse_dsn) {
+      return error::PermissionDenied(
+          "ClickHouse source is disabled: PL_CLICKHOUSE_DSN is not configured");
+    }
+    host_ = plan_node.host();
+    port_ = plan_node.port();
+    username_ = plan_node.username();
+    password_ = plan_node.password();
+    database_ = plan_node.database();
+    return Status::OK();
+  }
+
+  std::optional<ParsedClickHouseDSN> primary_dsn;
+  if (has_primary) {
+    PX_ASSIGN_OR_RETURN(primary_dsn, ParseClickHouseDSN(FLAGS_clickhouse_dsn));
+  }
+  std::optional<ParsedClickHouseDSN> everyday_dsn;
+  if (has_everyday) {
+    PX_ASSIGN_OR_RETURN(everyday_dsn, ParseClickHouseDSN(FLAGS_clickhouse_everyday_dsn));
+  }
+
+  const std::string& plan_host = plan_node.host();
+  const int plan_port = plan_node.port();
+  const std::string& plan_user = plan_node.username();
+  const std::string& plan_pass = plan_node.password();
+
+  auto matches_endpoint = [&](const ParsedClickHouseDSN& d) {
+    return plan_host == d.host && plan_port == d.port;
+  };
+  auto matches_primary_auth = [&](const ParsedClickHouseDSN& d) {
+    return matches_endpoint(d) && plan_user == d.username && plan_pass == d.password;
+  };
+
+  if (primary_dsn.has_value() && everyday_dsn.has_value()) {
+    if (matches_primary_auth(*primary_dsn)) {
+      host_ = primary_dsn->host;
+      port_ = primary_dsn->port;
+      username_ = primary_dsn->username;
+      password_ = primary_dsn->password;
+      database_ = primary_dsn->database;
+      return Status::OK();
+    }
+    if (matches_endpoint(*everyday_dsn)) {
+      host_ = everyday_dsn->host;
+      port_ = everyday_dsn->port;
+      username_ = everyday_dsn->username;
+      password_ = everyday_dsn->password;
+      database_ = everyday_dsn->database;
+      return Status::OK();
+    }
+    return error::PermissionDenied("ClickHouse endpoint override is not permitted");
+  }
+
+  if (everyday_dsn.has_value()) {
+    if (!matches_endpoint(*everyday_dsn)) {
+      return error::PermissionDenied("ClickHouse endpoint override is not permitted");
+    }
+    host_ = everyday_dsn->host;
+    port_ = everyday_dsn->port;
+    username_ = everyday_dsn->username;
+    password_ = everyday_dsn->password;
+    database_ = everyday_dsn->database;
+    return Status::OK();
+  }
+
+  if (primary_dsn.has_value()) {
+    if (!matches_endpoint(*primary_dsn)) {
+      return error::PermissionDenied("ClickHouse endpoint override is not permitted");
+    }
+    host_ = primary_dsn->host;
+    port_ = primary_dsn->port;
+    username_ = primary_dsn->username;
+    password_ = primary_dsn->password;
+    database_ = primary_dsn->database;
+    return Status::OK();
+  }
+
+  return error::PermissionDenied("ClickHouse endpoint override is not permitted");
+}
 
 std::string ClickHouseSourceNode::DebugStringImpl() {
   return absl::Substitute("Exec::ClickHouseSourceNode: <query: $0, output: $1>", base_query_,
@@ -47,12 +209,9 @@ Status ClickHouseSourceNode::InitImpl(const plan::Operator& plan_node) {
   // Copy the plan node to local object
   plan_node_ = std::make_unique<plan::ClickHouseSourceOperator>(*source_plan_node);
 
-  // Extract connection parameters from plan node
-  host_ = plan_node_->host();
-  port_ = plan_node_->port();
-  username_ = plan_node_->username();
-  password_ = plan_node_->password();
-  database_ = plan_node_->database();
+  // Validate and resolve connection parameters against server-configured DSN flags.
+  PX_RETURN_IF_ERROR(ResolveAndValidateConnectionConfig(*plan_node_));
+
   base_query_ = plan_node_->query();
   batch_size_ = plan_node_->batch_size();
   streaming_ = plan_node_->streaming();

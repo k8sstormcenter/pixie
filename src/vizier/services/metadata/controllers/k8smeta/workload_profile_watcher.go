@@ -129,7 +129,7 @@ type WorkloadProfileWatcher struct {
 	namespaces []string
 	dynClient  dynamic.Interface
 	nc         *nats.Conn
-	isLeader   *bool
+	isLeader   interface{}
 	cfg        WorkloadProfileWatcherConfig
 
 	mu       sync.RWMutex
@@ -148,7 +148,7 @@ type WorkloadProfileWatcher struct {
 func NewWorkloadProfileWatcher(
 	namespaces []string,
 	nc *nats.Conn,
-	isLeader *bool,
+	isLeader interface{},
 ) (*WorkloadProfileWatcher, error) {
 	cfg := WorkloadProfileConfigFromEnv()
 	if cfg.Group == "" {
@@ -170,7 +170,7 @@ func NewWorkloadProfileWatcherWithConfig(
 	namespaces []string,
 	dynClient dynamic.Interface,
 	nc *nats.Conn,
-	isLeader *bool,
+	isLeader interface{},
 	cfg WorkloadProfileWatcherConfig,
 ) (*WorkloadProfileWatcher, error) {
 	if len(namespaces) == 0 {
@@ -324,7 +324,20 @@ func ShouldIncludeWorkloadProfile(
 }
 
 func (w *WorkloadProfileWatcher) leaderActive() bool {
-	return w.isLeader == nil || *w.isLeader
+	switch v := w.isLeader.(type) {
+	case nil:
+		return true
+	case *atomic.Bool:
+		return v == nil || v.Load()
+	case *bool:
+		return v == nil || *v
+	case func() bool:
+		return v == nil || v()
+	case bool:
+		return v
+	default:
+		return true
+	}
 }
 
 func (w *WorkloadProfileWatcher) handleSyncRequest(msg *nats.Msg) {

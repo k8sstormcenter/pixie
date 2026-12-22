@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -257,7 +258,8 @@ func TestWorkloadProfileWatcher_ListOmitsSpecRequiresIndividualGetAndStreamsUpda
 	require.NoError(t, err)
 	defer func() { _ = sub.Unsubscribe() }()
 
-	isLeader := true
+	var isLeader atomic.Bool
+	isLeader.Store(true)
 	watcher, err := k8smeta.NewWorkloadProfileWatcherWithConfig(
 		[]string{v1.NamespaceAll},
 		dynClient,

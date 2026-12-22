@@ -277,23 +277,55 @@ Status ClickHouseSourceIR::ResolveType(CompilerState* compiler_state) {
 
   auto existing_relation = false;
   auto relation_it = compiler_state->relation_map()->find(table_name());
-  if (relation_it == compiler_state->relation_map()->end()) {
-    // Table not found in relation_map, try to infer from ClickHouse
-    VLOG(1) << absl::Substitute(
-        "Table '$0' not found in relation_map. Attempting to infer schema from ClickHouse...",
-        table_name());
+  const bool in_relation_map = (relation_it != compiler_state->relation_map()->end());
 
-    auto relation_or = InferRelationFromClickHouse(compiler_state, table_name());
-    if (!relation_or.ok()) {
-      return CreateIRNodeError(
-          "Table '$0' not found in relation_map and failed to infer from ClickHouse: $1",
-          table_name_, relation_or.status().msg());
+  StatusOr<table_store::schema::Relation> relation_or =
+      error::Internal("ClickHouse host is not configured.");
+  if (!host_.empty()) {
+    relation_or = InferRelationFromClickHouse(compiler_state, table_name());
+  }
+
+  if (relation_or.ok()) {
+    auto ch_relation = relation_or.ConsumeValueOrDie();
+    if (in_relation_map) {
+      const auto& mem_rel = relation_it->second;
+      for (size_t i = 0; i < ch_relation.NumColumns(); ++i) {
+        const auto& col_name = ch_relation.GetColumnName(i);
+        const auto ch_type = ch_relation.GetColumnType(i);
+        const auto ch_sem = ch_relation.GetColumnSemanticType(i);
+
+        types::DataType out_type = ch_type;
+        types::SemanticType out_sem = ch_sem;
+        if (mem_rel.HasColumn(col_name)) {
+          const auto mem_type = mem_rel.GetColumnType(col_name);
+          const auto mem_sem = mem_rel.GetColumnSemanticType(col_name);
+          if (mem_type == types::DataType::UINT128 && ch_type == types::DataType::STRING) {
+            out_type = types::DataType::UINT128;
+            out_sem = mem_sem;
+          } else if (mem_type == types::DataType::BOOLEAN && ch_type == types::DataType::INT64) {
+            out_type = types::DataType::BOOLEAN;
+            out_sem = mem_sem;
+          } else if (mem_type == ch_type) {
+            out_type = ch_type;
+            out_sem = (mem_sem != types::SemanticType::ST_NONE) ? mem_sem : ch_sem;
+          }
+        }
+        table_relation.AddColumn(out_type, col_name, out_sem);
+      }
+    } else {
+      table_relation = std::move(ch_relation);
     }
-
-    table_relation = relation_or.ConsumeValueOrDie();
-  } else {
+    existing_relation = false;
+  } else if (in_relation_map) {
+    VLOG(1) << absl::Substitute(
+        "Failed to infer schema from ClickHouse for '$0' ($1); falling back to relation_map.",
+        table_name(), relation_or.status().msg());
     table_relation = relation_it->second;
     existing_relation = true;
+  } else {
+    return CreateIRNodeError(
+        "Table '$0' not found in relation_map and failed to infer from ClickHouse: $1",
+        table_name_, relation_or.status().msg());
   }
   auto full_table_type = TableType::Create(table_relation);
   if (select_all()) {

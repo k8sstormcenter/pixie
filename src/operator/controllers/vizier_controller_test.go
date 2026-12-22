@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,6 +40,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"px.dev/pixie/src/operator/apis/px.dev/v1alpha1"
 )
@@ -517,4 +519,172 @@ func TestUpdateVizier_TransientDeployErrorDoesNotLockOutRetry(t *testing.T) {
 
 	require.NoError(t, k8sClient.Get(context.Background(), req.NamespacedName, &current))
 	assert.Equal(t, v1alpha1.ReconciliationPhaseReady, current.Status.ReconciliationPhase)
+}
+
+func TestVizierSpecOrInitPredicate(t *testing.T) {
+	pred := vizierSpecOrInitPredicate()
+
+	base := func() *v1alpha1.Vizier {
+		return &v1alpha1.Vizier{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "pixie",
+				Namespace:   "pl",
+				Generation:  2,
+				Labels:      map[string]string{"a": "1"},
+				Annotations: map[string]string{"k": "v"},
+			},
+			Status: v1alpha1.VizierStatus{
+				VizierPhase:         v1alpha1.VizierPhaseHealthy,
+				ReconciliationPhase: v1alpha1.ReconciliationPhaseReady,
+			},
+		}
+	}
+
+	assert.True(t, pred.Create(event.CreateEvent{Object: base()}))
+	assert.True(t, pred.Delete(event.DeleteEvent{Object: base()}))
+	assert.True(t, pred.Generic(event.GenericEvent{Object: base()}))
+
+	t.Run("ignores pure status-only updates", func(t *testing.T) {
+		oldObj := base()
+		newObj := base()
+		newObj.Status.VizierPhase = v1alpha1.VizierPhaseDegraded
+		now := metav1.Now()
+		newObj.Status.LastReconciliationPhaseTime = &now
+		newObj.Status.Conditions = []metav1.Condition{
+			{Type: dataPlaneReadyConditionType, Status: metav1.ConditionTrue, Reason: "DataPlaneReady"},
+		}
+		assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: oldObj, ObjectNew: newObj}))
+	})
+
+	t.Run("allows nil objects", func(t *testing.T) {
+		assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: nil, ObjectNew: base()}))
+		assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: base(), ObjectNew: nil}))
+	})
+
+	t.Run("allows generation change", func(t *testing.T) {
+		oldObj := base()
+		newObj := base()
+		newObj.Generation++
+		assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: oldObj, ObjectNew: newObj}))
+	})
+
+	t.Run("allows label change", func(t *testing.T) {
+		oldObj := base()
+		newObj := base()
+		newObj.Labels["b"] = "2"
+		assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: oldObj, ObjectNew: newObj}))
+	})
+
+	t.Run("allows annotation change", func(t *testing.T) {
+		oldObj := base()
+		newObj := base()
+		newObj.Annotations["k"] = "v2"
+		assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: oldObj, ObjectNew: newObj}))
+	})
+
+	t.Run("allows deletion timestamp", func(t *testing.T) {
+		oldObj := base()
+		newObj := base()
+		now := metav1.Now()
+		newObj.DeletionTimestamp = &now
+		assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: oldObj, ObjectNew: newObj}))
+	})
+
+	t.Run("allows transition out of ReconciliationPhaseNone", func(t *testing.T) {
+		oldObj := base()
+		oldObj.Status.ReconciliationPhase = v1alpha1.ReconciliationPhaseNone
+		newObj := base()
+		newObj.Status.ReconciliationPhase = v1alpha1.ReconciliationPhaseReady
+		assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: oldObj, ObjectNew: newObj}))
+	})
+}
+
+func TestReconcile_CreateSuccessRequeues(t *testing.T) {
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl", UID: "uid-new"},
+	}
+	createCalled := false
+	r := &VizierReconciler{
+		Client: &fakeVizierClient{vizier: vz},
+		createFn: func(ctx context.Context, req ctrl.Request, vz *v1alpha1.Vizier) error {
+			createCalled = true
+			return nil
+		},
+	}
+	res, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"},
+	})
+	require.NoError(t, err)
+	assert.True(t, createCalled)
+	assert.True(t, res.Requeue)
+}
+
+func TestVizierReconciler_ConfigOnlyMissingDoesNotRollWorkloads(t *testing.T) {
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pl-nats",
+			Namespace: "pl",
+			Labels:    map[string]string{operatorAnnotation: "pixie"},
+		},
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vizier-cloud-connector",
+			Namespace: "pl",
+			Labels:    map[string]string{operatorAnnotation: "pixie"},
+		},
+	}
+	ds := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vizier-pem",
+			Namespace: "pl",
+			Labels:    map[string]string{operatorAnnotation: "pixie"},
+		},
+	}
+	clusterSec := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: clusterSecretsName, Namespace: "pl"},
+		Data:       map[string][]byte{clusterSecretJWTKey: []byte("keep-me")},
+	}
+	tlsSec := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: serviceTLSCertsSecret, Namespace: "pl"},
+	}
+	cs := testclient.NewSimpleClientset(sts, dep, ds, clusterSec, tlsSec)
+
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl", UID: "uid-1"},
+		Spec:       v1alpha1.VizierSpec{Version: "0.14.21"},
+	}
+	checksum, err := getSpecChecksum(vz)
+	require.NoError(t, err)
+	vz.Status.ReconciliationPhase = v1alpha1.ReconciliationPhaseReady
+	vz.Status.VizierPhase = v1alpha1.VizierPhaseHealthy
+	vz.Status.Checksum = checksum
+
+	var gotMissingConfigs, gotMissingCerts bool
+	r := &VizierReconciler{
+		Client:       &fakeVizierClient{vizier: vz},
+		k8sClientset: cs,
+		repairCoreFn: func(ctx context.Context, ns string, vz *v1alpha1.Vizier, missingConfigs, missingCerts bool) error {
+			gotMissingConfigs = missingConfigs
+			gotMissingCerts = missingCerts
+			return nil
+		},
+	}
+
+	req := ctrl.Request{NamespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}}
+	require.NoError(t, r.updateVizier(context.Background(), req, vz))
+	assert.True(t, gotMissingConfigs)
+	assert.False(t, gotMissingCerts)
+
+	gotSTS, err := cs.AppsV1().StatefulSets("pl").Get(context.Background(), "pl-nats", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, gotSTS.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
+
+	gotDep, err := cs.AppsV1().Deployments("pl").Get(context.Background(), "vizier-cloud-connector", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, gotDep.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
+
+	gotDS, err := cs.AppsV1().DaemonSets("pl").Get(context.Background(), "vizier-pem", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, gotDS.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
 }

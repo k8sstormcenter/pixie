@@ -35,7 +35,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	testclient "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -1705,6 +1707,119 @@ func TestMonitor_repairVizier_TLSCertsExpired_PreservesAllPods(t *testing.T) {
 	sec, err := cs.CoreV1().Secrets("pl").Get(context.Background(), clusterSecretsName, metav1.GetOptions{})
 	assert.NoError(t, err)
 	assert.Equal(t, []byte("existing-jwt-key"), sec.Data[clusterSecretJWTKey])
+}
+
+func TestMonitor_repairVizier_TLSCertsExpired_RollsVizierWorkloadsOnly(t *testing.T) {
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pl-nats",
+			Namespace: "pl",
+			Labels:    map[string]string{operatorAnnotation: "pixie"},
+		},
+	}
+	ccDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vizier-cloud-connector",
+			Namespace: "pl",
+			Labels:    map[string]string{operatorAnnotation: "pixie"},
+		},
+	}
+	opDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pixie-operator",
+			Namespace: "pl",
+			Labels:    map[string]string{"app": "pixie-operator"},
+		},
+	}
+	pemDS := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vizier-pem",
+			Namespace: "pl",
+			Labels:    map[string]string{operatorAnnotation: "pixie"},
+		},
+	}
+	pemPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vizier-pem-abc",
+			Namespace: "pl",
+			Labels:    map[string]string{"app": "pl-monitoring", "name": vizierPemLabel},
+		},
+	}
+	clusterSecrets := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      clusterSecretsName,
+			Namespace: "pl",
+		},
+		Data: map[string][]byte{
+			clusterSecretJWTKey: []byte("existing-jwt-key"),
+		},
+	}
+	cs := testclient.NewSimpleClientset(sts, ccDep, opDep, pemDS, pemPod, clusterSecrets)
+
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pixie",
+			Namespace: "pl",
+			UID:       "uid-1",
+		},
+		Spec: v1alpha1.VizierSpec{
+			Pod: &v1alpha1.PodPolicy{
+				Labels:      map[string]string{},
+				Annotations: map[string]string{},
+			},
+		},
+	}
+	deployCalled := false
+	monitor := &VizierMonitor{
+		ctx:            context.Background(),
+		clientset:      cs,
+		namespace:      "pl",
+		namespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"},
+		expectedUID:    "uid-1",
+		certState:      &vizierState{Reason: status.TLSCertsExpired},
+		vzGet: func(ctx context.Context, key k8stypes.NamespacedName, obj client.Object, opts ...client.GetOption) error {
+			vz.DeepCopyInto(obj.(*v1alpha1.Vizier))
+			return nil
+		},
+		deployCertsFn: func(ctx context.Context, ns string, vz *v1alpha1.Vizier, c kubernetes.Interface, rc *rest.Config, update bool) error {
+			deployCalled = true
+			assert.True(t, update)
+			return nil
+		},
+	}
+
+	err := monitor.repairVizier(&vizierState{Reason: status.TLSCertsExpired})
+	assert.NoError(t, err)
+	assert.True(t, deployCalled)
+	assert.True(t, isOk(monitor.certState))
+
+	// Raw pods must NOT be deleted.
+	pods, err := cs.CoreV1().Pods("pl").List(context.Background(), metav1.ListOptions{})
+	assert.NoError(t, err)
+	assert.Len(t, pods.Items, 1)
+
+	// jwt-signing-key must be preserved.
+	sec, err := cs.CoreV1().Secrets("pl").Get(context.Background(), clusterSecretsName, metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("existing-jwt-key"), sec.Data[clusterSecretJWTKey])
+
+	// Vizier-owned controllers must receive pixie.px.dev/certs-rotated-at annotation.
+	gotSTS, err := cs.AppsV1().StatefulSets("pl").Get(context.Background(), "pl-nats", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.NotEmpty(t, gotSTS.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
+
+	gotCC, err := cs.AppsV1().Deployments("pl").Get(context.Background(), "vizier-cloud-connector", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.NotEmpty(t, gotCC.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
+
+	gotDS, err := cs.AppsV1().DaemonSets("pl").Get(context.Background(), "vizier-pem", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.NotEmpty(t, gotDS.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
+
+	// pixie-operator (no vizier-name label) must NOT be touched.
+	gotOp, err := cs.AppsV1().Deployments("pl").Get(context.Background(), "pixie-operator", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Empty(t, gotOp.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
 }
 
 type countingHTTPClient struct {

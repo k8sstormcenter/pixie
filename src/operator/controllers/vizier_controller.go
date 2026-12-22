@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -47,9 +48,11 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"px.dev/pixie/src/api/proto/cloudpb"
@@ -336,8 +339,9 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		err := r.createVizier(ctx, req, &vizier)
 		if err != nil {
 			log.WithError(err).Info("Failed to deploy new Vizier instance")
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
+		return ctrl.Result{Requeue: true}, nil
 	}
 
 	err := r.updateVizier(ctx, req, &vizier)
@@ -517,6 +521,10 @@ func (r *VizierReconciler) repairMissingCoreResources(ctx context.Context, names
 	if missingCerts {
 		if err := r.deployVizierCerts(ctx, namespace, vz); err != nil {
 			log.WithError(err).Error("Failed to repair missing Vizier certs")
+			return err
+		}
+		if err := rolloutVizierWorkloadsForCertRotation(ctx, r.coreClientset(), namespace, vz.Name); err != nil {
+			log.WithError(err).Warn("Failed to trigger workload rollout after cert repair")
 			return err
 		}
 	}
@@ -1285,6 +1293,111 @@ func (r *VizierReconciler) enqueueCoreRepair(nn k8stypes.NamespacedName) {
 	}
 }
 
+// rolloutVizierWorkloadsForCertRotation triggers a rolling restart of all StatefulSets,
+// Deployments, and DaemonSets belonging to vzName in namespace by setting a fresh
+// pod-template annotation. It intentionally selects only vizier-name=<vzName> so
+// unrelated workloads (including pixie-operator itself) are never restarted.
+func rolloutVizierWorkloadsForCertRotation(ctx context.Context, clientset kubernetes.Interface, namespace, vzName string) error {
+	if clientset == nil || vzName == "" {
+		return nil
+	}
+	labelSelector := fmt.Sprintf("%s=%s", operatorAnnotation, vzName)
+	patchBytes, err := json.Marshal(map[string]any{
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"annotations": map[string]string{
+						"pixie.px.dev/certs-rotated-at": time.Now().UTC().Format(time.RFC3339Nano),
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	listOpts := metav1.ListOptions{LabelSelector: labelSelector}
+	var firstErr error
+	recordErr := func(kind, name string, patchErr error) {
+		log.WithError(patchErr).WithFields(log.Fields{
+			"kind":      kind,
+			"name":      name,
+			"namespace": namespace,
+		}).Warn("Failed to patch workload for cert rotation rollout")
+		if firstErr == nil {
+			firstErr = patchErr
+		}
+	}
+
+	stsList, err := clientset.AppsV1().StatefulSets(namespace).List(ctx, listOpts)
+	if err != nil {
+		recordErr("StatefulSet", "*", err)
+	} else {
+		for _, sts := range stsList.Items {
+			if _, patchErr := clientset.AppsV1().StatefulSets(namespace).Patch(ctx, sts.Name, k8stypes.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}); patchErr != nil {
+				recordErr("StatefulSet", sts.Name, patchErr)
+			}
+		}
+	}
+
+	depList, err := clientset.AppsV1().Deployments(namespace).List(ctx, listOpts)
+	if err != nil {
+		recordErr("Deployment", "*", err)
+	} else {
+		for _, dep := range depList.Items {
+			if _, patchErr := clientset.AppsV1().Deployments(namespace).Patch(ctx, dep.Name, k8stypes.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}); patchErr != nil {
+				recordErr("Deployment", dep.Name, patchErr)
+			}
+		}
+	}
+
+	dsList, err := clientset.AppsV1().DaemonSets(namespace).List(ctx, listOpts)
+	if err != nil {
+		recordErr("DaemonSet", "*", err)
+	} else {
+		for _, ds := range dsList.Items {
+			if _, patchErr := clientset.AppsV1().DaemonSets(namespace).Patch(ctx, ds.Name, k8stypes.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}); patchErr != nil {
+				recordErr("DaemonSet", ds.Name, patchErr)
+			}
+		}
+	}
+
+	return firstErr
+}
+
+// vizierSpecOrInitPredicate filters out pure .status updates on Vizier CRs so
+// monitor status writes do not trigger redundant Reconcile loops.
+func vizierSpecOrInitPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return true },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return true },
+		GenericFunc: func(e event.GenericEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return true
+			}
+			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+				return true
+			}
+			if e.ObjectNew.GetDeletionTimestamp() != nil {
+				return true
+			}
+			if !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) {
+				return true
+			}
+			if !maps.Equal(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()) {
+				return true
+			}
+			oldVz, ok1 := e.ObjectOld.(*v1alpha1.Vizier)
+			newVz, ok2 := e.ObjectNew.(*v1alpha1.Vizier)
+			return ok1 && ok2 &&
+				oldVz.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseNone &&
+				newVz.Status.ReconciliationPhase != v1alpha1.ReconciliationPhaseNone
+		},
+	}
+}
+
 // SetupWithManager sets up the reconciler.
 // Core Secret/ConfigMap delete watches are scoped strictly to the Vizier namespace inside
 // VizierMonitor (via PartialObjectMetadata metadatainformer) and bridged through repairCh,
@@ -1292,7 +1405,7 @@ func (r *VizierReconciler) enqueueCoreRepair(nn k8stypes.NamespacedName) {
 func (r *VizierReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	go r.watchForFailedVizierUpdates()
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.Vizier{}).
+		For(&v1alpha1.Vizier{}, builder.WithPredicates(vizierSpecOrInitPredicate())).
 		Watches(
 			&source.Channel{Source: r.ensureRepairChannel()},
 			&handler.EnqueueRequestForObject{},

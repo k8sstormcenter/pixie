@@ -215,10 +215,11 @@ type VizierMonitor struct {
 	lastDataPlaneReady *bool
 	dataPlaneFlipCh    chan struct{}
 
-	vzUpdate     func(context.Context, client.Object, ...client.SubResourceUpdateOption) error
-	vzGet        func(context.Context, types.NamespacedName, client.Object, ...client.GetOption) error
-	vzSpecUpdate func(context.Context, client.Object, ...client.UpdateOption) error
-	onCoreDelete func()
+	vzUpdate      func(context.Context, client.Object, ...client.SubResourceUpdateOption) error
+	vzGet         func(context.Context, types.NamespacedName, client.Object, ...client.GetOption) error
+	vzSpecUpdate  func(context.Context, client.Object, ...client.UpdateOption) error
+	onCoreDelete  func()
+	deployCertsFn func(context.Context, string, *v1alpha1.Vizier, kubernetes.Interface, *rest.Config, bool) error
 }
 
 // InitAndStartMonitor initializes and starts the status monitor for the Vizier.
@@ -1036,11 +1037,19 @@ func (m *VizierMonitor) repairVizier(state *vizierState) error {
 			return nil
 		}
 
-		err = deployCerts(context.Background(), m.namespace, vz, m.clientset, m.restConfig, true)
+		deployFn := m.deployCertsFn
+		if deployFn == nil {
+			deployFn = deployCerts
+		}
+		err = deployFn(context.Background(), m.namespace, vz, m.clientset, m.restConfig, true)
 		if err != nil {
 			log.WithError(err).Error("Failed to update certs")
+			return nil
 		}
 		m.refreshHTTPClientTLS()
+		if rolloutErr := rolloutVizierWorkloadsForCertRotation(context.Background(), m.clientset, m.namespace, vz.Name); rolloutErr != nil {
+			log.WithError(rolloutErr).Warn("Failed to trigger workload rollout after cert rotation")
+		}
 		m.certState = okState()
 	}
 	return nil

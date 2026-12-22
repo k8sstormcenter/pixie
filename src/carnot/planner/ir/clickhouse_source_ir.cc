@@ -20,6 +20,8 @@
 
 #include <clickhouse/client.h>
 
+#include <utility>
+
 #include "src/carnot/clickhouse/tls.h"
 #include "src/carnot/planner/ir/ir.h"
 

@@ -134,6 +134,8 @@ type VizierStatus struct {
 	Checksum []byte `json:"checksum,omitempty"`
 	// OperatorVersion is the actual version of the Operator instance.
 	OperatorVersion string `json:"operatorVersion,omitempty"`
+	// Conditions represent the latest available observations of the Vizier's state.
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // VizierPhase is a high-level summary of where the Vizier is in its lifecycle.

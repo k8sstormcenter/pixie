@@ -22,9 +22,11 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +36,7 @@ import (
 	testclient "k8s.io/client-go/kubernetes/fake"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"px.dev/pixie/src/operator/apis/px.dev/v1alpha1"
 )
@@ -282,4 +285,71 @@ func TestVizierReconciler_MissingCoreResourcesTriggersBootstrap(t *testing.T) {
 			assert.Equal(t, tc.expectDeployCalled, deployCalled)
 		})
 	}
+}
+
+func TestGetCloudClientConnection_RespectsContextTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	conn, err := getCloudClientConnection(ctx, "127.0.0.1:1", "", grpc.WithBlock())
+	elapsed := time.Since(start)
+	assert.Error(t, err)
+	assert.Nil(t, conn)
+	assert.Less(t, elapsed, 2*time.Second)
+}
+
+func TestDeployCerts_PreservesExistingJWTSigningKey(t *testing.T) {
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl"},
+		Spec: v1alpha1.VizierSpec{
+			Pod: &v1alpha1.PodPolicy{
+				Labels:      map[string]string{},
+				Annotations: map[string]string{},
+			},
+		},
+	}
+
+	t.Run("preserves non-empty key on update", func(t *testing.T) {
+		sec := &v1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: clusterSecretsName, Namespace: "pl"},
+			Data: map[string][]byte{
+				clusterSecretJWTKey: []byte("original-key"),
+			},
+		}
+		cs := testclient.NewSimpleClientset(sec)
+		// ApplyResources will fail without a real discovery client, but the secret check/update runs before it.
+		_ = deployCerts(context.Background(), "pl", vz, cs, nil, true)
+
+		got, err := cs.CoreV1().Secrets("pl").Get(context.Background(), clusterSecretsName, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, []byte("original-key"), got.Data[clusterSecretJWTKey])
+	})
+
+	t.Run("generates key when empty", func(t *testing.T) {
+		sec := &v1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: clusterSecretsName, Namespace: "pl"},
+			Data: map[string][]byte{
+				clusterSecretJWTKey: {},
+			},
+		}
+		cs := testclient.NewSimpleClientset(sec)
+		_ = deployCerts(context.Background(), "pl", vz, cs, nil, true)
+
+		got, err := cs.CoreV1().Secrets("pl").Get(context.Background(), clusterSecretsName, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.NotEmpty(t, got.Data[clusterSecretJWTKey])
+	})
+}
+
+func TestVizierPodLabelPredicate(t *testing.T) {
+	pred := vizierPodLabelPredicate()
+
+	vizierPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "vizier-pem-1", Labels: map[string]string{"app": "pl-monitoring"}}}
+	otherPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "clickhouse-0", Labels: map[string]string{"app": "clickhouse"}}}
+	unlabeledPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "misc"}}
+
+	assert.True(t, pred.Create(event.CreateEvent{Object: vizierPod}))
+	assert.False(t, pred.Create(event.CreateEvent{Object: otherPod}))
+	assert.False(t, pred.Create(event.CreateEvent{Object: unlabeledPod}))
 }

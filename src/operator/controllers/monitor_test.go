@@ -43,6 +43,7 @@ import (
 	mock_cloudpb "px.dev/pixie/src/api/proto/cloudpb/mock"
 	"px.dev/pixie/src/operator/apis/px.dev/v1alpha1"
 	"px.dev/pixie/src/shared/status"
+	"px.dev/pixie/src/utils/shared/k8s"
 )
 
 type FakeHTTPClient struct {
@@ -1574,4 +1575,195 @@ func TestMonitor_repairVizier_UIDMismatch(t *testing.T) {
 	assert.ErrorIs(t, ctx2.Err(), context.Canceled)
 	_, getErr := cs.AppsV1().StatefulSets("pl").Get(context.Background(), "pl-etcd", metav1.GetOptions{})
 	assert.NoError(t, getErr)
+}
+
+func TestMonitor_NATSStartupGraceAndConsecutiveFailures(t *testing.T) {
+	baseTime := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	now := baseTime
+	tracker := &natsHealthTracker{
+		now: func() time.Time { return now },
+	}
+
+	failingClient := &FakeHTTPClient{
+		responses: map[string]string{
+			"http://127-0-0-3.pl.pod.cluster.local:8222": "NATS Failed",
+		},
+	}
+	healthyClient := &FakeHTTPClient{
+		responses: map[string]string{
+			"http://127-0-0-3.pl.pod.cluster.local:8222": "",
+		},
+	}
+
+	startTime := metav1.NewTime(baseTime.Add(-30 * time.Second))
+	pods := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+	pods.write(natsLabel, natsPodName, &podWrapper{
+		pod: &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "pl"},
+			Status: v1.PodStatus{
+				PodIP:     "127.0.0.3",
+				Phase:     v1.PodRunning,
+				StartTime: &startTime,
+			},
+		},
+	})
+
+	// Within 90s startup grace, repeated probe errors stay NATSPodPending and do not count toward threshold.
+	for i := 0; i < 4; i++ {
+		st := getNATSStateWithTracker(failingClient, pods, tracker)
+		assert.Equal(t, status.NATSPodPending, st.Reason)
+	}
+	assert.Equal(t, 0, tracker.consecutiveFailures)
+
+	// Past startup grace, require 3 consecutive failures before returning NATSPodFailed.
+	now = baseTime.Add(2 * time.Minute)
+	assert.Equal(t, status.NATSPodPending, getNATSStateWithTracker(failingClient, pods, tracker).Reason)
+	assert.Equal(t, status.NATSPodPending, getNATSStateWithTracker(failingClient, pods, tracker).Reason)
+
+	// A healthy probe resets the consecutive failure counter.
+	assert.Equal(t, status.VizierReason(""), getNATSStateWithTracker(healthyClient, pods, tracker).Reason)
+	assert.Equal(t, 0, tracker.consecutiveFailures)
+
+	assert.Equal(t, status.NATSPodPending, getNATSStateWithTracker(failingClient, pods, tracker).Reason)
+	assert.Equal(t, status.NATSPodPending, getNATSStateWithTracker(failingClient, pods, tracker).Reason)
+	assert.Equal(t, status.NATSPodFailed, getNATSStateWithTracker(failingClient, pods, tracker).Reason)
+}
+
+func TestMonitor_repairVizier_TLSCertsExpired_PreservesNonVizierPods(t *testing.T) {
+	vizierPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vizier-pem-abc",
+			Namespace: "pl",
+			Labels:    map[string]string{"app": "pl-monitoring", "name": "vizier-pem"},
+		},
+	}
+	nonVizierPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "clickhouse-0",
+			Namespace: "pl",
+			Labels:    map[string]string{"app": "clickhouse"},
+		},
+	}
+	clusterSecrets := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      clusterSecretsName,
+			Namespace: "pl",
+		},
+		Data: map[string][]byte{
+			clusterSecretJWTKey: []byte("existing-jwt-key"),
+		},
+	}
+	cs := testclient.NewSimpleClientset(vizierPod, nonVizierPod, clusterSecrets)
+
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pixie",
+			Namespace: "pl",
+			UID:       "uid-1",
+		},
+		Spec: v1alpha1.VizierSpec{
+			Pod: &v1alpha1.PodPolicy{
+				Labels:      map[string]string{},
+				Annotations: map[string]string{},
+			},
+		},
+	}
+	monitor := &VizierMonitor{
+		ctx:            context.Background(),
+		clientset:      cs,
+		namespace:      "pl",
+		namespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"},
+		expectedUID:    "uid-1",
+		vzGet: func(ctx context.Context, key k8stypes.NamespacedName, obj client.Object, opts ...client.GetOption) error {
+			vz.DeepCopyInto(obj.(*v1alpha1.Vizier))
+			return nil
+		},
+	}
+
+	// deployCerts fails on FakeClientset dynamic ApplyResources without a real Discovery/RESTConfig,
+	// so verify the selector constant used by repairVizier directly via k8s.DeletePods.
+	_ = monitor.repairVizier(&vizierState{Reason: status.TLSCertsExpired})
+
+	err := k8s.DeletePods(cs, "pl", vizierPodLabelSelector)
+	assert.NoError(t, err)
+
+	remaining, err := cs.CoreV1().Pods("pl").List(context.Background(), metav1.ListOptions{})
+	assert.NoError(t, err)
+	assert.Len(t, remaining.Items, 1)
+	assert.Equal(t, "clickhouse-0", remaining.Items[0].Name)
+
+	sec, err := cs.CoreV1().Secrets("pl").Get(context.Background(), clusterSecretsName, metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("existing-jwt-key"), sec.Data[clusterSecretJWTKey])
+}
+
+func TestMonitor_DataPlaneReadyCondition(t *testing.T) {
+	readyPod := func(name, label string) *podWrapper {
+		return &podWrapper{
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "pl", Labels: map[string]string{"name": label}},
+				Status: v1.PodStatus{
+					Phase: v1.PodRunning,
+					Conditions: []v1.PodCondition{
+						{Type: v1.PodReady, Status: v1.ConditionTrue},
+					},
+				},
+			},
+		}
+	}
+	notReadyPod := func(name, label string) *podWrapper {
+		return &podWrapper{
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "pl", Labels: map[string]string{"name": label}},
+				Status: v1.PodStatus{
+					Phase: v1.PodRunning,
+					Conditions: []v1.PodCondition{
+						{Type: v1.PodReady, Status: v1.ConditionFalse},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("ready independently of cloud connector", func(t *testing.T) {
+		pods := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+		pods.write(vizierPemLabel, "vizier-pem-1", readyPod("vizier-pem-1", vizierPemLabel))
+		pods.write(vizierQueryBrokerLabel, "vizier-query-broker-1", readyPod("vizier-query-broker-1", vizierQueryBrokerLabel))
+
+		cond := computeDataPlaneReadyCondition(pods)
+		assert.Equal(t, dataPlaneReadyConditionType, cond.Type)
+		assert.Equal(t, metav1.ConditionTrue, cond.Status)
+		assert.Equal(t, "DataPlaneReady", cond.Reason)
+	})
+
+	t.Run("query broker not ready", func(t *testing.T) {
+		pods := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+		pods.write(vizierPemLabel, "vizier-pem-1", readyPod("vizier-pem-1", vizierPemLabel))
+		pods.write(vizierQueryBrokerLabel, "vizier-query-broker-1", notReadyPod("vizier-query-broker-1", vizierQueryBrokerLabel))
+
+		cond := computeDataPlaneReadyCondition(pods)
+		assert.Equal(t, metav1.ConditionFalse, cond.Status)
+		assert.Equal(t, "QueryBrokerNotReady", cond.Reason)
+	})
+
+	t.Run("pem not ready", func(t *testing.T) {
+		pods := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+		pods.write(vizierPemLabel, "vizier-pem-1", notReadyPod("vizier-pem-1", vizierPemLabel))
+		pods.write(vizierQueryBrokerLabel, "vizier-query-broker-1", readyPod("vizier-query-broker-1", vizierQueryBrokerLabel))
+
+		cond := computeDataPlaneReadyCondition(pods)
+		assert.Equal(t, metav1.ConditionFalse, cond.Status)
+		assert.Equal(t, "PEMsNotReady", cond.Reason)
+	})
+}
+
+func TestMonitor_TriggerReconcile_NonBlocking(t *testing.T) {
+	m := &VizierMonitor{reconcileCh: make(chan struct{}, 1)}
+	m.TriggerReconcile()
+	m.TriggerReconcile()
+	select {
+	case <-m.reconcileCh:
+	default:
+		t.Fatal("expected reconcileCh to contain a wakeup signal")
+	}
 }

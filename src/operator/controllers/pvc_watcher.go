@@ -35,7 +35,25 @@ import (
 const (
 	// The name of the metadata-pvc.
 	metadataPVC = "metadata-pv-claim"
+	// Legacy annotation specifying a PVC's storage class when spec.storageClassName is nil.
+	legacyStorageClassAnnotation = "volume.beta.kubernetes.io/storage-class"
 )
+
+func hasDefaultStorageClass(clientset kubernetes.Interface) (bool, error) {
+	storageClasses, err := clientset.StorageV1().StorageClasses().List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		return false, err
+	}
+	for _, sc := range storageClasses.Items {
+		annotations := sc.GetAnnotations()
+		for _, key := range defaultClassAnnotationKeys {
+			if annotations[key] == "true" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
 
 // Returns whether the storage class name requested by the pvc is valid for the Kubernetes instance.
 func metadataPVCState(clientset kubernetes.Interface, pvc *v1.PersistentVolumeClaim) *vizierState {
@@ -47,7 +65,26 @@ func metadataPVCState(clientset kubernetes.Interface, pvc *v1.PersistentVolumeCl
 		return okState()
 	}
 
-	_, err := clientset.StorageV1().StorageClasses().Get(context.Background(), *pvc.Spec.StorageClassName, metav1.GetOptions{})
+	var storageClassName string
+	if pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != "" {
+		storageClassName = *pvc.Spec.StorageClassName
+	} else if pvc.Annotations != nil {
+		storageClassName = pvc.Annotations[legacyStorageClassAnnotation]
+	}
+
+	if storageClassName == "" {
+		hasDefault, err := hasDefaultStorageClass(clientset)
+		if err != nil {
+			log.WithError(err).Error("Failed to list storageclasses")
+			return &vizierState{Reason: status.MetadataPVCPendingBinding}
+		}
+		if !hasDefault {
+			return &vizierState{Reason: status.MetadataPVCStorageClassUnavailable}
+		}
+		return &vizierState{Reason: status.MetadataPVCPendingBinding}
+	}
+
+	_, err := clientset.StorageV1().StorageClasses().Get(context.Background(), storageClassName, metav1.GetOptions{})
 	if err != nil && k8serrors.IsNotFound(err) { // If no storage class is available, we cannot dynamically provision the PV.
 		return &vizierState{Reason: status.MetadataPVCStorageClassUnavailable}
 	} else if err != nil {
@@ -69,14 +106,12 @@ type pvcWatcher struct {
 
 func (pw *pvcWatcher) start(ctx context.Context) {
 	informer := pw.factory.Core().V1().PersistentVolumeClaims().Informer()
-	stopper := make(chan struct{})
-	defer close(stopper)
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    pw.onAdd,
 		UpdateFunc: pw.onUpdate,
 		DeleteFunc: pw.onDelete,
 	})
-	informer.Run(stopper)
+	informer.Run(ctx.Done())
 }
 
 func (pw *pvcWatcher) isMetadataPVC(obj interface{}) bool {

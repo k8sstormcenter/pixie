@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/blang/semver"
@@ -42,10 +43,16 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"px.dev/pixie/src/api/proto/cloudpb"
 	"px.dev/pixie/src/api/proto/vizierconfigpb"
@@ -69,6 +76,8 @@ const (
 	updatingFailedTimeout = 10 * time.Minute
 	// How often we should check whether a Vizier update failed.
 	updatingVizierCheckPeriod = 1 * time.Minute
+	// cloudDialTimeout bounds blocking gRPC dials to Pixie Cloud so Reconcile cannot hang indefinitely.
+	cloudDialTimeout = 15 * time.Second
 )
 
 // defaultClassAnnotationKey is the key in the annotation map which indicates
@@ -88,6 +97,7 @@ type VizierReconciler struct {
 	Clientset  *kubernetes.Clientset
 	RestConfig *rest.Config
 
+	monitorMu    sync.RWMutex
 	monitor      *VizierMonitor
 	lastChecksum []byte
 	K8sVersion   string
@@ -102,7 +112,7 @@ type VizierReconciler struct {
 // +kubebuilder:rbac:groups=pixie.px.dev,resources=viziers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=pixie.px.dev,resources=viziers/status,verbs=get;update;patch
 
-func getCloudClientConnection(cloudAddr string, devCloudNS string, extraDialOpts ...grpc.DialOption) (*grpc.ClientConn, error) {
+func getCloudClientConnection(ctx context.Context, cloudAddr string, devCloudNS string, extraDialOpts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	isInternal := false
 
 	if devCloudNS != "" {
@@ -116,7 +126,10 @@ func getCloudClientConnection(cloudAddr string, devCloudNS string, extraDialOpts
 		return nil, err
 	}
 
-	c, err := grpc.Dial(cloudAddr, dialOpts...)
+	dialCtx, cancel := context.WithTimeout(ctx, cloudDialTimeout)
+	defer cancel()
+
+	c, err := grpc.DialContext(dialCtx, cloudAddr, dialOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -294,10 +307,12 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// Fetch vizier CRD to determine what operation should be performed.
 	var vizier v1alpha1.Vizier
 	if err := r.Get(ctx, req.NamespacedName, &vizier); err != nil {
+		r.monitorMu.Lock()
 		if r.monitor != nil && r.monitor.namespace == req.Namespace {
 			r.monitor.Quit()
 			r.monitor = nil
 		}
+		r.monitorMu.Unlock()
 
 		err = r.deleteVizier(ctx, req)
 		if err != nil {
@@ -307,10 +322,12 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
+	r.monitorMu.Lock()
 	if r.monitor != nil && r.monitor.namespace == req.Namespace && r.monitor.expectedUID != vizier.UID {
 		r.monitor.Quit()
 		r.monitor = nil
 	}
+	r.monitorMu.Unlock()
 
 	// Check if vizier already exists, if not create a new vizier.
 	if vizier.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseNone {
@@ -328,30 +345,35 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	// Check if we are already monitoring this Vizier.
-	if r.monitor == nil ||
+	r.monitorMu.RLock()
+	needsNewMonitor := r.monitor == nil ||
 		r.monitor.namespace != req.Namespace ||
 		r.monitor.expectedUID != vizier.UID ||
-		r.monitor.devCloudNamespace != vizier.Spec.DevCloudNamespace {
+		r.monitor.devCloudNamespace != vizier.Spec.DevCloudNamespace
+	r.monitorMu.RUnlock()
+
+	if needsNewMonitor {
+		r.monitorMu.Lock()
 		if r.monitor != nil {
 			r.monitor.Quit()
 			r.monitor = nil
 		}
+		r.monitorMu.Unlock()
 
-		r.monitor = &VizierMonitor{
-			namespace:         req.Namespace,
-			namespacedName:    req.NamespacedName,
-			expectedUID:       vizier.UID,
-			devCloudNamespace: vizier.Spec.DevCloudNamespace,
-			vzUpdate:          r.Status().Update,
-			vzGet:             r.Get,
-			clientset:         r.Clientset,
-			vzSpecUpdate:      r.Update,
-			restConfig:        r.RestConfig,
-		}
-
-		cloudClient, err := getCloudClientConnection(vizier.Spec.CloudAddr, vizier.Spec.DevCloudNamespace, grpc.FailOnNonTempDialError(true), grpc.WithBlock())
+		cloudClient, err := getCloudClientConnection(ctx, vizier.Spec.CloudAddr, vizier.Spec.DevCloudNamespace, grpc.FailOnNonTempDialError(true), grpc.WithBlock())
 		if err != nil {
 			vizier.SetStatus(status.UnableToConnectToCloud)
+			var podList v1.PodList
+			if listErr := r.List(ctx, &podList, client.InNamespace(req.Namespace), client.MatchingLabels{"app": "pl-monitoring"}); listErr == nil {
+				podMap := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+				for i := range podList.Items {
+					pod := &podList.Items[i]
+					if pod.DeletionTimestamp == nil {
+						podMap.write(pod.Labels["name"], pod.Name, &podWrapper{pod: pod})
+					}
+				}
+				setVizierCondition(&vizier.Status.Conditions, computeDataPlaneReadyCondition(podMap))
+			}
 			err := r.Status().Update(ctx, &vizier)
 			if err != nil {
 				if strings.Contains(err.Error(), "timeout") {
@@ -368,7 +390,22 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			r.sentryFlush = setupSentry(ctx, cloudClient, r.Clientset)
 		}
 
-		r.monitor.InitAndStartMonitor(cloudClient)
+		mon := &VizierMonitor{
+			namespace:         req.Namespace,
+			namespacedName:    req.NamespacedName,
+			expectedUID:       vizier.UID,
+			devCloudNamespace: vizier.Spec.DevCloudNamespace,
+			vzUpdate:          r.Status().Update,
+			vzGet:             r.Get,
+			clientset:         r.Clientset,
+			vzSpecUpdate:      r.Update,
+			restConfig:        r.RestConfig,
+		}
+		mon.InitAndStartMonitor(cloudClient)
+
+		r.monitorMu.Lock()
+		r.monitor = mon
+		r.monitorMu.Unlock()
 
 		// Update operator version
 		vizier.Status.OperatorVersion = version.GetVersion().ToString()
@@ -445,7 +482,7 @@ func (r *VizierReconciler) createVizier(ctx context.Context, req ctrl.Request, v
 	if r.createFn != nil {
 		return r.createFn(ctx, req, vz)
 	}
-	cloudClient, err := getCloudClientConnection(vz.Spec.CloudAddr, vz.Spec.DevCloudNamespace)
+	cloudClient, err := getCloudClientConnection(ctx, vz.Spec.CloudAddr, vz.Spec.DevCloudNamespace)
 	if err != nil {
 		vz.SetStatus(status.UnableToConnectToCloud)
 		err := r.Status().Update(ctx, vz)
@@ -486,7 +523,7 @@ func (r *VizierReconciler) deployVizier(ctx context.Context, req ctrl.Request, v
 	if r.deployFn != nil {
 		return r.deployFn(ctx, req, vz, update)
 	}
-	cloudClient, err := getCloudClientConnection(vz.Spec.CloudAddr, vz.Spec.DevCloudNamespace)
+	cloudClient, err := getCloudClientConnection(ctx, vz.Spec.CloudAddr, vz.Spec.DevCloudNamespace)
 	if err != nil {
 		vz.SetStatus(status.UnableToConnectToCloud)
 		err := r.Status().Update(ctx, vz)
@@ -728,12 +765,6 @@ func (r *VizierReconciler) deployVizierCerts(ctx context.Context, namespace stri
 func deployCerts(ctx context.Context, namespace string, vz *v1alpha1.Vizier, clientset kubernetes.Interface, restConfig *rest.Config, update bool) error {
 	log.Info("Generating certs")
 
-	// Assign JWT signing key.
-	jwtSigningKey := make([]byte, 64)
-	_, err := rand.Read(jwtSigningKey)
-	if err != nil {
-		return err
-	}
 	s := k8s.GetSecret(clientset, namespace, clusterSecretsName)
 	if s == nil {
 		return errors.New("pl-cluster-secrets does not exist")
@@ -741,7 +772,13 @@ func deployCerts(ctx context.Context, namespace string, vz *v1alpha1.Vizier, cli
 	if s.Data == nil {
 		s.Data = make(map[string][]byte)
 	}
-	if _, ok := s.Data[clusterSecretJWTKey]; !ok || update {
+	// Preserve an existing non-empty jwt-signing-key across cert rotations and reconciles.
+	if len(s.Data[clusterSecretJWTKey]) == 0 {
+		jwtSigningKey := make([]byte, 64)
+		_, err := rand.Read(jwtSigningKey)
+		if err != nil {
+			return err
+		}
 		s.Data[clusterSecretJWTKey] = []byte(fmt.Sprintf("%x", jwtSigningKey))
 		_, err = clientset.CoreV1().Secrets(namespace).Update(ctx, s, metav1.UpdateOptions{})
 		if err != nil {
@@ -1157,19 +1194,60 @@ func (r *VizierReconciler) watchForFailedVizierUpdates() {
 	}
 }
 
+func vizierPodLabelPredicate() predicate.Predicate {
+	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		labels := obj.GetLabels()
+		return labels != nil && labels["app"] == "pl-monitoring"
+	})
+}
+
+func (r *VizierReconciler) mapVizierPodToRequests(obj client.Object) []reconcile.Request {
+	ns := obj.GetNamespace()
+	r.monitorMu.RLock()
+	mon := r.monitor
+	r.monitorMu.RUnlock()
+	if mon != nil && mon.namespace == ns {
+		mon.TriggerReconcile()
+		return nil
+	}
+	var viziers v1alpha1.VizierList
+	if err := r.List(context.Background(), &viziers, client.InNamespace(ns)); err != nil {
+		log.WithError(err).WithField("namespace", ns).Warn("Failed to list Viziers for pod watch event")
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0, len(viziers.Items))
+	for _, vz := range viziers.Items {
+		reqs = append(reqs, reconcile.Request{
+			NamespacedName: k8stypes.NamespacedName{
+				Namespace: vz.Namespace,
+				Name:      vz.Name,
+			},
+		})
+	}
+	return reqs
+}
+
 // SetupWithManager sets up the reconciler.
 func (r *VizierReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	go r.watchForFailedVizierUpdates()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.Vizier{}).
+		Watches(
+			&source.Kind{Type: &v1.Pod{}},
+			handler.EnqueueRequestsFromMapFunc(r.mapVizierPodToRequests),
+			builder.WithPredicates(vizierPodLabelPredicate()),
+		).
 		Complete(r)
 }
 
 // Stop performs any necessary cleanup before shutdown.
 func (r *VizierReconciler) Stop() {
-	if r.monitor != nil {
-		r.monitor.Quit()
-		r.monitor = nil
+	r.monitorMu.Lock()
+	mon := r.monitor
+	r.monitor = nil
+	r.monitorMu.Unlock()
+	if mon != nil {
+		mon.Quit()
 	}
 	if r.sentryFlush != nil {
 		r.sentryFlush()

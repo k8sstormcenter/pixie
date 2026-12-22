@@ -31,10 +31,190 @@
       "func": {
         "name": "by_class",
         "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "pod", "variable": "pod" }
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_kpi_total_findings",
+      "func": {
+        "name": "kpi_total_findings",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_kpi_total_hits",
+      "func": {
+        "name": "kpi_total_hits",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_kpi_distinct_classes",
+      "func": {
+        "name": "kpi_distinct_classes",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_kpi_distinct_pods",
+      "func": {
+        "name": "kpi_distinct_pods",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_by_workload",
+      "func": {
+        "name": "by_workload",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_by_target",
+      "func": {
+        "name": "by_target",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_findings",
+      "func": {
+        "name": "findings",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
+          }
         ]
       }
     }
@@ -42,79 +222,80 @@
   "widgets": [
     {
       "name": "Findings",
-      "position": { "x": 0, "y": 0, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_total_findings",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "pod", "variable": "pod" }
-        ]
+      "position": {
+        "x": 0,
+        "y": 0,
+        "w": 3,
+        "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Findings",
-        "stat": { "value": "total" }
-      }
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "g_kpi_total_findings"
     },
     {
       "name": "Total Hits",
-      "position": { "x": 3, "y": 0, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_total_hits",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "pod", "variable": "pod" }
-        ]
+      "position": {
+        "x": 3,
+        "y": 0,
+        "w": 3,
+        "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Total Hits",
-        "stat": { "value": "total" }
-      }
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "g_kpi_total_hits"
     },
     {
       "name": "Data Classes",
-      "position": { "x": 6, "y": 0, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_distinct_classes",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "pod", "variable": "pod" }
-        ]
+      "position": {
+        "x": 6,
+        "y": 0,
+        "w": 3,
+        "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Data Classes",
-        "stat": { "value": "total" }
-      }
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "g_kpi_distinct_classes"
     },
     {
       "name": "Affected Pods",
-      "position": { "x": 9, "y": 0, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_distinct_pods",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "pod", "variable": "pod" }
-        ]
+      "position": {
+        "x": 9,
+        "y": 0,
+        "w": 3,
+        "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Affected Pods",
-        "stat": { "value": "total" }
-      }
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "g_kpi_distinct_pods"
     },
     {
       "name": "Findings by Data Class",
-      "position": { "x": 0, "y": 1, "w": 6, "h": 3 },
+      "position": {
+        "x": 0,
+        "y": 1,
+        "w": 6,
+        "h": 3
+      },
       "globalFuncOutputName": "g_by_class",
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.BarChart",
@@ -124,13 +305,22 @@
           "stackBy": "part",
           "horizontal": true
         },
-        "xAxis": { "label": "Hits" },
-        "yAxis": { "label": "Data Class" }
+        "xAxis": {
+          "label": "Hits"
+        },
+        "yAxis": {
+          "label": "Data Class"
+        }
       }
     },
     {
       "name": "Breakdown by Data Class & Part",
-      "position": { "x": 6, "y": 1, "w": 6, "h": 3 },
+      "position": {
+        "x": 6,
+        "y": 1,
+        "w": 6,
+        "h": 3
+      },
       "globalFuncOutputName": "g_by_class",
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
@@ -138,51 +328,42 @@
     },
     {
       "name": "Breakdown by Namespace / Workload",
-      "position": { "x": 0, "y": 4, "w": 6, "h": 4 },
-      "func": {
-        "name": "by_workload",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "pod", "variable": "pod" }
-        ]
+      "position": {
+        "x": 0,
+        "y": 4,
+        "w": 6,
+        "h": 4
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_by_workload"
     },
     {
       "name": "Breakdown by Target & Field Part",
-      "position": { "x": 6, "y": 4, "w": 6, "h": 4 },
-      "func": {
-        "name": "by_target",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "pod", "variable": "pod" }
-        ]
+      "position": {
+        "x": 6,
+        "y": 4,
+        "w": 6,
+        "h": 4
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_by_target"
     },
     {
       "name": "Data Privacy Findings",
-      "position": { "x": 0, "y": 8, "w": 12, "h": 5 },
-      "func": {
-        "name": "findings",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "pod", "variable": "pod" }
-        ]
+      "position": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 5
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_findings"
     }
   ]
 }

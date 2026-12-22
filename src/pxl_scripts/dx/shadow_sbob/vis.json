@@ -4,7 +4,7 @@
       "name": "start_time",
       "type": "PX_STRING",
       "description": "Time window for alert events, rogue lifecycle, and shadow sessions.",
-      "defaultValue": "-6h"
+      "defaultValue": "-1h"
     },
     {
       "name": "clickhouse_dsn",
@@ -31,96 +31,420 @@
       "defaultValue": ""
     }
   ],
-  "globalFuncs": [],
-  "widgets": [
+  "globalFuncs": [
     {
-      "name": "Observed Items",
-      "position": { "x": 0, "y": 0, "w": 3, "h": 1 },
+      "outputName": "kpi_observed",
       "func": {
         "name": "kpi_observed",
         "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "workload", "variable": "workload" },
-          { "name": "container", "variable": "container" }
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
         ]
+      }
+    },
+    {
+      "outputName": "kpi_covered",
+      "func": {
+        "name": "kpi_covered",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_residual",
+      "func": {
+        "name": "kpi_residual",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_alerts",
+      "func": {
+        "name": "kpi_alerts",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "coverage_bars",
+      "func": {
+        "name": "coverage_bars",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "alerts_by_surface",
+      "func": {
+        "name": "alerts_by_surface",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "coverage_graph",
+      "func": {
+        "name": "coverage_graph",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "fragments",
+      "func": {
+        "name": "fragments",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "containers",
+      "func": {
+        "name": "containers",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "residual_detail",
+      "func": {
+        "name": "residual_detail",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "alert_detail",
+      "func": {
+        "name": "alert_detail",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "trust_anchors",
+      "func": {
+        "name": "trust_anchors",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    }
+  ],
+  "widgets": [
+    {
+      "name": "Observed Items",
+      "position": {
+        "x": 0,
+        "y": 0,
+        "w": 3,
+        "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Observed Shadow Items",
-        "stat": { "value": "total" }
-      }
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "kpi_observed"
     },
     {
       "name": "Bound SBoB Covered",
-      "position": { "x": 3, "y": 0, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_covered",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "workload", "variable": "workload" },
-          { "name": "container", "variable": "container" }
-        ]
+      "position": {
+        "x": 3,
+        "y": 0,
+        "w": 3,
+        "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Covered by Bound SBoB",
-        "stat": { "value": "total" }
-      }
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "kpi_covered"
     },
     {
       "name": "Uncovered Residual",
-      "position": { "x": 6, "y": 0, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_residual",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "workload", "variable": "workload" },
-          { "name": "container", "variable": "container" }
-        ]
+      "position": {
+        "x": 6,
+        "y": 0,
+        "w": 3,
+        "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Residual (No SBoB)",
-        "stat": { "value": "total" }
-      }
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "kpi_residual"
     },
     {
       "name": "Alert Events",
-      "position": { "x": 9, "y": 0, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_alerts",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "workload", "variable": "workload" },
-          { "name": "container", "variable": "container" }
-        ]
+      "position": {
+        "x": 9,
+        "y": 0,
+        "w": 3,
+        "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Alert Events in Window",
-        "stat": { "value": "total" }
-      }
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "kpi_alerts"
     },
     {
       "name": "Surface Coverage: Bound SBoB vs Residual",
-      "position": { "x": 0, "y": 1, "w": 6, "h": 3 },
-      "func": {
-        "name": "coverage_bars",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "workload", "variable": "workload" },
-          { "name": "container", "variable": "container" }
-        ]
+      "position": {
+        "x": 0,
+        "y": 1,
+        "w": 6,
+        "h": 3
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.BarChart",
@@ -130,22 +454,22 @@
           "stackBy": "bucket",
           "horizontal": true
         },
-        "xAxis": { "label": "Unique items" },
-        "yAxis": { "label": "Surface" }
-      }
+        "xAxis": {
+          "label": "Unique items"
+        },
+        "yAxis": {
+          "label": "Surface"
+        }
+      },
+      "globalFuncOutputName": "coverage_bars"
     },
     {
       "name": "Alerts by Surface and Rule",
-      "position": { "x": 6, "y": 1, "w": 6, "h": 3 },
-      "func": {
-        "name": "alerts_by_surface",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "workload", "variable": "workload" },
-          { "name": "container", "variable": "container" }
-        ]
+      "position": {
+        "x": 6,
+        "y": 1,
+        "w": 6,
+        "h": 3
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.BarChart",
@@ -155,22 +479,22 @@
           "stackBy": "RuleID",
           "horizontal": true
         },
-        "xAxis": { "label": "Alert events" },
-        "yAxis": { "label": "Surface" }
-      }
+        "xAxis": {
+          "label": "Alert events"
+        },
+        "yAxis": {
+          "label": "Surface"
+        }
+      },
+      "globalFuncOutputName": "alerts_by_surface"
     },
     {
       "name": "Shadow to Fragment and Alert Map",
-      "position": { "x": 0, "y": 4, "w": 7, "h": 4 },
-      "func": {
-        "name": "coverage_graph",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "workload", "variable": "workload" },
-          { "name": "container", "variable": "container" }
-        ]
+      "position": {
+        "x": 0,
+        "y": 4,
+        "w": 7,
+        "h": 4
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Graph",
@@ -181,81 +505,80 @@
         "edgeWeightColumn": "weight",
         "edgeColorColumn": "weight",
         "edgeLabelColumn": "relation",
-        "edgeHoverInfo": ["from_entity", "to_entity", "relation", "weight"],
+        "edgeHoverInfo": [
+          "from_entity",
+          "to_entity",
+          "relation",
+          "weight"
+        ],
         "edgeLength": 260
-      }
+      },
+      "globalFuncOutputName": "coverage_graph"
     },
     {
       "name": "Fragments and Bound SBoBs",
-      "position": { "x": 7, "y": 4, "w": 5, "h": 4 },
-      "func": {
-        "name": "fragments",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "workload", "variable": "workload" },
-          { "name": "container", "variable": "container" }
-        ]
+      "position": {
+        "x": 7,
+        "y": 4,
+        "w": 5,
+        "h": 4
       },
-      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "fragments"
     },
     {
       "name": "Containers: Shadow vs SBoB",
-      "position": { "x": 0, "y": 8, "w": 12, "h": 3 },
-      "func": {
-        "name": "containers",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "workload", "variable": "workload" },
-          { "name": "container", "variable": "container" }
-        ]
+      "position": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 3
       },
-      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "containers"
     },
     {
       "name": "Residual Detail (Shadow Only)",
-      "position": { "x": 0, "y": 11, "w": 6, "h": 3 },
-      "func": {
-        "name": "residual_detail",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "workload", "variable": "workload" },
-          { "name": "container", "variable": "container" }
-        ]
+      "position": {
+        "x": 0,
+        "y": 11,
+        "w": 6,
+        "h": 3
       },
-      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "residual_detail"
     },
     {
       "name": "Alert Detail",
-      "position": { "x": 6, "y": 11, "w": 6, "h": 3 },
-      "func": {
-        "name": "alert_detail",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "workload", "variable": "workload" },
-          { "name": "container", "variable": "container" }
-        ]
+      "position": {
+        "x": 6,
+        "y": 11,
+        "w": 6,
+        "h": 3
       },
-      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "alert_detail"
     },
     {
       "name": "Trust Anchors",
-      "position": { "x": 0, "y": 14, "w": 12, "h": 2 },
-      "func": {
-        "name": "trust_anchors",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" }
-        ]
+      "position": {
+        "x": 0,
+        "y": 14,
+        "w": 12,
+        "h": 2
       },
-      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "trust_anchors"
     }
   ]
 }

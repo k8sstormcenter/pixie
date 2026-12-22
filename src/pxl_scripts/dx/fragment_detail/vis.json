@@ -37,95 +37,356 @@
       "defaultValue": ""
     }
   ],
-  "globalFuncs": [],
-  "widgets": [
+  "globalFuncs": [
     {
-      "name": "Total Lines",
-      "position": { "x": 0, "y": 0, "w": 3, "h": 1 },
+      "outputName": "kpi_total",
       "func": {
         "name": "kpi_total",
         "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "fragment_name", "variable": "fragment_name" },
-          { "name": "frag_class", "variable": "frag_class" },
-          { "name": "surface", "variable": "surface" }
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "fragment_name",
+            "variable": "fragment_name"
+          },
+          {
+            "name": "frag_class",
+            "variable": "frag_class"
+          },
+          {
+            "name": "surface",
+            "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
+          }
         ]
+      }
+    },
+    {
+      "outputName": "kpi_bound",
+      "func": {
+        "name": "kpi_bound",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "fragment_name",
+            "variable": "fragment_name"
+          },
+          {
+            "name": "frag_class",
+            "variable": "frag_class"
+          },
+          {
+            "name": "surface",
+            "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_residual",
+      "func": {
+        "name": "kpi_residual",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "fragment_name",
+            "variable": "fragment_name"
+          },
+          {
+            "name": "frag_class",
+            "variable": "frag_class"
+          },
+          {
+            "name": "surface",
+            "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_signed",
+      "func": {
+        "name": "kpi_signed",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "fragment_name",
+            "variable": "fragment_name"
+          },
+          {
+            "name": "frag_class",
+            "variable": "frag_class"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "split_bars",
+      "func": {
+        "name": "split_bars",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "fragment_name",
+            "variable": "fragment_name"
+          },
+          {
+            "name": "frag_class",
+            "variable": "frag_class"
+          },
+          {
+            "name": "surface",
+            "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "surface_split",
+      "func": {
+        "name": "surface_split",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "fragment_name",
+            "variable": "fragment_name"
+          },
+          {
+            "name": "frag_class",
+            "variable": "frag_class"
+          },
+          {
+            "name": "surface",
+            "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "metadata",
+      "func": {
+        "name": "metadata",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "fragment_name",
+            "variable": "fragment_name"
+          },
+          {
+            "name": "frag_class",
+            "variable": "frag_class"
+          },
+          {
+            "name": "surface",
+            "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "fragment_lines",
+      "func": {
+        "name": "fragment_lines",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "fragment_name",
+            "variable": "fragment_name"
+          },
+          {
+            "name": "frag_class",
+            "variable": "frag_class"
+          },
+          {
+            "name": "surface",
+            "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "trust_rules",
+      "func": {
+        "name": "trust_rules",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "fragment_name",
+            "variable": "fragment_name"
+          },
+          {
+            "name": "frag_class",
+            "variable": "frag_class"
+          }
+        ]
+      }
+    }
+  ],
+  "widgets": [
+    {
+      "name": "Total Lines",
+      "position": {
+        "x": 0,
+        "y": 0,
+        "w": 3,
+        "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Total Lines",
-        "stat": { "value": "total" }
-      }
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "kpi_total"
     },
     {
       "name": "Bound Lines",
-      "position": { "x": 3, "y": 0, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_bound",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "fragment_name", "variable": "fragment_name" },
-          { "name": "frag_class", "variable": "frag_class" },
-          { "name": "surface", "variable": "surface" }
-        ]
+      "position": {
+        "x": 3,
+        "y": 0,
+        "w": 3,
+        "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Bound (Covered by SBoB)",
-        "stat": { "value": "total" }
-      }
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "kpi_bound"
     },
     {
       "name": "Residual Lines",
-      "position": { "x": 6, "y": 0, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_residual",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "fragment_name", "variable": "fragment_name" },
-          { "name": "frag_class", "variable": "frag_class" },
-          { "name": "surface", "variable": "surface" }
-        ]
+      "position": {
+        "x": 6,
+        "y": 0,
+        "w": 3,
+        "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Residual (Not Covered)",
-        "stat": { "value": "total" }
-      }
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "kpi_residual"
     },
     {
       "name": "Signed Fragments",
-      "position": { "x": 9, "y": 0, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_signed",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "fragment_name", "variable": "fragment_name" },
-          { "name": "frag_class", "variable": "frag_class" }
-        ]
+      "position": {
+        "x": 9,
+        "y": 0,
+        "w": 3,
+        "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Signed",
-        "stat": { "value": "total" }
-      }
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "kpi_signed"
     },
     {
       "name": "Fragment Split: Bound vs Residual",
-      "position": { "x": 0, "y": 1, "w": 6, "h": 3 },
-      "func": {
-        "name": "split_bars",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "fragment_name", "variable": "fragment_name" },
-          { "name": "frag_class", "variable": "frag_class" },
-          { "name": "surface", "variable": "surface" }
-        ]
+      "position": {
+        "x": 0,
+        "y": 1,
+        "w": 6,
+        "h": 3
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.BarChart",
@@ -135,69 +396,66 @@
           "stackBy": "bucket",
           "horizontal": true
         },
-        "xAxis": { "label": "Lines" },
-        "yAxis": { "label": "Surface" }
-      }
+        "xAxis": {
+          "label": "Lines"
+        },
+        "yAxis": {
+          "label": "Surface"
+        }
+      },
+      "globalFuncOutputName": "split_bars"
     },
     {
       "name": "Surface Split Table",
-      "position": { "x": 6, "y": 1, "w": 6, "h": 3 },
-      "func": {
-        "name": "surface_split",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "fragment_name", "variable": "fragment_name" },
-          { "name": "frag_class", "variable": "frag_class" },
-          { "name": "surface", "variable": "surface" }
-        ]
+      "position": {
+        "x": 6,
+        "y": 1,
+        "w": 6,
+        "h": 3
       },
-      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "surface_split"
     },
     {
       "name": "Fragment Metadata",
-      "position": { "x": 0, "y": 4, "w": 12, "h": 2 },
-      "func": {
-        "name": "metadata",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "fragment_name", "variable": "fragment_name" },
-          { "name": "frag_class", "variable": "frag_class" },
-          { "name": "surface", "variable": "surface" }
-        ]
+      "position": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 2
       },
-      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "metadata"
     },
     {
       "name": "Fragment Lines (Bound vs Residual)",
-      "position": { "x": 0, "y": 6, "w": 12, "h": 7 },
-      "func": {
-        "name": "fragment_lines",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "fragment_name", "variable": "fragment_name" },
-          { "name": "frag_class", "variable": "frag_class" },
-          { "name": "surface", "variable": "surface" },
-          { "name": "status", "variable": "status" }
-        ]
+      "position": {
+        "x": 0,
+        "y": 6,
+        "w": 12,
+        "h": 7
       },
-      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "fragment_lines"
     },
     {
       "name": "Trust Rules for Fragment Class",
-      "position": { "x": 0, "y": 13, "w": 12, "h": 2 },
-      "func": {
-        "name": "trust_rules",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "fragment_name", "variable": "fragment_name" },
-          { "name": "frag_class", "variable": "frag_class" }
-        ]
+      "position": {
+        "x": 0,
+        "y": 13,
+        "w": 12,
+        "h": 2
       },
-      "displaySpec": { "@type": "types.px.dev/px.vispb.Table" }
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "trust_rules"
     }
   ]
 }

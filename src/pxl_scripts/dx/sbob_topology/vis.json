@@ -4,7 +4,7 @@
       "name": "start_time",
       "type": "PX_STRING",
       "description": "Relative start time for observed multi-protocol flows.",
-      "defaultValue": "-6h"
+      "defaultValue": "-1h"
     },
     {
       "name": "clickhouse_dsn",
@@ -19,11 +19,9 @@
       "defaultValue": ""
     }
   ],
-  "globalFuncs": [],
-  "widgets": [
+  "globalFuncs": [
     {
-      "name": "Observed Flows",
-      "position": { "x": 0, "y": 7, "w": 3, "h": 1 },
+      "outputName": "kpi_observed",
       "func": {
         "name": "kpi_observed",
         "args": [
@@ -31,7 +29,80 @@
           { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
           { "name": "namespace", "variable": "namespace" }
         ]
-      },
+      }
+    },
+    {
+      "outputName": "kpi_protocols",
+      "func": {
+        "name": "kpi_protocols",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "namespace", "variable": "namespace" }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_nodes",
+      "func": {
+        "name": "kpi_nodes",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "namespace", "variable": "namespace" }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_sbobs",
+      "func": {
+        "name": "kpi_sbobs",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "namespace", "variable": "namespace" }
+        ]
+      }
+    },
+    {
+      "outputName": "topology",
+      "func": {
+        "name": "topology",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "namespace", "variable": "namespace" }
+        ]
+      }
+    },
+    {
+      "outputName": "edge_table",
+      "func": {
+        "name": "edge_table",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "namespace", "variable": "namespace" }
+        ]
+      }
+    },
+    {
+      "outputName": "bound_sbobs",
+      "func": {
+        "name": "bound_sbobs",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "namespace", "variable": "namespace" }
+        ]
+      }
+    }
+  ],
+  "widgets": [
+    {
+      "name": "Observed Flows",
+      "position": { "x": 0, "y": 7, "w": 3, "h": 1 },
+      "globalFuncOutputName": "kpi_observed",
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Observed Flows",
@@ -41,14 +112,7 @@
     {
       "name": "Protocols Seen",
       "position": { "x": 3, "y": 7, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_protocols",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" }
-        ]
-      },
+      "globalFuncOutputName": "kpi_protocols",
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Protocols Seen",
@@ -58,14 +122,7 @@
     {
       "name": "Node-Level Flows",
       "position": { "x": 6, "y": 7, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_nodes",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" }
-        ]
-      },
+      "globalFuncOutputName": "kpi_nodes",
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Node-Level Flows",
@@ -75,14 +132,7 @@
     {
       "name": "Bound SBoBs",
       "position": { "x": 9, "y": 7, "w": 3, "h": 1 },
-      "func": {
-        "name": "kpi_sbobs",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" }
-        ]
-      },
+      "globalFuncOutputName": "kpi_sbobs",
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Bound SBoB Fragments",
@@ -92,14 +142,7 @@
     {
       "name": "SBoB Admission Topology (All Protocols)",
       "position": { "x": 0, "y": 0, "w": 12, "h": 7 },
-      "func": {
-        "name": "topology",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" }
-        ]
-      },
+      "globalFuncOutputName": "topology",
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
       }
@@ -107,14 +150,7 @@
     {
       "name": "Observed Flows (All Protocols)",
       "position": { "x": 0, "y": 8, "w": 12, "h": 4 },
-      "func": {
-        "name": "edge_table",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" }
-        ]
-      },
+      "globalFuncOutputName": "edge_table",
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
       }
@@ -122,14 +158,7 @@
     {
       "name": "Bound SBoB Admission Declarations",
       "position": { "x": 0, "y": 12, "w": 12, "h": 3 },
-      "func": {
-        "name": "bound_sbobs",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" }
-        ]
-      },
+      "globalFuncOutputName": "bound_sbobs",
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
       }

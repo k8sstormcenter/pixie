@@ -69,11 +69,9 @@
           }
         ]
       }
-    }
-  ],
-  "widgets": [
+    },
     {
-      "name": "Per pod",
+      "outputName": "g_by_pod",
       "func": {
         "name": "by_pod",
         "args": [
@@ -90,33 +88,14 @@
             "variable": "table"
           },
           {
-            "name": "orders_table",
-            "variable": "orders_table"
-          },
-          {
             "name": "pod",
             "variable": "pod"
           }
         ]
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
-      },
-      "position": {
-        "x": 0,
-        "y": 0,
-        "w": 12,
-        "h": 2
       }
     },
     {
-      "name": "Who found it \u2014 summary",
-      "position": {
-        "x": 0,
-        "y": 2,
-        "w": 12,
-        "h": 2
-      },
+      "outputName": "g_who_found_summary",
       "func": {
         "name": "who_found_summary",
         "args": [
@@ -135,21 +114,16 @@
           {
             "name": "attack_pods",
             "variable": "attack_pods"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
           }
         ]
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
       }
     },
     {
-      "name": "Who found it, per suspicion",
-      "position": {
-        "x": 0,
-        "y": 4,
-        "w": 12,
-        "h": 5
-      },
+      "outputName": "g_who_found",
       "func": {
         "name": "who_found",
         "args": [
@@ -168,15 +142,16 @@
           {
             "name": "attack_pods",
             "variable": "attack_pods"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
           }
         ]
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
       }
     },
     {
-      "name": "Detection matrix (needs attack_pods)",
+      "outputName": "g_matrix",
       "func": {
         "name": "matrix",
         "args": [
@@ -195,21 +170,16 @@
           {
             "name": "attack_pods",
             "variable": "attack_pods"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
           }
         ]
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
-      },
-      "position": {
-        "x": 0,
-        "y": 9,
-        "w": 12,
-        "h": 2
       }
     },
     {
-      "name": "Matrix per suspicion",
+      "outputName": "g_matrix_by_suspicion",
       "func": {
         "name": "matrix_by_suspicion",
         "args": [
@@ -228,34 +198,16 @@
           {
             "name": "attack_pods",
             "variable": "attack_pods"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
           }
         ]
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
-      },
-      "position": {
-        "x": 0,
-        "y": 11,
-        "w": 6,
-        "h": 2
       }
     },
     {
-      "name": "Alerts scored against the KPI",
-      "globalFuncOutputName": "g_alerts",
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
-      },
-      "position": {
-        "x": 0,
-        "y": 13,
-        "w": 12,
-        "h": 4
-      }
-    },
-    {
-      "name": "Per suspicion",
+      "outputName": "g_by_suspicion",
       "func": {
         "name": "by_suspicion",
         "args": [
@@ -276,19 +228,10 @@
             "variable": "pod"
           }
         ]
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
-      },
-      "position": {
-        "x": 0,
-        "y": 17,
-        "w": 6,
-        "h": 3
       }
     },
     {
-      "name": "Unmatched alerts by rule",
+      "outputName": "g_unmatched_by_rule",
       "func": {
         "name": "unmatched_by_rule",
         "args": [
@@ -313,19 +256,10 @@
             "variable": "pod"
           }
         ]
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
-      },
-      "position": {
-        "x": 6,
-        "y": 17,
-        "w": 6,
-        "h": 3
       }
     },
     {
-      "name": "Parts proven per evaluation",
+      "outputName": "g_parts",
       "func": {
         "name": "parts",
         "args": [
@@ -346,7 +280,116 @@
             "variable": "pod"
           }
         ]
+      }
+    }
+  ],
+  "widgets": [
+    {
+      "name": "Per pod",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
       },
+      "position": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 2
+      },
+      "globalFuncOutputName": "g_by_pod"
+    },
+    {
+      "name": "Who found it \u2014 summary",
+      "position": {
+        "x": 0,
+        "y": 2,
+        "w": 12,
+        "h": 2
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "g_who_found_summary"
+    },
+    {
+      "name": "Who found it, per suspicion",
+      "position": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 5
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "g_who_found"
+    },
+    {
+      "name": "Detection matrix (needs attack_pods)",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "position": {
+        "x": 0,
+        "y": 9,
+        "w": 12,
+        "h": 2
+      },
+      "globalFuncOutputName": "g_matrix"
+    },
+    {
+      "name": "Matrix per suspicion",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "position": {
+        "x": 0,
+        "y": 11,
+        "w": 6,
+        "h": 2
+      },
+      "globalFuncOutputName": "g_matrix_by_suspicion"
+    },
+    {
+      "name": "Alerts scored against the KPI",
+      "globalFuncOutputName": "g_alerts",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "position": {
+        "x": 0,
+        "y": 13,
+        "w": 12,
+        "h": 4
+      }
+    },
+    {
+      "name": "Per suspicion",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "position": {
+        "x": 0,
+        "y": 17,
+        "w": 6,
+        "h": 3
+      },
+      "globalFuncOutputName": "g_by_suspicion"
+    },
+    {
+      "name": "Unmatched alerts by rule",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "position": {
+        "x": 6,
+        "y": 17,
+        "w": 6,
+        "h": 3
+      },
+      "globalFuncOutputName": "g_unmatched_by_rule"
+    },
+    {
+      "name": "Parts proven per evaluation",
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
       },
@@ -355,7 +398,8 @@
         "y": 23,
         "w": 12,
         "h": 4
-      }
+      },
+      "globalFuncOutputName": "g_parts"
     }
   ]
 }

@@ -16,15 +16,23 @@ To update this README, run `make update_readme` in this directory.
 - bpftrace/[tcp_drops](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/tcp_drops): Shows TCP drop counts in the cluster.
 - bpftrace/[tcp_retransmits](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/tcp_retransmits): Shows TCP retransmission counts in the cluster.
 - dx/[dns_resolve](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/dns_resolve): SOC DNS Resolution
-- dx/[evidence_graph](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/evidence_graph): SOC Evidence Graph
 - dx/[external_contacts](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/external_contacts): External contacts
+- dx/[fragment_detail](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/fragment_detail): Full content of a selected host or container fragment split into bound and residual
 - dx/[fullchain](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/fullchain): SOC Full-Chain
+- dx/[kpi_case](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kpi_case): SOC KPI Cases
+- dx/[kpi_proof](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kpi_proof): SOC KPI Proof
 - dx/[kube_api](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kube_api): Shows the requests served by the Kubernetes API server and the kubelets.
 - dx/[p2_privacy](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/p2_privacy): P2 Data Privacy findings breakdown by data class, workload, and target connection part
 - dx/[process_forest](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/process_forest): SOC Process Forest
+- dx/[profile_compare](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/profile_compare): Authored profiles beside learned ones, and the difference between them
 - dx/[profile_coverage](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/profile_coverage): Profile coverage
+- dx/[proof_coverage](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/proof_coverage): SOC Proof Coverage
 - dx/[rogue_state](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/rogue_state): Rogue state
+- dx/[rule_detail](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/rule_detail): Runtime rule definitions from the rules CRD with live alert volume
+- dx/[sbob_topology](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/sbob_topology): All-protocol network topology across workloads, jobs, and nodes overlaid with bound SBoB egress and ingress fragments
+- dx/[shadow_fragments](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/shadow_fragments): Fragment breakdown across host (kernel, runtime, custom, packages) and container (admission, base, overlay, runtime, bound SBoB) layers.
 - dx/[shadow_profiles](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/shadow_profiles): Shadow profiles
+- dx/[shadow_sbob](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/shadow_sbob): Per-container shadow activity, alerts, bound SBoB and fragment coverage, and uncovered residual.
 - dx/[shadow_trace](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/shadow_trace): SOC Shadow Trace
 - dx/[signatures](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/signatures): Signatures
 - dx/[tls_handshakes](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/tls_handshakes): Shows the TLS version, cipher suite and key-exchange group negotiated on each connection.

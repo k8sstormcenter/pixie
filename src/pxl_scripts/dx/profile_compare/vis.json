@@ -25,16 +25,9 @@
       "defaultValue": ""
     }
   ],
-  "globalFuncs": [],
-  "widgets": [
+  "globalFuncs": [
     {
-      "name": "Profiles by pairing and baseline (learned_only is not ungoverned)",
-      "position": {
-        "x": 0,
-        "y": 0,
-        "w": 6,
-        "h": 3
-      },
+      "outputName": "pairings",
       "func": {
         "name": "pairings",
         "args": [
@@ -45,21 +38,20 @@
           {
             "name": "clickhouse_dsn",
             "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "pairing",
+            "variable": "pairing"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
           }
         ]
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
       }
     },
     {
-      "name": "Mirror freshness",
-      "position": {
-        "x": 6,
-        "y": 0,
-        "w": 6,
-        "h": 3
-      },
+      "outputName": "freshness",
       "func": {
         "name": "freshness",
         "args": [
@@ -70,21 +62,20 @@
           {
             "name": "clickhouse_dsn",
             "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "pairing",
+            "variable": "pairing"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
           }
         ]
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
       }
     },
     {
-      "name": "Profiles \u2014 size of the difference",
-      "position": {
-        "x": 0,
-        "y": 3,
-        "w": 12,
-        "h": 4
-      },
+      "outputName": "profiles",
       "func": {
         "name": "profiles",
         "args": [
@@ -105,19 +96,10 @@
             "variable": "workload"
           }
         ]
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
       }
     },
     {
-      "name": "Divergence \u2014 in shadow not in SBoB, and in SBoB not seen",
-      "position": {
-        "x": 0,
-        "y": 7,
-        "w": 12,
-        "h": 5
-      },
+      "outputName": "divergence",
       "func": {
         "name": "divergence",
         "args": [
@@ -138,10 +120,61 @@
             "variable": "workload"
           }
         ]
+      }
+    }
+  ],
+  "widgets": [
+    {
+      "name": "Profiles by pairing and baseline (learned_only is not ungoverned)",
+      "position": {
+        "x": 0,
+        "y": 0,
+        "w": 6,
+        "h": 3
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "pairings"
+    },
+    {
+      "name": "Mirror freshness",
+      "position": {
+        "x": 6,
+        "y": 0,
+        "w": 6,
+        "h": 3
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "freshness"
+    },
+    {
+      "name": "Profiles — size of the difference",
+      "position": {
+        "x": 0,
+        "y": 3,
+        "w": 12,
+        "h": 4
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "profiles"
+    },
+    {
+      "name": "Divergence — in shadow not in SBoB, and in SBoB not seen",
+      "position": {
+        "x": 0,
+        "y": 7,
+        "w": 12,
+        "h": 5
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "divergence"
     }
   ]
 }

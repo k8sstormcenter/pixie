@@ -58,7 +58,13 @@ def _fragment_class(kind, workload_container):
 
 
 def _learned(clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    df = px.DataFrame(
+        'dx_profiles__latest',
+        select=['kind', 'namespace', 'workload_name', 'workload_kind', 'workload_container', 'row_time', 'name',
+                'execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
     df = df[df.kind == 'learned']
     df = df[px.contains(df.namespace, namespace)]
     df = df[px.contains(df.workload_name, workload)]
@@ -90,7 +96,13 @@ def _learned(clickhouse_dsn: str, namespace: str, workload: str, container: str)
 
 
 def _user_sbobs(clickhouse_dsn: str):
-    df = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    df = px.DataFrame(
+        'dx_profiles__latest',
+        select=['kind', 'namespace', 'name', 'signed',
+                'execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
     df = df[df.kind == 'user']
     df.u_exec_n = _count_delim(df.execs, '\n')
     df.u_open_n = _count_delim(df.opens, '\n')
@@ -105,7 +117,13 @@ def _user_sbobs(clickhouse_dsn: str):
 
 
 def _fragments(clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    df = px.DataFrame(
+        'dx_profiles__latest',
+        select=['kind', 'namespace', 'workload_name', 'name', 'workload_container', 'signed',
+                'execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
     df = df[df.kind != 'learned']
     df = df[px.contains(df.namespace, namespace)]
     df = df[px.contains(df.workload_name, workload) or px.contains(df.name, workload)]
@@ -122,7 +140,15 @@ def _fragments(clickhouse_dsn: str, namespace: str, workload: str, container: st
 
 
 def _compare(clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = px.DataFrame('dx_profiles__compare', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    df = px.DataFrame(
+        'dx_profiles__compare',
+        select=['pairing', 'namespace', 'workload', 'workload_container', 'row_time', 'learned_name', 'sbob_name',
+                'completion', 'status', 'signed', 'only_in_shadow_execs', 'only_in_shadow_opens',
+                'only_in_shadow_egress', 'only_in_shadow_ingress', 'only_in_shadow_syscalls',
+                'only_in_shadow_capabilities'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
     df = df[df.pairing != 'sbob_only']
     df = df[px.contains(df.namespace, namespace)]
     df = df[px.contains(df.workload, workload)]
@@ -223,7 +249,12 @@ def _paired_surface(clickhouse_dsn: str, namespace: str, workload: str, containe
 
 
 def _alerts(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = px.DataFrame('kubescape_logs', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = px.DataFrame(
+        'kubescape_logs',
+        select=['RuleID', 'RuntimeK8sDetails', 'BaseRuntimeMetadata', 'RuntimeProcessDetails', 'message'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+    )
     df.namespace = px.pluck(df.RuntimeK8sDetails, 'namespace')
     df.pod = px.pluck(df.RuntimeK8sDetails, 'podName')
     df.container = px.pluck(df.RuntimeK8sDetails, 'containerName')
@@ -302,7 +333,12 @@ def coverage_bars(start_time: str, clickhouse_dsn: str, namespace: str, workload
 def alerts_by_surface(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
     df = _alerts(start_time, clickhouse_dsn, namespace, workload, container)
     agg = df.groupby(['surface', 'RuleID']).agg(alerts=('RuleID', px.count))
-    seed = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW).head(1)
+    seed = px.DataFrame(
+        'dx_profiles__meta',
+        select=['name'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    ).head(1)
     seed.surface = 'egress'
     seed.RuleID = 'R0011'
     seed.alerts = 0
@@ -384,7 +420,12 @@ def containers(start_time: str, clickhouse_dsn: str, namespace: str, workload: s
         right_on=['namespace', 'workload', 'container'],
         suffixes=['', '_a'],
     )
-    rogue_all = px.DataFrame('kubescape_rogue_lifecycle', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    rogue_all = px.DataFrame(
+        'kubescape_rogue_lifecycle',
+        select=['namespace', 'container_name', 'row_time', 'phase'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+    )
     rogue_last = rogue_all.groupby(['namespace', 'container_name']).agg(row_time=('row_time', px.max))
     rogue = rogue_all.merge(
         rogue_last,
@@ -401,7 +442,12 @@ def containers(start_time: str, clickhouse_dsn: str, namespace: str, workload: s
         right_on=['namespace', 'container_name'],
         suffixes=['', '_rg'],
     )
-    tr = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    tr = px.DataFrame(
+        'dx_shadow__trace',
+        select=['namespace', 'workload_name', 'container', 'shadow_id', 'rogue_state'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+    )
     tr = tr.groupby(['namespace', 'workload_name', 'container']).agg(
         sessions=('shadow_id', px.count),
         shadow_state=('rogue_state', px.any),
@@ -483,6 +529,20 @@ def alert_detail(start_time: str, clickhouse_dsn: str, namespace: str, workload:
                'pod', 'comm', 'message']]
 
 
-def trust_anchors(start_time: str, clickhouse_dsn: str):
-    df = px.DataFrame('dx_trust__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
-    return df[['class', 'signer_key', 'allowed_paths']]
+def trust_anchors(start_time: str, clickhouse_dsn: str, namespace: str, workload: str,
+                  container: str):
+    sel = _fragments(clickhouse_dsn, namespace, workload, container)
+    classes = sel.groupby('frag_class').agg(profiles=('name', px.count))
+    df = px.DataFrame(
+        'dx_trust__latest',
+        select=['class', 'signer_key', 'allowed_paths'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
+    return df.merge(
+        classes,
+        how='inner',
+        left_on=['class'],
+        right_on=['frag_class'],
+        suffixes=['', '_c'],
+    )[['class', 'signer_key', 'allowed_paths']]

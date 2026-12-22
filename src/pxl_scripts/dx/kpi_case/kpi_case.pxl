@@ -34,7 +34,7 @@ def _alert(start_time: str, clickhouse_dsn: str, logs_table: str, keys):
     raw = px.DataFrame(logs_table, clickhouse_dsn=clickhouse_dsn, start_time=start_time)
     raw = raw[raw.event_time >= px.now() + px.parse_duration(start_time)]
     raw.uid = px.pluck(raw.BaseRuntimeMetadata, 'uniqueID')
-    raw.ns = px.pluck(raw.RuntimeK8sDetails, 'podNamespace')
+    raw.ns = px.pluck(raw.RuntimeK8sDetails, 'namespace')
     raw.pn = px.pluck(raw.RuntimeK8sDetails, 'podName')
     raw.pod = raw.ns + '/' + raw.pn
     raw = raw[['event_time', 'uid', 'pod', 'RuleID', 'message', 'hostname', 'BaseRuntimeMetadata',
@@ -57,7 +57,7 @@ def alerts(start_time: str, end_time: str, clickhouse_dsn: str, logs_table: str,
     raw = raw[raw.event_time >= px.now() + px.parse_duration(start_time)]
     raw = raw[raw.event_time <= px.now() + px.parse_duration(end_time)]
     raw.uid = px.pluck(raw.BaseRuntimeMetadata, 'uniqueID')
-    raw.ns = px.pluck(raw.RuntimeK8sDetails, 'podNamespace')
+    raw.ns = px.pluck(raw.RuntimeK8sDetails, 'namespace')
     raw.pn = px.pluck(raw.RuntimeK8sDetails, 'podName')
     raw.pod = raw.ns + '/' + raw.pn
     raw = raw[px.contains(raw.pod, pod)]
@@ -120,8 +120,7 @@ def cases(start_time: str, end_time: str, clickhouse_dsn: str, case_table: str, 
                                    df.alert_rule + ' ' + df.alert_text, df.alert_full))
     df.pod_name = px.script_reference(px.Pod(df.pod), 'dx/kpi_proof', {
         'start_time': start_time, 'attack_pods': df.pod, 'pod': df.pod})
-    df.order = px.script_reference(df.order_id, 'dx/evidence_graph', {
-        'start_time': start_time, 'order_id': df.order_id})
+    df.order = df.order_id
     df.forest = px.script_reference('forest', 'dx/process_forest', {
         'start_time': start_time, 'namespace': '', 'pod': df.pod, 'comm': '', 'scope': 'pods'})
     df.dns = px.script_reference('dns', 'px/dns_data', {

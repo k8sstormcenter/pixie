@@ -102,11 +102,11 @@ spec:
         readinessProbe:
           httpGet:
             scheme: HTTPS
-            path: /healthz
+            path: /readyz
             port: 50400
-          initialDelaySeconds: 30
-          failureThreshold: 5
-          periodSeconds: 10
+          initialDelaySeconds: 0
+          periodSeconds: 1
+          failureThreshold: 3
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:

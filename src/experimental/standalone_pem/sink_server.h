@@ -18,12 +18,13 @@
 
 #pragma once
 
-#include <absl/container/flat_hash_map.h>
 #include <grpcpp/grpcpp.h>
+
 #include <algorithm>
 #include <memory>
-#include <queue>
 #include <string>
+
+#include <absl/container/flat_hash_map.h>
 
 #include "src/api/proto/vizierpb/vizierapi.pb.h"
 #include "src/carnot/carnotpb/carnot.grpc.pb.h"
@@ -39,11 +40,11 @@ namespace agent {
 
 using QueryExecStats = carnotpb::TransferResultChunkRequest_QueryExecutionAndTimingInfo;
 
-// This class provides a local GRPC server to receive results Carnot for the standalone PEM.
+// This class provides a local GRPC server to receive results from Carnot for the standalone PEM.
 // It is then responsible for forwarding the results to the proper consumer stream.
 class StandaloneResultSinkServer final : public carnotpb::ResultSinkService::Service {
  public:
-  // Implements the TransferResultChunkAPI of ResultSinkService.
+  // Implements the TransferResultChunk API of ResultSinkService.
   ::grpc::Status TransferResultChunk(
       ::grpc::ServerContext*,
       ::grpc::ServerReader<::px::carnotpb::TransferResultChunkRequest>* reader,
@@ -115,9 +116,14 @@ class StandaloneGRPCResultSinkServer {
     builder.RegisterService(&result_sink_server_);
     grpc_server_ = builder.BuildAndStart();
     CHECK(grpc_server_ != nullptr);
+
+    grpc::ChannelArguments args;
+    inproc_channel_ = grpc_server_->InProcessChannel(args);
+    CHECK(inproc_channel_ != nullptr);
   }
 
   ~StandaloneGRPCResultSinkServer() {
+    inproc_channel_.reset();
     if (grpc_server_) {
       grpc_server_->Shutdown();
     }
@@ -125,8 +131,7 @@ class StandaloneGRPCResultSinkServer {
 
   std::unique_ptr<carnotpb::ResultSinkService::StubInterface> StubGenerator(
       const std::string&) const {
-    grpc::ChannelArguments args;
-    return px::carnotpb::ResultSinkService::NewStub(grpc_server_->InProcessChannel(args));
+    return px::carnotpb::ResultSinkService::NewStub(inproc_channel_);
   }
 
   void AddConsumer(sole::uuid query_id,
@@ -136,6 +141,7 @@ class StandaloneGRPCResultSinkServer {
 
  private:
   std::unique_ptr<grpc::Server> grpc_server_;
+  std::shared_ptr<grpc::Channel> inproc_channel_;
   StandaloneResultSinkServer result_sink_server_;
 };
 

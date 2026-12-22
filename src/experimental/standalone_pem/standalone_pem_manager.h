@@ -88,6 +88,8 @@ class StandalonePEMManager : public BaseManager {
   std::unique_ptr<px::md::AgentMetadataStateManager> mds_manager_;
   // The timer to manage metadata updates.
   px::event::TimerUPtr metadata_update_timer_;
+  // The timer to periodically update the system clock converter.
+  px::event::TimerUPtr clock_converter_timer_;
 
   // Tracepoints
   std::unique_ptr<TracepointManager> tracepoint_manager_;

@@ -22,6 +22,9 @@
 
 #include "src/vizier/services/agent/shared/manager/manager.h"
 
+DECLARE_int32(agent_reg_max_wait_ms);
+DECLARE_int32(agent_reg_max_retries);
+
 namespace px {
 namespace vizier {
 namespace agent {
@@ -44,7 +47,7 @@ class RegistrationHandler : public Manager::MessageHandler {
   void ReregisterAgent() { return RegisterAgent(/*reregister*/ true); }
 
  private:
-  void RegisterAgent(bool reregister);
+  void RegisterAgent(bool reregister, int32_t retry_attempt = 0);
   Status DispatchRegistration();
 
   RegistrationHook post_registration_hook_;
@@ -57,6 +60,7 @@ class RegistrationHandler : public Manager::MessageHandler {
   bool ever_registered_ = false;
   // Whether or not a registration or reregistration is currently in progress.
   bool registration_in_progress_ = false;
+  int32_t consecutive_timeouts_ = 0;
   px::event::TimerUPtr registration_timeout_;
   // The agent waits a random amount of time before sending a register request, to
   // avoid bombarding the metadata service with too many requests upon startup.
@@ -64,9 +68,12 @@ class RegistrationHandler : public Manager::MessageHandler {
 
   // Timeout for registration ACK.
   static constexpr std::chrono::seconds kRegistrationPeriod{30};
-  // Min and max wait times, in ms, to wait before registering.
-  static const int32_t kMinWaitTimeMillis = 10;
-  static const int32_t kMaxWaitTimeMillis = 2000;
+  static constexpr int32_t kRetryBaseBackoffMillis = 250;
+  static constexpr int32_t kRetryMaxBackoffMillis = 10000;
+  // Min and max wait times, in ms, to wait before registering. Max can be overridden by
+  // --agent_reg_max_wait_ms / PL_AGENT_REG_MAX_WAIT_MS or PL_AGENT_REGISTRATION_MAX_WAIT_MS.
+  static constexpr int32_t kMinWaitTimeMillis = 10;
+  static constexpr int32_t kMaxWaitTimeMillis = 2000;
 };
 
 }  // namespace agent

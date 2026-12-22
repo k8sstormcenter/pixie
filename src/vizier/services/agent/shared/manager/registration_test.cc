@@ -164,15 +164,57 @@ TEST_F(RegistrationHandlerTest, RegisterAndReregisterAgent) {
   EXPECT_EQ(10, reregister_asid_);
 }
 
-TEST_F(RegistrationHandlerTest, RegisterAgentTimeout) {
+TEST_F(RegistrationHandlerTest, RegisterAgentTimeoutRetriesThenSucceeds) {
+  gflags::FlagSaver saver;
+  FLAGS_agent_reg_max_retries = 3;
+
   dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
   registration_handler_->RegisterAgent();
 
-  // Advance the clock to account for the random wait time.
+  // Initial send after random jitter.
+  time_system_->Sleep(std::chrono::milliseconds(1000));
+  dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
+  ASSERT_EQ(1U, nats_conn_->published_msgs().size());
+
+  // First ACK timeout triggers retry #1 instead of crashing.
+  time_system_->Sleep(std::chrono::seconds(31));
+  dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(1U, nats_conn_->published_msgs().size());
+
+  // Advance past retry backoff + jitter so retry #1 dispatches.
+  time_system_->Sleep(std::chrono::seconds(2));
+  dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
+  ASSERT_EQ(2U, nats_conn_->published_msgs().size());
+
+  auto registration_ack = std::make_unique<messages::VizierMessage>();
+  registration_ack->mutable_register_agent_response()->set_asid(10);
+  EXPECT_OK(registration_handler_->HandleMessage(std::move(registration_ack)));
+  EXPECT_EQ(1, called_register_);
+  EXPECT_EQ(10U, register_asid_);
+}
+
+TEST_F(RegistrationHandlerTest, RegisterAgentTimeout) {
+  gflags::FlagSaver saver;
+  FLAGS_agent_reg_max_retries = 2;
+
+  dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
+  registration_handler_->RegisterAgent();
+
+  // Initial send.
   time_system_->Sleep(std::chrono::milliseconds(60 * 1000));
   dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
-  EXPECT_EQ(1, nats_conn_->published_msgs().size());
+  EXPECT_EQ(1U, nats_conn_->published_msgs().size());
 
+  // Exhaust all 2 allowed retries.
+  for (int retry = 1; retry <= FLAGS_agent_reg_max_retries; ++retry) {
+    time_system_->Sleep(std::chrono::seconds(31));
+    dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
+    time_system_->Sleep(std::chrono::seconds(15));
+    dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
+    EXPECT_EQ(static_cast<size_t>(1 + retry), nats_conn_->published_msgs().size());
+  }
+
+  // Next timeout exceeds --agent_reg_max_retries and terminates fatally.
   time_system_->Sleep(std::chrono::milliseconds(120 * 1000));
   ASSERT_DEATH(dispatcher_->Run(event::Dispatcher::RunType::NonBlock),
                "Timeout waiting for registration ack");

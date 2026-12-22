@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -134,6 +135,12 @@ class AgentMetadataStateManager {
    * @return unique_ptr with the PIDStatusEvent or nullptr.
    */
   virtual std::unique_ptr<PIDStatusEvent> GetNextPIDStatusEvent() = 0;
+
+  /**
+   * Enables or disables standalone mode (direct /proc PID scanning when no K8s containers are
+   * present, and default 0.0.0.1/32 PodCIDR fallback until a real cluster CIDR arrives).
+   */
+  virtual void SetStandaloneMode(bool /*enabled*/) {}
 };
 
 /**
@@ -208,6 +215,12 @@ class AgentMetadataStateManagerImpl : public AgentMetadataStateManager {
 
   std::unique_ptr<PIDStatusEvent> GetNextPIDStatusEvent() override;
 
+  void SetStandaloneMode(bool enabled) override {
+    standalone_mode_.store(enabled, std::memory_order_relaxed);
+  }
+
+  bool standalone_mode() const { return standalone_mode_.load(std::memory_order_relaxed); }
+
  private:
   /**
    * The number of PID events to send upstream.
@@ -226,6 +239,7 @@ class AgentMetadataStateManagerImpl : public AgentMetadataStateManager {
   std::shared_ptr<const AgentMetadataState> agent_metadata_state_;
   absl::base_internal::SpinLock agent_metadata_state_lock_;
   bool collects_data_;
+  std::atomic<bool> standalone_mode_{false};
 
   std::mutex metadata_state_update_lock_;
 
@@ -251,7 +265,16 @@ class AgentMetadataStateManagerImpl : public AgentMetadataStateManager {
  */
 Status ApplyK8sUpdates(
     int64_t ts, AgentMetadataState* state, AgentMetadataFilter* metadata_filter,
-    moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>>* updates);
+    moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>>* updates,
+    bool standalone_mode = false);
+
+/**
+ * Scans /proc directly to update active/stopped UPIDs, container IDs, and parent UPIDs when
+ * running without K8s container metadata.
+ */
+void UpdateStandalonePIDs(
+    int64_t ts, const system::ProcParser& proc_parser, AgentMetadataState* md,
+    moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>>* pid_updates = nullptr);
 
 /**
  * Removes dead pods from the current state.

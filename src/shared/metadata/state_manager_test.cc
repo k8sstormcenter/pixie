@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "src/common/base/file.h"
 #include "src/common/event/event.h"
 #include "src/common/metrics/metrics.h"
 #include "src/common/perf/tcmalloc.h"
@@ -30,6 +31,7 @@
 #include "src/shared/k8s/metadatapb/metadata.pb.h"
 #include "src/shared/metadata/cgroup_metadata_reader_mock.h"
 #include "src/shared/metadata/metadata_state.h"
+#include "src/shared/metadata/standalone_state_manager.h"
 #include "src/shared/metadata/state_manager.h"
 #include "src/shared/metadata/test_utils.h"
 
@@ -805,6 +807,97 @@ TEST_F(AgentMetadataStateTest, mds_prometheus_metrics_registered) {
   EXPECT_TRUE(has_family("mds_pid_cap_evictions_total"));
   EXPECT_TRUE(has_family("mds_tracked_cgroups"));
   EXPECT_TRUE(has_family("mds_cgroup_cap_evictions_total"));
+}
+
+TEST_F(AgentMetadataStateTest, StandaloneModeProcScanAnc10AndNodeCIDRUpgrade) {
+  testing::TempDir tmp_proc;
+  PX_SET_FOR_SCOPE(FLAGS_proc_path, tmp_proc.path().string());
+
+  const std::string docker_cid =
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  auto write_fake_pid = [&](uint32_t pid, uint32_t ppid, int64_t start_ticks,
+                            std::string_view cmdline, std::string_view cgroup) {
+    const auto dir = tmp_proc.path() / std::to_string(pid);
+    std::filesystem::create_directories(dir);
+    const std::string stat_line = absl::Substitute(
+        "$0 (app) S $1 $0 $1 0 $0 0 0 0 0 0 0 0 0 0 20 0 1 0 $2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 "
+        "0 0 0 0 0 0 0 0 0 0 0 0 0 0",
+        pid, ppid, start_ticks);
+    ASSERT_OK(WriteFileFromString((dir / "stat").string(), stat_line));
+    ASSERT_OK(WriteFileFromString((dir / "cmdline").string(), cmdline));
+    ASSERT_OK(WriteFileFromString((dir / "cgroup").string(), cgroup));
+  };
+
+  write_fake_pid(10, 1, 500, "host_parent", "0::/user.slice/user-1000.slice/session-1.scope\n");
+  write_fake_pid(20, 10, 1000, "container_worker",
+                 "0::/system.slice/docker-" + docker_cid + ".scope\n");
+
+  AgentMetadataStateManagerImpl mgr(
+      "test_host", /*asid*/ kASID, /*pid*/ 987, "test_pod", sole::uuid4(),
+      /*collects_data*/ true, px::system::Config::GetInstance(), &md_filter_, sole::uuid4(),
+      "test_vizier", "test_vizier_namespace", time_system_.get());
+  mgr.SetStandaloneMode(true);
+
+  ASSERT_OK(mgr.PerformMetadataStateUpdate());
+  auto state = mgr.CurrentAgentMetadataState();
+
+  CIDRBlock fallback_cidr;
+  ASSERT_OK(ParseCIDRBlock("0.0.0.1/32", &fallback_cidr));
+  EXPECT_THAT(state->k8s_metadata_state().pod_cidrs(), ElementsAre(fallback_cidr));
+
+  const UPID parent_upid(kASID, 10, 500);
+  const UPID child_upid(kASID, 20, 1000);
+  const PIDInfo* parent_info = state->GetPIDByUPID(parent_upid);
+  const PIDInfo* child_info = state->GetPIDByUPID(child_upid);
+  ASSERT_NE(nullptr, parent_info);
+  ASSERT_NE(nullptr, child_info);
+  EXPECT_EQ("unknown", parent_info->cid());
+  EXPECT_EQ(docker_cid, child_info->cid());
+  EXPECT_EQ(parent_upid, child_info->parent_upid());
+  EXPECT_EQ(parent_upid, state->ParentUPID(child_upid));
+
+  // Short-lived grandchild reported via BPF hooks resolves ancestry + Docker CID.
+  const UPID short_lived(kASID, 21, 1050);
+  mgr.AddProcessParent(short_lived, child_upid);
+  mgr.AddProcessCgroup(short_lived, 999, "/system.slice/docker-" + docker_cid + ".scope");
+
+  // Disappear PID 20 and deliver a real K8s NodeUpdate PodCIDR.
+  std::filesystem::remove_all(tmp_proc.path() / "20");
+  auto node_update = std::make_unique<ResourceUpdate>();
+  ASSERT_TRUE(google::protobuf::TextFormat::MergeFromString(R"(
+    node_update {
+      uid: "node_uid_1"
+      name: "kind-control-plane"
+      start_timestamp_ns: 100
+      pod_cidr: "10.244.0.0/24"
+      pod_cidrs: "10.244.0.0/24"
+    }
+  )",
+                                                            node_update.get()));
+  ASSERT_OK(mgr.AddK8sUpdate(std::move(node_update)));
+
+  time_system_->Sleep(std::chrono::seconds(1));
+  ASSERT_OK(mgr.PerformMetadataStateUpdate());
+  state = mgr.CurrentAgentMetadataState();
+
+  CIDRBlock cluster_cidr;
+  ASSERT_OK(ParseCIDRBlock("10.244.0.0/24", &cluster_cidr));
+  EXPECT_THAT(state->k8s_metadata_state().pod_cidrs(), ElementsAre(cluster_cidr));
+  EXPECT_FALSE(state->upids().contains(child_upid));
+  ASSERT_NE(nullptr, state->GetPIDByUPID(child_upid));
+  EXPECT_GT(state->GetPIDByUPID(child_upid)->stop_time_ns(), 0);
+  EXPECT_EQ(child_upid, state->ParentUPID(short_lived));
+  EXPECT_EQ(docker_cid, state->ContainerIDByUPID(short_lived));
+
+  // Verify StandaloneAgentMetadataStateManager parity as well.
+  StandaloneAgentMetadataStateManager standalone_mgr("test_host", /*asid*/ kASID, /*pid*/ 987,
+                                                     sole::uuid4(), time_system_.get());
+  standalone_mgr.AddProcessParent(short_lived, parent_upid);
+  standalone_mgr.AddProcessCgroup(short_lived, 999, "/docker/" + docker_cid);
+  ASSERT_OK(standalone_mgr.PerformMetadataStateUpdate());
+  auto standalone_state = standalone_mgr.CurrentAgentMetadataState();
+  EXPECT_EQ(parent_upid, standalone_state->ParentUPID(short_lived));
+  EXPECT_EQ(docker_cid, standalone_state->ContainerIDByUPID(short_lived));
 }
 
 }  // namespace md

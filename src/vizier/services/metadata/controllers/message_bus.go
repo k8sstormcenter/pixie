@@ -19,6 +19,9 @@
 package controllers
 
 import (
+	"sync"
+	"sync/atomic"
+
 	"github.com/nats-io/nats.go"
 	log "github.com/sirupsen/logrus"
 
@@ -44,23 +47,26 @@ type MessageBusController struct {
 	conn *nats.Conn
 	ch   chan *nats.Msg
 
-	wasLeader     bool
-	isLeader      *bool
-	listeners     map[string]TopicListener // Map from topic to its listener.
-	subscriptions []*nats.Subscription
+	wasLeader      bool
+	isLeader       *atomic.Bool
+	listeners      map[string]TopicListener // Map from topic to its listener.
+	subscriptions  []*nats.Subscription
+	subMu          sync.RWMutex
+	updateAgentSub *nats.Subscription
 }
 
 // NewMessageBusController creates a new controller for handling NATS messages.
 func NewMessageBusController(conn *nats.Conn, agtMgr agent.Manager,
 	tpMgr *tracepoint.Manager, k8smetaHandler *k8smeta.Handler,
-	isLeader *bool,
+	isLeader *atomic.Bool,
 ) (*MessageBusController, error) {
 	ch := make(chan *nats.Msg, 8192)
 	listeners := make(map[string]TopicListener)
 	subscriptions := make([]*nats.Subscription, 0)
+	alreadyLeader := isLeader != nil && isLeader.Load()
 	mc := &MessageBusController{
 		conn:          conn,
-		wasLeader:     *isLeader,
+		wasLeader:     alreadyLeader,
 		isLeader:      isLeader,
 		ch:            ch,
 		listeners:     listeners,
@@ -78,6 +84,21 @@ func NewMessageBusController(conn *nats.Conn, agtMgr agent.Manager,
 	return mc, nil
 }
 
+// IsReady reports whether leadership has been acquired, the NATS connection is
+// connected, and the UpdateAgent (RegisterAgent) subscription is active.
+func (mc *MessageBusController) IsReady() bool {
+	if mc == nil || mc.isLeader == nil || !mc.isLeader.Load() {
+		return false
+	}
+	if mc.conn == nil || !mc.conn.IsConnected() {
+		return false
+	}
+	mc.subMu.RLock()
+	sub := mc.updateAgentSub
+	mc.subMu.RUnlock()
+	return sub != nil && sub.IsValid()
+}
+
 func (mc *MessageBusController) handleMessages() {
 	for {
 		msg, more := <-mc.ch
@@ -85,7 +106,8 @@ func (mc *MessageBusController) handleMessages() {
 			return
 		}
 
-		if !mc.wasLeader && *mc.isLeader {
+		leaderNow := mc.isLeader != nil && mc.isLeader.Load()
+		if !mc.wasLeader && leaderNow {
 			// Gained leadership!
 			err := mc.listeners[updateAgentTopic].Initialize()
 			if err != nil {
@@ -93,9 +115,9 @@ func (mc *MessageBusController) handleMessages() {
 			}
 		}
 
-		mc.wasLeader = *mc.isLeader
+		mc.wasLeader = leaderNow
 
-		if !*mc.isLeader {
+		if !leaderNow {
 			continue
 		}
 
@@ -154,13 +176,23 @@ func (mc *MessageBusController) registerListener(topic string, tl TopicListener)
 	if err != nil {
 		return err
 	}
+	mc.subMu.Lock()
 	mc.subscriptions = append(mc.subscriptions, sub)
+	if topic == updateAgentTopic {
+		mc.updateAgentSub = sub
+	}
+	mc.subMu.Unlock()
 	return nil
 }
 
 // Close closes the subscription and NATS connection.
 func (mc *MessageBusController) Close() {
-	for _, sub := range mc.subscriptions {
+	mc.subMu.Lock()
+	mc.updateAgentSub = nil
+	subs := mc.subscriptions
+	mc.subMu.Unlock()
+
+	for _, sub := range subs {
 		err := sub.Unsubscribe()
 		if err != nil {
 			log.WithError(err).Warn("Failed to unsubscribe")

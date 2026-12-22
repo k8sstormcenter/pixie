@@ -18,11 +18,16 @@
 
 #pragma once
 
+#include <sys/types.h>
+
 #include <grpcpp/grpcpp.h>
+
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include <prometheus/gauge.h>
@@ -31,9 +36,11 @@
 #include "src/carnot/exec/local_grpc_result_server.h"
 #include "src/common/system/kernel_version.h"
 #include "src/stirling/stirling.h"
+#include "src/vizier/funcs/context/vizier_context.h"
 #include "src/vizier/services/agent/pem/direct_query_server.h"
 #include "src/vizier/services/agent/pem/tracepoint_manager.h"
 #include "src/vizier/services/agent/shared/manager/manager.h"
+#include "src/vizier/services/metadata/local/local_metadata_service.h"
 
 DECLARE_uint32(stirling_profiler_stack_trace_sample_period_ms);
 DECLARE_string(pem_cpu_profile_prefix);
@@ -55,7 +62,9 @@ class PEMManager : public Manager {
     return std::unique_ptr<Manager>(std::move(m));
   }
 
-  ~PEMManager() override = default;
+  ~PEMManager() override;
+
+  bool IsReady() const { return ready_.load(std::memory_order_acquire); }
 
  protected:
   PEMManager() = delete;
@@ -98,6 +107,12 @@ class PEMManager : public Manager {
   void StartNodeMemoryCollector();
   void MaybeStartProfilers();
   void StopProfilers();
+  void StartHttpHealthServer();
+  void StopHttpHealthServer();
+  void StartK8sSync(bool jwks_only);
+  void StopK8sSync();
+  void ReadK8sSyncFrames();
+  void LoadStartupTracepoints();
 
   // Timer for polling async-signal-safe SIGUSR2 profiler flush requests when profiling is enabled.
   px::event::TimerUPtr profiler_signal_timer_;
@@ -114,19 +129,27 @@ class PEMManager : public Manager {
     return parameters;
   }
 
-  // entlein/dx#29 — direct-query gRPC endpoint on the live PEM. All four are
-  // nullptr when FLAGS_direct_query_enabled is false (the default), so the
-  // PEM stays byte-identical to the prior behavior. When the flag is on,
-  // PostRegisterHookImpl stands them up (sharing the base manager's
-  // table_store + agent metadata callback so we satisfy the contract's
-  // "reuse the live Carnot state" requirement: only the engine + sink are
-  // additive, no duplicate data plane) and StopImpl tears them down.
   Status MaybeStartDirectQueryServer();
   void StopDirectQueryServer();
+
+  std::atomic<bool> ready_{false};
+
+  int health_listen_fd_ = -1;
+  int health_stop_pipe_[2] = {-1, -1};
+  std::thread health_thread_;
+
+  pid_t k8s_sync_pid_ = -1;
+  int k8s_sync_stdin_fd_ = -1;
+  int k8s_sync_stdout_fd_ = -1;
+  std::thread k8s_sync_reader_thread_;
+
+  std::unique_ptr<services::metadata::LocalMetadataGRPCServer> metadata_grpc_server_;
+  std::unique_ptr<funcs::VizierFuncFactoryContext> direct_query_func_context_;
   std::unique_ptr<carnot::exec::LocalGRPCResultSinkServer> direct_query_sink_;
   std::unique_ptr<carnot::Carnot> direct_query_carnot_;
   std::unique_ptr<DirectQueryServer> direct_query_service_;
   std::unique_ptr<grpc::Server> direct_query_grpc_server_;
+  std::string direct_query_unix_socket_path_;
 
   std::unique_ptr<stirling::Stirling> stirling_;
   std::shared_ptr<TracepointManager> tracepoint_manager_;

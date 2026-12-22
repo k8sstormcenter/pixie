@@ -18,60 +18,88 @@
 
 #include "src/vizier/services/agent/pem/pem_manager.h"
 
-#include <csignal>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
+#include <absl/strings/ascii.h>
 #include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
+#include <absl/strings/str_split.h>
 #include <absl/strings/substitute.h>
 
 #include "src/carnot/funcs/funcs.h"
+#include "src/carnot/planner/compiler/compiler.h"
+#include "src/carnot/planner/dynamic_tracing/ir/logicalpb/logical.pb.h"
 #include "src/carnot/udf/registry.h"
+#include "src/common/base/file.h"
 #include "src/common/perf/perf.h"
 #include "src/common/system/config.h"
-#include "src/vizier/funcs/internal/internal_impl.h"
+#include "src/shared/tracepoint_translation/translation.h"
+#include "src/stirling/source_connectors/dynamic_tracer/dynamic_tracing/ir/logicalpb/logical.pb.h"
+#include "src/vizier/funcs/funcs.h"
 #include "src/vizier/services/agent/shared/manager/exec.h"
 #include "src/vizier/services/agent/shared/manager/manager.h"
 #include "src/vizier/services/agent/shared/manager/ssl.h"
 
-// entlein/dx#29 — direct-query gRPC endpoint on the normal PEM. Defined here
-// (not in pem_main.cc) so the test binary, which links cc_library but not
-// pem_main.cc, picks up the symbol. Default-OFF: flag false → port never
-// opened → existing PEM deploys unchanged. See DIRECT_QUERY_CONTRACT.md.
-//
-// Compile-time disable: when PX_PEM_DIRECT_QUERY_DISABLED is defined
-// (`--//src/vizier/services/agent/pem:direct_query=disabled`), the gflags
-// registrations + the runtime feature flag are EXCLUDED from the binary
-// entirely. Operators who do not want direct-query available even as a
-// disabled-by-default option get a binary with zero direct-query bytes.
 #ifndef PX_PEM_DIRECT_QUERY_DISABLED
 DEFINE_bool(direct_query_enabled, gflags::BoolFromEnv("PL_PEM_DIRECT_QUERY_ENABLED", true),
-            "If true, expose VizierService::ExecuteScript directly from this PEM. "
-            "Default true in this fork: dx queries the node-local direct-query server "
-            "at :50305 (DX_BENCH=pemdirect), and the deploy templates do not reliably "
-            "set PL_PEM_DIRECT_QUERY_ENABLED (the customPEMFlags path is often unset), "
-            "so a false default silently leaves :50305 unbound. Set "
-            "PL_PEM_DIRECT_QUERY_ENABLED=false to opt out at runtime, or build with "
-            "--//src/vizier/services/agent/pem:direct_query=disabled to compile it out.");
+            "If true, expose VizierService::ExecuteScript directly from this PEM.");
 DEFINE_int32(direct_query_port, gflags::Int32FromEnv("PL_PEM_DIRECT_QUERY_PORT", 50305),
-             "gRPC listen port for the direct-query service when "
-             "--direct_query_enabled=true.");
+             "gRPC listen port for the direct-query service when --direct_query_enabled=true.");
+DEFINE_string(direct_query_bind_address,
+              gflags::StringFromEnv("PL_PEM_DIRECT_QUERY_BIND_ADDRESS", "0.0.0.0"),
+              "Bind address for the direct-query gRPC server (IP such as 0.0.0.0 / 127.0.0.1, or "
+              "unix:///path).");
+DEFINE_bool(direct_query_allow_mutations,
+            gflags::BoolFromEnv("PL_PEM_DIRECT_QUERY_ALLOW_MUTATIONS", false),
+            "Allow dynamic tracepoint mutations on the direct-query server (forced true when "
+            "--standalone_pem is enabled).");
 DEFINE_string(direct_query_jwt_signing_key, gflags::StringFromEnv("PL_JWT_SIGNING_KEY", ""),
-              "HMAC key the bearer JWT must verify against. Optional; when "
-              "empty, falls back to the shared manager JWT mint key "
-              "(--jwt_signing_key in manager.cc, same PL_JWT_SIGNING_KEY env). "
-              "Required only if you want direct-query verification to use a "
-              "different key from the agent's outgoing-mint key.");
+              "HMAC key the bearer JWT must verify against for HS256 service tokens.");
+DEFINE_string(direct_query_jwks_file,
+              gflags::StringFromEnv("PL_PEM_DIRECT_QUERY_JWKS_FILE", "/tmp/px-jwks.json"),
+              "Path to OIDC JWKS JSON file for RS256/ES256 Kubernetes service account tokens.");
+DEFINE_string(direct_query_expected_audience,
+              gflags::StringFromEnv("PL_PEM_DIRECT_QUERY_AUDIENCE", "px-soc"),
+              "Expected JWT audience claim for RS256/ES256 bound service account tokens.");
+DEFINE_string(direct_query_allowed_subjects,
+              gflags::StringFromEnv("PL_PEM_DIRECT_QUERY_ALLOWED_SUBJECTS", ""),
+              "Comma-separated list of allowed JWT subject claims for RS256/ES256 tokens.");
 
-// Declared (not defined) here so MaybeStartDirectQueryServer can fall back to
-// it when --direct_query_jwt_signing_key is unset — avoids the split-brain
-// where a CLI override of only one flag silently disables direct-query auth.
-// The actual DEFINE_string(jwt_signing_key, …) lives in shared/manager/manager.cc.
 DECLARE_string(jwt_signing_key);
 #endif  // PX_PEM_DIRECT_QUERY_DISABLED
+
+DEFINE_string(pem_startup_tracepoints_dir,
+              gflags::StringFromEnv("PL_PEM_STARTUP_TRACEPOINTS_DIR", ""),
+              "Optional directory of *.pxl tracepoint scripts to compile and deploy at startup.");
+DEFINE_int32(pem_startup_tracepoints_timeout_s,
+             gflags::Int32FromEnv("PL_PEM_STARTUP_TRACEPOINTS_TIMEOUT_S", 30),
+             "Maximum seconds to wait for startup tracepoints to finish deploying.");
+DEFINE_int32(pem_http_health_port, gflags::Int32FromEnv("PL_PEM_HTTP_HEALTH_PORT", 8090),
+             "HTTP port for /healthz and /readyz endpoints (0 disables).");
+DEFINE_string(pem_http_health_bind_address,
+              gflags::StringFromEnv("PL_PEM_HTTP_HEALTH_BIND_ADDRESS", "0.0.0.0"),
+              "Bind address for the PEM HTTP health server.");
+DEFINE_string(pem_k8s_sync_bin, gflags::StringFromEnv("PL_PEM_K8S_SYNC_BIN", "/px/pem_k8s_sync"),
+              "Path to the pem_k8s_sync helper binary.");
 
 DEFINE_int32(
     table_store_data_limit, gflags::Int32FromEnv("PL_TABLE_STORE_DATA_LIMIT_MB", 1024 + 256),
@@ -166,9 +194,61 @@ void FlushPEMProfilersOnDemand() {
   }
 }
 
+constexpr uint32_t kMaxK8sSyncFrameBytes = 64 * 1024 * 1024;
+
+bool ReadExactBytes(int fd, uint8_t* dst, size_t len) {
+  size_t offset = 0;
+  while (offset < len) {
+    const ssize_t n = ::read(fd, dst + offset, len - offset);
+    if (n == 0) {
+      return false;
+    }
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    offset += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+void WriteHttpResponse(int fd, std::string_view resp) {
+  size_t offset = 0;
+  while (offset < resp.size()) {
+    const ssize_t n = ::send(fd, resp.data() + offset, resp.size() - offset, MSG_NOSIGNAL);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return;
+    }
+    offset += static_cast<size_t>(n);
+  }
+}
+
+std::string DirectQueryJwksOutPath() {
+#ifndef PX_PEM_DIRECT_QUERY_DISABLED
+  return FLAGS_direct_query_jwks_file;
+#else
+  return "";
+#endif
+}
+
 }  // namespace
 
+PEMManager::~PEMManager() {
+  StopDirectQueryServer();
+  StopK8sSync();
+  StopHttpHealthServer();
+}
+
 Status PEMManager::InitImpl() {
+  StartHttpHealthServer();
+  if (!FLAGS_standalone_pem) {
+    StartK8sSync(/*jwks_only=*/true);
+  }
   PX_RETURN_IF_ERROR(InitClockConverters());
   StartNodeMemoryCollector();
   MaybeStartProfilers();
@@ -176,6 +256,10 @@ Status PEMManager::InitImpl() {
 }
 
 Status PEMManager::PostRegisterHookImpl() {
+  if (FLAGS_standalone_pem) {
+    StartK8sSync(/*jwks_only=*/false);
+  }
+
   stirling_->RegisterDataPushCallback(std::bind(&table_store::TableStore::AppendData, table_store(),
                                                 std::placeholders::_1, std::placeholders::_2,
                                                 std::placeholders::_3));
@@ -194,40 +278,467 @@ Status PEMManager::PostRegisterHookImpl() {
 
   PX_RETURN_IF_ERROR(InitSchemas());
   PX_RETURN_IF_ERROR(stirling_->RunAsThread());
+  auto stirling_wait_s = stirling_->WaitUntilRunning(std::chrono::seconds(30));
+  if (!stirling_wait_s.ok()) {
+    LOG(WARNING) << "Stirling did not reach running state within 30s: " << stirling_wait_s.msg();
+  }
 
-  const size_t max_concurrent_queries = FLAGS_pem_max_concurrent_queries > 0
-                                            ? static_cast<size_t>(FLAGS_pem_max_concurrent_queries)
-                                            : 0U;
-  auto execute_query_handler = std::make_shared<ExecuteQueryMessageHandler>(
-      dispatcher(), info(), agent_nats_connector(), carnot(), max_concurrent_queries);
-  PX_RETURN_IF_ERROR(RegisterMessageHandler(messages::VizierMessage::MsgCase::kExecuteQueryRequest,
-                                            execute_query_handler));
+  if (!FLAGS_standalone_pem && carnot() != nullptr) {
+    const size_t max_concurrent_queries =
+        FLAGS_pem_max_concurrent_queries > 0
+            ? static_cast<size_t>(FLAGS_pem_max_concurrent_queries)
+            : 0U;
+    auto execute_query_handler = std::make_shared<ExecuteQueryMessageHandler>(
+        dispatcher(), info(), agent_nats_connector(), carnot(), max_concurrent_queries);
+    PX_RETURN_IF_ERROR(RegisterMessageHandler(
+        messages::VizierMessage::MsgCase::kExecuteQueryRequest, execute_query_handler));
+  }
 
   tracepoint_manager_ =
       std::make_shared<TracepointManager>(dispatcher(), info(), agent_nats_connector(),
                                           stirling_.get(), table_store(), relation_info_manager());
-  PX_RETURN_IF_ERROR(RegisterMessageHandler(messages::VizierMessage::MsgCase::kTracepointMessage,
-                                            tracepoint_manager_));
+  if (!FLAGS_standalone_pem) {
+    PX_RETURN_IF_ERROR(RegisterMessageHandler(messages::VizierMessage::MsgCase::kTracepointMessage,
+                                              tracepoint_manager_));
+  }
+
   PX_RETURN_IF_ERROR(MaybeStartDirectQueryServer());
+  LoadStartupTracepoints();
+  ready_.store(true, std::memory_order_release);
   return Status::OK();
 }
 
-// MaybeStartDirectQueryServer is FAIL-SOFT. pemdq4 (commit 9ce6fbdb4) was
-// observed to crashloop the live PEM with `exit=1` and `:50305 never bound`
-// when this returned an error from PostRegisterHookImpl — the base manager
-// PX_CHECK_OK's its result and the entire data plane goes down. Direct-query
-// is an OPTIONAL feature on the PEM; an init failure here must never take
-// the data plane with it. Every failure path now logs+swallows and returns
-// Status::OK() so the rest of the PEM stays up; dx_daemon sees a
-// "connection refused" on :50305 which is harmless on the broker path.
-//
-// Each step also emits a LOG(INFO) breadcrumb so a future crashloop pin-
-// points the exact failure line in stderr (--previous capture, canary etc.).
+void PEMManager::StartHttpHealthServer() {
+  if (FLAGS_pem_http_health_port <= 0 || health_listen_fd_ >= 0) {
+    return;
+  }
+
+  if (::pipe2(health_stop_pipe_, O_CLOEXEC | O_NONBLOCK) != 0) {
+    LOG(WARNING) << "Failed to create HTTP health shutdown pipe: " << std::strerror(errno);
+    return;
+  }
+
+  int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    LOG(WARNING) << "Failed to create HTTP health socket: " << std::strerror(errno);
+    ::close(health_stop_pipe_[0]);
+    ::close(health_stop_pipe_[1]);
+    health_stop_pipe_[0] = -1;
+    health_stop_pipe_[1] = -1;
+    return;
+  }
+
+  int reuse = 1;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<uint16_t>(FLAGS_pem_http_health_port));
+  if (::inet_pton(AF_INET, FLAGS_pem_http_health_bind_address.c_str(), &addr.sin_addr) != 1) {
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  }
+
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(fd, 16) != 0) {
+    LOG(WARNING) << "Failed to bind/listen HTTP health server on "
+                 << FLAGS_pem_http_health_bind_address << ":" << FLAGS_pem_http_health_port << ": "
+                 << std::strerror(errno);
+    ::close(fd);
+    ::close(health_stop_pipe_[0]);
+    ::close(health_stop_pipe_[1]);
+    health_stop_pipe_[0] = -1;
+    health_stop_pipe_[1] = -1;
+    return;
+  }
+
+  health_listen_fd_ = fd;
+  LOG(INFO) << "HTTP health server listening on " << FLAGS_pem_http_health_bind_address << ":"
+            << FLAGS_pem_http_health_port;
+
+  health_thread_ = std::thread([this]() {
+    constexpr std::string_view kOkResp =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: "
+        "close\r\n\r\nok";
+    constexpr std::string_view kNotReadyResp =
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: "
+        "9\r\nConnection: close\r\n\r\nnot ready";
+    constexpr std::string_view kNotFoundResp =
+        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: "
+        "close\r\n\r\nnot found";
+
+    while (true) {
+      pollfd pfds[2];
+      pfds[0].fd = health_listen_fd_;
+      pfds[0].events = POLLIN;
+      pfds[0].revents = 0;
+      pfds[1].fd = health_stop_pipe_[0];
+      pfds[1].events = POLLIN;
+      pfds[1].revents = 0;
+
+      const int rc = ::poll(pfds, 2, -1);
+      if (rc < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+        break;
+      }
+      if (!(pfds[0].revents & POLLIN)) {
+        continue;
+      }
+
+      const int client_fd = ::accept4(health_listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+      if (client_fd < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        continue;
+      }
+
+      timeval tv{};
+      tv.tv_sec = 1;
+      tv.tv_usec = 0;
+      (void)::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      (void)::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+      char buf[1024];
+      const ssize_t n = ::recv(client_fd, buf, sizeof(buf) - 1, 0);
+      if (n > 0) {
+        buf[n] = '\0';
+        std::string_view req(buf, static_cast<size_t>(n));
+        const size_t line_end = req.find("\r\n");
+        std::string_view req_line =
+            (line_end == std::string_view::npos) ? req : req.substr(0, line_end);
+        std::vector<absl::string_view> tokens =
+            absl::StrSplit(req_line, ' ', absl::SkipEmpty());
+        absl::string_view path = tokens.size() >= 2 ? tokens[1] : "";
+        const size_t qpos = path.find('?');
+        if (qpos != absl::string_view::npos) {
+          path = path.substr(0, qpos);
+        }
+
+        if (path == "/healthz") {
+          WriteHttpResponse(client_fd, kOkResp);
+        } else if (path == "/readyz") {
+          WriteHttpResponse(client_fd,
+                            ready_.load(std::memory_order_acquire) ? kOkResp : kNotReadyResp);
+        } else {
+          WriteHttpResponse(client_fd, kNotFoundResp);
+        }
+      }
+      ::close(client_fd);
+    }
+  });
+}
+
+void PEMManager::StopHttpHealthServer() {
+  if (health_stop_pipe_[1] >= 0) {
+    const char wake = 'x';
+    const ssize_t ignored = ::write(health_stop_pipe_[1], &wake, 1);
+    PX_UNUSED(ignored);
+  }
+  if (health_thread_.joinable()) {
+    health_thread_.join();
+  }
+  if (health_listen_fd_ >= 0) {
+    ::close(health_listen_fd_);
+    health_listen_fd_ = -1;
+  }
+  if (health_stop_pipe_[0] >= 0) {
+    ::close(health_stop_pipe_[0]);
+    health_stop_pipe_[0] = -1;
+  }
+  if (health_stop_pipe_[1] >= 0) {
+    ::close(health_stop_pipe_[1]);
+    health_stop_pipe_[1] = -1;
+  }
+}
+
+void PEMManager::StartK8sSync(bool jwks_only) {
+  if (k8s_sync_pid_ > 0 || std::getenv("KUBERNETES_SERVICE_HOST") == nullptr ||
+      FLAGS_pem_k8s_sync_bin.empty()) {
+    return;
+  }
+  std::error_code ec;
+  if (!std::filesystem::exists(FLAGS_pem_k8s_sync_bin, ec) || ec) {
+    VLOG(1) << "pem_k8s_sync binary not found at " << FLAGS_pem_k8s_sync_bin << "; skipping";
+    return;
+  }
+
+  int stdin_pipe[2] = {-1, -1};
+  if (::pipe(stdin_pipe) != 0) {
+    LOG(WARNING) << "Failed to create stdin pipe for pem_k8s_sync: " << std::strerror(errno);
+    return;
+  }
+
+  int stdout_pipe[2] = {-1, -1};
+  if (!jwks_only && ::pipe(stdout_pipe) != 0) {
+    LOG(WARNING) << "Failed to create stdout pipe for pem_k8s_sync: " << std::strerror(errno);
+    ::close(stdin_pipe[0]);
+    ::close(stdin_pipe[1]);
+    return;
+  }
+
+  std::string bin_arg = FLAGS_pem_k8s_sync_bin;
+  std::string jwks_out_arg = absl::Substitute("--jwks_out=$0", DirectQueryJwksOutPath());
+  std::string jwks_only_arg = jwks_only ? "--jwks_only=true" : "--jwks_only=false";
+  char* const child_argv[] = {
+      bin_arg.data(),
+      jwks_out_arg.data(),
+      jwks_only_arg.data(),
+      nullptr,
+  };
+
+  const long open_max = ::sysconf(_SC_OPEN_MAX);  // NOLINT(runtime/int)
+  const int max_fd = (open_max > 0 && open_max < 4096) ? static_cast<int>(open_max) : 4096;
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    LOG(WARNING) << "Failed to fork pem_k8s_sync: " << std::strerror(errno);
+    ::close(stdin_pipe[0]);
+    ::close(stdin_pipe[1]);
+    if (!jwks_only) {
+      ::close(stdout_pipe[0]);
+      ::close(stdout_pipe[1]);
+    }
+    return;
+  }
+
+  if (pid == 0) {
+    // Child process: use ONLY async-signal-safe syscalls between fork() and execv().
+    (void)::dup2(stdin_pipe[0], STDIN_FILENO);
+    if (!jwks_only) {
+      (void)::dup2(stdout_pipe[1], STDOUT_FILENO);
+    }
+    for (int fd = 3; fd < max_fd; ++fd) {
+      ::close(fd);
+    }
+    ::execv(bin_arg.c_str(), child_argv);
+    ::_exit(127);
+  }
+
+  ::close(stdin_pipe[0]);
+  (void)::fcntl(stdin_pipe[1], F_SETFD, FD_CLOEXEC);
+  k8s_sync_stdin_fd_ = stdin_pipe[1];
+  k8s_sync_pid_ = pid;
+
+  LOG(INFO) << "Started pem_k8s_sync (pid=" << pid << ", jwks_only=" << jwks_only << ")";
+
+  if (!jwks_only) {
+    ::close(stdout_pipe[1]);
+    (void)::fcntl(stdout_pipe[0], F_SETFD, FD_CLOEXEC);
+    k8s_sync_stdout_fd_ = stdout_pipe[0];
+    k8s_sync_reader_thread_ = std::thread(&PEMManager::ReadK8sSyncFrames, this);
+  }
+}
+
+void PEMManager::ReadK8sSyncFrames() {
+  auto read_one_frame = [this]() -> bool {
+    uint8_t hdr[4];
+    if (!ReadExactBytes(k8s_sync_stdout_fd_, hdr, sizeof(hdr))) {
+      return false;
+    }
+    const uint32_t frame_len = (static_cast<uint32_t>(hdr[0]) << 24) |
+                               (static_cast<uint32_t>(hdr[1]) << 16) |
+                               (static_cast<uint32_t>(hdr[2]) << 8) |
+                               static_cast<uint32_t>(hdr[3]);
+    if (frame_len == 0 || frame_len > kMaxK8sSyncFrameBytes) {
+      LOG(WARNING) << "Invalid pem_k8s_sync frame length: " << frame_len;
+      return false;
+    }
+    std::vector<uint8_t> payload(frame_len);
+    if (!ReadExactBytes(k8s_sync_stdout_fd_, payload.data(), payload.size())) {
+      return false;
+    }
+    auto update = std::make_unique<px::md::ResourceUpdate>();
+    if (update->ParseFromArray(payload.data(), static_cast<int>(payload.size())) &&
+        mds_manager() != nullptr) {
+      auto s = mds_manager()->AddK8sUpdate(std::move(update));
+      LOG_IF(WARNING, !s.ok()) << "Failed to enqueue K8s update: " << s.msg();
+    }
+    return true;
+  };
+
+  while (read_one_frame()) {
+    // Coalesce any immediately buffered frames in the pipe before triggering state update.
+    for (int burst = 0; burst < 64; ++burst) {
+      pollfd pfd{};
+      pfd.fd = k8s_sync_stdout_fd_;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) {
+        break;
+      }
+      if (!read_one_frame()) {
+        if (mds_manager() != nullptr) {
+          (void)mds_manager()->PerformMetadataStateUpdate();
+        }
+        return;
+      }
+    }
+    if (mds_manager() != nullptr) {
+      auto s = mds_manager()->PerformMetadataStateUpdate();
+      LOG_IF(WARNING, !s.ok()) << "PerformMetadataStateUpdate failed after K8s sync: " << s.msg();
+    }
+  }
+}
+
+void PEMManager::StopK8sSync() {
+  if (k8s_sync_stdin_fd_ >= 0) {
+    ::close(k8s_sync_stdin_fd_);
+    k8s_sync_stdin_fd_ = -1;
+  }
+  if (k8s_sync_pid_ > 0) {
+    int status = 0;
+    bool reaped = false;
+    for (int i = 0; i < 100; ++i) {
+      const pid_t w = ::waitpid(k8s_sync_pid_, &status, WNOHANG);
+      if (w == k8s_sync_pid_ || (w < 0 && errno == ECHILD)) {
+        reaped = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!reaped) {
+      (void)::kill(k8s_sync_pid_, SIGTERM);
+      for (int i = 0; i < 100; ++i) {
+        const pid_t w = ::waitpid(k8s_sync_pid_, &status, WNOHANG);
+        if (w == k8s_sync_pid_ || (w < 0 && errno == ECHILD)) {
+          reaped = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    }
+    if (!reaped) {
+      (void)::kill(k8s_sync_pid_, SIGKILL);
+      (void)::waitpid(k8s_sync_pid_, &status, 0);
+    }
+    k8s_sync_pid_ = -1;
+  }
+  if (k8s_sync_reader_thread_.joinable()) {
+    k8s_sync_reader_thread_.join();
+  }
+  if (k8s_sync_stdout_fd_ >= 0) {
+    ::close(k8s_sync_stdout_fd_);
+    k8s_sync_stdout_fd_ = -1;
+  }
+}
+
+void PEMManager::LoadStartupTracepoints() {
+  if (FLAGS_pem_startup_tracepoints_dir.empty() || tracepoint_manager_ == nullptr) {
+    return;
+  }
+  std::error_code ec;
+  const std::filesystem::path dir(FLAGS_pem_startup_tracepoints_dir);
+  if (!std::filesystem::exists(dir, ec) || ec || !std::filesystem::is_directory(dir, ec)) {
+    LOG(WARNING) << "Startup tracepoints directory does not exist or is not a directory: "
+                 << FLAGS_pem_startup_tracepoints_dir;
+    return;
+  }
+
+  std::vector<std::filesystem::path> pxl_files;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) {
+      break;
+    }
+    if (!entry.is_directory(ec) && entry.path().extension() == ".pxl") {
+      pxl_files.push_back(entry.path());
+    }
+  }
+  std::sort(pxl_files.begin(), pxl_files.end());
+  if (pxl_files.empty()) {
+    return;
+  }
+
+  carnot::EngineState* engine_state = nullptr;
+  if (direct_query_carnot_ != nullptr) {
+    engine_state = direct_query_carnot_->GetEngineState();
+  } else if (carnot() != nullptr) {
+    engine_state = carnot()->GetEngineState();
+  }
+
+  std::unique_ptr<carnot::planner::RegistryInfo> fallback_reg_info;
+  auto make_compiler_state = [&]() -> std::unique_ptr<carnot::planner::CompilerState> {
+    const auto now = ::px::CurrentTimeNS();
+    if (engine_state != nullptr) {
+      return engine_state->CreateLocalExecutionCompilerState(now);
+    }
+    if (fallback_reg_info == nullptr) {
+      auto reg = std::make_unique<carnot::udf::Registry>("startup_trace_registry");
+      carnot::funcs::RegisterFuncsOrDie(reg.get());
+      fallback_reg_info = std::make_unique<carnot::planner::RegistryInfo>();
+      ECHECK_OK(fallback_reg_info->Init(reg->ToProto()));
+    }
+    return std::make_unique<carnot::planner::CompilerState>(
+        table_store()->GetRelationMap(), carnot::planner::SensitiveColumnMap{},
+        fallback_reg_info.get(), now, /*max_output_rows_per_table=*/0, "", "",
+        carnot::planner::RedactionOptions{}, nullptr, nullptr, carnot::planner::DebugInfo{});
+  };
+
+  size_t registered_count = 0;
+  for (const auto& pxl_path : pxl_files) {
+    auto content_or = px::ReadFileToString(pxl_path.string());
+    if (!content_or.ok()) {
+      LOG(ERROR) << "Failed to read startup tracepoint script " << pxl_path.string() << ": "
+                 << content_or.msg();
+      continue;
+    }
+    auto compiler_state = make_compiler_state();
+    auto mutations_or = px::carnot::planner::compiler::Compiler().CompileTrace(
+        content_or.ConsumeValueOrDie(), compiler_state.get(), {});
+    if (!mutations_or.ok()) {
+      LOG(ERROR) << "Failed to compile startup tracepoint script " << pxl_path.string() << ": "
+                 << mutations_or.msg();
+      continue;
+    }
+    auto mutations = mutations_or.ConsumeValueOrDie();
+    for (const auto& dep : mutations->Deployments()) {
+      carnot::planner::dynamic_tracing::ir::logical::TracepointDeployment planner_tp;
+      auto s = dep->ToProto(&planner_tp);
+      if (!s.ok()) {
+        LOG(ERROR) << "Failed to serialize startup tracepoint in " << pxl_path.string() << ": "
+                   << s.msg();
+        continue;
+      }
+      auto stirling_tp =
+          std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>();
+      px::tracepoint::ConvertPlannerTracepointToStirlingTracepoint(planner_tp, stirling_tp.get());
+      const std::string tp_name = stirling_tp->name();
+      auto reg_s = tracepoint_manager_->RegisterLocalTracepoint(
+          sole::uuid4(), std::move(stirling_tp), std::chrono::seconds(0));
+      if (!reg_s.ok()) {
+        LOG(ERROR) << "Failed to register startup tracepoint '" << tp_name << "': " << reg_s.msg();
+        continue;
+      }
+      LOG(INFO) << "Registered startup tracepoint '" << tp_name << "' from " << pxl_path.string();
+      ++registered_count;
+    }
+  }
+
+  if (registered_count == 0 || FLAGS_pem_startup_tracepoints_timeout_s <= 0) {
+    return;
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(FLAGS_pem_startup_tracepoints_timeout_s);
+  while (std::chrono::steady_clock::now() < deadline) {
+    tracepoint_manager_->Poll();
+    if (!tracepoint_manager_->HasPendingTracepoints()) {
+      LOG(INFO) << "All " << registered_count << " startup tracepoint(s) finished deploying";
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  tracepoint_manager_->Poll();
+  if (tracepoint_manager_->HasPendingTracepoints()) {
+    LOG(WARNING) << "Timed out after " << FLAGS_pem_startup_tracepoints_timeout_s
+                 << "s waiting for startup tracepoints to finish deploying";
+  }
+}
+
 Status PEMManager::MaybeStartDirectQueryServer() {
 #ifdef PX_PEM_DIRECT_QUERY_DISABLED
-  // Compile-time kill switch. Zero direct-query bytes in the binary — no
-  // gflag registrations, no JWT verifier, no Carnot, no gRPC server. The
-  // runtime --direct_query_enabled flag does not exist in this build.
   LOG(INFO) << "direct-query: compiled out (PX_PEM_DIRECT_QUERY_DISABLED)";
   return Status::OK();
 #else
@@ -235,23 +746,25 @@ Status PEMManager::MaybeStartDirectQueryServer() {
     LOG(INFO) << "direct-query: disabled (--direct_query_enabled=false)";
     return Status::OK();
   }
-  LOG(INFO) << "direct-query: start (port=" << FLAGS_direct_query_port << ")";
-  // Fall back to the shared manager key when the direct-query-specific flag is
-  // empty (the common case — both flags share PL_JWT_SIGNING_KEY by default,
-  // but a CLI override of one without the other would otherwise leave
-  // direct-query silently disabled). Manager::Init has already refused to
-  // start with an empty FLAGS_jwt_signing_key, so the only way to land here
-  // with effective_signing_key empty is an explicit
-  // --direct_query_jwt_signing_key='' override while --jwt_signing_key was
-  // also intentionally cleared — treat that as "direct-query disabled".
+
   const std::string& effective_signing_key = FLAGS_direct_query_jwt_signing_key.empty()
                                                  ? FLAGS_jwt_signing_key
                                                  : FLAGS_direct_query_jwt_signing_key;
-  if (effective_signing_key.empty()) {
-    LOG(ERROR) << "direct-query: --direct_query_enabled=true but both signing keys are empty "
-                  "(set PL_JWT_SIGNING_KEY) — staying up, direct-query disabled";
+  std::vector<std::string> allowed_subjects;
+  for (absl::string_view item : absl::StrSplit(FLAGS_direct_query_allowed_subjects, ',')) {
+    absl::string_view trimmed = absl::StripAsciiWhitespace(item);
+    if (!trimmed.empty()) {
+      allowed_subjects.emplace_back(trimmed);
+    }
+  }
+
+  if (effective_signing_key.empty() && allowed_subjects.empty()) {
+    LOG(ERROR) << "direct-query: --direct_query_enabled=true but neither PL_JWT_SIGNING_KEY nor "
+                  "--direct_query_allowed_subjects is configured — staying up, direct-query "
+                  "disabled";
     return Status::OK();
   }
+
   try {
     LOG(INFO) << "direct-query: step 1/6 create sink server";
     auto sink_or = carnot::exec::LocalGRPCResultSinkServer::Create();
@@ -261,11 +774,30 @@ Status PEMManager::MaybeStartDirectQueryServer() {
       return Status::OK();
     }
     direct_query_sink_ = sink_or.ConsumeValueOrDie();
+    LOG(INFO) << "direct-query: step 2/6 start LocalMetadataGRPCServer and register UDFs";
+    services::metadata::LocalAgentInfo local_agent_info;
+    local_agent_info.agent_id = info()->agent_id;
+    local_agent_info.hostname = info()->hostname;
+    local_agent_info.pod_name = info()->pod_name.empty() ? info()->hostname : info()->pod_name;
+    local_agent_info.host_ip = info()->host_ip;
+    local_agent_info.kernel_info = info()->kernel_info;
 
-    LOG(INFO) << "direct-query: step 2/6 register udfs";
+    metadata_grpc_server_ = std::make_unique<services::metadata::LocalMetadataGRPCServer>(
+        table_store(), std::move(local_agent_info), [this]() {
+          if (tracepoint_manager_ == nullptr) {
+            return std::vector<services::metadata::TracepointStatusEntry>{};
+          }
+          tracepoint_manager_->Poll();
+          return tracepoint_manager_->GetTracepointEntries();
+        });
+
+    std::shared_ptr<table_store::TableStore> ts(table_store(), [](table_store::TableStore*) {});
+    direct_query_func_context_ = std::make_unique<funcs::VizierFuncFactoryContext>(
+        this, metadata_grpc_server_->StubGenerator(), metadata_grpc_server_->MdtpStubGenerator(""),
+        /*cronscript_stub=*/nullptr, ts, [](grpc::ClientContext*) {});
+
     auto func_registry = std::make_unique<carnot::udf::Registry>("direct_query_registry");
-    carnot::funcs::RegisterFuncsOrDie(func_registry.get());
-    vizier::funcs::internal::RegisterFuncsOrDie(func_registry.get());
+    ::px::vizier::funcs::RegisterFuncsOrDie(*direct_query_func_context_, func_registry.get());
 
     LOG(INFO) << "direct-query: step 3/6 build carnot configs";
     auto clients_config =
@@ -276,24 +808,16 @@ Status PEMManager::MaybeStartDirectQueryServer() {
             [](::grpc::ClientContext*) {},
         });
     auto server_config = std::make_unique<carnot::Carnot::ServerConfig>();
-    // SSL::DefaultGRPCServerCreds reuses the PEM's cluster-mounted certs
-    // (tls_ca_crt + client_tls_cert + client_tls_key). PL_DISABLE_SSL=1
-    // falls back to insecure for dev/soak clusters — matches manager.cc's
-    // base Carnot setup. Carnot's internal sink uses InProcessChannel
-    // (LocalGRPCResultSinkServer::StubGenerator), so this credential is
-    // exercised only when an external client opens a TCP channel; defense
-    // in depth still calls for matching the cluster's TLS policy.
-    server_config->grpc_server_creds = SSL::DefaultGRPCServerCreds();
+    server_config->grpc_server_creds = grpc::InsecureServerCredentials();
     server_config->grpc_server_port = 0;
 
     LOG(INFO) << "direct-query: step 4/6 Carnot::Create";
-    std::shared_ptr<table_store::TableStore> ts(table_store(), [](table_store::TableStore*) {});
     auto carnot_or = carnot::Carnot::Create(info()->agent_id, std::move(func_registry), ts,
                                             std::move(clients_config), std::move(server_config));
     if (!carnot_or.ok()) {
       LOG(ERROR) << "direct-query: Carnot::Create failed: " << carnot_or.status().msg()
                  << " — staying up, direct-query disabled";
-      direct_query_sink_.reset();
+      StopDirectQueryServer();
       return Status::OK();
     }
     direct_query_carnot_ = carnot_or.ConsumeValueOrDie();
@@ -301,51 +825,86 @@ Status PEMManager::MaybeStartDirectQueryServer() {
         std::bind(&::px::md::AgentMetadataStateManager::CurrentAgentMetadataState, mds_manager()));
 
     LOG(INFO) << "direct-query: step 5/6 build DirectQueryServer";
+    DirectQueryOptions dq_opts;
+    dq_opts.jwt_signing_key = effective_signing_key;
+    dq_opts.jwks_file = FLAGS_direct_query_jwks_file;
+    dq_opts.expected_audience = FLAGS_direct_query_expected_audience;
+    dq_opts.allowed_subjects = std::move(allowed_subjects);
+    dq_opts.allow_mutations = FLAGS_direct_query_allow_mutations || FLAGS_standalone_pem;
+    dq_opts.tracepoint_manager = tracepoint_manager_.get();
+    dq_opts.ready_fn = [this]() { return ready_.load(std::memory_order_acquire); };
+
     direct_query_service_ = std::make_unique<DirectQueryServer>(
         direct_query_carnot_.get(), direct_query_carnot_->GetEngineState(),
-        direct_query_sink_.get(), effective_signing_key);
+        direct_query_sink_.get(), std::move(dq_opts));
 
-    LOG(INFO) << "direct-query: step 6/6 grpc BuildAndStart on :" << FLAGS_direct_query_port;
     ::grpc::ServerBuilder builder;
-    const std::string addr = absl::Substitute("0.0.0.0:$0", FLAGS_direct_query_port);
-    // Cluster-default TLS — the JWT bearer flowing over this socket MUST
-    // NOT be plaintext on the pod network. SSL::DefaultGRPCServerCreds
-    // pulls the same in-cluster cert pair kelvin / metadata / the broker
-    // use (mounted via secretKeyRef in the PEM DaemonSet). Dev/soak
-    // clusters where the operator sets PL_DISABLE_SSL=1 still get an
-    // insecure channel — that's an EXPLICIT operator choice, not a
-    // silent default. See DIRECT_QUERY_SECURITY.md "Transport".
     builder.AddChannelArgument(GRPC_ARG_MAX_CONNECTION_IDLE_MS, 300000);
     builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIME_MS, 120000);
     builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 20000);
     builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
     builder.AddChannelArgument(GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS, 30000);
-    builder.AddListeningPort(addr, SSL::DefaultGRPCServerCreds());
+
+    std::string listen_uri;
+    std::shared_ptr<::grpc::ServerCredentials> server_creds;
+    std::string unix_sock_path;
+    if (absl::StartsWith(FLAGS_direct_query_bind_address, "unix:")) {
+      listen_uri = FLAGS_direct_query_bind_address;
+      if (absl::StartsWith(listen_uri, "unix:///")) {
+        unix_sock_path = listen_uri.substr(7);
+      } else {
+        unix_sock_path = listen_uri.substr(5);
+      }
+      if (!unix_sock_path.empty()) {
+        std::error_code ec;
+        const auto parent = std::filesystem::path(unix_sock_path).parent_path();
+        if (!parent.empty()) {
+          std::filesystem::create_directories(parent, ec);
+        }
+        (void)::unlink(unix_sock_path.c_str());
+      }
+      server_creds = ::grpc::InsecureServerCredentials();
+    } else {
+      const std::string bind_ip =
+          FLAGS_direct_query_bind_address.empty() ? "0.0.0.0" : FLAGS_direct_query_bind_address;
+      listen_uri = absl::Substitute("$0:$1", bind_ip, FLAGS_direct_query_port);
+      server_creds = SSL::DirectQueryServerCreds();
+    }
+
+    if (server_creds == nullptr) {
+      LOG(ERROR) << "direct-query: failed to construct gRPC ServerCredentials for " << listen_uri
+                 << " — staying up, direct-query disabled";
+      StopDirectQueryServer();
+      return Status::OK();
+    }
+
+    LOG(INFO) << "direct-query: step 6/6 grpc BuildAndStart on " << listen_uri;
+    builder.AddListeningPort(listen_uri, server_creds);
     builder.RegisterService(direct_query_service_.get());
     direct_query_grpc_server_ = builder.BuildAndStart();
     if (direct_query_grpc_server_ == nullptr) {
-      LOG(ERROR) << "direct-query: BuildAndStart returned null for " << addr
+      LOG(ERROR) << "direct-query: BuildAndStart returned null for " << listen_uri
                  << " — staying up, direct-query disabled";
-      direct_query_service_.reset();
-      direct_query_carnot_.reset();
-      direct_query_sink_.reset();
+      StopDirectQueryServer();
       return Status::OK();
     }
-    LOG(INFO) << "direct-query: READY — gRPC ExecuteScript listening on " << addr;
+
+    if (!unix_sock_path.empty()) {
+      if (::chmod(unix_sock_path.c_str(), 0600) != 0) {
+        LOG(WARNING) << "direct-query: chmod(0600) failed on " << unix_sock_path << ": "
+                     << std::strerror(errno);
+      }
+      direct_query_unix_socket_path_ = std::move(unix_sock_path);
+    }
+    LOG(INFO) << "direct-query: READY — gRPC ExecuteScript listening on " << listen_uri;
   } catch (const std::exception& e) {
     LOG(ERROR) << "direct-query: exception during setup: " << e.what()
                << " — staying up, direct-query disabled";
-    direct_query_grpc_server_.reset();
-    direct_query_service_.reset();
-    direct_query_carnot_.reset();
-    direct_query_sink_.reset();
+    StopDirectQueryServer();
   } catch (...) {
     LOG(ERROR) << "direct-query: non-std exception during setup — staying up, "
                   "direct-query disabled";
-    direct_query_grpc_server_.reset();
-    direct_query_service_.reset();
-    direct_query_carnot_.reset();
-    direct_query_sink_.reset();
+    StopDirectQueryServer();
   }
   return Status::OK();
 #endif  // PX_PEM_DIRECT_QUERY_DISABLED
@@ -356,16 +915,30 @@ void PEMManager::StopDirectQueryServer() {
     direct_query_grpc_server_->Shutdown();
     direct_query_grpc_server_.reset();
   }
+  if (!direct_query_unix_socket_path_.empty()) {
+    (void)::unlink(direct_query_unix_socket_path_.c_str());
+    direct_query_unix_socket_path_.clear();
+  }
   direct_query_service_.reset();
   direct_query_carnot_.reset();
+  direct_query_func_context_.reset();
+  if (metadata_grpc_server_) {
+    metadata_grpc_server_->Stop();
+    metadata_grpc_server_.reset();
+  }
   direct_query_sink_.reset();
 }
 
 Status PEMManager::StopImpl(std::chrono::milliseconds) {
+  ready_.store(false, std::memory_order_release);
   StopProfilers();
   StopDirectQueryServer();
-  stirling_->Stop();
-  stirling_.reset();
+  StopK8sSync();
+  StopHttpHealthServer();
+  if (stirling_ != nullptr) {
+    stirling_->Stop();
+    stirling_.reset();
+  }
   return Status::OK();
 }
 
@@ -424,9 +997,6 @@ Status PEMManager::InitSchemas() {
   for (const auto& relation_info : relation_info_vec) {
     std::shared_ptr<table_store::Table> table_ptr;
     if (relation_info.name == "http_events") {
-      // Special case to set the max size of the http_events table differently from the other
-      // tables. For now, the min cold batch size is set to 256kB to be consistent with previous
-      // behaviour.
       table_ptr = std::make_shared<table_store::Table>(relation_info.name, relation_info.relation,
                                                        http_table_size, 256 * 1024);
     } else if (relation_info.name == "stirling_error") {

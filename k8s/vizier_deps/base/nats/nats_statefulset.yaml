@@ -157,8 +157,14 @@ spec:
         - name: pid
           mountPath: /var/run/nats
 
-        # Liveness/Readiness probes against the monitoring
+        # Startup/Liveness/Readiness probes against the monitoring
         #
+        startupProbe:
+          httpGet:
+            path: /
+            port: 8222
+          periodSeconds: 1
+          failureThreshold: 30
         livenessProbe:
           httpGet:
             path: /
@@ -169,7 +175,8 @@ spec:
           httpGet:
             path: /
             port: 8222
-          initialDelaySeconds: 10
+          initialDelaySeconds: 0
+          periodSeconds: 2
           timeoutSeconds: 5
 
         # Gracefully stop NATS Server on pod deletion or image upgrade.

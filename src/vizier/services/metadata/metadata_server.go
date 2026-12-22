@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -193,7 +194,7 @@ func main() {
 	})
 
 	// Set up leader election.
-	isLeader := false
+	var isLeader atomic.Bool
 	leaderMgr, err := election.NewK8sLeaderElectionMgr(
 		viper.GetString("pod_namespace"),
 		viper.GetDuration("max_expected_clock_skew"),
@@ -209,17 +210,18 @@ func main() {
 	go func() {
 		// Campaign in background. Metadata replicas that are not the leader should
 		// do everything that the leader does, except write to the metadata store
-		err = leaderMgr.Campaign(leaderCtx)
+		err := leaderMgr.Campaign(leaderCtx)
 		if err != nil {
 			log.WithError(err).Fatal("Failed to become leader")
 		}
 		log.Info("Gained leadership")
-		isLeader = true
+		isLeader.Store(true)
 	}()
 
 	// Resign leadership after the server stops.
 	defer func() {
 		log.Info("Resigning leadership")
+		isLeader.Store(false)
 		cancel()
 	}()
 
@@ -243,6 +245,9 @@ func main() {
 		namespaces = []string{v1.NamespaceAll}
 	}
 	k8sMc, err := k8smeta.NewController(namespaces, updateCh)
+	if err != nil {
+		log.WithError(err).Fatal("Failed to create K8s metadata controller")
+	}
 	defer k8sMc.Stop()
 
 	ads := agent.NewDatastore(dataStore, 24*time.Hour)
@@ -290,6 +295,15 @@ func main() {
 	metrics.MustRegisterMetricsHandlerNoDefaultMetrics(mux)
 
 	svr := controllers.NewServer(env, dataStore, k8sMds, agtMgr, tracepointMgr)
+	svr.SetReadyFunc(mc.IsReady)
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !svr.IsReady() {
+			http.Error(w, "service unavailable: metadata not leader or message bus not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK\n"))
+	})
 
 	csDs := cronscript.NewDatastore(dataStore)
 	cronScriptSvr := cronscript.New(csDs)

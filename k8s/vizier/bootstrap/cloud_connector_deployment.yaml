@@ -115,6 +115,13 @@ spec:
             scheme: HTTPS
             path: /healthz
             port: 50800
+        readinessProbe:
+          httpGet:
+            scheme: HTTPS
+            path: /readyz
+            port: 50800
+          initialDelaySeconds: 1
+          periodSeconds: 2
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:

@@ -670,6 +670,88 @@ std::shared_ptr<AgentMetadataState> AgentMetadataState::CloneToShared() const {
   return state;
 }
 
+namespace {
+
+template <typename TValue>
+void EmplaceBounded(absl::flat_hash_map<UPID, TValue>* values, std::deque<UPID>* order, UPID upid,
+                    const TValue& value) {
+  if (!values->try_emplace(upid, value).second) {
+    return;
+  }
+  order->push_back(upid);
+  if (order->size() > AgentMetadataState::kMaxProcessParents) {
+    values->erase(order->front());
+    order->pop_front();
+  }
+}
+
+CID ContainerIDFromCgroupPath(std::string_view cgroup_path) {
+  return ExtractContainerIDFromCgroupPath(cgroup_path);
+}
+
+}  // namespace
+
+void AgentMetadataState::AddProcessParent(UPID upid, UPID parent_upid) {
+  EmplaceBounded(&parent_upids_, &parent_upid_order_, upid, parent_upid);
+}
+
+UPID AgentMetadataState::ParentUPID(UPID upid) const {
+  const PIDInfo* pid_info = GetPIDByUPID(upid);
+  if (pid_info != nullptr && pid_info->parent_upid() != UPID()) {
+    return pid_info->parent_upid();
+  }
+  auto it = parent_upids_.find(upid);
+  if (it != parent_upids_.end()) {
+    return it->second;
+  }
+  return UPID();
+}
+
+std::vector<std::pair<UPID, UPID>> AgentMetadataState::ProcessParents() const {
+  std::vector<std::pair<UPID, UPID>> parents(parent_upids_.begin(), parent_upids_.end());
+  for (const auto& [upid, pid_info] : pids_by_upid_) {
+    if (pid_info->parent_upid() != UPID() && !parent_upids_.contains(upid)) {
+      parents.emplace_back(upid, pid_info->parent_upid());
+    }
+  }
+  return parents;
+}
+
+void AgentMetadataState::SetContainerCgroupID(const CID& cid, uint64_t cgroup_id) {
+  auto [it, inserted] = cids_by_cgroup_id_.insert_or_assign(cgroup_id, cid);
+  PX_UNUSED(it);
+  if (inserted) {
+    cgroup_id_order_.push_back(cgroup_id);
+  }
+}
+
+void AgentMetadataState::AddProcessCgroup(UPID upid, uint64_t cgroup_id,
+                                          std::string_view cgroup_path) {
+  auto it = cids_by_cgroup_id_.find(cgroup_id);
+  CID cid = it != cids_by_cgroup_id_.end() ? it->second : ContainerIDFromCgroupPath(cgroup_path);
+  if (!cid.empty()) {
+    EmplaceBounded(&process_cids_, &process_cid_order_, upid, cid);
+  }
+}
+
+CID AgentMetadataState::ContainerIDByUPID(UPID upid) const {
+  for (int depth = 0; depth < kMaxAncestryDepth; ++depth) {
+    const PIDInfo* pid_info = GetPIDByUPID(upid);
+    if (pid_info != nullptr) {
+      return pid_info->cid();
+    }
+    auto cid_it = process_cids_.find(upid);
+    if (cid_it != process_cids_.end()) {
+      return cid_it->second;
+    }
+    auto it = parent_upids_.find(upid);
+    if (it == parent_upids_.end()) {
+      return "";
+    }
+    upid = it->second;
+  }
+  return "";
+}
 std::string AgentMetadataState::DebugString(int indent_level) const {
   std::string str;
   std::string prefix = Indent(indent_level);

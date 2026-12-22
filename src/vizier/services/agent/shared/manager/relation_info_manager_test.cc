@@ -146,6 +146,9 @@ TEST_F(RelationInfoManagerTest, test_tabletization_keys) {
 
   messages::AgentUpdateInfo update_info0;
   relation_info_manager_->AddSchemaToUpdateInfo(&update_info0);
+  // FM-6: has_updates() remains true until AckSchemaUpdates() is called upon HeartbeatAck.
+  EXPECT_TRUE(relation_info_manager_->has_updates());
+  relation_info_manager_->AckSchemaUpdates();
   EXPECT_FALSE(relation_info_manager_->has_updates());
 
   EXPECT_OK(relation_info_manager_->AddRelationInfo(std::move(relation_info1)));
@@ -155,6 +158,37 @@ TEST_F(RelationInfoManagerTest, test_tabletization_keys) {
   messages::AgentUpdateInfo update_info;
   relation_info_manager_->AddSchemaToUpdateInfo(&update_info);
   EXPECT_THAT(update_info, EqualsProto(kAgentUpdateInfoSchemaHasTablets));
+  relation_info_manager_->AckSchemaUpdates();
+  EXPECT_FALSE(relation_info_manager_->has_updates());
+}
+
+TEST_F(RelationInfoManagerTest, UpsertsReRegisteredRelationAndPreservesConcurrentUpdatesAcrossAck) {
+  Relation relation0({types::TIME64NS, types::INT64}, {"time_", "count"});
+  EXPECT_OK(relation_info_manager_->AddRelationInfo(RelationInfo("dyn_tp", 0, "v1", relation0)));
+  EXPECT_EQ(1U, relation_info_manager_->schema_version());
+
+  // Serialize v1 into an outgoing heartbeat.
+  messages::AgentUpdateInfo hb1;
+  relation_info_manager_->AddSchemaToUpdateInfo(&hb1);
+  EXPECT_TRUE(relation_info_manager_->has_updates());
+
+  // Re-registering the same relation while hb1 is still in flight upserts cleanly and bumps
+  // schema_version_ to 2 so acking hb1 does NOT swallow v2.
+  EXPECT_OK(relation_info_manager_->AddRelationInfo(RelationInfo("dyn_tp", 1, "v2", relation0)));
+  EXPECT_EQ(2U, relation_info_manager_->schema_version());
+
+  relation_info_manager_->AckSchemaUpdates();
+  EXPECT_EQ(1U, relation_info_manager_->acked_version());
+  EXPECT_TRUE(relation_info_manager_->has_updates());
+
+  messages::AgentUpdateInfo hb2;
+  relation_info_manager_->AddSchemaToUpdateInfo(&hb2);
+  ASSERT_EQ(1, hb2.schema_size());
+  EXPECT_EQ("v2", hb2.schema(0).desc());
+
+  relation_info_manager_->AckSchemaUpdates();
+  EXPECT_EQ(2U, relation_info_manager_->acked_version());
+  EXPECT_FALSE(relation_info_manager_->has_updates());
 }
 
 }  // namespace agent

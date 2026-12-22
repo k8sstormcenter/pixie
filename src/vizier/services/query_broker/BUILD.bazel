@@ -43,6 +43,7 @@ go_library(
         "@com_github_spf13_pflag//:pflag",
         "@com_github_spf13_viper//:viper",
         "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//backoff",
     ],
 )
 

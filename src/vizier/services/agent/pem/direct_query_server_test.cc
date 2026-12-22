@@ -26,14 +26,30 @@
 // The fixture runs an in-process gRPC server hosting DirectQueryServer and a real
 // client stub, so authorization metadata flows exactly as in production.
 
+#include <openssl/base.h>
+#include <openssl/bn.h>
+#include <openssl/ec.h>
+#include <openssl/ecdsa.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/nid.h>
+#include <openssl/rsa.h>
+
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>  // std::vector for the aud-array mint
 
+#include <absl/strings/escaping.h>
+#include <absl/strings/str_cat.h>
+#include <absl/strings/substitute.h>
+#include <google/protobuf/text_format.h>
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/security/server_credentials.h>
 #include <jwt/jwt.hpp>
@@ -44,12 +60,17 @@
 #include "src/carnot/exec/local_grpc_result_server.h"
 #include "src/carnot/funcs/funcs.h"
 #include "src/carnot/udf/registry.h"
+#include "src/common/event/api_impl.h"
 #include "src/common/metrics/metrics.h"
 #include "src/common/perf/tcmalloc.h"
+#include "src/common/testing/event/simulated_time_system.h"
 #include "src/common/testing/testing.h"
+#include "src/stirling/testing/stirling_mock.h"
 #include "src/table_store/table_store.h"
 #include "src/vizier/funcs/internal/internal_impl.h"
 #include "src/vizier/services/agent/pem/direct_query_server.h"
+#include "src/vizier/services/agent/pem/tracepoint_manager.h"
+#include "src/vizier/services/agent/shared/manager/ssl.h"
 
 namespace px {
 namespace vizier {
@@ -1000,6 +1021,538 @@ TEST_F(DirectQueryServerExecTest, DebugPrometheusMetrics_ReturnsDirectQueryAndCg
   EXPECT_GE(direct_query_requests_val, 1.0);
   EXPECT_TRUE(saw_proc_exit_throttled);
   EXPECT_GE(proc_exit_throttled_val, 42.0);
+}
+
+// ===========================================================================
+// Module 3: BoringSSL RS256 / ES256 JWKS verification, #px:set row limits,
+// HealthCheck, dynamic tracepoint mutations, and ephemeral self-signed TLS.
+// ===========================================================================
+
+namespace {
+
+std::string BnToBytes(const BIGNUM* bn) {
+  const size_t len = BN_num_bytes(bn);
+  std::string out(len, '\0');
+  BN_bn2bin(bn, reinterpret_cast<uint8_t*>(out.data()));
+  return out;
+}
+
+std::string BnToFixedBytes(const BIGNUM* bn, size_t fixed_len) {
+  const size_t len = BN_num_bytes(bn);
+  CHECK_LE(len, fixed_len);
+  std::string out(fixed_len, '\0');
+  BN_bn2bin(bn, reinterpret_cast<uint8_t*>(out.data() + (fixed_len - len)));
+  return out;
+}
+
+struct TestRsaKeyPair {
+  bssl::UniquePtr<EVP_PKEY> pkey;
+  std::string jwk_json;
+  std::string kid;
+};
+
+TestRsaKeyPair GenerateTestRsaKeyPair(const std::string& kid = "rsa-key-1") {
+  bssl::UniquePtr<BIGNUM> e(BN_new());
+  CHECK_EQ(1, BN_set_word(e.get(), RSA_F4));
+  bssl::UniquePtr<RSA> rsa(RSA_new());
+  CHECK_EQ(1, RSA_generate_key_ex(rsa.get(), 2048, e.get(), nullptr));
+
+  const BIGNUM* n_bn = nullptr;
+  const BIGNUM* e_bn = nullptr;
+  RSA_get0_key(rsa.get(), &n_bn, &e_bn, nullptr);
+  const std::string n_b64 = absl::WebSafeBase64Escape(BnToBytes(n_bn));
+  const std::string e_b64 = absl::WebSafeBase64Escape(BnToBytes(e_bn));
+
+  bssl::UniquePtr<EVP_PKEY> pkey(EVP_PKEY_new());
+  CHECK_EQ(1, EVP_PKEY_assign_RSA(pkey.get(), rsa.release()));
+
+  std::string jwk = absl::Substitute(
+      R"({"kty":"RSA","use":"sig","alg":"RS256","kid":"$0","n":"$1","e":"$2"})", kid, n_b64, e_b64);
+  return TestRsaKeyPair{std::move(pkey), std::move(jwk), kid};
+}
+
+struct TestEcKeyPair {
+  bssl::UniquePtr<EVP_PKEY> pkey;
+  std::string jwk_json;
+  std::string kid;
+};
+
+TestEcKeyPair GenerateTestEcKeyPair(const std::string& kid = "ec-key-1") {
+  bssl::UniquePtr<EC_KEY> ec(EC_KEY_new_by_curve_name(NID_X9_62_prime256v1));
+  CHECK(ec != nullptr);
+  CHECK_EQ(1, EC_KEY_generate_key(ec.get()));
+
+  bssl::UniquePtr<BIGNUM> x(BN_new());
+  bssl::UniquePtr<BIGNUM> y(BN_new());
+  CHECK_EQ(1, EC_POINT_get_affine_coordinates_GFp(EC_KEY_get0_group(ec.get()),
+                                                  EC_KEY_get0_public_key(ec.get()), x.get(),
+                                                  y.get(), nullptr));
+  const std::string x_b64 = absl::WebSafeBase64Escape(BnToFixedBytes(x.get(), 32));
+  const std::string y_b64 = absl::WebSafeBase64Escape(BnToFixedBytes(y.get(), 32));
+
+  bssl::UniquePtr<EVP_PKEY> pkey(EVP_PKEY_new());
+  CHECK_EQ(1, EVP_PKEY_assign_EC_KEY(pkey.get(), ec.release()));
+
+  std::string jwk = absl::Substitute(
+      R"({"kty":"EC","crv":"P-256","use":"sig","alg":"ES256","kid":"$0","x":"$1","y":"$2"})", kid,
+      x_b64, y_b64);
+  return TestEcKeyPair{std::move(pkey), std::move(jwk), kid};
+}
+
+std::string SignJwtWithPkey(EVP_PKEY* pkey, absl::string_view alg, absl::string_view kid,
+                            absl::string_view payload_json, bool raw_der_for_ec = false) {
+  std::string header_json =
+      kid.empty()
+          ? absl::Substitute(R"({"alg":"$0","typ":"JWT"})", alg)
+          : absl::Substitute(R"({"alg":"$0","typ":"JWT","kid":"$1"})", alg, kid);
+  const std::string signing_input =
+      absl::StrCat(absl::WebSafeBase64Escape(header_json), ".",
+                   absl::WebSafeBase64Escape(payload_json));
+
+  bssl::UniquePtr<EVP_MD_CTX> md_ctx(EVP_MD_CTX_new());
+  CHECK(md_ctx != nullptr);
+  CHECK_EQ(1, EVP_DigestSignInit(md_ctx.get(), nullptr, EVP_sha256(), nullptr, pkey));
+  CHECK_EQ(1, EVP_DigestSignUpdate(md_ctx.get(), signing_input.data(), signing_input.size()));
+  size_t sig_len = 0;
+  CHECK_EQ(1, EVP_DigestSignFinal(md_ctx.get(), nullptr, &sig_len));
+  std::string sig_bytes(sig_len, '\0');
+  CHECK_EQ(1, EVP_DigestSignFinal(md_ctx.get(), reinterpret_cast<uint8_t*>(sig_bytes.data()),
+                                  &sig_len));
+  sig_bytes.resize(sig_len);
+
+  if (alg == "ES256" && !raw_der_for_ec) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(sig_bytes.data());
+    bssl::UniquePtr<ECDSA_SIG> ecdsa_sig(
+        d2i_ECDSA_SIG(nullptr, &p, static_cast<int>(sig_bytes.size())));
+    CHECK(ecdsa_sig != nullptr);
+    const BIGNUM* r = nullptr;
+    const BIGNUM* s = nullptr;
+    ECDSA_SIG_get0(ecdsa_sig.get(), &r, &s);
+    sig_bytes = BnToFixedBytes(r, 32) + BnToFixedBytes(s, 32);
+  }
+
+  return absl::StrCat(signing_input, ".", absl::WebSafeBase64Escape(sig_bytes));
+}
+
+int64_t NowEpochSecs() {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+}  // namespace
+
+TEST(DirectQueryJwksAuthTest, RS256_ValidAndNegativeCases) {
+  auto rsa = GenerateTestRsaKeyPair("k8s-rsa-1");
+  auto wrong_rsa = GenerateTestRsaKeyPair("k8s-rsa-1");
+
+  DirectQueryOptions opts;
+  opts.jwks_json = absl::Substitute(R"({"keys":[$0]})", rsa.jwk_json);
+  opts.expected_audience = "px-soc";
+  opts.allowed_subjects = {"system:serviceaccount:px-soc:collector"};
+  DirectQueryAuthenticator auth(opts);
+
+  const int64_t now = NowEpochSecs();
+  // Valid token (array aud).
+  auto valid_tok = SignJwtWithPkey(
+      rsa.pkey.get(), "RS256", rsa.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0,"nbf":$1})",
+          now + 300, now - 10));
+  EXPECT_TRUE(auth.AuthenticateToken(valid_tok).ok());
+
+  // Valid token (string aud, no kid in header, within 60s clock-skew leeway on exp).
+  auto skew_tok = SignJwtWithPkey(
+      rsa.pkey.get(), "RS256", "",
+      absl::Substitute(
+          R"({"aud":"px-soc","sub":"system:serviceaccount:px-soc:collector","exp":$0})", now - 30));
+  EXPECT_TRUE(auth.AuthenticateToken(skew_tok).ok());
+
+  // Wrong subject -> UNAUTHENTICATED.
+  auto wrong_sub = SignJwtWithPkey(
+      rsa.pkey.get(), "RS256", rsa.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:default:attacker","exp":$0})",
+          now + 300));
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(wrong_sub).error_code());
+
+  // Wrong audience -> UNAUTHENTICATED.
+  auto wrong_aud = SignJwtWithPkey(
+      rsa.pkey.get(), "RS256", rsa.kid,
+      absl::Substitute(R"({"aud":["kubernetes.default.svc"],)"
+                       R"("sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+                       now + 300));
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(wrong_aud).error_code());
+
+  // Expired beyond 60s skew leeway -> UNAUTHENTICATED.
+  auto expired = SignJwtWithPkey(
+      rsa.pkey.get(), "RS256", rsa.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+          now - 120));
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(expired).error_code());
+
+  // Future nbf beyond 60s skew leeway -> UNAUTHENTICATED.
+  auto future_nbf = SignJwtWithPkey(
+      rsa.pkey.get(), "RS256", rsa.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0,"nbf":$1})",
+          now + 600, now + 180));
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(future_nbf).error_code());
+
+  // Signed by wrong key -> UNAUTHENTICATED.
+  auto wrong_key = SignJwtWithPkey(
+      wrong_rsa.pkey.get(), "RS256", rsa.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+          now + 300));
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(wrong_key).error_code());
+
+  // Tampered payload -> UNAUTHENTICATED.
+  auto [p_start, p_end] = SegmentIndex(valid_tok, 1);
+  auto tampered = FlipNthChar(valid_tok, p_start + 4);
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(tampered).error_code());
+}
+
+TEST(DirectQueryJwksAuthTest, ES256_ValidAndNegativeCases) {
+  auto ec = GenerateTestEcKeyPair("k8s-ec-1");
+  auto wrong_ec = GenerateTestEcKeyPair("k8s-ec-1");
+
+  DirectQueryOptions opts;
+  opts.jwks_json = absl::Substitute(R"({"keys":[$0]})", ec.jwk_json);
+  opts.expected_audience = "px-soc";
+  opts.allowed_subjects = {"system:serviceaccount:px-soc:collector"};
+  DirectQueryAuthenticator auth(opts);
+
+  const int64_t now = NowEpochSecs();
+  auto valid_tok = SignJwtWithPkey(
+      ec.pkey.get(), "ES256", ec.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+          now + 300));
+  EXPECT_TRUE(auth.AuthenticateToken(valid_tok).ok());
+
+  // Wrong sub -> UNAUTHENTICATED.
+  auto wrong_sub = SignJwtWithPkey(
+      ec.pkey.get(), "ES256", ec.kid,
+      absl::Substitute(R"({"aud":["px-soc"],"sub":"system:serviceaccount:other:sa","exp":$0})",
+                       now + 300));
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(wrong_sub).error_code());
+
+  // Wrong aud -> UNAUTHENTICATED.
+  auto wrong_aud = SignJwtWithPkey(
+      ec.pkey.get(), "ES256", ec.kid,
+      absl::Substitute(
+          R"({"aud":"wrong-aud","sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+          now + 300));
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(wrong_aud).error_code());
+
+  // Expired -> UNAUTHENTICATED.
+  auto expired = SignJwtWithPkey(
+      ec.pkey.get(), "ES256", ec.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+          now - 120));
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(expired).error_code());
+
+  // Wrong EC key -> UNAUTHENTICATED.
+  auto wrong_key = SignJwtWithPkey(
+      wrong_ec.pkey.get(), "ES256", ec.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+          now + 300));
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(wrong_key).error_code());
+
+  // Tampered 64-byte R||S signature -> UNAUTHENTICATED.
+  auto [s_start, s_end] = SegmentIndex(valid_tok, 2);
+  auto tampered_sig = FlipNthChar(valid_tok, s_start + (s_end - s_start) / 2);
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(tampered_sig).error_code());
+
+  // Non-JWS ASN.1 DER signature instead of 64B raw R||S -> UNAUTHENTICATED.
+  auto der_encoded = SignJwtWithPkey(
+      ec.pkey.get(), "ES256", ec.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+          now + 300),
+      /*raw_der_for_ec=*/true);
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(der_encoded).error_code());
+}
+
+TEST(DirectQueryJwksAuthTest, EmptyAllowedSubjectsFailClosedAndHs256DisabledWhenSigningKeyEmpty) {
+  auto ec = GenerateTestEcKeyPair("k8s-ec-1");
+  const int64_t now = NowEpochSecs();
+  auto valid_es256 = SignJwtWithPkey(
+      ec.pkey.get(), "ES256", ec.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+          now + 300));
+
+  // Empty allowed_subjects MUST fail closed even with a valid ES256 signature.
+  DirectQueryOptions empty_subs_opts;
+  empty_subs_opts.jwks_json = absl::Substitute(R"({"keys":[$0]})", ec.jwk_json);
+  empty_subs_opts.expected_audience = "px-soc";
+  DirectQueryAuthenticator fail_closed_auth(empty_subs_opts);
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED,
+            fail_closed_auth.AuthenticateToken(valid_es256).error_code());
+
+  // JWKS-only mode (jwt_signing_key empty) MUST reject HS256 tokens, including empty-secret HS256!
+  DirectQueryOptions jwks_only_opts;
+  jwks_only_opts.jwt_signing_key = "";
+  jwks_only_opts.jwks_json = absl::Substitute(R"({"keys":[$0]})", ec.jwk_json);
+  jwks_only_opts.expected_audience = "px-soc";
+  jwks_only_opts.allowed_subjects = {"system:serviceaccount:px-soc:collector"};
+  DirectQueryAuthenticator jwks_only_auth(jwks_only_opts);
+
+  EXPECT_TRUE(jwks_only_auth.AuthenticateToken(valid_es256).ok());
+  const std::string hs_hdr = absl::WebSafeBase64Escape(R"({"alg":"HS256","typ":"JWT"})");
+  const std::string hs_pay = absl::WebSafeBase64Escape(
+      absl::Substitute(R"({"aud":"vizier","sub":"service","exp":$0})", now + 300));
+  const std::string hs_input = absl::StrCat(hs_hdr, ".", hs_pay);
+  unsigned int mac_len = 0;
+  uint8_t mac[EVP_MAX_MD_SIZE];
+  HMAC(EVP_sha256(), "", 0, reinterpret_cast<const uint8_t*>(hs_input.data()), hs_input.size(), mac,
+       &mac_len);
+  const std::string hs256_empty_secret = absl::StrCat(
+      hs_input, ".",
+      absl::WebSafeBase64Escape(absl::string_view(reinterpret_cast<const char*>(mac), mac_len)));
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED,
+            jwks_only_auth.AuthenticateToken(hs256_empty_secret).error_code());
+  auto hs256_test_secret = MakeBearerToken(kTestSigningKey, TokenKind::kValid);
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED,
+            jwks_only_auth.AuthenticateToken(hs256_test_secret).error_code());
+}
+
+TEST(DirectQueryJwksAuthTest, HotReloadsJwksFileOnKeyRotation) {
+  auto key1 = GenerateTestEcKeyPair("kid-1");
+  auto key2 = GenerateTestRsaKeyPair("kid-2");
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const auto jwks_path = tmp_dir / ("px-jwks-test-" + sole::uuid4().str() + ".json");
+  const auto tmp_path = jwks_path.string() + ".tmp";
+  DEFER(std::remove(jwks_path.string().c_str()));
+
+  {
+    std::ofstream ofs(jwks_path);
+    ofs << absl::Substitute(R"({"keys":[$0]})", key1.jwk_json);
+  }
+
+  DirectQueryOptions opts;
+  opts.jwks_file = jwks_path.string();
+  opts.expected_audience = "px-soc";
+  opts.allowed_subjects = {"system:serviceaccount:px-soc:collector"};
+  DirectQueryAuthenticator auth(opts);
+
+  const int64_t now = NowEpochSecs();
+  auto tok1 = SignJwtWithPkey(
+      key1.pkey.get(), "ES256", key1.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+          now + 300));
+  auto tok2 = SignJwtWithPkey(
+      key2.pkey.get(), "RS256", key2.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+          now + 300));
+
+  EXPECT_TRUE(auth.AuthenticateToken(tok1).ok());
+  EXPECT_EQ(::grpc::StatusCode::UNAUTHENTICATED, auth.AuthenticateToken(tok2).error_code());
+
+  // Atomically replace JWKS file (matching pem_k8s_sync os.Rename behavior) to add key2.
+  {
+    std::ofstream ofs(tmp_path);
+    ofs << absl::Substitute(R"({"keys":[$0,$1]})", key1.jwk_json, key2.jwk_json);
+  }
+  ASSERT_EQ(0, std::rename(tmp_path.c_str(), jwks_path.string().c_str()));
+
+  EXPECT_TRUE(auth.AuthenticateToken(tok2).ok());
+}
+
+TEST(DirectQueryDirectiveTest, ParsesMaxOutputRowsPerTableFromLeadingComments) {
+  EXPECT_EQ(10000,
+            ParseMaxOutputRowsPerTable("import px\npx.display(px.DataFrame('http_events'))"));
+  EXPECT_EQ(42, ParseMaxOutputRowsPerTable(
+                    "  # comment\n#px:set max_output_rows_per_table=42\nimport px\n"));
+  EXPECT_EQ(1000000, ParseMaxOutputRowsPerTable(
+                         "#px:set max_output_rows_per_table=9999999\nimport px\n"));
+  // Directives appearing after Python statements must NOT override leading directives.
+  EXPECT_EQ(10000, ParseMaxOutputRowsPerTable(
+                       "import px\ns = '''\n#px:set max_output_rows_per_table=5\n'''\n"));
+}
+
+TEST_F(DirectQueryServerExecTest, EnforcesPxSetMaxOutputRowsPerTableAndHealthCheckAndMutations) {
+  // Seed 5 rows into http_events.
+  ::px::table_store::schema::Relation rel = table_store_->GetTable("http_events")->GetRelation();
+  auto wrapper_batch = std::make_unique<::px::types::ColumnWrapperRecordBatch>();
+  for (const auto& col_type : rel.col_types()) {
+    wrapper_batch->push_back(::px::types::ColumnWrapper::Make(col_type, 0));
+  }
+  for (int i = 0; i < 5; ++i) {
+    wrapper_batch->at(0)->Append<::px::types::Time64NSValue>(1000 + i);
+    wrapper_batch->at(1)->Append<::px::types::UInt128Value>(absl::MakeUint128(1, 2));
+    wrapper_batch->at(2)->Append<::px::types::StringValue>(absl::StrCat("10.0.0.", i));
+    wrapper_batch->at(3)->Append<::px::types::Int64Value>(8080);
+    wrapper_batch->at(4)->Append<::px::types::Int64Value>(2);
+  }
+  ASSERT_OK(table_store_->GetTable("http_events")->TransferRecordBatch(std::move(wrapper_batch)));
+
+  std::atomic<bool> ready{false};
+  event::SimulatedTimeSystem sim_time;
+  event::APIImpl api(&sim_time);
+  auto dispatcher = api.AllocateDispatcher("tp_test");
+  stirling::MockStirling mock_stirling;
+  RelationInfoManager rel_mgr;
+  Info agent_info;
+  auto tp_mgr = std::make_unique<TracepointManager>(
+      dispatcher.get(), &agent_info, /*nats_conn*/ nullptr, &mock_stirling, table_store_.get(),
+      &rel_mgr);
+  DEFER(dispatcher->Exit());
+
+  auto ec = GenerateTestEcKeyPair("k8s-ec");
+  DirectQueryOptions opts;
+  opts.jwt_signing_key = kTestSigningKey;
+  opts.jwks_json = absl::Substitute(R"({"keys":[$0]})", ec.jwk_json);
+  opts.expected_audience = "px-soc";
+  opts.allowed_subjects = {"system:serviceaccount:px-soc:collector"};
+  opts.allow_mutations = true;
+  opts.tracepoint_manager = tp_mgr.get();
+  opts.ready_fn = [&ready]() { return ready.load(); };
+
+  auto custom_service = std::make_unique<DirectQueryServer>(
+      carnot_.get(), carnot_->GetEngineState(), result_server_.get(), std::move(opts));
+  ::grpc::ServerBuilder builder;
+  builder.RegisterService(custom_service.get());
+  auto custom_server = builder.BuildAndStart();
+  DEFER(custom_server->Shutdown());
+  auto custom_stub =
+      ::px::api::vizierpb::VizierService::NewStub(custom_server->InProcessChannel({}));
+
+  const std::string sa_tok = SignJwtWithPkey(
+      ec.pkey.get(), "ES256", ec.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+          NowEpochSecs() + 300));
+
+  // 1. HealthCheck: UNAVAILABLE while not ready, OK with status.code=0 once ready.
+  {
+    ::grpc::ClientContext hc_ctx;
+    hc_ctx.AddMetadata("authorization", "Bearer " + sa_tok);
+    ::px::api::vizierpb::HealthCheckRequest hc_req;
+    auto hc_reader = custom_stub->HealthCheck(&hc_ctx, hc_req);
+    ::px::api::vizierpb::HealthCheckResponse hc_resp;
+    while (hc_reader->Read(&hc_resp)) {
+    }
+    EXPECT_EQ(::grpc::StatusCode::UNAVAILABLE, hc_reader->Finish().error_code());
+  }
+  ready.store(true);
+  {
+    ::grpc::ClientContext hc_ctx;
+    hc_ctx.AddMetadata("authorization", "Bearer " + sa_tok);
+    ::px::api::vizierpb::HealthCheckRequest hc_req;
+    auto hc_reader = custom_stub->HealthCheck(&hc_ctx, hc_req);
+    ::px::api::vizierpb::HealthCheckResponse hc_resp;
+    int hc_count = 0;
+    while (hc_reader->Read(&hc_resp)) {
+      EXPECT_EQ(0, hc_resp.status().code());
+      ++hc_count;
+    }
+    EXPECT_EQ(::grpc::StatusCode::OK, hc_reader->Finish().error_code());
+    EXPECT_EQ(1, hc_count);
+  }
+
+  // 2. #px:set max_output_rows_per_table=2 caps returned rows to 2 out of 5!
+  {
+    ::grpc::ClientContext q_ctx;
+    q_ctx.AddMetadata("authorization", "Bearer " + sa_tok);
+    ::px::api::vizierpb::ExecuteScriptRequest q_req;
+    q_req.set_query_str(
+        "#px:set max_output_rows_per_table=2\n"
+        "import px\n"
+        "px.display(px.DataFrame('http_events'))\n");
+    auto q_reader = custom_stub->ExecuteScript(&q_ctx, q_req);
+    int64_t total_rows = 0;
+    ::px::api::vizierpb::ExecuteScriptResponse q_resp;
+    while (q_reader->Read(&q_resp)) {
+      if (q_resp.has_data() && q_resp.data().has_batch()) {
+        total_rows += q_resp.data().batch().num_rows();
+      }
+    }
+    EXPECT_EQ(::grpc::StatusCode::OK, q_reader->Finish().error_code());
+    EXPECT_EQ(2, total_rows);
+  }
+
+  // 3. Mutation-only PxL script: first call PENDING -> UNAVAILABLE + CANCELLED; second call
+  // RUNNING -> mutation_info.status.code == 0 and Status::OK!
+  constexpr char kTraceOnlyPxl[] = R"pxl(
+import pxtrace
+import px
+
+@pxtrace.probe("MyFunc")
+def probe_func():
+    return [{'latency': pxtrace.FunctionLatency()}]
+
+pxtrace.UpsertTracepoint('test_mut_tp',
+                         'test_mut_table',
+                         probe_func,
+                         px.uint128("1128583c-de73-a4ab-0000-000100000002"),
+                         '5m')
+)pxl";
+
+  EXPECT_CALL(mock_stirling, RegisterTracepoint(::testing::_, ::testing::_)).Times(1);
+  EXPECT_CALL(mock_stirling, GetTracepointInfo(::testing::_))
+      .WillOnce(::testing::Return(error::ResourceUnavailable("deploying")));
+  {
+    ::grpc::ClientContext m_ctx;
+    m_ctx.AddMetadata("authorization", "Bearer " + sa_tok);
+    ::px::api::vizierpb::ExecuteScriptRequest m_req;
+    m_req.set_query_str(kTraceOnlyPxl);
+    m_req.set_mutation(true);
+    auto m_reader = custom_stub->ExecuteScript(&m_ctx, m_req);
+    bool saw_unavailable = false;
+    ::px::api::vizierpb::ExecuteScriptResponse m_resp;
+    while (m_reader->Read(&m_resp)) {
+      if (m_resp.has_mutation_info() &&
+          m_resp.mutation_info().status().code() == ::grpc::StatusCode::UNAVAILABLE) {
+        saw_unavailable = true;
+      }
+    }
+    EXPECT_TRUE(saw_unavailable);
+    EXPECT_EQ(::grpc::StatusCode::CANCELLED, m_reader->Finish().error_code());
+  }
+
+  stirling::stirlingpb::Publish pub;
+  auto* info_cls = pub.add_published_info_classes();
+  info_cls->set_id(99);
+  ASSERT_TRUE(::google::protobuf::TextFormat::MergeFromString(
+      R"(schema {
+           name: "test_mut_table"
+           elements { name: "latency" type: INT64 stype: ST_DURATION_NS ptype: METRIC_GAUGE }
+           tabletized: false
+           tabletization_key: 18446744073709551615
+         })",
+      info_cls));
+  EXPECT_CALL(mock_stirling, GetTracepointInfo(::testing::_))
+      .WillRepeatedly(::testing::Return(pub));
+  {
+    ::grpc::ClientContext m_ctx;
+    m_ctx.AddMetadata("authorization", "Bearer " + sa_tok);
+    ::px::api::vizierpb::ExecuteScriptRequest m_req;
+    m_req.set_query_str(kTraceOnlyPxl);
+    m_req.set_mutation(true);
+    auto m_reader = custom_stub->ExecuteScript(&m_ctx, m_req);
+    bool saw_mutation_ok = false;
+    ::px::api::vizierpb::ExecuteScriptResponse m_resp;
+    while (m_reader->Read(&m_resp)) {
+      if (m_resp.has_mutation_info() && m_resp.mutation_info().status().code() == 0) {
+        saw_mutation_ok = true;
+      }
+    }
+    EXPECT_TRUE(saw_mutation_ok);
+    EXPECT_EQ(::grpc::StatusCode::OK, m_reader->Finish().error_code());
+  }
+}
+
+TEST(DirectQuerySslTest, GeneratesEphemeralSelfSignedServerCredsWhenCertsMissing) {
+  EXPECT_NE(nullptr, SSL::EphemeralSelfSignedServerCreds());
+  EXPECT_NE(nullptr, SSL::DirectQueryServerCreds());
 }
 
 #endif  // PX_PEM_DIRECT_QUERY_DISABLED

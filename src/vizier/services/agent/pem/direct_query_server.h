@@ -30,15 +30,22 @@
 
 #include <grpcpp/grpcpp.h>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
-#include <utility>  // std::move (used in DirectQueryServer ctor)
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include <absl/synchronization/mutex.h>
 
 #include "src/api/proto/vizierpb/vizierapi.grpc.pb.h"
 #include "src/api/proto/vizierpb/vizierapi.pb.h"
+#include "src/common/base/base.h"
 #include "src/common/metrics/metrics.h"
+
+DECLARE_string(standalone_otel_endpoint);
+DECLARE_bool(standalone_otel_insecure);
 
 namespace px {
 namespace carnot {
@@ -52,35 +59,71 @@ class LocalGRPCResultSinkServer;
 namespace vizier {
 namespace agent {
 
+class TracepointManager;
+
+// Parses leading `#px:set max_output_rows_per_table=<N>` directive comments
+// from `query_str` (default 10000, capped at 1000000).
+int64_t ParseMaxOutputRowsPerTable(std::string_view query_str);
+
 // AuthenticateRequest verifies the `authorization: Bearer <jwt>` metadata on an
 // incoming call against `jwt_signing_key` (HS256, unexpired, vizier-audience).
 // Returns OK iff the token is valid; UNAUTHENTICATED otherwise. A missing token
 // MUST NOT fall through to execution. See DIRECT_QUERY_CONTRACT.md § Auth.
 ::grpc::Status AuthenticateRequest(::grpc::ServerContext* ctx, const std::string& jwt_signing_key);
 
-// DirectQueryServer serves api.vizierpb.VizierService.ExecuteScript directly on the
-// PEM, authenticated, against the live node-local Carnot. Construct with the PEM's
-// already-running engine — do not create a new one.
-//
-// `result_server` is the sink Carnot is configured to push results into; the
-// server polls it after `ExecuteQuery` returns and converts the accumulated
-// `TransferResultChunkRequest`s into streamed `ExecuteScriptResponse`s. Used
-// the same way standalone_pem's VizierServer does, except with the live PEM's
-// Carnot wired in production (see Step 4) and a CarnotTest-style fixture in
-// unit tests. Pass nullptr to disable the execution path (used by auth-only
-// tests so they don't need to stand up a TableStore).
+struct DirectQueryOptions {
+  std::string jwt_signing_key;
+  std::string jwks_file;
+  std::string jwks_json;
+  std::string expected_audience = "px-soc";
+  std::vector<std::string> allowed_subjects;
+  bool allow_mutations = false;
+  TracepointManager* tracepoint_manager = nullptr;
+  std::function<bool()> ready_fn;
+};
+
+// DirectQueryAuthenticator supports dual JWT verification:
+//   1. RS256 / ES256 Kubernetes bound ServiceAccount tokens verified against an
+//      OIDC JWKS file (reloaded on mtime/inode change) or inline JWKS JSON,
+//      enforcing fail-closed non-empty allowed_subjects, expected_audience, exp,
+//      and optional nbf (with 60s clock-skew leeway).
+//   2. Optional HS256 Pixie cluster service tokens when jwt_signing_key is set.
+class DirectQueryAuthenticator {
+ public:
+  explicit DirectQueryAuthenticator(DirectQueryOptions options);
+  ~DirectQueryAuthenticator();
+
+  DirectQueryAuthenticator(const DirectQueryAuthenticator&) = delete;
+  DirectQueryAuthenticator& operator=(const DirectQueryAuthenticator&) = delete;
+
+  ::grpc::Status Authenticate(::grpc::ServerContext* ctx) const;
+  ::grpc::Status AuthenticateToken(std::string_view token) const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// DirectQueryServer serves api.vizierpb.VizierService.ExecuteScript and
+// HealthCheck directly on the PEM, authenticated, against the live node-local
+// Carnot.
 class DirectQueryServer final : public api::vizierpb::VizierService::Service {
  public:
   DirectQueryServer() = delete;
   DirectQueryServer(carnot::Carnot* carnot, carnot::EngineState* engine_state,
                     carnot::exec::LocalGRPCResultSinkServer* result_server,
                     std::string jwt_signing_key);
+  DirectQueryServer(carnot::Carnot* carnot, carnot::EngineState* engine_state,
+                    carnot::exec::LocalGRPCResultSinkServer* result_server,
+                    DirectQueryOptions options);
 
-  // ExecuteScript: authenticate, then run the PxL on the local Carnot and stream
-  // ExecuteScriptResponse rows. Mutations are out of scope (return UNIMPLEMENTED).
   ::grpc::Status ExecuteScript(
       ::grpc::ServerContext* context, const ::px::api::vizierpb::ExecuteScriptRequest* request,
       ::grpc::ServerWriter<::px::api::vizierpb::ExecuteScriptResponse>* writer) override;
+
+  ::grpc::Status HealthCheck(
+      ::grpc::ServerContext* context, const ::px::api::vizierpb::HealthCheckRequest* request,
+      ::grpc::ServerWriter<::px::api::vizierpb::HealthCheckResponse>* writer) override;
 
  private:
   void SyncInprocChannelMetric();
@@ -88,20 +131,17 @@ class DirectQueryServer final : public api::vizierpb::VizierService::Service {
   carnot::Carnot* carnot_;
   carnot::EngineState* engine_state_;
   carnot::exec::LocalGRPCResultSinkServer* result_server_;
-  std::string jwt_signing_key_;
+  DirectQueryOptions options_;
+  DirectQueryAuthenticator authenticator_;
 
   prometheus::Counter& requests_total_;
   prometheus::Gauge& active_rpcs_;
   prometheus::Counter& inproc_channels_created_total_;
   uint64_t last_synced_inproc_channels_ = 0;
 
-  // exec_mu_ serializes the ResetQueryResults / ExecuteQuery /
-  // drainSinkAndStream critical section. The LocalGRPCResultSinkServer's
-  // accumulator is shared mutable state: a concurrent ExecuteScript call
-  // would clear or interleave another caller's chunks if not protected
-  // (CodeRabbit r3364645000 catch). Per-instance (not file-scope) so
-  // distinct DirectQueryServer instances in tests don't over-serialize
-  // against each other.
+  // exec_mu_ serializes ResetQueryResults / ExecutePlan / ConsumeQueryResults
+  // on the shared LocalGRPCResultSinkServer accumulator, and is released before
+  // streaming ExecuteScriptResponses to the gRPC writer.
   mutable absl::Mutex exec_mu_;
 };
 

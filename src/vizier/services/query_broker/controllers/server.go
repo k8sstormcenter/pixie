@@ -159,6 +159,25 @@ func isK8sBoundServiceAuth(ctx context.Context) bool {
 	return svc != nil && strings.HasPrefix(svc.GetServiceID(), "system:serviceaccount:")
 }
 
+// HasHealthyPEM reports whether agentsTracker currently tracks at least one
+// healthy PEM agent (Carnot instance with a local table datastore).
+func (s *Server) HasHealthyPEM() bool {
+	if s == nil || s.agentsTracker == nil {
+		return false
+	}
+	info := s.agentsTracker.GetAgentInfo()
+	if info == nil {
+		return false
+	}
+	ds := info.DistributedState()
+	for _, c := range ds.CarnotInfo {
+		if c != nil && c.HasDataStore {
+			return true
+		}
+	}
+	return false
+}
+
 // Close frees the planner memory in the server.
 func (s *Server) Close() {
 	s.healthcheckQuitOnce.Do(func() { close(s.healthcheckQuitCh) })

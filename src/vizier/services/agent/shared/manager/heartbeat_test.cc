@@ -310,6 +310,60 @@ TEST_F(HeartbeatMessageHandlerTest, HandleHeartbeatRelationUpdates) {
   EXPECT_EQ(1, hb.sequence_number());
   // Since relation info was updated it should publish the entire schema again.
   EXPECT_EQ(3, hb.update_info().schema().size());
+  // FM-6: Schema updates remain unacked until HeartbeatAck for seq=1 arrives.
+  EXPECT_TRUE(relation_info_manager_->has_updates());
+
+  auto hb_ack1 = std::make_unique<messages::VizierMessage>();
+  hb_ack1->mutable_heartbeat_ack()->set_sequence_number(1);
+  ASSERT_OK(heartbeat_handler_->HandleMessage(std::move(hb_ack1)));
+  EXPECT_FALSE(relation_info_manager_->has_updates());
+}
+
+TEST_F(HeartbeatMessageHandlerTest, FM6_SchemaUpdateNotLostWhenAddedInFlightOrStaleAck) {
+  // Initial HB seq=0 carries the 2 initial relations; before ACK, has_updates() stays true.
+  dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
+  ASSERT_EQ(1U, nats_conn_->published_msgs().size());
+  EXPECT_EQ(0, nats_conn_->published_msgs()[0].heartbeat().sequence_number());
+  EXPECT_TRUE(relation_info_manager_->has_updates());
+
+  // ACK seq=0 -> schema v2 is now acknowledged.
+  auto ack0 = std::make_unique<messages::VizierMessage>();
+  ack0->mutable_heartbeat_ack()->set_sequence_number(0);
+  ASSERT_OK(heartbeat_handler_->HandleMessage(std::move(ack0)));
+  EXPECT_FALSE(relation_info_manager_->has_updates());
+
+  // Add relation2 and send HB seq=1.
+  Relation rel2({types::TIME64NS, types::INT64}, {"time_", "val"});
+  ASSERT_OK(relation_info_manager_->AddRelationInfo(RelationInfo("relation2", 2, "desc2", rel2)));
+  time_system_->Sleep(std::chrono::seconds(6));
+  dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
+  ASSERT_EQ(2U, nats_conn_->published_msgs().size());
+  EXPECT_EQ(1, nats_conn_->published_msgs()[1].heartbeat().sequence_number());
+  EXPECT_EQ(3, nats_conn_->published_msgs()[1].heartbeat().update_info().schema_size());
+  EXPECT_TRUE(relation_info_manager_->has_updates());
+
+  // A duplicate stale ACK for seq=0 must NOT ack seq=1's schema update.
+  auto dup_ack0 = std::make_unique<messages::VizierMessage>();
+  dup_ack0->mutable_heartbeat_ack()->set_sequence_number(0);
+  ASSERT_OK(heartbeat_handler_->HandleMessage(std::move(dup_ack0)));
+  EXPECT_TRUE(relation_info_manager_->has_updates());
+
+  // While seq=1 is still in flight, relation3 is added!
+  Relation rel3({types::TIME64NS, types::STRING}, {"time_", "msg"});
+  ASSERT_OK(relation_info_manager_->AddRelationInfo(RelationInfo("relation3", 3, "desc3", rel3)));
+
+  // ACK seq=1 arrives -> acks up to relation2, but relation3 MUST still trigger schema send on
+  // seq=2!
+  auto ack1 = std::make_unique<messages::VizierMessage>();
+  ack1->mutable_heartbeat_ack()->set_sequence_number(1);
+  ASSERT_OK(heartbeat_handler_->HandleMessage(std::move(ack1)));
+  EXPECT_TRUE(relation_info_manager_->has_updates());
+
+  time_system_->Sleep(std::chrono::seconds(6));
+  dispatcher_->Run(event::Dispatcher::RunType::NonBlock);
+  ASSERT_EQ(3U, nats_conn_->published_msgs().size());
+  EXPECT_EQ(2, nats_conn_->published_msgs()[2].heartbeat().sequence_number());
+  EXPECT_EQ(4, nats_conn_->published_msgs()[2].heartbeat().update_info().schema_size());
 }
 
 class HeartbeatNackMessageHandlerTest : public ::testing::Test {

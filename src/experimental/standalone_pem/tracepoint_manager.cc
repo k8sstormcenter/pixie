@@ -49,8 +49,10 @@ Status TracepointManager::RegisterTracepoint(
       std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>(*program);
   TracepointInfo info;
   info.name = name;
+  info.id = id;
   info.current_state = statuspb::PENDING_STATE;
   info.expected_state = statuspb::RUNNING_STATE;
+  info.status = Status::OK();
   info.last_updated_at = dispatcher_->GetTimeSource().MonotonicTime();
 
   // Poke Stirling to actually add the tracepoint.
@@ -153,6 +155,7 @@ void TracepointManager::Monitor() {
     }
 
     tracepoint.current_state = current_state;
+    tracepoint.status = probe_status;
   }
   tracepoint_monitor_timer_->EnableTimer(kUpdateInterval);
 }
@@ -170,6 +173,22 @@ TracepointInfo* TracepointManager::GetTracepoint(std::string name) {
   }
 
   return &id_pair->second;
+}
+
+std::vector<services::metadata::TracepointStatusEntry> TracepointManager::GetAllTracepoints()
+    const {
+  std::lock_guard<std::mutex> lock(mu_);
+  std::vector<services::metadata::TracepointStatusEntry> entries;
+  entries.reserve(tracepoints_.size());
+  for (const auto& [id, tp] : tracepoints_) {
+    entries.push_back(services::metadata::TracepointStatusEntry{
+        id,
+        tp.name,
+        tp.current_state,
+        tp.status,
+    });
+  }
+  return entries;
 }
 
 Status TracepointManager::UpdateSchema(const stirling::stirlingpb::Publish& publish_pb) {

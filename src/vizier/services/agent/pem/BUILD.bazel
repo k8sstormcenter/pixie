@@ -15,7 +15,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 load("@io_bazel_rules_docker//cc:image.bzl", "cc_image")
-load("@io_bazel_rules_docker//container:container.bzl", "container_image")
+load("@io_bazel_rules_docker//container:container.bzl", "container_image", "container_layer")
 load("//bazel:pl_build_system.bzl", "pl_cc_binary", "pl_cc_library", "pl_cc_test")
 
 package(default_visibility = ["//src/vizier:__subpackages__"])
@@ -52,37 +52,30 @@ pl_cc_library(
         "//conditions:default": [],
     }),
     deps = [
-        # entlein/dx#29 direct-query server deps (direct_query_server.{h,cc}):
         "//src/api/proto/vizierpb:vizier_pl_cc_proto",
-        # Use //src/carnot:carnot (the public header target) for forward decls
-        # in direct_query_server.h. Step 2 (#29) needs concrete types — pull
-        # additional carnot sub-targets exposed via the fork's PEM visibility:
         "//src/carnot",
-        "//src/carnot:cc_library",  # Carnot, EngineState concrete defs
-        "//src/carnot/carnotpb:carnot_pl_cc_proto",  # TransferResultChunkRequest
-        "//src/carnot/exec:cc_library",  # LocalGRPCResultSinkServer
-        "//src/carnot/funcs:cc_library",  # Step 9: funcs::RegisterFuncsOrDie
-        "//src/carnot/planner/compiler:cc_library",  # Compiler().Compile(...)
-        "//src/carnot/planpb:plan_pl_cc_proto",  # planpb::Plan, OperatorType
-        "//src/carnot/udf:cc_library",  # Step 9: udf::Registry
-        "//src/common/metrics:cc_library",
-        "//src/vizier/funcs/internal:cc_library",
-        # Step 1 (#29): HS256 verify uses BoringSSL HMAC directly and parses
-        # claims via rapidjson. cpp_jwt's own HMAC verify path calls
-        # BIO_f_base64 which is in boringssl/decrepit/ — not exposed as a
-        # bazel target on this fork. Native HMAC is ~50 LoC vs. a boringssl
-        # patch; the mint side (test only, via cpp_jwt) still uses the lib.
-        "@boringssl//:crypto",
-        "@com_github_grpc_grpc//:grpc++",
-        "@com_github_rlyeh_sole//:sole",  # sole::uuid4 for query_id
-        "@com_github_tencent_rapidjson//:rapidjson",
-        # existing PEM deps:
+        "//src/carnot:cc_library",
+        "//src/carnot/carnotpb:carnot_pl_cc_proto",
+        "//src/carnot/exec:cc_library",
+        "//src/carnot/funcs:cc_library",
+        "//src/carnot/planner/compiler:cc_library",
         "//src/carnot/planner/dynamic_tracing/ir/logicalpb:logical_pl_cc_proto",
+        "//src/carnot/planpb:plan_pl_cc_proto",
+        "//src/carnot/udf:cc_library",
+        "//src/common/metrics:cc_library",
         "//src/integrations/grpc_clocksync:cc_library",
         "//src/shared/tracepoint_translation:cc_library",
         "//src/stirling:cc_library",
         "//src/stirling/source_connectors/dynamic_tracer/dynamic_tracing/ir/logicalpb:logical_pl_cc_proto",
+        "//src/vizier/funcs:cc_library",
+        "//src/vizier/funcs/internal:cc_library",
         "//src/vizier/services/agent/shared/manager:cc_library",
+        "//src/vizier/services/agent/shared/vizier_results:cc_library",
+        "//src/vizier/services/metadata/local:cc_library",
+        "@boringssl//:crypto",
+        "@com_github_grpc_grpc//:grpc++",
+        "@com_github_rlyeh_sole//:sole",
+        "@com_github_tencent_rapidjson//:rapidjson",
     ],
 )
 
@@ -119,8 +112,11 @@ pl_cc_test(
         "//src/carnot/udf:cc_library",  # udf::Registry
         "//src/common/metrics:cc_library",
         "//src/common/perf:cc_library",
+        "//src/common/testing/event:cc_library",
+        "//src/stirling/testing:stirling_mock",
         "//src/table_store:cc_library",
         "//src/vizier/funcs/internal:cc_library",
+        "@boringssl//:crypto",
         "@com_github_arun11299_cpp_jwt//:cpp_jwt",  # Step 1: MakeBearerToken mints HS256
         "@com_github_grpc_grpc//:grpc++",
         "@com_github_rlyeh_sole//:sole",
@@ -141,10 +137,20 @@ pl_cc_binary(
     ],
 )
 
+container_layer(
+    name = "pem_k8s_sync_layer",
+    directory = "/px",
+    files = ["//src/vizier/services/agent/pem/k8s_sync:pem_k8s_sync"],
+    mode = "0755",
+)
+
 container_image(
     name = "pem_base_image",
     base = "//:pl_cc_base_image",
-    layers = ["//src/stirling:bpf_layer"],
+    layers = [
+        "//src/stirling:bpf_layer",
+        ":pem_k8s_sync_layer",
+    ],
 )
 
 cc_image(

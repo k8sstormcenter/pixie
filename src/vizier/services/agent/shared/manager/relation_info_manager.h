@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -36,11 +37,10 @@ namespace agent {
 class RelationInfoManager {
  public:
   /**
-   * @brief Adds the relation info to the agent state. Conflicting relation will
-   * will be rejected with error.
+   * @brief Upserts the relation info in the agent state and advances the schema version.
    *
-   * @param relation_info: The new relation to add.
-   * @return Status: Error if relation is a conflict.
+   * @param relation_info: The relation to add or update.
+   * @return Status::OK().
    */
   Status AddRelationInfo(RelationInfo relation_info);
 
@@ -52,18 +52,33 @@ class RelationInfoManager {
   bool HasRelation(std::string_view name) const;
 
   /**
-   * @brief Adds schema updates to the update_info message.
+   * @brief Adds schema updates to the update_info message and records pending_sent_version_.
    *
-   * Updates the has_update state.
+   * Does NOT clear has_updates() until AckSchemaUpdates() is called upon HeartbeatAck.
    *
    * @param update_info: the message that should receive the updated schema info.
    */
   void AddSchemaToUpdateInfo(messages::AgentUpdateInfo* update_info) const;
 
-  bool has_updates() const { return has_updates_; }
+  /**
+   * @brief Marks the most recently serialized schema version as acknowledged by MDS.
+   */
+  void AckSchemaUpdates();
+
+  /**
+   * @brief Resets acknowledged schema tracking (e.g., on heartbeat disable / re-registration).
+   */
+  void ResetSchemaAck();
+
+  bool has_updates() const;
+
+  uint64_t schema_version() const;
+  uint64_t acked_version() const;
 
  private:
-  mutable std::atomic<bool> has_updates_ = false;
+  uint64_t schema_version_ ABSL_GUARDED_BY(relation_info_map_lock_) = 0;
+  mutable uint64_t pending_sent_version_ ABSL_GUARDED_BY(relation_info_map_lock_) = 0;
+  uint64_t acked_version_ ABSL_GUARDED_BY(relation_info_map_lock_) = 0;
   mutable absl::base_internal::SpinLock relation_info_map_lock_;
   absl::btree_map<std::string, RelationInfo> relation_info_map_
       ABSL_GUARDED_BY(relation_info_map_lock_);

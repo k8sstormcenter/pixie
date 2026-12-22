@@ -30,7 +30,7 @@ jobs:
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
-        fetch-depth: ${{ github.event_name == 'workflow_dispatch' && 0 || 1 }}
+        fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
     - name: go cache
       uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
       with:

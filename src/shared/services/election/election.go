@@ -54,6 +54,8 @@ type K8sLeaderElectionMgr struct {
 	retryPeriod time.Duration
 	// Closed when runElection exits after releasing the lease.
 	stoppedCh chan struct{}
+	// Optional Kubernetes client override for unit tests.
+	client clientset.Interface
 }
 
 // NewK8sLeaderElectionMgr creates a K8sLeaderElectionMgr.
@@ -108,11 +110,14 @@ func (le *K8sLeaderElectionMgr) runElection(ctx context.Context, callback func(s
 	// lock object.
 	// Conflicting writes are detected and each client handles those actions
 	// independently.
-	config, err := buildConfig(le.kubeConfig)
-	if err != nil {
-		log.Fatal(err)
+	client := le.client
+	if client == nil {
+		config, err := buildConfig(le.kubeConfig)
+		if err != nil {
+			log.Fatal(err)
+		}
+		client = clientset.NewForConfigOrDie(config)
 	}
-	client := clientset.NewForConfigOrDie(config)
 
 	obj := metav1.ObjectMeta{
 		Name:      le.name,

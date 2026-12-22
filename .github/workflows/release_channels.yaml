@@ -7,6 +7,7 @@ run-name: >-
 on:
   push:
     branches:
+    - 'main'
     - 'channel/alpha'
     - 'channel/beta'
   workflow_dispatch:
@@ -44,11 +45,6 @@ on:
         required: false
         default: ''
         type: string
-      upstream_pr:
-        description: "Optional upstream PR number on pixie-io/pixie (used by promote-main)"
-        required: false
-        default: ''
-        type: string
       dispatch_verification:
         description: "Dispatch smoke/test workflows after promote-alpha or verify-upstream-branch"
         required: false
@@ -66,8 +62,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   push-verify:
-    name: Verify Channel Hygiene & Copybara Pins
-    if: github.event_name == 'push'
+    name: Verify Channel Hygiene & Topology
+    if: github.event_name == 'push' && github.ref_name != 'main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -75,7 +71,7 @@ jobs:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
         fetch-depth: 0
-    - name: Verify public hygiene, channel dashboard, and Copybara Starlark sync
+    - name: Verify public hygiene and channel dashboard
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       shell: bash
@@ -84,8 +80,43 @@ jobs:
         python3 tools/private/copybara/channel_guard.py hygiene-check \
           --base-ref origin/main --head-ref HEAD
         python3 tools/private/copybara/channel_guard.py dashboard --summary
-        python3 tools/private/copybara/reconcile_pending_upstream.py audit \
-          --strict --summary
+
+  auto-cascade:
+    name: Auto-Cascade main -> beta -> alpha
+    if: github.event_name == 'push' && github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      with:
+        fetch-depth: 0
+    - name: Import GPG key if configured
+      env:
+        BUILDBOT_GPG_KEY_B64: ${{ secrets.BUILDBOT_GPG_KEY_B64 }}
+        BUILDBOT_GPG_KEY_ID: ${{ secrets.BUILDBOT_GPG_KEY_ID }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        git config user.name "${{ vars.BUILDBOT_NAME || 'k8sstormcenter-buildbot' }}"
+        git config user.email "${{ vars.BUILDBOT_EMAIL || 'info@fusioncore.ai' }}"
+        if [[ -n "${BUILDBOT_GPG_KEY_B64}" && -n "${BUILDBOT_GPG_KEY_ID}" ]]; then
+          echo "${BUILDBOT_GPG_KEY_B64}" | base64 --decode | gpg --no-tty --batch --import
+          git config user.signingkey "${BUILDBOT_GPG_KEY_ID}"
+          git config commit.gpgsign true
+        fi
+    - name: Cascade main into release channels
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        git fetch origin --prune --tags
+        python3 tools/private/copybara/upstream_sync.py cascade --summary
+        git fetch origin --prune
+        python3 tools/private/copybara/channel_guard.py dashboard --summary
 
   channel-ops:
     name: Execute Channel Action (${{ inputs.action }})
@@ -95,11 +126,11 @@ jobs:
       contents: write
       actions: write
       pull-requests: write
+      issues: write
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
         fetch-depth: 0
-        token: ${{ secrets.BUILDBOT_GH_API_TOKEN || secrets.GITHUB_TOKEN }}
     - name: Import GPG key if configured
       env:
         BUILDBOT_GPG_KEY_B64: ${{ secrets.BUILDBOT_GPG_KEY_B64 }}
@@ -120,11 +151,11 @@ jobs:
         SOURCE_REF: ${{ inputs.source_ref }}
         COMPONENT: ${{ inputs.component || 'none' }}
         RELEASE_VERSION: ${{ inputs.release_version }}
-        UPSTREAM_PR: ${{ inputs.upstream_pr }}
         DISPATCH_VERIFY: ${{ inputs.dispatch_verification && 'true' || 'false' }}
         DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
-        GH_TOKEN: ${{ secrets.BUILDBOT_GH_API_TOKEN || secrets.GITHUB_TOKEN }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        RELEASE_TAG_TOKEN: ${{ secrets.BUILDBOT_GH_API_TOKEN || secrets.GITHUB_TOKEN }}
       shell: bash
       run: |
         set -euo pipefail
@@ -173,13 +204,15 @@ jobs:
           else
             comps=("${COMPONENT}")
           fi
+          local tag_url
+          tag_url="https://x-access-token:${RELEASE_TAG_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           for comp in "${comps[@]}"; do
             local tag="release/${comp}/v${ver}"
             if [[ "${DRY_RUN}" == "true" ]]; then
               echo "[dry-run] Would create annotated tag ${tag} at ${target_sha:0:12}"
             else
               git tag -a "${tag}" "${target_sha}" -m "Release ${comp} v${ver} (${channel_kind} channel)"
-              git push origin "refs/tags/${tag}"
+              git push "${tag_url}" "refs/tags/${tag}"
             fi
           done
         }
@@ -192,60 +225,21 @@ jobs:
           fi
         }
 
-        cascade_channels() {
-          for pair in "origin/main:channel/beta" "origin/channel/beta:channel/alpha"; do
-            local src="${pair%%:*}"
-            local dst="${pair##*:}"
-            if ! git show-ref --verify --quiet "refs/remotes/origin/${dst}"; then
-              continue
-            fi
-            if [[ "${src}" == "origin/channel/beta" ]] && \
-               ! git show-ref --verify --quiet "refs/remotes/origin/channel/beta"; then
-              src="origin/main"
-            fi
-            git checkout -B "${dst}" "origin/${dst}"
-            if git merge-base --is-ancestor "${src}" HEAD; then
-              continue
-            fi
-            if git merge --no-edit -m "chore(channel): cascade ${src#origin/} into ${dst}" "${src}"; then
-              push_branch "${dst}"
-              if [[ "${DRY_RUN}" != "true" ]]; then
-                git fetch origin "${dst}"
-              fi
-            else
-              git merge --abort || true
-              local main_short
-              main_short="$(git rev-parse --short=8 origin/main)"
-              local cbranch="chore/cascade-to-${dst//\//-}-${main_short}"
-              if [[ "${DRY_RUN}" != "true" ]]; then
-                git checkout -B "${cbranch}" "${src}"
-                git push -f origin "HEAD:refs/heads/${cbranch}"
-                cbody="$(printf '%s\n\n%s\n\n%s\n' \
-                  "Summary: Automated channel cascade hit a conflict merging ${src} into ${dst}." \
-                  "Type of change: /kind cleanup" \
-                  "Test Plan: Resolve merge conflicts on ${cbranch} and verify channel hygiene checks.")"
-                gh pr create --base "${dst}" --head "${cbranch}" \
-                  --title "chore(channel): resolve cascade conflict into ${dst}" \
-                  --body "${cbody}" \
-                  || true
-              fi
-            fi
-          done
-        }
-
         resolve_source_sha() {
           local ref="$1"
           if git rev-parse --verify --quiet "origin/${ref}^{commit}" >/dev/null; then
             git rev-parse "origin/${ref}^{commit}"
-          else
+          elif git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
             git rev-parse "${ref}^{commit}"
+          else
+            git fetch origin "${ref}"
+            git rev-parse "FETCH_HEAD^{commit}"
           fi
         }
 
         case "${ACTION}" in
           audit)
             python3 tools/private/copybara/channel_guard.py dashboard --summary
-            python3 tools/private/copybara/reconcile_pending_upstream.py audit --strict --summary
             ;;
 
           seed-channels)
@@ -301,71 +295,23 @@ jobs:
           promote-main)
             src_input="${SOURCE_REF:-channel/beta}"
             src_sha="$(resolve_source_sha "${src_input}")"
-            python3 tools/private/copybara/channel_guard.py main-guard \
-              --base-ref origin/main --head-ref "${src_sha}"
-            git checkout -B main origin/main
-            git merge --no-edit -m "chore(main): promote ${src_input} into main" "${src_sha}"
-            reg_args=(
-              "--base-ref" "origin/main"
-              "--candidate-ref" "HEAD"
-              "--title" "Channel promotion from ${src_input} (${src_sha:0:12})"
-            )
-            if [[ -n "${UPSTREAM_PR}" ]]; then
-              reg_args+=("--upstream-pr" "${UPSTREAM_PR}")
-            fi
-            python3 tools/private/copybara/reconcile_pending_upstream.py register "${reg_args[@]}"
-            if ! git diff --quiet -- tools/private/copybara/pending_upstream.json \
-                 tools/private/copybara/pending_upstream.bara.sky; then
-              git add tools/private/copybara/pending_upstream.json \
-                tools/private/copybara/pending_upstream.bara.sky
-              git commit -m "chore(copybara): pin pending upstream files for ${src_sha:0:12}"
-            fi
-            python3 tools/private/copybara/reconcile_pending_upstream.py render --check
-            head_sha="$(git rev-parse HEAD)"
+            prom_args=("--source-ref" "${src_sha}" "--summary")
             if [[ "${DRY_RUN}" == "true" ]]; then
-              echo "[dry-run] Would push ${head_sha:0:12} -> refs/heads/main (or open PR if branch-protected)"
-              cut_release_tags "main" "${head_sha}"
-            elif git push origin "HEAD:refs/heads/main"; then
-              cut_release_tags "main" "${head_sha}"
-              git fetch origin --prune
-              cascade_channels
-            else
-              promo_branch="chore/promote-main-${src_sha:0:8}"
-              echo "Direct push to main rejected by branch protection; opening PR from ${promo_branch}..."
-              git push -f origin "HEAD:refs/heads/${promo_branch}"
-              pr_body="$(printf '%s\n\n%s\n\n%s\n\n%s\n' \
-                "Summary: Promote verified changes from ${src_input} (${src_sha:0:12}) into main." \
-                "Relevant Issues: N/A" \
-                "Type of change: /kind cleanup" \
-                "Test Plan: Verified via channel_guard.py main-guard and reconcile_pending_upstream.py.")"
-              pr_num="$(gh pr list --head "${promo_branch}" --base main \
-                --json number --jq '.[0].number // empty')"
-              if [[ -n "${pr_num}" ]]; then
-                gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${pr_num}" \
-                  -f body="${pr_body}" >/dev/null
-                pr_url="https://github.com/${GITHUB_REPOSITORY}/pull/${pr_num}"
-              else
-                pr_url="$(gh pr create --base main --head "${promo_branch}" \
-                  --title "chore(main): promote ${src_input} (${src_sha:0:12}) into main" \
-                  --body "${pr_body}")"
-              fi
-              {
-                echo "### Main Promotion Pull Request Opened"
-                echo ""
-                echo "Direct push to \`main\` is restricted by branch protection."
-                echo "- **Promotion branch**: \`${promo_branch}\` (\`${head_sha:0:12}\`)"
-                echo "- **Pull Request**: ${pr_url}"
-                if [[ "${COMPONENT}" != "none" && -n "${RELEASE_VERSION}" ]]; then
-                  echo "- **Deferred release tag**: \`${COMPONENT}\` \`v${RELEASE_VERSION#v}\` (cut after PR merge)"
-                fi
-              } >> "${GITHUB_STEP_SUMMARY}"
+              prom_args+=("--dry-run")
+            fi
+            python3 tools/private/copybara/upstream_sync.py promote-main "${prom_args[@]}"
+            if git merge-base --is-ancestor "${src_sha}" origin/main && [[ "${COMPONENT}" != "none" ]]; then
+              cut_release_tags "main" "$(git rev-parse origin/main)"
             fi
             python3 tools/private/copybara/channel_guard.py dashboard --summary
-            python3 tools/private/copybara/reconcile_pending_upstream.py audit --strict --summary
             ;;
 
           cascade)
-            cascade_channels
+            casc_args=("--summary")
+            if [[ "${DRY_RUN}" == "true" ]]; then
+              casc_args+=("--dry-run")
+            fi
+            python3 tools/private/copybara/upstream_sync.py cascade "${casc_args[@]}"
             git fetch origin --prune
             python3 tools/private/copybara/channel_guard.py dashboard --summary
             ;;

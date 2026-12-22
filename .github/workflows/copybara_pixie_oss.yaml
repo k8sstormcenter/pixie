@@ -6,12 +6,17 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Validate Copybara and simulate migration into a local repo without mutating main"
+        description: "Validate Copybara and simulate upstream merge without pushing"
+        required: false
+        default: false
+        type: boolean
+      bootstrap_only:
+        description: "Only bootstrap upstream/main mirror and anchor merge-base on main"
         required: false
         default: false
         type: boolean
       cascade_channels:
-        description: "After main updates, cascade main -> channel/beta -> channel/alpha"
+        description: "Cascade main -> channel/beta -> channel/alpha after sync"
         required: false
         default: true
         type: boolean
@@ -28,80 +33,60 @@ concurrency:
   group: copybara-pixie-oss-${{ inputs.dry_run && github.run_id || 'live' }}
   cancel-in-progress: false
 jobs:
-  run-copybara:
+  mirror-upstream:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      has_dryrun_bundle: ${{ steps.mirror.outputs.has_dryrun_bundle }}
+      mirror_sha: ${{ steps.mirror.outputs.mirror_sha }}
     container:
       # image built from upstream's 9675cc2a commit with ssh added
       image: ghcr.io/k8sstormcenter/copybara:9675cc2a-ssh
-    outputs:
-      main_updated: ${{ steps.copybara.outputs.main_updated }}
-      before_sha: ${{ steps.copybara.outputs.before_sha }}
-      after_sha: ${{ steps.copybara.outputs.after_sha }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
         fetch-depth: 0
-    - name: Configure Git safe directory and SSH deploy key
-      id: create-ssh-key
+    - name: Configure Git, optional SSH deploy key, and GPG signing
       env:
         COPYBARA_SSH_KEY: ${{ secrets.COPYBARA_SSH_KEY }}
+        BUILDBOT_GPG_KEY_B64: ${{ secrets.BUILDBOT_GPG_KEY_B64 }}
+        BUILDBOT_GPG_KEY_ID: ${{ secrets.BUILDBOT_GPG_KEY_ID }}
       shell: bash
       run: |
         set -euo pipefail
         git config --global --add safe.directory '*'
+        git config --global user.name "${{ vars.BUILDBOT_NAME || 'k8sstormcenter-buildbot' }}"
+        git config --global user.email "${{ vars.BUILDBOT_EMAIL || 'info@fusioncore.ai' }}"
         if [[ -n "${COPYBARA_SSH_KEY}" ]]; then
           printf '%s\n' "${COPYBARA_SSH_KEY}" > /tmp/sshkey
           chmod 600 /tmp/sshkey
         fi
-    - name: Reconcile pending upstream pins
-      id: reconcile
+        if [[ -n "${BUILDBOT_GPG_KEY_B64}" && -n "${BUILDBOT_GPG_KEY_ID}" ]]; then
+          echo "${BUILDBOT_GPG_KEY_B64}" | base64 -d | gpg --no-tty --batch --import
+          git config --global user.signingkey "${BUILDBOT_GPG_KEY_ID}"
+          git config --global commit.gpgsign true
+        fi
+    - name: Seed upstream/main mirror if absent
       env:
         DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        COPYBARA_GPG_KEY: ${{ secrets.BUILDBOT_GPG_KEY_B64 }}
-        COPYBARA_GPG_KEY_ID: ${{ secrets.BUILDBOT_GPG_KEY_ID }}
       shell: bash
       run: |
         set -euo pipefail
+        git fetch origin --prune
+        boot_args=("--seed-only" "--summary")
         if [[ "${DRY_RUN}" == "true" ]]; then
-          python3 tools/private/copybara/reconcile_pending_upstream.py reconcile \
-            --dry-run --summary
-          exit 0
+          boot_args+=("--dry-run")
         fi
-
-        # In live mode, reconcile against current origin/main before running Copybara.
-        git checkout -B main origin/main
-        python3 tools/private/copybara/reconcile_pending_upstream.py reconcile --summary
-        if ! git diff --quiet -- tools/private/copybara/pending_upstream.json \
-             tools/private/copybara/pending_upstream.bara.sky; then
-          git config --global user.name 'k8sstormcenter-buildbot'
-          git config --global user.email 'info@fusioncore.ai'
-          if [[ -n "${COPYBARA_GPG_KEY}" && -n "${COPYBARA_GPG_KEY_ID}" ]]; then
-            echo "${COPYBARA_GPG_KEY}" | base64 -d | gpg --no-tty --batch --import
-            git config --global user.signingkey "${COPYBARA_GPG_KEY_ID}"
-            git config --global commit.gpgsign true
-          fi
-          git add tools/private/copybara/pending_upstream.json \
-            tools/private/copybara/pending_upstream.bara.sky
-          git commit -m "chore(copybara): auto-unpin merged upstream entries"
-          if [[ -f /tmp/sshkey ]]; then
-            GIT_SSH_COMMAND='ssh -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -i /tmp/sshkey' \
-              git push git@github.com:${GITHUB_REPOSITORY}.git HEAD:refs/heads/main
-          else
-            git push origin HEAD:refs/heads/main
-          fi
-        fi
-    - name: Run Copybara sync
-      id: copybara
+        python3 tools/private/copybara/upstream_sync.py bootstrap "${boot_args[@]}"
+    - name: Mirror upstream/main with Copybara
+      id: mirror
+      if: inputs.bootstrap_only != true
       env:
         DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
         LAST_REV: ${{ inputs.last_rev }}
         COPYBARA_GPG_KEY: ${{ secrets.BUILDBOT_GPG_KEY_B64 }}
         COPYBARA_GPG_KEY_ID: ${{ secrets.BUILDBOT_GPG_KEY_ID }}
-      # 9ae660bce072d1bc1dfbbddada333c88333f4a9a is when fork started
-      # This is only needed for the first copybara run (supplied via --last-rev ${sha} flag)
       shell: bash
       run: |
         set -euo pipefail
@@ -114,159 +99,128 @@ jobs:
           extra_args+=("--last-rev" "${LAST_REV}")
         fi
 
-        git fetch origin main
-        before_sha="$(git rev-parse origin/main)"
-        echo "before_sha=${before_sha}" >> "${GITHUB_OUTPUT}"
-
         if [[ "${DRY_RUN}" == "true" ]]; then
           dry_dest="/tmp/copybara-dryrun-dest.git"
           rm -rf "${dry_dest}"
           git init --bare "${dry_dest}"
-          git -C "${dry_dest}" symbolic-ref HEAD refs/heads/main
+          git -C "${dry_dest}" symbolic-ref HEAD refs/heads/upstream/main
           git -C "${dry_dest}" config receive.shallowUpdate true
-          sim_base="$(git rev-parse HEAD)"
-          git push "${dry_dest}" "${sim_base}:refs/heads/main"
-
-          # Use public HTTPS origin if SSH key is unavailable in dry-run context.
-          sky_target="tools/private/copybara/copy.bara.sky"
-          if [[ ! -f /tmp/sshkey ]]; then
-            cp -r tools/private/copybara /tmp/copybara-sky-dry
-            sed -i 's|git@github.com:pixie-io/pixie.git|https://github.com/pixie-io/pixie.git|' \
-              /tmp/copybara-sky-dry/copy.bara.sky
-            sky_target="/tmp/copybara-sky-dry/copy.bara.sky"
+          if git show-ref --verify --quiet refs/remotes/origin/upstream/main; then
+            sim_base="$(git rev-parse origin/upstream/main)"
+          elif git show-ref --verify --quiet refs/heads/_dryrun_upstream_seed; then
+            sim_base="$(git rev-parse refs/heads/_dryrun_upstream_seed)"
+          else
+            sim_base="$(git rev-parse HEAD)"
           fi
+          git push "${dry_dest}" "${sim_base}:refs/heads/upstream/main"
 
-          ./ci/private/run_copybara.sh "${sky_target}" \
+          ./ci/private/run_copybara.sh tools/private/copybara/copy.bara.sky \
             --git-destination-url "file://${dry_dest}" \
-            --git-destination-push dryrun-main \
+            --git-destination-fetch upstream/main \
+            --git-destination-push dryrun-upstream \
             --force \
             "${extra_args[@]}"
 
-          after_sha="$(git -C "${dry_dest}" rev-parse refs/heads/dryrun-main)"
-          count="$(git -C "${dry_dest}" rev-list --count "${sim_base}..${after_sha}")"
-          {
-            echo "### Copybara Dry-Run Simulation"
-            echo ""
-            echo "- **Baseline \`main\`**: \`${sim_base:0:12}\`"
-            echo "- **Simulated \`main\`**: \`${after_sha:0:12}\`"
-            echo "- **Commits simulated**: \`${count}\` (remote \`main\` untouched)"
-            if [[ "${count}" -gt 0 ]]; then
-              echo ""
-              echo "\`\`\`text"
-              git -C "${dry_dest}" log --oneline "${sim_base}..${after_sha}"
-              echo "\`\`\`"
-            fi
-          } >> "${GITHUB_STEP_SUMMARY}"
-          echo "after_sha=${before_sha}" >> "${GITHUB_OUTPUT}"
-          echo "main_updated=false" >> "${GITHUB_OUTPUT}"
+          if git -C "${dry_dest}" show-ref --verify --quiet refs/heads/dryrun-upstream; then
+            git -C "${dry_dest}" bundle create /tmp/dryrun-upstream.bundle refs/heads/dryrun-upstream
+            echo "has_dryrun_bundle=true" >> "${GITHUB_OUTPUT}"
+            echo "mirror_sha=$(git -C "${dry_dest}" rev-parse refs/heads/dryrun-upstream)" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_dryrun_bundle=false" >> "${GITHUB_OUTPUT}"
+            echo "mirror_sha=${sim_base}" >> "${GITHUB_OUTPUT}"
+          fi
           exit 0
         fi
 
-        ./ci/private/run_copybara.sh tools/private/copybara/copy.bara.sky "${extra_args[@]}"
-        git fetch origin main
-        after_sha="$(git rev-parse origin/main)"
-        updated="false"
-        if [[ "${before_sha}" != "${after_sha}" ]]; then
-          updated="true"
+        if [[ ! -f /tmp/sshkey ]]; then
+          origin_url="$(git remote get-url origin)"
+          extra_args+=("--git-destination-url" "${origin_url}")
         fi
-        {
-          echo "### Copybara Live Sync"
-          echo ""
-          echo "- **Before \`main\`**: \`${before_sha:0:12}\`"
-          echo "- **After \`main\`**: \`${after_sha:0:12}\`"
-          echo "- **Updated**: \`${updated}\`"
-        } >> "${GITHUB_STEP_SUMMARY}"
-        echo "after_sha=${after_sha}" >> "${GITHUB_OUTPUT}"
-        echo "main_updated=${updated}" >> "${GITHUB_OUTPUT}"
-
-  cascade-channels:
-    name: Cascade main -> beta -> alpha
-    needs: run-copybara
-    if: >-
-      success() &&
-      inputs.dry_run != true &&
-      (github.event_name == 'schedule' || inputs.cascade_channels != false)
+        ./ci/private/run_copybara.sh tools/private/copybara/copy.bara.sky "${extra_args[@]}"
+        git fetch origin upstream/main
+        echo "has_dryrun_bundle=false" >> "${GITHUB_OUTPUT}"
+        echo "mirror_sha=$(git rev-parse origin/upstream/main)" >> "${GITHUB_OUTPUT}"
+    - name: Upload dry-run mirror bundle
+      if: inputs.bootstrap_only != true && steps.mirror.outputs.has_dryrun_bundle == 'true'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: dryrun-upstream-bundle
+        path: /tmp/dryrun-upstream.bundle
+        retention-days: 1
+  merge-upstream:
+    needs: mirror-upstream
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
+      issues: write
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
         fetch-depth: 0
-        token: ${{ secrets.BUILDBOT_GH_API_TOKEN || secrets.GITHUB_TOKEN }}
-    - name: Cascade main into channel/beta and channel/alpha
+    - name: Configure Git and GPG signing
       env:
-        GH_TOKEN: ${{ secrets.BUILDBOT_GH_API_TOKEN || secrets.GITHUB_TOKEN }}
+        BUILDBOT_GPG_KEY_B64: ${{ secrets.BUILDBOT_GPG_KEY_B64 }}
+        BUILDBOT_GPG_KEY_ID: ${{ secrets.BUILDBOT_GPG_KEY_ID }}
       shell: bash
       run: |
         set -euo pipefail
-        git config user.name "${{ vars.BUILDBOT_NAME || 'k8sstormcenter-buildbot' }}"
-        git config user.email "${{ vars.BUILDBOT_EMAIL || 'info@fusioncore.ai' }}"
-
+        git config --global user.name "${{ vars.BUILDBOT_NAME || 'k8sstormcenter-buildbot' }}"
+        git config --global user.email "${{ vars.BUILDBOT_EMAIL || 'info@fusioncore.ai' }}"
+        if [[ -n "${BUILDBOT_GPG_KEY_B64}" && -n "${BUILDBOT_GPG_KEY_ID}" ]]; then
+          echo "${BUILDBOT_GPG_KEY_B64}" | base64 -d | gpg --no-tty --batch --import
+          git config --global user.signingkey "${BUILDBOT_GPG_KEY_ID}"
+          git config --global commit.gpgsign true
+        fi
+    - name: Anchor upstream/main merge-base on main
+      env:
+        DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      shell: bash
+      run: |
+        set -euo pipefail
         git fetch origin --prune
-        main_sha="$(git rev-parse origin/main)"
-
-        cascade_into() {
-          local upstream_ref="$1"
-          local target_branch="$2"
-          if ! git show-ref --verify --quiet "refs/remotes/origin/${target_branch}"; then
-            echo "Skipping ${target_branch} (branch not initialized yet)"
-            echo "| \`${target_branch}\` | _not initialized_ | skipped |" >> "${GITHUB_STEP_SUMMARY}"
-            return 0
-          fi
-
-          git checkout -B "${target_branch}" "origin/${target_branch}"
-          if git merge-base --is-ancestor "${upstream_ref}" HEAD; then
-            local cur_sha
-            cur_sha="$(git rev-parse --short=12 HEAD)"
-            echo "| \`${target_branch}\` | \`${cur_sha}\` | already up to date |" >> "${GITHUB_STEP_SUMMARY}"
-            return 0
-          fi
-
-          if git merge --no-edit -m "chore(channel): cascade ${upstream_ref#origin/} into ${target_branch}" \
-               "${upstream_ref}"; then
-            git push origin "HEAD:refs/heads/${target_branch}"
-            local new_sha
-            new_sha="$(git rev-parse --short=12 HEAD)"
-            echo "| \`${target_branch}\` | \`${new_sha}\` | merged cleanly |" >> "${GITHUB_STEP_SUMMARY}"
+        boot_args=("--anchor-only" "--summary")
+        if [[ "${DRY_RUN}" == "true" ]]; then
+          boot_args+=("--dry-run")
+        fi
+        python3 tools/private/copybara/upstream_sync.py bootstrap "${boot_args[@]}"
+    - name: Download dry-run mirror bundle
+      if: >-
+        inputs.bootstrap_only != true &&
+        inputs.dry_run == true &&
+        needs.mirror-upstream.outputs.has_dryrun_bundle == 'true'
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: dryrun-upstream-bundle
+    - name: Open 3-way merge PR and cascade release channels
+      if: inputs.bootstrap_only != true
+      env:
+        DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+        CASCADE_CHANNELS: ${{ inputs.cascade_channels && 'true' || 'false' }}
+        HAS_DRYRUN_BUNDLE: ${{ needs.mirror-upstream.outputs.has_dryrun_bundle }}
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ "${DRY_RUN}" == "true" ]]; then
+          if [[ "${HAS_DRYRUN_BUNDLE}" == "true" ]]; then
+            git fetch dryrun-upstream.bundle refs/heads/dryrun-upstream:refs/remotes/origin/dryrun-upstream
+            python3 tools/private/copybara/upstream_sync.py merge-upstream \
+              --mirror-ref origin/dryrun-upstream \
+              --dry-run \
+              --summary
+          elif git show-ref --verify --quiet refs/remotes/origin/upstream/main; then
+            python3 tools/private/copybara/upstream_sync.py merge-upstream \
+              --mirror-ref origin/upstream/main \
+              --dry-run \
+              --summary
           else
-            git merge --abort || true
-            local conflict_branch="chore/cascade-to-${target_branch//\//-}-${main_sha:0:8}"
-            git checkout -B "${conflict_branch}" "${upstream_ref}"
-            git push -f origin "HEAD:refs/heads/${conflict_branch}"
-            local existing_pr
-            existing_pr="$(gh pr list --head "${conflict_branch}" --base "${target_branch}" \
-              --json number --jq '.[0].number // empty')"
-            if [[ -z "${existing_pr}" ]]; then
-              msg="$(printf '%s\n\n%s\n\n%s\n' \
-                "Summary: Automated Copybara cascade conflict merging ${upstream_ref} into ${target_branch}." \
-                "Type of change: /kind cleanup" \
-                "Test Plan: Resolve merge conflicts on ${conflict_branch} and verify channel hygiene checks.")"
-              gh pr create \
-                --base "${target_branch}" \
-                --head "${conflict_branch}" \
-                --title "chore(channel): resolve cascade conflict into ${target_branch}" \
-                --body "${msg}"
-            fi
-            echo "| \`${target_branch}\` | conflict | opened conflict PR from \`${conflict_branch}\` |" \
-              >> "${GITHUB_STEP_SUMMARY}"
+            echo "Dry-run complete (upstream/main not yet seeded on remote)."
           fi
-        }
-
-        {
-          echo "### Channel Cascade Summary"
-          echo ""
-          echo "- **Source \`main\`**: \`${main_sha:0:12}\`"
-          echo ""
-          echo "| Channel Branch | Result SHA | Status |"
-          echo "| --- | --- | --- |"
-        } >> "${GITHUB_STEP_SUMMARY}"
-
-        cascade_into "origin/main" "channel/beta"
-        if git show-ref --verify --quiet "refs/remotes/origin/channel/beta"; then
-          git fetch origin channel/beta
-          cascade_into "origin/channel/beta" "channel/alpha"
-        else
-          cascade_into "origin/main" "channel/alpha"
+          exit 0
+        fi
+        python3 tools/private/copybara/upstream_sync.py merge-upstream --summary
+        if [[ "${CASCADE_CHANNELS}" == "true" ]]; then
+          python3 tools/private/copybara/upstream_sync.py cascade --summary
         fi

@@ -48,7 +48,6 @@ OUT_OF_TREE_MAIN_PREFIXES = (
     "src/vizier/services/adaptive_export/",
     "src/e2e_test/adaptive_export_loadtest/",
     "k8s/vizier/bootstrap/adaptive_export_",
-    "src/vizier/services/agent/pem/direct_query_",
     "src/vizier/services/agent/pem/DIRECT_QUERY_",
     "private/",
 )
@@ -61,6 +60,7 @@ FORK_ONLY_UPSTREAM_PREFIXES = OUT_OF_TREE_MAIN_PREFIXES + (
     ".github/workflows/pem_kpi.yaml",
     ".github/workflows/perf_clickhouse.yaml",
     ".github/workflows/perf_soc_attack.yaml",
+    ".github/workflows/promote_vizier_soc_lts.yaml",
     ".github/workflows/release_channels.yaml",
     ".github/workflows/stirling_kernel_matrix.yaml",
     ".github/workflows/stirling_test.yaml",
@@ -270,6 +270,7 @@ def latest_tag_matching(repo_root: Path, pattern: str, exclude_hyphen: bool = Fa
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
+    upstream_sha = resolve_ref_short(repo_root, "origin/upstream/main")
     main_sha = resolve_ref_short(repo_root, "origin/main")
     beta_sha = resolve_ref_short(repo_root, "origin/channel/beta")
     alpha_sha = resolve_ref_short(repo_root, "origin/channel/alpha")
@@ -285,6 +286,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         "",
         "| Channel | Branch | Current SHA | Latest Vizier Tag | Latest Cloud Tag | Audience |",
         "| --- | --- | --- | --- | --- | --- |",
+        f"| **Upstream Mirror** | `upstream/main` | `{upstream_sha}` | — | — | Pure `pixie-io/pixie:main` mirror |",
         f"| **Stable** | `main` | `{main_sha}` | `{vz_stable}` | `{cl_stable}` | General audience |",
         f"| **Beta** | `channel/beta` | `{beta_sha}` | `{vz_beta}` | `{cl_pre}` | Burn-in & upstream review |",
         f"| **Alpha** | `channel/alpha` | `{alpha_sha}` | `{vz_alpha}` | `{cl_pre}` | Bleeding-edge validation |",

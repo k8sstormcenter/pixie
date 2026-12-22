@@ -400,6 +400,80 @@ def _parse_iso8601_utc(ts_str: str) -> float:
     return 0.0
 
 
+def _is_bot_reviewer(review: Dict[str, object]) -> bool:
+    author = review.get("author")
+    if not isinstance(author, dict):
+        return True
+    login = str(author.get("login") or "").strip().lower()
+    if not login:
+        return True
+    if bool(author.get("is_bot")):
+        return True
+    typename = str(author.get("__typename") or author.get("type") or "").strip().lower()
+    if typename == "bot":
+        return True
+    if login.endswith("[bot]") or login in ("github-actions", "dependabot", "renovate"):
+        return True
+    return False
+
+
+def _check_pr_approval(pr_info: Dict[str, object]) -> Tuple[bool, str]:
+    """Check PR approval from latestReviews plus non-empty reviewDecision veto.
+
+    When a branch ruleset sets required_approving_review_count = 0, GitHub leaves
+    reviewDecision empty ("") even after human APPROVED reviews. Require >= 1
+    non-bot APPROVED review in latestReviews, 0 CHANGES_REQUESTED reviews, and
+    treat a non-empty reviewDecision != "APPROVED" as an explicit veto.
+    """
+    review_decision = str(pr_info.get("reviewDecision") or "").strip()
+    if review_decision and review_decision != "APPROVED":
+        return (False, review_decision)
+
+    latest_reviews = pr_info.get("latestReviews")
+    if not isinstance(latest_reviews, list):
+        if review_decision == "APPROVED":
+            return (True, "APPROVED")
+        return (False, review_decision or "UNREVIEWED")
+
+    human_approved = 0
+    for rev in latest_reviews:
+        if not isinstance(rev, dict):
+            continue
+        state = str(rev.get("state") or "").strip().upper()
+        if state == "CHANGES_REQUESTED":
+            return (False, "CHANGES_REQUESTED")
+        if state == "APPROVED" and not _is_bot_reviewer(rev):
+            human_approved += 1
+
+    if human_approved >= 1:
+        return (True, "APPROVED")
+    return (False, review_decision or "UNREVIEWED")
+
+
+def _reuse_existing_merge_head(
+    repo_root: Path,
+    remote: str,
+    branch_name: str,
+    parent_a: str,
+    parent_b: str,
+    candidate_head: str,
+) -> Optional[str]:
+    """Return existing remote branch SHA if it already cleanly represents candidate_head."""
+    remote_ref = f"refs/remotes/{remote}/{branch_name}"
+    if not ref_exists(repo_root, remote_ref):
+        return None
+    existing_sha = run_git(["rev-parse", f"{remote_ref}^{{commit}}"], cwd=repo_root).stdout.strip()
+    if not (
+        is_ancestor(repo_root, parent_a, existing_sha)
+        and is_ancestor(repo_root, parent_b, existing_sha)
+    ):
+        return None
+    diff_res = run_git(["diff", "--quiet", candidate_head, existing_sha], cwd=repo_root, check=False)
+    if diff_res.returncode != 0:
+        return None
+    return existing_sha
+
+
 def _first_line(res: subprocess.CompletedProcess[str]) -> str:
     text = (res.stderr or res.stdout).strip()
     return text.splitlines()[0] if text else f"exit {res.returncode}"
@@ -575,7 +649,13 @@ def dispatch_and_gate_pr(
                 return (f"check-run `{name}`={conclusion}; PR left open", False)
 
         view_res = run_gh(
-            ["pr", "view", pr_ref, "--json", "state,isDraft,reviewDecision,headRefOid"],
+            [
+                "pr",
+                "view",
+                pr_ref,
+                "--json",
+                "state,isDraft,reviewDecision,latestReviews,headRefOid",
+            ],
             cwd=repo_root,
             check=False,
         )
@@ -588,16 +668,20 @@ def dispatch_and_gate_pr(
                 state = str(pr_info.get("state") or "")
                 is_draft = bool(pr_info.get("isDraft"))
                 head_oid = str(pr_info.get("headRefOid") or "")
-                review_decision = str(pr_info.get("reviewDecision") or "")
                 if state != "OPEN" or is_draft:
                     return (f"CI green; PR not mergeable (state={state}, draft={is_draft})", False)
                 if head_oid and head_oid != head_sha:
                     return ("PR head changed during CI; skipped merge", False)
-                if review_decision != "APPROVED":
+                approved, review_status = _check_pr_approval(pr_info)
+                if not approved:
                     return (
-                        f"CI green; awaiting review ({review_decision or 'UNREVIEWED'})",
+                        f"CI green; awaiting review ({review_status})",
                         False,
                     )
+            else:
+                return ("CI green; unable to parse PR review metadata", False)
+        else:
+            return ("CI green; unable to query PR review metadata", False)
 
         merge_res = run_gh(["pr", "merge", pr_ref, "--merge"], cwd=repo_root, check=False)
         if merge_res.returncode == 0:
@@ -1004,6 +1088,12 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
 
     anchor_head = run_git(["rev-parse", "HEAD"], cwd=repo_root).stdout.strip()
     anchor_branch = "chore/anchor-upstream-main"
+    target_sha_for_anchor = run_git(["rev-parse", f"{target_remote_ref}^{{commit}}"], cwd=repo_root).stdout.strip()
+    reused_anchor = _reuse_existing_merge_head(
+        repo_root, remote, anchor_branch, target_sha_for_anchor, mirror_sha, anchor_head
+    )
+    if reused_anchor:
+        anchor_head = reused_anchor
     lines.append(
         f"- **Anchor commit**: `{anchor_head[:12]}` "
         f"(0 tree diff, merges `{mirror_short}` into `{target_branch}`)"
@@ -1014,7 +1104,8 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         emit_summary("\n".join(lines), use_summary)
         return 0
 
-    run_git(["push", "-f", remote, f"HEAD:refs/heads/{anchor_branch}"], cwd=repo_root)
+    if not reused_anchor:
+        run_git(["push", "-f", remote, f"HEAD:refs/heads/{anchor_branch}"], cwd=repo_root)
     pr_body = "\n".join([
         f"Summary: Anchor `{mirror_branch}` (`{mirror_short}`) as merge-base of `{target_branch}` with 0 tree diff.",
         "",
@@ -1159,7 +1250,13 @@ def cmd_merge_upstream(args: argparse.Namespace) -> int:
 
     sync_branch = f"chore/upstream-sync-{mirror_short}"
     merge_head = run_git(["rev-parse", "HEAD"], cwd=repo_root).stdout.strip()
-    run_git(["push", "-f", remote, f"HEAD:refs/heads/{sync_branch}"], cwd=repo_root)
+    reused_sync = _reuse_existing_merge_head(
+        repo_root, remote, sync_branch, target_sha, mirror_sha, merge_head
+    )
+    if reused_sync:
+        merge_head = reused_sync
+    else:
+        run_git(["push", "-f", remote, f"HEAD:refs/heads/{sync_branch}"], cwd=repo_root)
     pr_title = f"chore(upstream): merge {DEFAULT_MIRROR_BRANCH} ({mirror_short}) into {target_branch}"
     pr_body = "\n".join([
         f"Summary: Automated 3-way merge of `{mirror_ref}` (`{mirror_short}`) into `{target_branch}`.",
@@ -1421,12 +1518,19 @@ def cmd_promote_main(args: argparse.Namespace) -> int:
         return 0
 
     promo_branch = f"chore/promote-main-{src_sha[:8]}"
+    target_sha_for_promo = run_git(["rev-parse", f"{target_remote_ref}^{{commit}}"], cwd=repo_root).stdout.strip()
     changed_files = [
         p
         for p in run_git(["diff", "--name-only", target_remote_ref, sim_sha], cwd=repo_root).stdout.splitlines()
         if p
     ]
-    run_git(["push", "-f", remote, f"HEAD:refs/heads/{promo_branch}"], cwd=repo_root)
+    reused_promo = _reuse_existing_merge_head(
+        repo_root, remote, promo_branch, target_sha_for_promo, src_sha, sim_sha
+    )
+    if reused_promo:
+        sim_sha = reused_promo
+    else:
+        run_git(["push", "-f", remote, f"HEAD:refs/heads/{promo_branch}"], cwd=repo_root)
     pr_title = f"chore(main): promote {source_ref} ({src_short}) into {target_branch}"
     pr_body = "\n".join([
         f"Summary: Promote verified changes from `{source_ref}` (`{src_short}`) into `{target_branch}`.",

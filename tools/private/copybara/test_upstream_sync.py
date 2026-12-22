@@ -112,7 +112,8 @@ class FakeGh:
         fail_pr_create_msg: Optional[str] = None,
         ci_conclusion: str = "success",
         run_status: str = "completed",
-        review_decision: Optional[str] = "APPROVED",
+        review_decision: Optional[str] = "",
+        latest_reviews: Optional[List[Dict[str, object]]] = None,
         fail_workflow_dispatch: bool = False,
         expected_head_sha: Optional[str] = None,
     ) -> None:
@@ -121,6 +122,12 @@ class FakeGh:
         self.ci_conclusion = ci_conclusion
         self.run_status = run_status
         self.review_decision = review_decision
+        if latest_reviews is None:
+            self.latest_reviews: List[Dict[str, object]] = [
+                {"author": {"login": "entlein"}, "state": "APPROVED"}
+            ]
+        else:
+            self.latest_reviews = list(latest_reviews)
         self.fail_workflow_dispatch = fail_workflow_dispatch
         self.expected_head_sha = expected_head_sha
         self.open_issues: List[Dict[str, object]] = []
@@ -160,6 +167,7 @@ class FakeGh:
                 "state": "OPEN",
                 "isDraft": False,
                 "reviewDecision": self.review_decision,
+                "latestReviews": self.latest_reviews,
                 "headRefOid": head_oid,
             }
             return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
@@ -616,9 +624,13 @@ class UpstreamSyncTest(unittest.TestCase):
             )
             self.assertEqual({name for name, _ in zero_diff_wfs}, expected_wfs)
 
-            # Case 1: CI green with reviewDecision="APPROVED" -> all 7 workflows dispatched,
-            # stirling_test & pem_kpi get config/suite and 40-char head SHA, PR merged, cascade dispatched.
-            gh_ok = FakeGh(ci_conclusion="success", review_decision="APPROVED")
+            # Case 1: CI green with reviewDecision="" (required_approving_review_count=0)
+            # and latestReviews=[human APPROVED] -> all 7 workflows dispatched, PR merged, cascade run.
+            gh_ok = FakeGh(
+                ci_conclusion="success",
+                review_decision="",
+                latest_reviews=[{"author": {"login": "entlein"}, "state": "APPROVED"}],
+            )
             with mock.patch.object(upstream_sync, "run_gh", gh_ok):
                 self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
             gate_dispatched = [
@@ -653,18 +665,41 @@ class UpstreamSyncTest(unittest.TestCase):
             ]
             self.assertEqual(len(cascade_calls), 1)
 
-            # Case 1b: CI green without APPROVED review ("", None) -> PR left open, no issue opened.
-            for unapproved in ("", None):
-                gh_unapproved = FakeGh(ci_conclusion="success", review_decision=unapproved)
+            # Case 1b: CI green without human APPROVED review (empty reviews or bot-only approvals)
+            # -> PR left open, no issue opened.
+            unapproved_cases = [
+                ("", []),
+                (None, []),
+                ("", [{"author": {"login": "github-actions[bot]"}, "state": "APPROVED"}]),
+                ("", [{"author": {"login": "helper", "is_bot": True}, "state": "APPROVED"}]),
+                ("", [{"author": {"login": "ci-app", "__typename": "Bot"}, "state": "APPROVED"}]),
+                (
+                    "",
+                    [
+                        {"author": {"login": "entlein"}, "state": "APPROVED"},
+                        {"author": {"login": "reviewer2"}, "state": "CHANGES_REQUESTED"},
+                    ],
+                ),
+                (
+                    "REVIEW_REQUIRED",
+                    [{"author": {"login": "entlein"}, "state": "APPROVED"}],
+                ),
+            ]
+            for rev_dec, revs in unapproved_cases:
+                gh_unapproved = FakeGh(
+                    ci_conclusion="success",
+                    review_decision=rev_dec,
+                    latest_reviews=revs,
+                )
                 with mock.patch.object(upstream_sync, "run_gh", gh_unapproved):
                     self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
                 self.assertFalse(
                     any(c[:2] == ["pr", "merge"] for c in gh_unapproved.calls),
-                    f"Expected no merge for reviewDecision={unapproved!r}",
+                    f"Expected no merge for reviewDecision={rev_dec!r}, reviews={revs!r}",
                 )
                 self.assertFalse(
                     any(c[:2] == ["issue", "create"] for c in gh_unapproved.calls),
-                    f"Expected no issue for reviewDecision={unapproved!r}",
+                    f"Expected no issue for reviewDecision={rev_dec!r}, reviews={revs!r}",
                 )
 
             # Case 2: CI failure -> fail-closed, PR merge never called, label + issue recorded.
@@ -674,7 +709,11 @@ class UpstreamSyncTest(unittest.TestCase):
             _assert_durable_failure_signal(gh_fail)
 
             # Case 3: Review decision blocks merge -> PR merge never called, no failure issue opened.
-            gh_review = FakeGh(ci_conclusion="success", review_decision="CHANGES_REQUESTED")
+            gh_review = FakeGh(
+                ci_conclusion="success",
+                review_decision="CHANGES_REQUESTED",
+                latest_reviews=[{"author": {"login": "reviewer"}, "state": "CHANGES_REQUESTED"}],
+            )
             with mock.patch.object(upstream_sync, "run_gh", gh_review):
                 self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
             self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh_review.calls))
@@ -949,6 +988,66 @@ class UpstreamSyncTest(unittest.TestCase):
         self.assertEqual(len(rdeps_e), 1)
         self.assertIn("rdeps(//src/..., set(src/carnot/foo.cc))", rdeps_e[0])
         self.assertIn("//src/carnot:carnot_test", res_e)
+
+    def test_delayed_approval_re_gates_existing_pr_without_force_push_and_merges(self) -> None:
+        gh_boot = FakeGh()
+        self.assertEqual(self._run_bootstrap(gh_boot), 0)
+        _git(["fetch", "origin"], self.work)
+        _git(["push", "origin", "origin/chore/anchor-upstream-main:refs/heads/main"], self.work)
+        _git(["fetch", "origin"], self.work)
+
+        _git(["fetch", str(self.origin), "refs/heads/upstream/main:refs/heads/um"], self.work)
+        _git(["checkout", "um"], self.work)
+        (self.work / "delayed.txt").write_text("upstream change\n", encoding="utf-8")
+        _git(["add", "delayed.txt"], self.work)
+        _git(["commit", "-m", "upstream delayed approval test"], self.work, env=_commit_env(1700002000))
+        mirror_sha = _git(["rev-parse", "HEAD"], self.work)
+        _git(["push", "origin", "HEAD:refs/heads/upstream/main"], self.work)
+        _git(["fetch", "origin"], self.work)
+
+        sync_branch_ref = f"origin/chore/upstream-sync-{mirror_sha[:12]}"
+        parser = upstream_sync.build_parser()
+        args = parser.parse_args(["--repo-root", str(self.work), "--ci-poll-sec", "0", "merge-upstream"])
+
+        # Night 1: PR created, CI green, 0 reviews -> left open, not merged.
+        gh_stateful = FakeGh(ci_conclusion="success", review_decision="", latest_reviews=[])
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+            with mock.patch.object(upstream_sync, "run_gh", gh_stateful):
+                self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
+        self.assertEqual(len(gh_stateful.open_prs), 1)
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh_stateful.calls))
+
+        _git(["fetch", "origin"], self.work)
+        night1_sha = _git(["rev-parse", sync_branch_ref], self.work)
+
+        # Hours later: human reviewer approves PR #1; reviewDecision stays "" (count=0 ruleset).
+        gh_stateful.latest_reviews = [{"author": {"login": "entlein"}, "state": "APPROVED"}]
+        gh_stateful.calls.clear()
+        gh_stateful.dispatched_workflows.clear()
+
+        # Night 2: re-runs on existing open PR without force-pushing a new commit SHA, re-gates, and merges!
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+            with mock.patch.object(upstream_sync, "run_gh", gh_stateful):
+                self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
+
+        _git(["fetch", "origin"], self.work)
+        night2_sha = _git(["rev-parse", sync_branch_ref], self.work)
+        self.assertEqual(night2_sha, night1_sha)
+        self.assertFalse(any(c[:2] == ["pr", "create"] for c in gh_stateful.calls))
+        self.assertTrue(any(c[:2] == ["pr", "edit"] and c[2] == "1" for c in gh_stateful.calls))
+        self.assertTrue(
+            any(
+                c[:3] == ["workflow", "run", "stirling_test.yaml"] and f"ref={night1_sha}" in c
+                for c in gh_stateful.calls
+            )
+        )
+        self.assertTrue(any(c[:3] == ["pr", "merge", "1"] and "--merge" in c for c in gh_stateful.calls))
+        self.assertTrue(
+            any(
+                c[:3] == ["workflow", "run", "release_channels.yaml"] and "action=cascade" in c
+                for c in gh_stateful.calls
+            )
+        )
 
 
 if __name__ == "__main__":

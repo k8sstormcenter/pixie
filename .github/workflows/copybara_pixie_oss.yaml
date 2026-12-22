@@ -152,6 +152,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
       pull-requests: write
       issues: write
     steps:
@@ -222,5 +223,6 @@ jobs:
         fi
         python3 tools/private/copybara/upstream_sync.py merge-upstream --summary
         if [[ "${CASCADE_CHANNELS}" == "true" ]]; then
+          git fetch origin --prune
           python3 tools/private/copybara/upstream_sync.py cascade --summary
         fi

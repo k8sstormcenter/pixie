@@ -155,7 +155,7 @@ jobs:
         DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RELEASE_TAG_TOKEN: ${{ secrets.BUILDBOT_GH_API_TOKEN || secrets.GITHUB_TOKEN }}
+        RELEASE_TAG_TOKEN: ${{ secrets.BUILDBOT_GH_API_TOKEN }}
       shell: bash
       run: |
         set -euo pipefail
@@ -203,6 +203,10 @@ jobs:
             comps=("vizier" "cloud")
           else
             comps=("${COMPONENT}")
+          fi
+          if [[ "${DRY_RUN}" != "true" && -z "${RELEASE_TAG_TOKEN}" ]]; then
+            echo "error: BUILDBOT_GH_API_TOKEN secret is required to push release tags" >&2
+            exit 1
           fi
           local tag_url
           tag_url="https://x-access-token:${RELEASE_TAG_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
@@ -300,8 +304,14 @@ jobs:
               prom_args+=("--dry-run")
             fi
             python3 tools/private/copybara/upstream_sync.py promote-main "${prom_args[@]}"
-            if git merge-base --is-ancestor "${src_sha}" origin/main && [[ "${COMPONENT}" != "none" ]]; then
-              cut_release_tags "main" "$(git rev-parse origin/main)"
+            git fetch origin --prune
+            if git merge-base --is-ancestor "${src_sha}" origin/main; then
+              if [[ "${COMPONENT}" != "none" ]]; then
+                cut_release_tags "main" "$(git rev-parse origin/main)"
+              fi
+              if [[ "${DRY_RUN}" != "true" ]]; then
+                python3 tools/private/copybara/upstream_sync.py cascade --summary
+              fi
             fi
             python3 tools/private/copybara/channel_guard.py dashboard --summary
             ;;

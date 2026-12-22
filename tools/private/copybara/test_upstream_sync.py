@@ -19,12 +19,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
-import unittest
 from typing import Dict, List, Optional
+import unittest
 from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -47,20 +49,82 @@ def _git(args: List[str], cwd: Path, env: Optional[Dict[str, str]] = None) -> st
 
 
 def _commit_env(ts: int) -> Dict[str, str]:
-    import os
-
     env = dict(os.environ)
     env["GIT_AUTHOR_DATE"] = f"{ts} +0000"
     env["GIT_COMMITTER_DATE"] = f"{ts} +0000"
     return env
 
 
+def _lint_pr_body_python(body: str) -> Optional[str]:
+    if not body:
+        return "No PR body found"
+
+    text = body.replace("\r", "")
+    # Remove <details>...</details> blocks.
+    no_details: List[str] = []
+    in_details = False
+    for line in text.splitlines():
+        if "<details>" in line:
+            in_details = True
+        if not in_details:
+            no_details.append(line)
+        if "</details>" in line and in_details:
+            in_details = False
+
+    # Remove lines inside ```...``` code blocks (keeping fence lines).
+    filtered: List[str] = []
+    in_fence = False
+    for line in no_details:
+        if "```" in line:
+            filtered.append(line)
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            filtered.append(line)
+
+    if not any(re.match(r"^Summary: .+", line) for line in filtered):
+        return "PR description must include Summary: <summary>"
+    if not any(re.match(r"^Test Plan: .+", line) for line in filtered):
+        return "PR description must include Test Plan: <test plan>"
+    if not any(re.match(r"^Type of change: /kind \w+", line) for line in filtered):
+        return "PR description must include Type of change: /kind <change_kind>"
+
+    for line in filtered:
+        if line and re.match(r"^\s", line):
+            return f"Line begins with whitespace: {line!r}"
+    for line in filtered:
+        if re.search(r"\s$", line):
+            return f"Line ends with whitespace: {line!r}"
+
+    key_re = re.compile(r"^[a-zA-Z ]+:")
+    for idx, line in enumerate(filtered):
+        if key_re.match(line):
+            if "Changelog Message:" not in line and re.match(r"^[a-zA-Z ]+:\s*$", line):
+                return f"Key clause missing text: {line!r}"
+            if idx > 0 and filtered[idx - 1] != "" and not key_re.match(filtered[idx - 1]):
+                return f"Key clause missing preceding empty line: {line!r}"
+    return None
+
+
 class FakeGh:
-    def __init__(self, fail_pr_create_msg: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        fail_pr_create_msg: Optional[str] = None,
+        ci_conclusion: str = "success",
+        review_decision: str = "",
+        fail_workflow_dispatch: bool = False,
+        expected_head_sha: Optional[str] = None,
+    ) -> None:
         self.calls: List[List[str]] = []
         self.fail_pr_create_msg = fail_pr_create_msg
+        self.ci_conclusion = ci_conclusion
+        self.review_decision = review_decision
+        self.fail_workflow_dispatch = fail_workflow_dispatch
+        self.expected_head_sha = expected_head_sha
         self.open_issues: List[Dict[str, object]] = []
         self.open_prs: List[Dict[str, object]] = []
+        self.dispatched_workflows: List[str] = []
+        self._last_head_sha: str = ""
 
     def __call__(
         self,
@@ -81,8 +145,56 @@ class FakeGh:
             return subprocess.CompletedProcess(args, 0, url + "\n", "")
         if args[:2] == ["pr", "edit"]:
             return subprocess.CompletedProcess(args, 0, "", "")
+        if args[:2] == ["pr", "view"]:
+            pr_ref = args[2]
+            if pr_ref.isdigit():
+                pr_num = int(pr_ref)
+            else:
+                match = re.search(r"/pull/(\d+)$", pr_ref)
+                pr_num = int(match.group(1)) if match else 1
+            head_oid = self.expected_head_sha or self._last_head_sha
+            payload = {
+                "number": pr_num,
+                "state": "OPEN",
+                "isDraft": False,
+                "reviewDecision": self.review_decision,
+                "headRefOid": head_oid,
+            }
+            return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
         if args[:2] == ["pr", "merge"]:
             return subprocess.CompletedProcess(args, 0, "", "")
+        if args[:2] == ["workflow", "run"]:
+            if self.fail_workflow_dispatch:
+                return subprocess.CompletedProcess(args, 1, "", "workflow dispatch failed")
+            if len(args) >= 3:
+                self.dispatched_workflows.append(args[2])
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args[:1] == ["api"] and len(args) >= 2:
+            endpoint = args[1]
+            if "/actions/runs?" in endpoint:
+                sha_match = re.search(r"head_sha=([0-9a-fA-F]+)", endpoint)
+                if sha_match:
+                    self._last_head_sha = sha_match.group(1)
+                runs = [
+                    {
+                        "path": f".github/workflows/{wf}",
+                        "status": "completed",
+                        "conclusion": self.ci_conclusion,
+                        "created_at": "2099-01-01T00:00:00Z",
+                    }
+                    for wf in self.dispatched_workflows
+                ]
+                return subprocess.CompletedProcess(args, 0, json.dumps({"workflow_runs": runs}), "")
+            if "/check-runs?" in endpoint:
+                checks = [
+                    {
+                        "name": "ci",
+                        "status": "completed",
+                        "conclusion": self.ci_conclusion,
+                    }
+                ]
+                return subprocess.CompletedProcess(args, 0, json.dumps({"check_runs": checks}), "")
+            return subprocess.CompletedProcess(args, 0, "{}", "")
         if args[:2] == ["issue", "list"]:
             return subprocess.CompletedProcess(args, 0, json.dumps(self.open_issues), "")
         if args[:2] == ["issue", "create"]:
@@ -131,19 +243,25 @@ class UpstreamSyncTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _run_bootstrap(self, gh: FakeGh) -> int:
+    def _run_bootstrap(self, gh: FakeGh, extra_args: Optional[List[str]] = None) -> int:
         parser = upstream_sync.build_parser()
-        args = parser.parse_args([
+        argv = [
             "--repo-root",
             str(self.work),
+            "--ci-poll-sec",
+            "0",
             "bootstrap",
             "--upstream-url",
             str(self.upstream),
             "--seed-rev",
             self.seed_sha,
-        ])
-        with mock.patch.object(upstream_sync, "run_gh", gh):
-            return upstream_sync.cmd_bootstrap(args)
+        ]
+        if extra_args:
+            argv.extend(extra_args)
+        args = parser.parse_args(argv)
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+            with mock.patch.object(upstream_sync, "run_gh", gh):
+                return upstream_sync.cmd_bootstrap(args)
 
     def test_bootstrap_creates_orphan_mirror_and_zero_diff_anchor(self) -> None:
         gh = FakeGh()
@@ -170,7 +288,7 @@ class UpstreamSyncTest(unittest.TestCase):
         diff = _git(["diff", "--name-only", "origin/main", anchor_sha], self.work)
         self.assertEqual(diff, "")
         self.assertEqual(_git(["merge-base", anchor_sha, mirror_sha], self.work), mirror_sha)
-        self.assertTrue(any(c[:2] == ["pr", "merge"] and "--auto" in c for c in gh.calls))
+        self.assertTrue(any(c[:2] == ["pr", "merge"] and "--merge" in c and "--auto" not in c for c in gh.calls))
 
     def test_merge_upstream_clean_three_way_merge(self) -> None:
         gh = FakeGh()
@@ -205,9 +323,10 @@ class UpstreamSyncTest(unittest.TestCase):
 
         gh2 = FakeGh()
         parser = upstream_sync.build_parser()
-        args = parser.parse_args(["--repo-root", str(self.work), "merge-upstream"])
-        with mock.patch.object(upstream_sync, "run_gh", gh2):
-            rc = upstream_sync.cmd_merge_upstream(args)
+        args = parser.parse_args(["--repo-root", str(self.work), "--ci-poll-sec", "0", "merge-upstream"])
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+            with mock.patch.object(upstream_sync, "run_gh", gh2):
+                rc = upstream_sync.cmd_merge_upstream(args)
         self.assertEqual(rc, 0)
 
         sync_branch = f"origin/chore/upstream-sync-{new_mirror[:12]}"
@@ -215,7 +334,7 @@ class UpstreamSyncTest(unittest.TestCase):
         merged_content = _git(["show", f"{sync_branch}:shared.txt"], self.work)
         self.assertIn("line 1 upstream-edit", merged_content)
         self.assertIn("line 20 fork-edit", merged_content)
-        self.assertTrue(any(c[:2] == ["pr", "merge"] and "--auto" in c for c in gh2.calls))
+        self.assertTrue(any(c[:2] == ["pr", "merge"] and "--merge" in c and "--auto" not in c for c in gh2.calls))
 
     def test_merge_upstream_conflict_draft_pr_and_issue_fallback(self) -> None:
         gh = FakeGh()
@@ -403,31 +522,132 @@ class UpstreamSyncTest(unittest.TestCase):
 
         # anchor-only now opens anchor PR.
         gh_anchor = FakeGh()
-        with mock.patch.object(upstream_sync, "run_gh", gh_anchor):
-            self.assertEqual(upstream_sync.cmd_bootstrap(anchor_args), 0)
+        anchor_args_fast = parser.parse_args([
+            "--repo-root",
+            str(self.work),
+            "--ci-poll-sec",
+            "0",
+            "bootstrap",
+            "--anchor-only",
+        ])
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+            with mock.patch.object(upstream_sync, "run_gh", gh_anchor):
+                self.assertEqual(upstream_sync.cmd_bootstrap(anchor_args_fast), 0)
         self.assertTrue(any(c[:2] == ["pr", "create"] for c in gh_anchor.calls))
 
-    def test_generated_pr_bodies_pass_pr_description_linter(self) -> None:
-        import os
+    def test_bootstrap_rejects_mismatched_seed_rev_against_git_origin_rev_id(self) -> None:
+        other_sha = "deadbeef" * 5
+        _git(["checkout", "-B", "main", "origin/main"], self.work)
+        _git(
+            ["commit", "--allow-empty", "-m", f"prior import\n\nGitOrigin-RevId: {other_sha}"],
+            self.work,
+            env=_commit_env(1700000250),
+        )
+        _git(["push", "origin", "HEAD:refs/heads/main"], self.work)
+        _git(["fetch", "origin"], self.work)
 
-        linter = Path(__file__).resolve().parents[3] / "tools" / "linters" / "pr_description_linter.sh"
-        self.assertTrue(linter.is_file(), f"Missing linter: {linter}")
+        gh_reject = FakeGh()
+        rc = self._run_bootstrap(gh_reject)
+        self.assertEqual(rc, 1)
+        _git(["fetch", "origin"], self.work)
+        self.assertFalse(upstream_sync.ref_exists(self.work, "refs/remotes/origin/upstream/main"))
+
+        gh_override = FakeGh()
+        rc_override = self._run_bootstrap(gh_override, extra_args=["--allow-seed-rev-override"])
+        self.assertEqual(rc_override, 0)
+        _git(["fetch", "origin"], self.work)
+        self.assertTrue(upstream_sync.ref_exists(self.work, "refs/remotes/origin/upstream/main"))
+
+    def test_ci_dispatch_gates_merge_and_dispatches_cascade(self) -> None:
+        gh_boot = FakeGh()
+        self.assertEqual(self._run_bootstrap(gh_boot), 0)
+        _git(["fetch", "origin"], self.work)
+        _git(["push", "origin", "origin/chore/anchor-upstream-main:refs/heads/main"], self.work)
+        _git(["fetch", "origin"], self.work)
+
+        # Upstream adds src/stirling/foo.cc so pem_kpi.yaml is also selected.
+        _git(["fetch", str(self.origin), "refs/heads/upstream/main:refs/heads/um"], self.work)
+        _git(["checkout", "um"], self.work)
+        stirling_file = self.work / "src" / "stirling" / "foo.cc"
+        stirling_file.parent.mkdir(parents=True, exist_ok=True)
+        stirling_file.write_text("int foo() { return 0; }\n", encoding="utf-8")
+        _git(["add", "src/stirling/foo.cc"], self.work)
+        _git(["commit", "-m", "upstream stirling change"], self.work, env=_commit_env(1700000400))
+        _git(["push", "origin", "HEAD:refs/heads/upstream/main"], self.work)
+        _git(["fetch", "origin"], self.work)
+
+        parser = upstream_sync.build_parser()
+        args = parser.parse_args(["--repo-root", str(self.work), "--ci-poll-sec", "0", "merge-upstream"])
+        expected_wfs = {
+            "filename_linter.yaml",
+            "pr_description_linter.yaml",
+            "pr_linter.yml",
+            "trivy_fs.yaml",
+            "pr_genfiles.yml",
+            "pem_kpi.yaml",
+        }
+
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+            # Case 1: CI green -> all 6 workflows dispatched, PR merged after CI, cascade dispatched.
+            gh_ok = FakeGh(ci_conclusion="success")
+            with mock.patch.object(upstream_sync, "run_gh", gh_ok):
+                self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
+            self.assertTrue(expected_wfs.issubset(set(gh_ok.dispatched_workflows)))
+            merge_idxs = [i for i, c in enumerate(gh_ok.calls) if c[:2] == ["pr", "merge"] and "--merge" in c]
+            api_idxs = [i for i, c in enumerate(gh_ok.calls) if c[:1] == ["api"] and "/actions/runs?" in c[1]]
+            self.assertEqual(len(merge_idxs), 1)
+            self.assertTrue(api_idxs and api_idxs[0] < merge_idxs[0])
+            cascade_calls = [
+                c
+                for c in gh_ok.calls
+                if c[:3] == ["workflow", "run", "release_channels.yaml"] and "action=cascade" in c
+            ]
+            self.assertEqual(len(cascade_calls), 1)
+
+            # Case 2: CI failure -> PR merge never called.
+            gh_fail = FakeGh(ci_conclusion="failure")
+            with mock.patch.object(upstream_sync, "run_gh", gh_fail):
+                self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
+            self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh_fail.calls))
+
+            # Case 3: Review decision blocks merge -> PR merge never called.
+            gh_review = FakeGh(ci_conclusion="success", review_decision="CHANGES_REQUESTED")
+            with mock.patch.object(upstream_sync, "run_gh", gh_review):
+                self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
+            self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh_review.calls))
+
+            # Case 4: Workflow dispatch fails -> fail-closed, PR merge never called.
+            gh_dispatch_fail = FakeGh(fail_workflow_dispatch=True)
+            with mock.patch.object(upstream_sync, "run_gh", gh_dispatch_fail):
+                self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
+            self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh_dispatch_fail.calls))
+
+    def test_generated_pr_bodies_pass_pr_description_linter(self) -> None:
+        resolved = Path(__file__).resolve()
+        linter = (
+            resolved.parents[3] / "tools" / "linters" / "pr_description_linter.sh"
+            if len(resolved.parents) > 3
+            else None
+        )
 
         def _lint(label: str, body: str) -> None:
-            env = dict(os.environ)
-            env["PR_BODY"] = body
-            res = subprocess.run(
-                ["bash", str(linter)],
-                env=env,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(
-                res.returncode,
-                0,
-                f"PR body '{label}' failed linter (rc={res.returncode}): {res.stdout}{res.stderr}\n---\n{body}",
-            )
+            py_err = _lint_pr_body_python(body)
+            self.assertIsNone(py_err, f"PR body '{label}' failed python linter: {py_err}\n---\n{body}")
+            if linter is not None and linter.is_file():
+                env = dict(os.environ)
+                env["PR_BODY"] = body
+                res = subprocess.run(
+                    ["bash", str(linter)],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    f"PR body '{label}' failed linter (rc={res.returncode}): {res.stdout}{res.stderr}\n---\n{body}",
+                )
 
         def _last_pr_body(gh: FakeGh) -> str:
             creates = [c for c in gh.calls if c[:2] == ["pr", "create"]]
@@ -465,9 +685,10 @@ class UpstreamSyncTest(unittest.TestCase):
 
         parser = upstream_sync.build_parser()
         gh_clean = FakeGh()
-        merge_args = parser.parse_args(["--repo-root", str(self.work), "merge-upstream"])
-        with mock.patch.object(upstream_sync, "run_gh", gh_clean):
-            self.assertEqual(upstream_sync.cmd_merge_upstream(merge_args), 0)
+        merge_args = parser.parse_args(["--repo-root", str(self.work), "--ci-poll-sec", "0", "merge-upstream"])
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+            with mock.patch.object(upstream_sync, "run_gh", gh_clean):
+                self.assertEqual(upstream_sync.cmd_merge_upstream(merge_args), 0)
         _lint("merge-upstream-clean", _last_pr_body(gh_clean))
 
         # 3. conflicting merge-upstream PR body
@@ -521,12 +742,15 @@ class UpstreamSyncTest(unittest.TestCase):
         promo_args = parser.parse_args([
             "--repo-root",
             str(self.work),
+            "--ci-poll-sec",
+            "0",
             "promote-main",
             "--source-ref",
             "origin/channel/beta",
         ])
-        with mock.patch.object(upstream_sync, "run_gh", gh_promo):
-            self.assertEqual(upstream_sync.cmd_promote_main(promo_args), 0)
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+            with mock.patch.object(upstream_sync, "run_gh", gh_promo):
+                self.assertEqual(upstream_sync.cmd_promote_main(promo_args), 0)
         _lint("promote-main", _last_pr_body(gh_promo))
 
 

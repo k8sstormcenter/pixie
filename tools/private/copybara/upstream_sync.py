@@ -19,11 +19,14 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import time
 from typing import Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -103,6 +106,308 @@ def ref_exists(repo_root: Path, ref: str) -> bool:
 def is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
     res = run_git(["merge-base", "--is-ancestor", ancestor, descendant], cwd=repo_root, check=False)
     return res.returncode == 0
+
+
+def latest_git_origin_rev_id(repo_root: Path, ref: str) -> Optional[str]:
+    if not ref_exists(repo_root, ref):
+        return None
+    res = run_git(
+        ["log", "-n", "1", "--grep=^GitOrigin-RevId:", "--format=%B", ref],
+        cwd=repo_root,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    pattern = re.compile(r"^GitOrigin-RevId:\s*([0-9a-fA-F]{7,40})\s*$")
+    for line in reversed(res.stdout.splitlines()):
+        match = pattern.match(line)
+        if match:
+            return match.group(1).lower()
+    return None
+
+
+def infer_repo_slug(repo_root: Path, remote: str = "origin") -> Optional[str]:
+    env_slug = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if "/" in env_slug:
+        return env_slug
+    res = run_git(["remote", "get-url", remote], cwd=repo_root, check=False)
+    if res.returncode != 0:
+        return None
+    url = res.stdout.strip()
+    https_match = re.match(r"^https?://github\.com/([^/]+/[^/]+?)(?:\.git)?/?$", url)
+    if https_match:
+        return https_match.group(1)
+    ssh_match = re.match(r"^git@github\.com:([^/]+/[^/]+?)(?:\.git)?$", url)
+    if ssh_match:
+        return ssh_match.group(1)
+    return None
+
+
+def _extract_pr_number(pr_url_or_ref: str, repo_root: Path) -> Optional[str]:
+    if pr_url_or_ref.isdigit():
+        return pr_url_or_ref
+    match = re.search(r"/pull/(\d+)$", pr_url_or_ref)
+    if match:
+        return match.group(1)
+    res = run_gh(["pr", "view", pr_url_or_ref, "--json", "number"], cwd=repo_root, check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            data = json.loads(res.stdout)
+            if data.get("number") is not None:
+                return str(data["number"])
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return None
+
+
+_PEM_KPI_PREFIXES = ("src/stirling/", "src/common/", "src/table_store/", "bazel/")
+_PEM_KPI_FILES = ("WORKSPACE", ".bazelrc")
+
+
+def select_ci_workflows(
+    head_branch: str,
+    base_branch: str,
+    pr_number: Optional[str],
+    changed_files: List[str],
+) -> List[Tuple[str, List[str]]]:
+    workflows: List[Tuple[str, List[str]]] = [
+        (
+            "filename_linter.yaml",
+            ["workflow", "run", "filename_linter.yaml", "--ref", head_branch, "-f", f"base_ref={base_branch}"],
+        ),
+    ]
+    if pr_number:
+        workflows.append((
+            "pr_description_linter.yaml",
+            ["workflow", "run", "pr_description_linter.yaml", "--ref", head_branch, "-f", f"pr_number={pr_number}"],
+        ))
+    workflows.extend([
+        (
+            "pr_linter.yml",
+            ["workflow", "run", "pr_linter.yml", "--ref", head_branch, "-f", f"base_ref={base_branch}"],
+        ),
+        (
+            "trivy_fs.yaml",
+            ["workflow", "run", "trivy_fs.yaml", "--ref", head_branch],
+        ),
+    ])
+    if changed_files:
+        workflows.append((
+            "pr_genfiles.yml",
+            ["workflow", "run", "pr_genfiles.yml", "--ref", head_branch, "-f", f"base_ref={base_branch}"],
+        ))
+        touches_pem = any(
+            path.startswith(_PEM_KPI_PREFIXES) or path in _PEM_KPI_FILES for path in changed_files
+        )
+        if touches_pem:
+            workflows.append((
+                "pem_kpi.yaml",
+                [
+                    "workflow",
+                    "run",
+                    "pem_kpi.yaml",
+                    "--ref",
+                    head_branch,
+                    "-f",
+                    f"ref={head_branch}",
+                    "-f",
+                    "suite=smoke",
+                ],
+            ))
+    return workflows
+
+
+def _parse_iso8601_utc(ts_str: str) -> float:
+    if not ts_str:
+        return 0.0
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            dt = datetime.strptime(ts_str, fmt).replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return 0.0
+
+
+def _first_line(res: subprocess.CompletedProcess[str]) -> str:
+    text = (res.stderr or res.stdout).strip()
+    return text.splitlines()[0] if text else f"exit {res.returncode}"
+
+
+def dispatch_and_gate_pr(
+    repo_root: Path,
+    remote: str,
+    head_branch: str,
+    head_sha: str,
+    base_branch: str,
+    pr_ref: str,
+    pr_number: Optional[str],
+    changed_files: List[str],
+    wait_for_ci: bool = True,
+    ci_timeout_sec: float = 2700.0,
+    ci_poll_sec: float = 20.0,
+    dispatch_cascade_on_merge: bool = True,
+) -> Tuple[str, bool]:
+    """Dispatch workflow_dispatch CI, poll to green, merge PR, and optionally cascade."""
+    dispatched_epoch = time.time()
+    workflows = select_ci_workflows(head_branch, base_branch, pr_number, changed_files)
+
+    for wf_name, cmd_args in workflows:
+        res = run_gh(cmd_args, cwd=repo_root, check=False)
+        if res.returncode != 0:
+            print(f"::warning::Failed to dispatch {wf_name} on {head_branch}: {_first_line(res)}")
+            return (f"CI dispatch failed for `{wf_name}`; left PR open", False)
+
+    if not wait_for_ci:
+        auto_res = run_gh(["pr", "merge", pr_ref, "--auto", "--merge"], cwd=repo_root, check=False)
+        if auto_res.returncode != 0:
+            print(f"::notice::Auto-merge not enabled on PR {pr_ref}: {_first_line(auto_res)}")
+        return (f"dispatched {len(workflows)} CI workflow(s)", False)
+
+    repo_slug = infer_repo_slug(repo_root, remote)
+    if repo_slug is None:
+        return (f"dispatched {len(workflows)} CI workflow(s) (no GitHub slug to poll)", False)
+
+    wf_names = [wf_name for wf_name, _ in workflows]
+    first_iter = True
+    while time.time() - dispatched_epoch <= ci_timeout_sec:
+        if ci_poll_sec > 0:
+            time.sleep(min(ci_poll_sec, 5.0) if first_iter else ci_poll_sec)
+        first_iter = False
+
+        runs_res = run_gh(
+            [
+                "api",
+                f"repos/{repo_slug}/actions/runs?head_sha={head_sha}&event=workflow_dispatch&per_page=100",
+            ],
+            cwd=repo_root,
+            check=False,
+        )
+        if runs_res.returncode != 0 or not runs_res.stdout.strip():
+            continue
+        try:
+            runs_data = json.loads(runs_res.stdout)
+            workflow_runs = runs_data.get("workflow_runs", [])
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            continue
+
+        matched_runs: Dict[str, Dict[str, object]] = {}
+        for wf_name in wf_names:
+            candidates: List[Tuple[float, Dict[str, object]]] = []
+            for run in workflow_runs:
+                if not isinstance(run, dict):
+                    continue
+                path = str(run.get("path") or "")
+                if not (path == wf_name or path.endswith(f"/{wf_name}")):
+                    continue
+                created_at = str(run.get("created_at") or "")
+                created_epoch = _parse_iso8601_utc(created_at)
+                if created_at and created_epoch < dispatched_epoch - 30.0:
+                    continue
+                candidates.append((created_epoch, run))
+            if candidates:
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                matched_runs[wf_name] = candidates[0][1]
+
+        if len(matched_runs) < len(wf_names):
+            continue
+        if any(str(r.get("status") or "") != "completed" for r in matched_runs.values()):
+            continue
+
+        failed = [
+            f"{wf_name}({r.get('conclusion')})"
+            for wf_name, r in matched_runs.items()
+            if str(r.get("conclusion") or "") != "success"
+        ]
+        if failed:
+            failed_str = ", ".join(failed)
+            print(f"::warning::CI failed on PR {pr_ref}: {failed_str}; leaving PR unmerged.")
+            return (f"CI failed ({failed_str}); PR left open", False)
+
+        checks_res = run_gh(
+            ["api", f"repos/{repo_slug}/commits/{head_sha}/check-runs?per_page=100"],
+            cwd=repo_root,
+            check=False,
+        )
+        if checks_res.returncode == 0 and checks_res.stdout.strip():
+            try:
+                checks_data = json.loads(checks_res.stdout)
+                check_runs = checks_data.get("check_runs", [])
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                check_runs = []
+            latest_by_name: Dict[str, Dict[str, object]] = {}
+            for idx_cr, c in enumerate(check_runs):
+                if not isinstance(c, dict):
+                    continue
+                cr_name = str(c.get("name") or f"check-{idx_cr}")
+                cr_id = c.get("id")
+                prev = latest_by_name.get(cr_name)
+                if prev is None:
+                    latest_by_name[cr_name] = c
+                else:
+                    prev_id = prev.get("id")
+                    if isinstance(cr_id, int) and isinstance(prev_id, int):
+                        if cr_id >= prev_id:
+                            latest_by_name[cr_name] = c
+                    else:
+                        latest_by_name[cr_name] = c
+            deduped_checks = list(latest_by_name.values())
+            pending_checks = [
+                c for c in deduped_checks if str(c.get("status") or "") != "completed"
+            ]
+            if pending_checks:
+                continue
+            bad_checks = [
+                c
+                for c in deduped_checks
+                if str(c.get("conclusion") or "") not in ("success", "neutral", "skipped")
+            ]
+            if bad_checks:
+                name = str(bad_checks[0].get("name") or "unknown")
+                conclusion = str(bad_checks[0].get("conclusion") or "unknown")
+                print(f"::warning::check-run '{name}' failed ({conclusion}) on PR {pr_ref}; leaving PR unmerged.")
+                return (f"check-run `{name}`={conclusion}; PR left open", False)
+
+        view_res = run_gh(
+            ["pr", "view", pr_ref, "--json", "state,isDraft,reviewDecision,headRefOid"],
+            cwd=repo_root,
+            check=False,
+        )
+        if view_res.returncode == 0 and view_res.stdout.strip():
+            try:
+                pr_info = json.loads(view_res.stdout)
+            except (json.JSONDecodeError, TypeError):
+                pr_info = None
+            if isinstance(pr_info, dict):
+                state = str(pr_info.get("state") or "")
+                is_draft = bool(pr_info.get("isDraft"))
+                head_oid = str(pr_info.get("headRefOid") or "")
+                review_decision = str(pr_info.get("reviewDecision") or "")
+                if state != "OPEN" or is_draft:
+                    return (f"CI green; PR not mergeable (state={state}, draft={is_draft})", False)
+                if head_oid and head_oid != head_sha:
+                    return ("PR head changed during CI; skipped merge", False)
+                if review_decision in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
+                    return (f"CI green; awaiting review ({review_decision})", False)
+
+        merge_res = run_gh(["pr", "merge", pr_ref, "--merge"], cwd=repo_root, check=False)
+        if merge_res.returncode == 0:
+            run_git(["fetch", remote, "--prune"], cwd=repo_root, check=False)
+            if dispatch_cascade_on_merge:
+                run_gh(
+                    ["workflow", "run", "release_channels.yaml", "-f", "action=cascade"],
+                    cwd=repo_root,
+                    check=False,
+                )
+            return (f"CI green ({len(workflows)} workflow(s)); merged into `{base_branch}`", True)
+
+        first_line = _first_line(merge_res)
+        run_gh(["pr", "merge", pr_ref, "--auto", "--merge"], cwd=repo_root, check=False)
+        print(f"::warning::CI green on PR {pr_ref}, but merge was blocked: {first_line}")
+        return (f"CI green; merge blocked ({first_line})", False)
+
+    print(f"::warning::Timed out waiting for CI on PR {pr_ref}; leaving PR open.")
+    return ("CI poll timed out; PR left open", False)
 
 
 def gpg_signing_enabled(repo_root: Path) -> bool:
@@ -213,6 +518,14 @@ def open_or_update_pr(
     label: Optional[str] = None,
     auto_merge: bool = False,
     fallback_issue_label: str = CONFLICT_LABEL,
+    head_sha: Optional[str] = None,
+    changed_files: Optional[List[str]] = None,
+    dispatch_ci: bool = False,
+    wait_for_ci: bool = True,
+    ci_timeout_sec: float = 2700.0,
+    ci_poll_sec: float = 20.0,
+    remote: str = "origin",
+    dispatch_cascade_on_merge: bool = True,
 ) -> Tuple[Optional[str], bool]:
     """Open or update a PR using GITHUB_TOKEN.
 
@@ -296,7 +609,24 @@ def open_or_update_pr(
         pr_url = create_res.stdout.strip()
         pr_ref = pr_url or head_branch
 
-    if auto_merge and not draft:
+    if not draft and dispatch_ci and head_sha:
+        pr_num = existing_num or _extract_pr_number(pr_ref, repo_root)
+        gate_msg, _merged = dispatch_and_gate_pr(
+            repo_root,
+            remote=remote,
+            head_branch=head_branch,
+            head_sha=head_sha,
+            base_branch=base_branch,
+            pr_ref=pr_ref,
+            pr_number=pr_num,
+            changed_files=changed_files or [],
+            wait_for_ci=wait_for_ci,
+            ci_timeout_sec=ci_timeout_sec,
+            ci_poll_sec=ci_poll_sec,
+            dispatch_cascade_on_merge=dispatch_cascade_on_merge,
+        )
+        print(f"PR gate status ({pr_ref}): {gate_msg}")
+    elif auto_merge and not draft:
         merge_res = run_gh(["pr", "merge", pr_ref, "--auto", "--merge"], cwd=repo_root, check=False)
         if merge_res.returncode != 0:
             err_text = (merge_res.stderr or merge_res.stdout).strip()
@@ -393,6 +723,15 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
             run_git(["fetch", "--no-tags", args.upstream_url, fetch_ref], cwd=repo_root)
 
         full_rev = run_git(["rev-parse", f"{seed_rev}^{{commit}}"], cwd=repo_root).stdout.strip()
+        trailer_rev = latest_git_origin_rev_id(repo_root, target_remote_ref)
+        if trailer_rev is not None and not getattr(args, "allow_seed_rev_override", False):
+            if not (full_rev.startswith(trailer_rev) or trailer_rev.startswith(full_rev)):
+                print(
+                    f"error: --seed-rev {full_rev} does not match latest GitOrigin-RevId "
+                    f"{trailer_rev} on {target_remote_ref} (pass --allow-seed-rev-override to force)",
+                    file=sys.stderr,
+                )
+                return 1
         tree_oid = run_git(["rev-parse", f"{full_rev}^{{tree}}"], cwd=repo_root).stdout.strip()
         commit_cmd = ["commit-tree"]
         if gpg_signing_enabled(repo_root):
@@ -474,7 +813,14 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         target_branch,
         f"chore(upstream): anchor {mirror_branch} merge-base at {mirror_short}",
         pr_body,
-        auto_merge=True,
+        head_sha=anchor_head,
+        changed_files=[],
+        dispatch_ci=True,
+        wait_for_ci=not bool(getattr(args, "no_wait_for_ci", False)),
+        ci_timeout_sec=float(getattr(args, "ci_timeout_sec", 2700.0)),
+        ci_poll_sec=float(getattr(args, "ci_poll_sec", 20.0)),
+        remote=remote,
+        dispatch_cascade_on_merge=True,
     )
     kind = "Issue" if used_issue else "PR"
     lines.append(f"- **Anchor {kind}**: {pr_url or anchor_branch}")
@@ -595,6 +941,7 @@ def cmd_merge_upstream(args: argparse.Namespace) -> int:
         return 0
 
     sync_branch = f"chore/upstream-sync-{mirror_short}"
+    merge_head = run_git(["rev-parse", "HEAD"], cwd=repo_root).stdout.strip()
     run_git(["push", "-f", remote, f"HEAD:refs/heads/{sync_branch}"], cwd=repo_root)
     pr_title = f"chore(upstream): merge {DEFAULT_MIRROR_BRANCH} ({mirror_short}) into {target_branch}"
     pr_body = "\n".join([
@@ -616,7 +963,14 @@ def cmd_merge_upstream(args: argparse.Namespace) -> int:
         target_branch,
         pr_title,
         pr_body,
-        auto_merge=True,
+        head_sha=merge_head,
+        changed_files=changed_files,
+        dispatch_ci=True,
+        wait_for_ci=not bool(getattr(args, "no_wait_for_ci", False)),
+        ci_timeout_sec=float(getattr(args, "ci_timeout_sec", 2700.0)),
+        ci_poll_sec=float(getattr(args, "ci_poll_sec", 20.0)),
+        remote=remote,
+        dispatch_cascade_on_merge=True,
     )
     kind = "Issue" if used_issue else "PR"
     lines.append(f"- **{kind}**: {pr_url or sync_branch}")
@@ -850,6 +1204,11 @@ def cmd_promote_main(args: argparse.Namespace) -> int:
         return 0
 
     promo_branch = f"chore/promote-main-{src_sha[:8]}"
+    changed_files = [
+        p
+        for p in run_git(["diff", "--name-only", target_remote_ref, sim_sha], cwd=repo_root).stdout.splitlines()
+        if p
+    ]
     run_git(["push", "-f", remote, f"HEAD:refs/heads/{promo_branch}"], cwd=repo_root)
     pr_title = f"chore(main): promote {source_ref} ({src_short}) into {target_branch}"
     pr_body = "\n".join([
@@ -867,7 +1226,14 @@ def cmd_promote_main(args: argparse.Namespace) -> int:
         target_branch,
         pr_title,
         pr_body,
-        auto_merge=True,
+        head_sha=sim_sha,
+        changed_files=changed_files,
+        dispatch_ci=True,
+        wait_for_ci=not bool(getattr(args, "no_wait_for_ci", False)),
+        ci_timeout_sec=float(getattr(args, "ci_timeout_sec", 2700.0)),
+        ci_poll_sec=float(getattr(args, "ci_poll_sec", 20.0)),
+        remote=remote,
+        dispatch_cascade_on_merge=True,
     )
     kind = "Issue" if used_issue else "PR"
     lines = [
@@ -889,15 +1255,22 @@ def _add_common_subparser_args(parser: argparse.ArgumentParser, default_repo_roo
     parser.add_argument("--remote", default=argparse.SUPPRESS, help="Git remote name (default: origin)")
     parser.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
     parser.add_argument("--summary", action="store_true", default=argparse.SUPPRESS)
+    parser.add_argument("--no-wait-for-ci", action="store_true", default=argparse.SUPPRESS)
+    parser.add_argument("--ci-timeout-sec", type=float, default=argparse.SUPPRESS)
+    parser.add_argument("--ci-poll-sec", type=float, default=argparse.SUPPRESS)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    default_repo_root = str(Path(__file__).resolve().parents[3])
+    resolved = Path(__file__).resolve()
+    default_repo_root = str(resolved.parents[3] if len(resolved.parents) > 3 else resolved.parent)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", default=default_repo_root, help="Repository root")
     parser.add_argument("--remote", default="origin", help="Git remote name")
     parser.add_argument("--dry-run", action="store_true", default=False)
     parser.add_argument("--summary", action="store_true", default=False)
+    parser.add_argument("--no-wait-for-ci", action="store_true", default=False)
+    parser.add_argument("--ci-timeout-sec", type=float, default=2700.0)
+    parser.add_argument("--ci-poll-sec", type=float, default=20.0)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_boot = sub.add_parser("bootstrap", help="Seed orphan upstream/main mirror and anchor merge-base on main")
@@ -909,6 +1282,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--target-branch", default=DEFAULT_TARGET_BRANCH)
     p_boot.add_argument("--seed-only", action="store_true", default=False)
     p_boot.add_argument("--anchor-only", action="store_true", default=False)
+    p_boot.add_argument("--allow-seed-rev-override", action="store_true", default=False)
     p_boot.set_defaults(func=cmd_bootstrap)
 
     p_merge = sub.add_parser("merge-upstream", help="3-way merge upstream mirror into target branch via PR")

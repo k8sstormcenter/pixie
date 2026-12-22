@@ -27,6 +27,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 
 	"px.dev/pixie/src/cloud/vzconn/vzconnpb"
 	"px.dev/pixie/src/shared/services"
@@ -70,7 +71,14 @@ func NewVZConnClient(vzOperator VizierOperatorInfo) (vzconnpb.VZConnServiceClien
 	if err != nil {
 		return nil, err
 	}
-	dialOpts = append(dialOpts, []grpc.DialOption{grpc.WithBlock()}...)
+	dialOpts = append(dialOpts,
+		grpc.WithBlock(),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                20 * time.Second,
+			Timeout:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
+	)
 
 	ctx, cancel := context.WithTimeout(ctxBg, 10*time.Second)
 	defer cancel()

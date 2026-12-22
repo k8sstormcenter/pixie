@@ -28,8 +28,8 @@ import (
 // so the calibration runs against a reproducible stack instead of a hand-installed
 // one. It deploys, in order:
 //
-//	1. the SOC stack   — ClickHouse -> kubescape -> vector   (soc repo, module soc-stack)
-//	2. the sample apps — SBoBs -> java-poc workloads + pathogen (bob repo, module java-poc-apps)
+//  1. the SOC stack   — ClickHouse -> kubescape -> vector   (soc repo, module soc-stack)
+//  2. the sample apps — SBoBs -> java-poc workloads + pathogen (bob repo, module java-poc-apps)
 //
 // Each component is deployed from its golden-source repo's own Skaffold (one source
 // of truth per component). Pixie itself (pl: vizier + adaptive_export) is overlaid

@@ -170,25 +170,16 @@ spec:
             path: /
             port: 8222
           initialDelaySeconds: 10
-          timeoutSeconds: 5
+          timeoutSeconds: 10
+          failureThreshold: 5
         readinessProbe:
           httpGet:
             path: /
             port: 8222
           initialDelaySeconds: 0
           periodSeconds: 2
-          timeoutSeconds: 5
-
-        # Gracefully stop NATS Server on pod deletion or image upgrade.
-        #
-        lifecycle:
-          preStop:
-            exec:
-              # Using the alpine based NATS image, we add an extra sleep that is
-              # the same amount as the terminationGracePeriodSeconds to allow
-              # the NATS Server to gracefully terminate the client connections.
-              #
-              command: ["/bin/sh", "-c", "/nats-server -sl=ldm=/var/run/nats/nats.pid && /bin/sleep 60"]
+          timeoutSeconds: 10
+          failureThreshold: 5
 
         securityContext:
           allowPrivilegeEscalation: false

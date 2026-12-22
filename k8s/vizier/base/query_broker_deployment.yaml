@@ -107,6 +107,12 @@ spec:
               key: clickhouse-everyday-dsn
               name: pl-clickhouse-secrets
               optional: true
+        - name: PL_CLICKHOUSE_TLS_CA_CERT
+          value: /clickhouse-certs/ca.crt
+        - name: PL_CLICKHOUSE_TLS_CERT
+          value: /clickhouse-certs/tls.crt
+        - name: PL_CLICKHOUSE_TLS_KEY
+          value: /clickhouse-certs/tls.key
         envFrom:
         - configMapRef:
             name: pl-tls-config
@@ -117,6 +123,9 @@ spec:
           name: certs
         - mountPath: /var/run/secrets/px-soc
           name: px-soc-token
+          readOnly: true
+        - mountPath: /clickhouse-certs
+          name: clickhouse-certs
           readOnly: true
         livenessProbe:
           httpGet:
@@ -142,6 +151,10 @@ spec:
       - name: certs
         secret:
           secretName: service-tls-certs
+      - name: clickhouse-certs
+        secret:
+          secretName: clickhouse-client-tls
+          optional: true
       - name: px-soc-token
         projected:
           sources:

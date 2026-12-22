@@ -120,16 +120,19 @@ StatusOr<QLObjectPtr> DataFrameConstructor(CompilerState* compiler_state, IR* gr
   bool is_clickhouse = false;
   plan::ParsedClickHouseDSN dsn;
   std::string timestamp_column = "event_time";
+  bool insecure = false;
   if (!NoneObject::IsNoneObject(args.GetArg("clickhouse_dsn"))) {
     is_clickhouse = true;
     PX_ASSIGN_OR_RETURN(StringIR * dsn_ir, GetArgAs<StringIR>(ast, args, "clickhouse_dsn"));
     PX_ASSIGN_OR_RETURN(plan::ParsedClickHouseDSN caller_dsn,
                         plan::ParseClickHouseDSN(dsn_ir->str()));
+    PX_ASSIGN_OR_RETURN(BoolIR * insecure_ir, GetArgAs<BoolIR>(ast, args, "clickhouse_insecure"));
     auto* ch_config = compiler_state->clickhouse_config();
     if (ch_config != nullptr && !ch_config->host().empty()) {
       // Server-configured ClickHouse endpoint and credentials are authoritative.
-      // Ignore caller-supplied host, port, and credentials to prevent SSRF and
-      // credential override, while preserving an explicit database selection.
+      // Ignore caller-supplied host, port, credentials, and TLS mode to prevent
+      // SSRF, credential override, and TLS downgrade, while preserving an explicit
+      // database selection.
       dsn.host = ch_config->host();
       dsn.port = ch_config->port() > 0 ? ch_config->port() : 9000;
       dsn.username = ch_config->username();
@@ -137,7 +140,11 @@ StatusOr<QLObjectPtr> DataFrameConstructor(CompilerState* compiler_state, IR* gr
       dsn.database = caller_dsn.has_explicit_database
                          ? caller_dsn.database
                          : (!ch_config->database().empty() ? ch_config->database() : "default");
+      insecure = ch_config->insecure();
     } else {
+      insecure = insecure_ir->val()
+                     ? true
+                     : (caller_dsn.has_explicit_insecure ? caller_dsn.insecure : false);
       dsn = std::move(caller_dsn);
     }
 
@@ -172,6 +179,7 @@ StatusOr<QLObjectPtr> DataFrameConstructor(CompilerState* compiler_state, IR* gr
                         graph->CreateNode<ClickHouseSourceIR>(
                             ast, table_name, clickhouse_columns, dsn.host, dsn.port, dsn.username,
                             dsn.password, dsn.database, timestamp_column));
+    clickhouse_source_op->SetInsecure(insecure);
 
     if (!NoneObject::IsNoneObject(args.GetArg("start_time"))) {
       PX_ASSIGN_OR_RETURN(ExpressionIR * start_time,
@@ -506,12 +514,14 @@ Status Dataframe::Init() {
       std::shared_ptr<FuncObject> constructor_fn,
       FuncObject::Create(
           name(),
-          {"table", "select", "start_time", "end_time", "clickhouse_dsn", "clickhouse_ts_col"},
+          {"table", "select", "start_time", "end_time", "clickhouse_dsn", "clickhouse_ts_col",
+           "clickhouse_insecure"},
           {{"select", "[]"},
            {"start_time", "None"},
            {"end_time", "None"},
            {"clickhouse_dsn", "None"},
-           {"clickhouse_ts_col", "None"}},
+           {"clickhouse_ts_col", "None"},
+           {"clickhouse_insecure", "False"}},
           /* has_variable_len_args */ false,
           /* has_variable_len_kwargs */ false,
           std::bind(&DataFrameConstructor, compiler_state_, graph(), std::placeholders::_1,

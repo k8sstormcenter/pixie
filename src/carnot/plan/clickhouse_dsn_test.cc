@@ -207,6 +207,35 @@ INSTANTIATE_TEST_SUITE_P(ParseCases, ClickHouseDSNTest,
                            return info.param.name;
                          });
 
+TEST(ClickHouseDSNTLSTest, ParsesSchemeAndQueryParams) {
+  ASSERT_OK_AND_ASSIGN(auto dsn, ParseClickHouseDSN("clickhouses://user:pass@ch:9440/db"));
+  EXPECT_FALSE(dsn.insecure);
+  EXPECT_TRUE(dsn.has_explicit_insecure);
+  EXPECT_EQ(dsn.host, "ch");
+  EXPECT_EQ(dsn.port, 9440);
+  EXPECT_EQ(dsn.database, "db");
+
+  ASSERT_OK_AND_ASSIGN(dsn, ParseClickHouseDSN("clickhouse://user:pass@ch:9000/db"));
+  EXPECT_FALSE(dsn.insecure);
+  EXPECT_FALSE(dsn.has_explicit_insecure);
+
+  ASSERT_OK_AND_ASSIGN(dsn, ParseClickHouseDSN("clickhouse://user:pass@ch:9000/db?insecure=true"));
+  EXPECT_TRUE(dsn.insecure);
+  EXPECT_TRUE(dsn.has_explicit_insecure);
+
+  ASSERT_OK_AND_ASSIGN(dsn, ParseClickHouseDSN("clickhouse://user:pass@ch:9000/db?secure=false"));
+  EXPECT_TRUE(dsn.insecure);
+  EXPECT_TRUE(dsn.has_explicit_insecure);
+
+  ASSERT_OK_AND_ASSIGN(dsn, ParseClickHouseDSN("clickhouse://user:pass@ch:9440/db?secure=true"));
+  EXPECT_FALSE(dsn.insecure);
+  EXPECT_TRUE(dsn.has_explicit_insecure);
+
+  ASSERT_OK_AND_ASSIGN(dsn, ParseClickHouseDSN("clickhouse://user:pass@ch:9440/db?insecure=false"));
+  EXPECT_FALSE(dsn.insecure);
+  EXPECT_TRUE(dsn.has_explicit_insecure);
+}
+
 }  // namespace plan
 }  // namespace carnot
 }  // namespace px

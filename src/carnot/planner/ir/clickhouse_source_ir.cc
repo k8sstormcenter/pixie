@@ -20,6 +20,7 @@
 
 #include <clickhouse/client.h>
 
+#include "src/carnot/clickhouse/tls.h"
 #include "src/carnot/planner/ir/ir.h"
 
 namespace px {
@@ -40,6 +41,7 @@ Status ClickHouseSourceIR::ToProto(planpb::Operator* op) const {
   pb->set_username(username_);
   pb->set_password(password_);
   pb->set_database(database_);
+  pb->set_insecure(insecure_);
 
   if (!column_index_map_set()) {
     return error::InvalidArgument("ClickHouseSource columns are not set.");
@@ -59,7 +61,8 @@ Status ClickHouseSourceIR::ToProto(planpb::Operator* op) const {
   }
 
   // Generate SELECT with explicit columns instead of SELECT * to ensure correct column ordering
-  pb->set_query(absl::Substitute("SELECT $0 FROM $1", absl::StrJoin(column_list, ", "), table_name_));
+  pb->set_query(
+      absl::Substitute("SELECT $0 FROM $1", absl::StrJoin(column_list, ", "), table_name_));
 
   if (IsTimeStartSet()) {
     pb->set_start_time(time_start_ns());
@@ -81,9 +84,8 @@ Status ClickHouseSourceIR::ToProto(planpb::Operator* op) const {
 
 Status ClickHouseSourceIR::Init(const std::string& table_name,
                                 const std::vector<std::string>& select_columns,
-                                const std::string& host, int port,
-                                const std::string& username, const std::string& password,
-                                const std::string& database,
+                                const std::string& host, int port, const std::string& username,
+                                const std::string& password, const std::string& database,
                                 const std::string& timestamp_column) {
   table_name_ = table_name;
   column_names_ = select_columns;
@@ -133,6 +135,7 @@ Status ClickHouseSourceIR::CopyFromNodeImpl(const IRNode* node,
   database_ = source_ir->database_;
   port_ = source_ir->port_;
   host_ = source_ir->host_;
+  insecure_ = source_ir->insecure_;
 
   return Status::OK();
 }
@@ -184,14 +187,15 @@ StatusOr<table_store::schema::Relation> ClickHouseSourceIR::InferRelationFromCli
   options.SetUser(username_);
   options.SetPassword(password_);
   options.SetDefaultDatabase(database_);
+  clickhouse_tls::SSLContext ssl_ctx;
+  PX_RETURN_IF_ERROR(clickhouse_tls::Configure(insecure_, &options, &ssl_ctx));
 
   // Create ClickHouse client
   std::unique_ptr<clickhouse::Client> client;
   try {
     client = std::make_unique<clickhouse::Client>(options);
   } catch (const std::exception& e) {
-    return error::Internal("Failed to connect to ClickHouse at $0:$1 - $2",
-                          host_, port_, e.what());
+    return error::Internal("Failed to connect to ClickHouse at $0:$1 - $2", host_, port_, e.what());
   }
 
   // Query ClickHouse for table schema using DESCRIBE TABLE
@@ -222,8 +226,8 @@ StatusOr<table_store::schema::Relation> ClickHouseSourceIR::InferRelationFromCli
         // Convert ClickHouse type to Pixie type
         auto pixie_type_or = ClickHouseTypeToPixieType(col_type);
         if (!pixie_type_or.ok()) {
-          LOG(WARNING) << "Failed to convert ClickHouse type '" << col_type
-                       << "' for column '" << col_name << "'. Using STRING as fallback.";
+          LOG(WARNING) << "Failed to convert ClickHouse type '" << col_type << "' for column '"
+                       << col_name << "'. Using STRING as fallback.";
           relation.AddColumn(types::DataType::STRING, col_name, types::SemanticType::ST_NONE);
         } else {
           types::DataType pixie_type = pixie_type_or.ConsumeValueOrDie();
@@ -237,8 +241,8 @@ StatusOr<table_store::schema::Relation> ClickHouseSourceIR::InferRelationFromCli
       }
     });
   } catch (const std::exception& e) {
-    return error::Internal("Failed to query ClickHouse table schema for '$0': $1",
-                          table_name, e.what());
+    return error::Internal("Failed to query ClickHouse table schema for '$0': $1", table_name,
+                           e.what());
   }
 
   if (!query_executed || relation.NumColumns() == 0) {
@@ -255,12 +259,15 @@ Status ClickHouseSourceIR::ResolveType(CompilerState* compiler_state) {
   auto relation_it = compiler_state->relation_map()->find(table_name());
   if (relation_it == compiler_state->relation_map()->end()) {
     // Table not found in relation_map, try to infer from ClickHouse
-    VLOG(1) << absl::Substitute("Table '$0' not found in relation_map. Attempting to infer schema from ClickHouse...", table_name());
+    VLOG(1) << absl::Substitute(
+        "Table '$0' not found in relation_map. Attempting to infer schema from ClickHouse...",
+        table_name());
 
     auto relation_or = InferRelationFromClickHouse(compiler_state, table_name());
     if (!relation_or.ok()) {
-      return CreateIRNodeError("Table '$0' not found in relation_map and failed to infer from ClickHouse: $1",
-                              table_name_, relation_or.status().msg());
+      return CreateIRNodeError(
+          "Table '$0' not found in relation_map and failed to infer from ClickHouse: $1",
+          table_name_, relation_or.status().msg());
     }
 
     table_relation = relation_or.ConsumeValueOrDie();
@@ -281,10 +288,12 @@ Status ClickHouseSourceIR::ResolveType(CompilerState* compiler_state) {
 
     // Add ClickHouse-added columns
     if (existing_relation) {
-      full_table_type->AddColumn("hostname", ValueType::Create(types::DataType::STRING, types::SemanticType::ST_NONE));
+      full_table_type->AddColumn(
+          "hostname", ValueType::Create(types::DataType::STRING, types::SemanticType::ST_NONE));
       column_indices.push_back(table_column_count);  // hostname is after all table columns
 
-      full_table_type->AddColumn("event_time", ValueType::Create(types::DataType::TIME64NS, types::SemanticType::ST_TIME_NS));
+      full_table_type->AddColumn("event_time", ValueType::Create(types::DataType::TIME64NS,
+                                                                 types::SemanticType::ST_TIME_NS));
       column_indices.push_back(table_column_count + 1);  // event_time is after hostname
     }
 
@@ -302,13 +311,15 @@ Status ClickHouseSourceIR::ResolveType(CompilerState* compiler_state) {
   for (const auto& col_name : column_names_) {
     // Handle special ClickHouse-added columns that don't exist in the source table
     if (col_name == "hostname") {
-      new_table->AddColumn(col_name, ValueType::Create(types::DataType::STRING, types::SemanticType::ST_NONE));
+      new_table->AddColumn(
+          col_name, ValueType::Create(types::DataType::STRING, types::SemanticType::ST_NONE));
       // hostname is added by ClickHouse after all table columns
       column_indices.push_back(table_column_count + (next_count++));
       continue;
     }
     if (col_name == "event_time") {
-      new_table->AddColumn(col_name, ValueType::Create(types::DataType::TIME64NS, types::SemanticType::ST_TIME_NS));
+      new_table->AddColumn(
+          col_name, ValueType::Create(types::DataType::TIME64NS, types::SemanticType::ST_TIME_NS));
       // event_time is added by ClickHouse after hostname
       column_indices.push_back(table_column_count + (next_count++));
       continue;

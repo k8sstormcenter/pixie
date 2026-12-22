@@ -396,9 +396,12 @@ TEST_F(DataframeTest, ClickHouseDSNServerConfigOverridesCallerDSN) {
       Dataframe::Create(locked_compiler_state.get(), graph.get(), ast_visitor.get()));
   var_table->Add("DataFrame", df_ctor);
 
-  // Explicit database in caller DSN is preserved while endpoint and credentials are locked.
+  // Explicit database in caller DSN is preserved while endpoint, credentials, and TLS mode are
+  // locked.
   ASSERT_OK(ParseScript(
-      var_table, "ch = DataFrame('events', clickhouse_dsn='attacker:9000/forensic_db?secure=1')"));
+      var_table,
+      "ch = DataFrame('events', clickhouse_dsn='attacker:9000/forensic_db?insecure=true', "
+      "clickhouse_insecure=True)"));
   auto var = var_table->Lookup("ch");
 
   ASSERT_EQ(var->type_descriptor().type(), QLObjectType::kDataframe);
@@ -412,6 +415,7 @@ TEST_F(DataframeTest, ClickHouseDSNServerConfigOverridesCallerDSN) {
   EXPECT_EQ(ch_src->username(), "server_user");
   EXPECT_EQ(ch_src->password(), "server_secret");
   EXPECT_EQ(ch_src->database(), "forensic_db");
+  EXPECT_FALSE(ch_src->insecure());
 
   // Omitted database falls back to server-configured database.
   ASSERT_OK(

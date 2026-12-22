@@ -23,6 +23,7 @@
 
 #include <absl/strings/match.h>
 #include <absl/strings/numbers.h>
+#include <absl/strings/str_split.h>
 
 #include "src/common/base/error.h"
 
@@ -34,7 +35,11 @@ StatusOr<ParsedClickHouseDSN> ParseClickHouseDSN(std::string_view dsn_str) {
   ParsedClickHouseDSN dsn;
   std::string_view remaining = dsn_str;
 
-  if (absl::StartsWith(remaining, "clickhouse://")) {
+  if (absl::StartsWith(remaining, "clickhouses://")) {
+    remaining = remaining.substr(14);
+    dsn.insecure = false;
+    dsn.has_explicit_insecure = true;
+  } else if (absl::StartsWith(remaining, "clickhouse://")) {
     remaining = remaining.substr(13);
   }
 
@@ -54,7 +59,25 @@ StatusOr<ParsedClickHouseDSN> ParseClickHouseDSN(std::string_view dsn_str) {
 
   size_t q_pos = remaining.find('?');
   if (q_pos != std::string_view::npos) {
+    std::string_view query_part = remaining.substr(q_pos + 1);
     remaining = remaining.substr(0, q_pos);
+    for (std::string_view param : absl::StrSplit(query_part, '&', absl::SkipEmpty())) {
+      size_t eq_pos = param.find('=');
+      if (eq_pos == std::string_view::npos) {
+        continue;
+      }
+      std::string_view key = param.substr(0, eq_pos);
+      std::string_view val = param.substr(eq_pos + 1);
+      bool is_true = (val == "1" || absl::EqualsIgnoreCase(val, "true"));
+      bool is_false = (val == "0" || absl::EqualsIgnoreCase(val, "false"));
+      if (key == "secure" && (is_true || is_false)) {
+        dsn.insecure = is_false;
+        dsn.has_explicit_insecure = true;
+      } else if (key == "insecure" && (is_true || is_false)) {
+        dsn.insecure = is_true;
+        dsn.has_explicit_insecure = true;
+      }
+    }
   }
 
   size_t slash_pos = remaining.find('/');

@@ -73,6 +73,7 @@ static StatusOr<planpb::ClickHouseConfig> ClickHouseConfigFromDSN(std::string_vi
   config.set_username(parsed.username);
   config.set_password(parsed.password);
   config.set_database(parsed.database);
+  config.set_insecure(parsed.insecure);
   return config;
 }
 
@@ -151,6 +152,7 @@ StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
       clickhouse_config->set_username(everyday_cfg.username());
       clickhouse_config->set_password(everyday_cfg.password());
       clickhouse_config->set_database(everyday_cfg.database());
+      clickhouse_config->set_insecure(everyday_cfg.insecure());
     }
   }
 

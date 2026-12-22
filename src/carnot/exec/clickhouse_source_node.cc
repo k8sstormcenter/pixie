@@ -22,6 +22,7 @@
 #include <arrow/builder.h>
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <optional>
 #include <string>
 
@@ -68,6 +69,7 @@ Status ClickHouseSourceNode::ResolveAndValidateConnectionConfig(
     username_ = plan_node.username();
     password_ = plan_node.password();
     database_ = plan_node.database();
+    insecure_ = plan_node.insecure();
     return Status::OK();
   }
 
@@ -98,6 +100,7 @@ Status ClickHouseSourceNode::ResolveAndValidateConnectionConfig(
     username_ = selected_dsn.username;
     password_ = selected_dsn.password;
     database_ = !plan_node.database().empty() ? plan_node.database() : selected_dsn.database;
+    insecure_ = selected_dsn.has_explicit_insecure ? selected_dsn.insecure : false;
   };
 
   if (primary_dsn.has_value() && everyday_dsn.has_value()) {
@@ -180,6 +183,7 @@ Status ClickHouseSourceNode::OpenImpl(ExecState*) {
   options.SetUser(username_);
   options.SetPassword(password_);
   options.SetDefaultDatabase(database_);
+  PX_RETURN_IF_ERROR(clickhouse_tls::Configure(insecure_, &options, &ssl_ctx_));
 
   try {
     client_ = std::make_unique<clickhouse::Client>(options);
@@ -507,6 +511,28 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
   return row_batch;
 }
 
+namespace {
+
+// The rows of a node carry its Kubernetes node name. PL_NODE_NAME holds that name on an agent
+// whose manifest sets it from spec.nodeName. Without it the machine's hostname is used.
+std::string PartitionValue() {
+  const char* node_name = std::getenv("PL_NODE_NAME");
+  if (node_name != nullptr && node_name[0] != '\0') {
+    const std::string name(node_name);
+    const bool plain = std::all_of(name.begin(), name.end(), [](unsigned char c) {
+      return std::isalnum(c) || c == '-' || c == '.' || c == '_';
+    });
+    if (plain) {
+      return name;
+    }
+  }
+  char hostname[256] = {};
+  gethostname(hostname, sizeof(hostname) - 1);
+  return hostname;
+}
+
+}  // namespace
+
 std::string ClickHouseSourceNode::BuildQuery() {
   std::string query = base_query_;
   std::vector<std::string> conditions;
@@ -523,10 +549,7 @@ std::string ClickHouseSourceNode::BuildQuery() {
 
   // Add partition column filtering if specified
   if (!partition_column_.empty()) {
-    // Get the current hostname for partition filtering
-    char hostname[256];
-    gethostname(hostname, sizeof(hostname));
-    conditions.push_back(absl::Substitute("$0 = '$1'", partition_column_, hostname));
+    conditions.push_back(absl::Substitute("$0 = '$1'", partition_column_, PartitionValue()));
   }
 
   // Parse the base query to find WHERE and ORDER BY positions

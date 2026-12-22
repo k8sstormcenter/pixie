@@ -34,13 +34,15 @@ struct ParsedClickHouseDSN {
   std::string password = "";
   std::string database = "default";
   bool has_explicit_database = false;
+  bool insecure = false;
+  bool has_explicit_insecure = false;
 };
 
 /**
  * @brief Parse a ClickHouse DSN string.
  *
  * Supports formats:
- *   clickhouse://user:password@host:port/database?query=params
+ *   clickhouse[s]://user:password@host:port/database?query=params
  *   user:password@host:port/database
  *   host:port
  *   host

@@ -29,7 +29,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"time"
 
 	"github.com/gofrs/uuid"
 	"github.com/nats-io/nats.go"
@@ -132,19 +131,11 @@ func (s *NATSBridgeController) Run() error {
 }
 
 func (s *NATSBridgeController) _run(ctx context.Context) error {
-	keepaliveTicker := time.NewTicker(25 * time.Second)
-	defer keepaliveTicker.Stop()
-
 	for {
 		var err error
 		select {
 		case <-s.quitCh:
 			return nil
-		case <-keepaliveTicker.C:
-			select {
-			case s.grpcOutCh <- &vzconnpb.C2VBridgeMessage{Topic: "heartbeatAck"}:
-			default:
-			}
 		case msg := <-s.subCh:
 			msgKind := cleanCloudToVizierMessageKind(msg.Subject)
 			cloudToVizierMsgCount.

@@ -834,7 +834,7 @@ func (s *Server) VerifyInviteToken(ctx context.Context, req *profilepb.InviteTok
 	}
 
 	// Parse without verification to pull out the orgID first.
-	token, err := jwt.Parse([]byte(signedClaims), jwt.WithValidate(true), jwt.WithAcceptableSkew(60*time.Second))
+	token, err := jwt.Parse([]byte(signedClaims), jwt.WithValidate(true))
 	if err != nil {
 		return &profilepb.VerifyInviteTokenResponse{Valid: false}, nil
 	}
@@ -853,7 +853,7 @@ func (s *Server) VerifyInviteToken(ctx context.Context, req *profilepb.InviteTok
 	if err != nil {
 		return nil, err
 	}
-	_, err = jwt.Parse([]byte(signedClaims), jwt.WithVerify(jwa.HS256, key), jwt.WithValidate(true), jwt.WithAcceptableSkew(60*time.Second))
+	_, err = jwt.Parse([]byte(signedClaims), jwt.WithVerify(jwa.HS256, key), jwt.WithValidate(true))
 	if err != nil {
 		return &profilepb.VerifyInviteTokenResponse{Valid: false}, nil
 	}

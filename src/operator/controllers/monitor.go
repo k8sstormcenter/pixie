@@ -677,7 +677,7 @@ func getPEMResourceLimitsState(pods *concurrentPodMap) *vizierState {
 // getVizierVersionState gets the version of the running Vizier and compares it to the latest version of Vizier.
 // If the vizier version is more than one major version too old, then the cluster is in a degraded state.
 func getVizierVersionState(atClient cloudpb.ArtifactTrackerClient, vz *pixiev1alpha1.Vizier) *vizierState {
-	if vz.Spec.DisableAutoUpdate || vz.Spec.Version != "" {
+	if vz.Spec.DisableAutoUpdate {
 		return okState()
 	}
 

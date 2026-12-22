@@ -1949,12 +1949,12 @@ func TestMonitor_repairVizier_RunningNATSNotDeleted(t *testing.T) {
 	assert.False(t, deleted, "Running pl-nats-0 pod must never be deleted by operator over HTTP probe blips")
 }
 
-func TestMonitor_getVizierVersionState_PinnedSkipsCloudSkew(t *testing.T) {
+func TestMonitor_getVizierVersionState_DisableAutoUpdateSkipsCloudSkew(t *testing.T) {
 	vz := &v1alpha1.Vizier{
-		Spec:   v1alpha1.VizierSpec{Version: "0.14.21+bpf17"},
+		Spec:   v1alpha1.VizierSpec{Version: "0.14.21+bpf17", DisableAutoUpdate: true},
 		Status: v1alpha1.VizierStatus{Version: "0.14.21+bpf17"},
 	}
-	// Even with nil ArtifactTrackerClient, pinned Spec.Version short-circuits cleanly to okState().
+	// When DisableAutoUpdate is true, version-skew degradation short-circuits cleanly to okState().
 	st := getVizierVersionState(nil, vz)
 	if assert.NotNil(t, st) {
 		assert.Equal(t, status.VizierReason(""), st.Reason)

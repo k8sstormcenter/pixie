@@ -78,9 +78,6 @@ const (
 	updatingVizierCheckPeriod = 1 * time.Minute
 	// cloudDialTimeout bounds blocking gRPC dials to Pixie Cloud so Reconcile cannot hang indefinitely.
 	cloudDialTimeout = 15 * time.Second
-	// defaultVizierElectionPeriodMs is the default K8s lease renewal deadline (30s) injected when
-	// VizierSpec.LeadershipElectionParams is unset, avoiding 1.875s hair-trigger lease losses.
-	defaultVizierElectionPeriodMs = 30000
 )
 
 // defaultClassAnnotationKey is the key in the annotation map which indicates
@@ -988,7 +985,7 @@ func generateVizierYAMLsConfig(ctx context.Context, ns string, k8sVersion string
 			Version:               vz.Spec.Version,
 			DeployKey:             vz.Spec.DeployKey,
 			CustomDeployKeySecret: vz.Spec.CustomDeployKeySecret,
-			DisableAutoUpdate:     vz.Spec.DisableAutoUpdate || vz.Spec.Version != "",
+			DisableAutoUpdate:     vz.Spec.DisableAutoUpdate,
 			UseEtcdOperator:       vz.Spec.UseEtcdOperator,
 			ClusterName:           vz.Spec.ClusterName,
 			CloudAddr:             vz.Spec.CloudAddr,
@@ -1020,12 +1017,10 @@ func generateVizierYAMLsConfig(ctx context.Context, ns string, k8sVersion string
 		}
 	}
 
-	electionPeriodMs := int64(defaultVizierElectionPeriodMs)
-	if vz.Spec.LeadershipElectionParams != nil && vz.Spec.LeadershipElectionParams.ElectionPeriodMs > 0 {
-		electionPeriodMs = vz.Spec.LeadershipElectionParams.ElectionPeriodMs
-	}
-	req.VzSpec.LeadershipElectionParams = &vizierconfigpb.LeadershipElectionParams{
-		ElectionPeriodMs: electionPeriodMs,
+	if vz.Spec.LeadershipElectionParams != nil {
+		req.VzSpec.LeadershipElectionParams = &vizierconfigpb.LeadershipElectionParams{
+			ElectionPeriodMs: vz.Spec.LeadershipElectionParams.ElectionPeriodMs,
+		}
 	}
 
 	resp, err := client.GetConfigForVizier(ctx, req)

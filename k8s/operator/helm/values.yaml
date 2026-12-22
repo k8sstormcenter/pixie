@@ -40,7 +40,7 @@ deployKey: ""
 # key of the deploy key is "deploy-key".
 customDeployKeySecret: ""
 # Whether auto-update should be disabled.
-disableAutoUpdate: true
+disableAutoUpdate: false
 # Whether the metadata service should use etcd for in-memory storage. Recommended
 # only for clusters which do not have persistent volumes configured.
 useEtcdOperator: false

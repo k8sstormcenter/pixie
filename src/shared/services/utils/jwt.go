@@ -31,10 +31,6 @@ import (
 	"px.dev/pixie/src/shared/services/jwtpb"
 )
 
-// DefaultJWTAcceptableSkew is the clock-skew leeway permitted when validating
-// JWT iat/nbf/exp timestamps across multi-node clusters.
-const DefaultJWTAcceptableSkew = 60 * time.Second
-
 func init() {
 	// Flatten the audience array to a single string value to maintain
 	// backward compatibility.
@@ -150,7 +146,6 @@ func ParseToken(tokenString string, signingKey string, audience string) (jwt.Tok
 		jwt.WithVerify(jwa.HS256, key),
 		jwt.WithAudience(audience),
 		jwt.WithValidate(true),
-		jwt.WithAcceptableSkew(DefaultJWTAcceptableSkew),
 	)
 }
 

@@ -18,13 +18,11 @@
 
 #include "src/carnot/planner/logical_planner.h"
 
-#include <absl/strings/match.h>
-#include <absl/strings/numbers.h>
-
 #include <cstdlib>
 #include <string>
 #include <utility>
 
+#include "src/carnot/plan/clickhouse_dsn.h"
 #include "src/carnot/planner/compiler_state/compiler_state.h"
 #include "src/carnot/planner/ir/ast_utils.h"
 #include "src/carnot/planner/otel_generator/otel_generator.h"
@@ -67,57 +65,14 @@ static inline RedactionOptions RedactionOptionsFromPb(
   return options;
 }
 
-static StatusOr<planpb::ClickHouseConfig> ParseClickHouseDSNForPlanner(const std::string& dsn_str) {
+static StatusOr<planpb::ClickHouseConfig> ClickHouseConfigFromDSN(std::string_view dsn_str) {
+  PX_ASSIGN_OR_RETURN(plan::ParsedClickHouseDSN parsed, plan::ParseClickHouseDSN(dsn_str));
   planpb::ClickHouseConfig config;
-  config.set_host("localhost");
-  config.set_port(9000);
-  config.set_username("default");
-  config.set_password("");
-  config.set_database("default");
-
-  std::string remaining = dsn_str;
-  if (absl::StartsWith(remaining, "clickhouse://")) {
-    remaining = remaining.substr(13);
-  }
-
-  size_t at_pos = remaining.rfind('@');
-  if (at_pos != std::string::npos) {
-    std::string auth_part = remaining.substr(0, at_pos);
-    remaining = remaining.substr(at_pos + 1);
-    size_t colon_pos = auth_part.find(':');
-    if (colon_pos != std::string::npos) {
-      config.set_username(auth_part.substr(0, colon_pos));
-      config.set_password(auth_part.substr(colon_pos + 1));
-    } else {
-      config.set_username(auth_part);
-    }
-  }
-
-  size_t slash_pos = remaining.find('/');
-  std::string host_port;
-  if (slash_pos != std::string::npos) {
-    host_port = remaining.substr(0, slash_pos);
-    config.set_database(remaining.substr(slash_pos + 1));
-  } else {
-    host_port = remaining;
-  }
-
-  size_t colon_pos = host_port.find(':');
-  if (colon_pos != std::string::npos) {
-    config.set_host(host_port.substr(0, colon_pos));
-    std::string port_str = host_port.substr(colon_pos + 1);
-    int port = 0;
-    if (!absl::SimpleAtoi(port_str, &port) || port <= 0 || port > 65535) {
-      return error::InvalidArgument("Invalid port in ClickHouse DSN: $0", port_str);
-    }
-    config.set_port(port);
-  } else if (!host_port.empty()) {
-    config.set_host(host_port);
-  }
-
-  if (config.host().empty()) {
-    return error::InvalidArgument("Empty host in ClickHouse DSN.");
-  }
+  config.set_host(parsed.host);
+  config.set_port(parsed.port);
+  config.set_username(parsed.username);
+  config.set_password(parsed.password);
+  config.set_database(parsed.database);
   return config;
 }
 
@@ -178,7 +133,7 @@ StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
     const char* primary_dsn_env = std::getenv("PL_CLICKHOUSE_DSN");
     if (primary_dsn_env != nullptr && primary_dsn_env[0] != '\0') {
       PX_ASSIGN_OR_RETURN(planpb::ClickHouseConfig primary_cfg,
-                          ParseClickHouseDSNForPlanner(primary_dsn_env));
+                          ClickHouseConfigFromDSN(primary_dsn_env));
       clickhouse_config = std::make_unique<planpb::ClickHouseConfig>(std::move(primary_cfg));
     }
   }
@@ -187,7 +142,7 @@ StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
     const char* everyday_dsn_env = std::getenv("PL_CLICKHOUSE_EVERYDAY_DSN");
     if (everyday_dsn_env != nullptr && everyday_dsn_env[0] != '\0') {
       PX_ASSIGN_OR_RETURN(planpb::ClickHouseConfig everyday_cfg,
-                          ParseClickHouseDSNForPlanner(everyday_dsn_env));
+                          ClickHouseConfigFromDSN(everyday_dsn_env));
       if (clickhouse_config == nullptr) {
         clickhouse_config = std::make_unique<planpb::ClickHouseConfig>();
       }

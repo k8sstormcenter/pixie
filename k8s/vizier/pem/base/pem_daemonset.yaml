@@ -114,6 +114,18 @@ spec:
               optional: true
         - name: PL_CLOCK_CONVERTER
           value: "default"
+        - name: PL_CLICKHOUSE_DSN
+          valueFrom:
+            secretKeyRef:
+              key: clickhouse-dsn
+              name: pl-clickhouse-secrets
+              optional: true
+        - name: PL_CLICKHOUSE_EVERYDAY_DSN
+          valueFrom:
+            secretKeyRef:
+              key: clickhouse-everyday-dsn
+              name: pl-clickhouse-secrets
+              optional: true
         resources: {}
         securityContext:
           capabilities:

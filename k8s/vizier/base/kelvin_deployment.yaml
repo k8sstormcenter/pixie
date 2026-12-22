@@ -99,6 +99,18 @@ spec:
               fieldPath: metadata.namespace
         - name: TCMALLOC_SAMPLE_PARAMETER
           value: "1048576"
+        - name: PL_CLICKHOUSE_DSN
+          valueFrom:
+            secretKeyRef:
+              key: clickhouse-dsn
+              name: pl-clickhouse-secrets
+              optional: true
+        - name: PL_CLICKHOUSE_EVERYDAY_DSN
+          valueFrom:
+            secretKeyRef:
+              key: clickhouse-everyday-dsn
+              name: pl-clickhouse-secrets
+              optional: true
         ports:
         - containerPort: 59300
         volumeMounts:

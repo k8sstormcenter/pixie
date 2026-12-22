@@ -384,7 +384,7 @@ TEST_F(DataframeTest, ClickHouseDSNServerConfigOverridesCallerDSN) {
   ch_config->set_port(9440);
   ch_config->set_username("server_user");
   ch_config->set_password("server_secret");
-  ch_config->set_database("server_db");
+  ch_config->set_database("default");
 
   auto locked_compiler_state = std::make_unique<CompilerState>(
       std::make_unique<RelationMap>(), SensitiveColumnMap{}, info.get(),
@@ -396,7 +396,9 @@ TEST_F(DataframeTest, ClickHouseDSNServerConfigOverridesCallerDSN) {
       Dataframe::Create(locked_compiler_state.get(), graph.get(), ast_visitor.get()));
   var_table->Add("DataFrame", df_ctor);
 
-  ASSERT_OK(ParseScript(var_table, "ch = DataFrame('events', clickhouse_dsn='attacker:9000/db')"));
+  // Explicit database in caller DSN is preserved while endpoint and credentials are locked.
+  ASSERT_OK(ParseScript(
+      var_table, "ch = DataFrame('events', clickhouse_dsn='attacker:9000/forensic_db?secure=1')"));
   auto var = var_table->Lookup("ch");
 
   ASSERT_EQ(var->type_descriptor().type(), QLObjectType::kDataframe);
@@ -409,7 +411,20 @@ TEST_F(DataframeTest, ClickHouseDSNServerConfigOverridesCallerDSN) {
   EXPECT_EQ(ch_src->port(), 9440);
   EXPECT_EQ(ch_src->username(), "server_user");
   EXPECT_EQ(ch_src->password(), "server_secret");
-  EXPECT_EQ(ch_src->database(), "server_db");
+  EXPECT_EQ(ch_src->database(), "forensic_db");
+
+  // Omitted database falls back to server-configured database.
+  ASSERT_OK(
+      ParseScript(var_table, "ch_default = DataFrame('events', clickhouse_dsn='attacker:9000')"));
+  auto var_default = var_table->Lookup("ch_default");
+  ASSERT_EQ(var_default->type_descriptor().type(), QLObjectType::kDataframe);
+  auto* ch_src_default =
+      static_cast<ClickHouseSourceIR*>(static_cast<Dataframe*>(var_default.get())->op());
+  EXPECT_EQ(ch_src_default->host(), "server-clickhouse.internal");
+  EXPECT_EQ(ch_src_default->port(), 9440);
+  EXPECT_EQ(ch_src_default->username(), "server_user");
+  EXPECT_EQ(ch_src_default->password(), "server_secret");
+  EXPECT_EQ(ch_src_default->database(), "default");
 }
 
 }  // namespace compiler

@@ -61,7 +61,8 @@ using ::testing::_;
 class ClickHouseSourceNodeTest : public ::testing::Test {
  protected:
   static constexpr char kClickHouseImage[] =
-      "src/stirling/source_connectors/socket_tracer/testing/container_images/clickhouse/clickhouse.tar";
+      "src/stirling/source_connectors/socket_tracer/testing/container_images/clickhouse/"
+      "clickhouse.tar";
   static constexpr char kClickHouseReadyMessage[] = "Ready for connections";
   static constexpr int kClickHousePort = 9000;
 
@@ -452,6 +453,42 @@ TEST(ClickHouseSourceNodeLockdownTest, DualCredentialsAllowsEverydayDSN) {
   EXPECT_EQ(primary_node.username(), "admin");
   EXPECT_EQ(primary_node.password(), "adm@in_secret");
   EXPECT_EQ(primary_node.database(), "pixie");
+}
+
+TEST(ClickHouseSourceNodeLockdownTest, PreservesExplicitPlanDatabaseWithServerDSN) {
+  gflags::FlagSaver saver;
+  FLAGS_clickhouse_dsn = "admin:server_pass@clickhouse.internal:9000/default";
+  FLAGS_clickhouse_everyday_dsn = "";
+  FLAGS_allow_unrestricted_clickhouse_dsn = false;
+
+  RowDescriptor output_rd({types::DataType::INT64});
+
+  auto plan_node = MakeClickHousePlanNode("clickhouse.internal", 9000, "forged_user", "forged_pass",
+                                          "forensic_db");
+  TestableClickHouseSourceNode node;
+  ASSERT_OK(node.Init(*plan_node, output_rd, {}));
+  EXPECT_EQ(node.host(), "clickhouse.internal");
+  EXPECT_EQ(node.port(), 9000);
+  EXPECT_EQ(node.username(), "admin");
+  EXPECT_EQ(node.password(), "server_pass");
+  EXPECT_EQ(node.database(), "forensic_db");
+}
+
+TEST(ClickHouseSourceNodeLockdownTest,
+     PlannerDSNSetButExecNodeMissingEnvGivesExplicitPermissionDenied) {
+  gflags::FlagSaver saver;
+  FLAGS_clickhouse_dsn = "";
+  FLAGS_clickhouse_everyday_dsn = "";
+  FLAGS_allow_unrestricted_clickhouse_dsn = false;
+
+  auto plan_node =
+      MakeClickHousePlanNode("clickhouse.internal", 9000, "admin", "server_pass", "forensic_db");
+  RowDescriptor output_rd({types::DataType::INT64});
+  TestableClickHouseSourceNode node;
+  Status status = node.Init(*plan_node, output_rd, {});
+  ASSERT_NOT_OK(status);
+  EXPECT_EQ(status.code(), statuspb::Code::PERMISSION_DENIED);
+  EXPECT_THAT(status.msg(), ::testing::HasSubstr("PL_CLICKHOUSE_DSN"));
 }
 
 }  // namespace exec

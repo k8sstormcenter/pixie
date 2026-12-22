@@ -16,7 +16,6 @@ To update this README, run `make update_readme` in this directory.
 - bpftrace/[tcp_drops](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/tcp_drops): Shows TCP drop counts in the cluster.
 - bpftrace/[tcp_retransmits](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/tcp_retransmits): Shows TCP retransmission counts in the cluster.
 - dx/[dns_resolve](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/dns_resolve): SOC DNS Resolution
-- dx/[evidence_graph](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/evidence_graph): SOC Evidence Graph
 - dx/[external_contacts](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/external_contacts): External contacts
 - dx/[fullchain](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/fullchain): SOC Full-Chain
 - dx/[kube_api](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kube_api): Shows the requests served by the Kubernetes API server and the kubelets.

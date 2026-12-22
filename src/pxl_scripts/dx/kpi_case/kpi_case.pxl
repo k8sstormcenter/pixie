@@ -120,8 +120,7 @@ def cases(start_time: str, end_time: str, clickhouse_dsn: str, case_table: str, 
                                    df.alert_rule + ' ' + df.alert_text, df.alert_full))
     df.pod_name = px.script_reference(px.Pod(df.pod), 'dx/kpi_proof', {
         'start_time': start_time, 'attack_pods': df.pod, 'pod': df.pod})
-    df.order = px.script_reference(df.order_id, 'dx/evidence_graph', {
-        'start_time': start_time, 'order_id': df.order_id})
+    df.order = df.order_id
     df.forest = px.script_reference('forest', 'dx/process_forest', {
         'start_time': start_time, 'namespace': '', 'pod': df.pod, 'comm': '', 'scope': 'pods'})
     df.dns = px.script_reference('dns', 'px/dns_data', {

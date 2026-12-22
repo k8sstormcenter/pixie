@@ -34,13 +34,7 @@ def coverage(start_time: str, clickhouse_dsn: str, suite: str):
     # A coverage row carries no order_id until an order finalizes, and an empty label
     # renders as a blank clickable that looks broken rather than inapplicable.
     df.order_label = px.select(df.order_id == '', 'no order', df.order_id)
-    df.order = px.script_reference(df.order_label, 'dx/evidence_graph', {
-        'start_time': start_time,
-        'clickhouse_dsn': clickhouse_dsn,
-        'graph_table': 'dx_kubescape_mitre',
-        'order_id': df.order_id,
-        'case_id': '',
-    })
+    df.order = df.order_label
     return df[['measured_at', 'suspicion', 'class', 'coverage', 'verdict', 'unproven', 'order',
                'minimal', 'policy', 'suite', 'scope', 'hostname']]
 

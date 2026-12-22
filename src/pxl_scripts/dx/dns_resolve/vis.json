@@ -15,7 +15,7 @@
     {
       "name": "order_id",
       "type": "PX_STRING",
-      "description": "The alert whose lookups are drawn. The panel is empty without one: open it from the dns link of an order in dx/evidence_graph, or paste an order id here.",
+      "description": "The alert whose lookups are drawn. The panel is empty without one: paste an order id here.",
       "defaultValue": ""
     }
   ],

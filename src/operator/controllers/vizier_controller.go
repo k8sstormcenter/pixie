@@ -1260,6 +1260,13 @@ func isCoreVizierResource(obj client.Object) bool {
 	if obj == nil {
 		return false
 	}
+	gvk := obj.GetObjectKind().GroupVersionKind()
+	switch {
+	case (gvk.Group == "" && gvk.Kind == "ConfigMap"):
+		return obj.GetName() == cloudConfigMapName
+	case (gvk.Group == "" && gvk.Kind == "Secret"):
+		return obj.GetName() == clusterSecretsName || obj.GetName() == serviceTLSCertsSecret
+	}
 	switch obj.(type) {
 	case *v1.ConfigMap:
 		return obj.GetName() == cloudConfigMapName
@@ -1267,6 +1274,13 @@ func isCoreVizierResource(obj client.Object) bool {
 		return obj.GetName() == clusterSecretsName || obj.GetName() == serviceTLSCertsSecret
 	default:
 		return false
+	}
+}
+
+func coreResourceWatchOptions() []builder.WatchesOption {
+	return []builder.WatchesOption{
+		builder.WithPredicates(coreResourceDeletePredicate()),
+		builder.OnlyMetadata,
 	}
 }
 
@@ -1314,12 +1328,12 @@ func (r *VizierReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&source.Kind{Type: &v1.ConfigMap{}},
 			handler.EnqueueRequestsFromMapFunc(r.mapCoreResourceDeleteToRequests),
-			builder.WithPredicates(coreResourceDeletePredicate()),
+			coreResourceWatchOptions()...,
 		).
 		Watches(
 			&source.Kind{Type: &v1.Secret{}},
 			handler.EnqueueRequestsFromMapFunc(r.mapCoreResourceDeleteToRequests),
-			builder.WithPredicates(coreResourceDeletePredicate()),
+			coreResourceWatchOptions()...,
 		).
 		Complete(r)
 }

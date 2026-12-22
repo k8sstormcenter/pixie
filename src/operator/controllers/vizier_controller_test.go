@@ -21,6 +21,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -36,6 +37,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	testclient "k8s.io/client-go/kubernetes/fake"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -407,10 +409,37 @@ func TestCoreResourceDeletePredicate(t *testing.T) {
 	assert.False(t, pred.Delete(event.DeleteEvent{Object: otherCfg}))
 	assert.False(t, pred.Delete(event.DeleteEvent{Object: otherSec}))
 
-	// Delete returns true only for the 3 core Vizier objects.
+	// Delete returns true only for the 3 core Vizier objects (both typed and PartialObjectMetadata from builder.OnlyMetadata).
 	assert.True(t, pred.Delete(event.DeleteEvent{Object: cloudCfg}))
 	assert.True(t, pred.Delete(event.DeleteEvent{Object: clusterSec}))
 	assert.True(t, pred.Delete(event.DeleteEvent{Object: tlsSec}))
+
+	partialCM := &metav1.PartialObjectMetadata{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{Name: cloudConfigMapName, Namespace: "pl"},
+	}
+	partialClusterSec := &metav1.PartialObjectMetadata{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: clusterSecretsName, Namespace: "pl"},
+	}
+	partialOtherSec := &metav1.PartialObjectMetadata{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "other-secret", Namespace: "pl"},
+	}
+	assert.True(t, pred.Delete(event.DeleteEvent{Object: partialCM}))
+	assert.True(t, pred.Delete(event.DeleteEvent{Object: partialClusterSec}))
+	assert.False(t, pred.Delete(event.DeleteEvent{Object: partialOtherSec}))
+
+	// Verify coreResourceWatchOptions enforces builder.OnlyMetadata so Secret/ConfigMap contents are never cached in memory.
+	opts := coreResourceWatchOptions()
+	hasOnlyMetadata := false
+	for _, opt := range opts {
+		if reflect.DeepEqual(opt, builder.OnlyMetadata) {
+			hasOnlyMetadata = true
+			break
+		}
+	}
+	assert.True(t, hasOnlyMetadata, "Secret and ConfigMap watches must use builder.OnlyMetadata")
 
 	// Verify mapCoreResourceDeleteToRequests enqueues Vizier CRs in the same namespace.
 	scheme := runtime.NewScheme()

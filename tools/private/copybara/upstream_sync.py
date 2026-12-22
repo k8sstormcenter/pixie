@@ -47,6 +47,8 @@ DEFAULT_CHANNEL_BETA = "channel/beta"
 DEFAULT_CHANNEL_ALPHA = "channel/alpha"
 DEFAULT_CI_TIMEOUT_SEC = 14400.0
 MIN_STIRLING_GATE_TARGETS: Tuple[str, ...] = (
+    "//src/vizier/services/agent/pem:pem",
+    "//src/vizier/services/agent/kelvin:kelvin",
     "//src/shared/k8sauth:k8sauth_test",
     "//src/shared/p2filter:p2filter_test",
     "//src/shared/services/authcontext:authcontext_test",
@@ -54,6 +56,7 @@ MIN_STIRLING_GATE_TARGETS: Tuple[str, ...] = (
     "//src/vizier/services/agent/pem:tracepoint_manager_test",
     "//src/vizier/services/agent/pem:direct_query_server_test",
 )
+FALLBACK_ALL_SRC_TARGETS: Tuple[str, ...] = ("//src/...", "-//src/experimental/...")
 DEFAULT_MAX_DERIVED_TESTS = 64
 _POISON_BUILD_FILES: Tuple[str, ...] = (
     "WORKSPACE",
@@ -91,7 +94,7 @@ def resolve_bazel_test_targets(
             f"warning: git merge-base {base_ref} {head_ref} failed, falling back to //src/...",
             file=sys.stderr,
         )
-        return ["//src/..."]
+        return list(FALLBACK_ALL_SRC_TARGETS)
 
     diff_res = run_git(
         ["diff", "--name-only", mb_res.stdout.strip(), head_ref],
@@ -100,12 +103,12 @@ def resolve_bazel_test_targets(
     )
     if diff_res.returncode != 0:
         print("warning: git diff failed, falling back to //src/...", file=sys.stderr)
-        return ["//src/..."]
+        return list(FALLBACK_ALL_SRC_TARGETS)
 
     changed = [p.strip() for p in diff_res.stdout.splitlines() if p.strip()]
     for path in changed:
         if path in _POISON_BUILD_FILES or path.startswith("bazel/"):
-            return ["//src/..."]
+            return list(FALLBACK_ALL_SRC_TARGETS)
 
     def _nearest_bazel_pkg(rel_path: str) -> Optional[str]:
         cur = Path(rel_path).parent
@@ -145,7 +148,7 @@ def resolve_bazel_test_targets(
                 if is_untracked_file and not has_pkg_error:
                     continue
                 print(f"warning: bazel query failed on {p}, falling back to //src/...", file=sys.stderr)
-                return ["//src/..."]
+                return list(FALLBACK_ALL_SRC_TARGETS)
 
     if not seeds:
         return list(MIN_STIRLING_GATE_TARGETS)
@@ -158,7 +161,7 @@ def resolve_bazel_test_targets(
     rdeps_res = run_bazel(["query", "--noshow_progress", query_expr], cwd=repo_root)
     if rdeps_res.returncode != 0:
         print("warning: bazel rdeps query failed, falling back to //src/...", file=sys.stderr)
-        return ["//src/..."]
+        return list(FALLBACK_ALL_SRC_TARGETS)
 
     derived = sorted({line.strip() for line in rdeps_res.stdout.splitlines() if line.strip().startswith("//")})
     cap = max(max_targets, len(MIN_STIRLING_GATE_TARGETS))

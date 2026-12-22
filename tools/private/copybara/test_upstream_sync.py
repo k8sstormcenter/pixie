@@ -874,12 +874,12 @@ class UpstreamSyncTest(unittest.TestCase):
 
         with mock.patch.object(upstream_sync, "run_bazel", _bazel_b):
             res_b = upstream_sync.resolve_bazel_test_targets(
-                self.work, base_ref=base_sha, head_ref=head_b, max_targets=8
+                self.work, base_ref=base_sha, head_ref=head_b, max_targets=10
             )
         rdeps_queries = [c[-1] for c in bazel_calls_b if c[-1].startswith("kind(")]
         self.assertEqual(len(rdeps_queries), 1)
         self.assertIn("rdeps(//src/..., set(src/carnot/foo.cc src/cloud/bar.go))", rdeps_queries[0])
-        self.assertEqual(len(res_b), 8)
+        self.assertEqual(len(res_b), 10)
         self.assertEqual(
             res_b[: len(upstream_sync.MIN_STIRLING_GATE_TARGETS)],
             list(upstream_sync.MIN_STIRLING_GATE_TARGETS),
@@ -894,7 +894,7 @@ class UpstreamSyncTest(unittest.TestCase):
 
             with mock.patch.object(upstream_sync, "run_bazel", _bazel_fail):
                 res_c = upstream_sync.resolve_bazel_test_targets(self.work, base_ref=base_sha, head_ref=head_b)
-            self.assertEqual(res_c, ["//src/..."])
+            self.assertEqual(res_c, list(upstream_sync.FALLBACK_ALL_SRC_TARGETS))
 
         # Subcase D: poison file (go.mod / WORKSPACE) modified -> immediate //src/... with 0 bazel calls.
         for poison in ("go.mod", "WORKSPACE"):
@@ -907,7 +907,7 @@ class UpstreamSyncTest(unittest.TestCase):
 
             with mock.patch.object(upstream_sync, "run_bazel", _bazel_d):
                 res_d = upstream_sync.resolve_bazel_test_targets(self.work, base_ref=base_sha, head_ref=head_d)
-            self.assertEqual(res_d, ["//src/..."])
+            self.assertEqual(res_d, list(upstream_sync.FALLBACK_ALL_SRC_TARGETS))
             self.assertEqual(bazel_calls_d, [])
 
         # Subcase E: non-target asset returning "not declared in package" is skipped cleanly.

@@ -141,7 +141,7 @@ std::shared_ptr<grpc::ServerCredentials> SSL::EphemeralSelfSignedServerCreds() {
   X509V3_set_ctx_nodb(&v3_ctx);
   X509V3_set_ctx(&v3_ctx, x509.get(), x509.get(), nullptr, nullptr, 0);
   bssl::UniquePtr<X509_EXTENSION> san_ext(
-      X509V3_EXT_nconf_nid(nullptr, &v3_ctx, NID_subject_alt_name, san_value.c_str()));
+      X509V3_EXT_conf_nid(nullptr, &v3_ctx, NID_subject_alt_name, san_value.c_str()));
   if (san_ext != nullptr) {
     X509_add_ext(x509.get(), san_ext.get(), -1);
   }

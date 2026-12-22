@@ -150,6 +150,7 @@ jobs:
   merge-upstream:
     needs: mirror-upstream
     runs-on: ubuntu-latest
+    timeout-minutes: 300
     permissions:
       contents: write
       actions: write

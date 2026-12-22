@@ -45,6 +45,15 @@ DEFAULT_MIRROR_BRANCH = "upstream/main"
 DEFAULT_TARGET_BRANCH = "main"
 DEFAULT_CHANNEL_BETA = "channel/beta"
 DEFAULT_CHANNEL_ALPHA = "channel/alpha"
+DEFAULT_CI_TIMEOUT_SEC = 14400.0
+DEFAULT_STIRLING_GATE_TARGETS = " ".join([
+    "//src/shared/k8sauth:k8sauth_test",
+    "//src/shared/p2filter:p2filter_test",
+    "//src/shared/services/authcontext:authcontext_test",
+    "//src/vizier/services/query_broker/controllers:controllers_test",
+    "//src/vizier/services/agent/pem:tracepoint_manager_test",
+    "//src/vizier/services/agent/pem:direct_query_server_test",
+])
 
 
 def run_git(
@@ -160,16 +169,14 @@ def _extract_pr_number(pr_url_or_ref: str, repo_root: Path) -> Optional[str]:
     return None
 
 
-_PEM_KPI_PREFIXES = ("src/stirling/", "src/common/", "src/table_store/", "bazel/")
-_PEM_KPI_FILES = ("WORKSPACE", ".bazelrc")
-
-
 def select_ci_workflows(
     head_branch: str,
+    head_sha: str,
     base_branch: str,
     pr_number: Optional[str],
     changed_files: List[str],
 ) -> List[Tuple[str, List[str]]]:
+    del changed_files  # Unconditional build + test + BPF gate runs on every gated PR.
     workflows: List[Tuple[str, List[str]]] = [
         (
             "filename_linter.yaml",
@@ -187,34 +194,68 @@ def select_ci_workflows(
             ["workflow", "run", "pr_linter.yml", "--ref", head_branch, "-f", f"base_ref={base_branch}"],
         ),
         (
+            "pr_genfiles.yml",
+            ["workflow", "run", "pr_genfiles.yml", "--ref", head_branch, "-f", f"base_ref={base_branch}"],
+        ),
+        (
             "trivy_fs.yaml",
             ["workflow", "run", "trivy_fs.yaml", "--ref", head_branch],
         ),
-    ])
-    if changed_files:
-        workflows.append((
-            "pr_genfiles.yml",
-            ["workflow", "run", "pr_genfiles.yml", "--ref", head_branch, "-f", f"base_ref={base_branch}"],
-        ))
-        touches_pem = any(
-            path.startswith(_PEM_KPI_PREFIXES) or path in _PEM_KPI_FILES for path in changed_files
-        )
-        if touches_pem:
-            workflows.append((
+        (
+            "stirling_test.yaml",
+            [
+                "workflow",
+                "run",
+                "stirling_test.yaml",
+                "--ref",
+                head_branch,
+                "-f",
+                f"ref={head_sha}",
+                "-f",
+                "config=clang",
+                "-f",
+                f"targets={DEFAULT_STIRLING_GATE_TARGETS}",
+            ],
+        ),
+        (
+            "pem_kpi.yaml",
+            [
+                "workflow",
+                "run",
                 "pem_kpi.yaml",
-                [
-                    "workflow",
-                    "run",
-                    "pem_kpi.yaml",
-                    "--ref",
-                    head_branch,
-                    "-f",
-                    f"ref={head_branch}",
-                    "-f",
-                    "suite=smoke",
-                ],
-            ))
+                "--ref",
+                head_branch,
+                "-f",
+                f"ref={head_sha}",
+                "-f",
+                "suite=smoke",
+            ],
+        ),
+    ])
     return workflows
+
+
+def _record_gate_failure_signal(
+    repo_root: Path,
+    pr_ref: str,
+    head_branch: str,
+    base_branch: str,
+    head_sha: str,
+    reason: str,
+) -> None:
+    ensure_label(repo_root, CONFLICT_LABEL)
+    run_gh(["pr", "edit", pr_ref, "--add-label", CONFLICT_LABEL], cwd=repo_root, check=False)
+    issue_body = "\n".join([
+        f"PR: {pr_ref}",
+        f"Head: `{head_branch}` (`{head_sha[:12]}`) -> `{base_branch}`",
+        f"Reason: {reason}",
+    ])
+    upsert_issue(
+        repo_root,
+        f"chore(ci): merge gate blocked for {head_branch} into {base_branch}",
+        issue_body,
+        label=CONFLICT_LABEL,
+    )
 
 
 def _parse_iso8601_utc(ts_str: str) -> float:
@@ -244,18 +285,27 @@ def dispatch_and_gate_pr(
     pr_number: Optional[str],
     changed_files: List[str],
     wait_for_ci: bool = True,
-    ci_timeout_sec: float = 2700.0,
+    ci_timeout_sec: float = DEFAULT_CI_TIMEOUT_SEC,
     ci_poll_sec: float = 20.0,
     dispatch_cascade_on_merge: bool = True,
 ) -> Tuple[str, bool]:
     """Dispatch workflow_dispatch CI, poll to green, merge PR, and optionally cascade."""
     dispatched_epoch = time.time()
-    workflows = select_ci_workflows(head_branch, base_branch, pr_number, changed_files)
+    workflows = select_ci_workflows(head_branch, head_sha, base_branch, pr_number, changed_files)
 
     for wf_name, cmd_args in workflows:
         res = run_gh(cmd_args, cwd=repo_root, check=False)
         if res.returncode != 0:
-            print(f"::warning::Failed to dispatch {wf_name} on {head_branch}: {_first_line(res)}")
+            err_line = _first_line(res)
+            print(f"::warning::Failed to dispatch {wf_name} on {head_branch}: {err_line}")
+            _record_gate_failure_signal(
+                repo_root,
+                pr_ref,
+                head_branch,
+                base_branch,
+                head_sha,
+                f"CI dispatch failed for `{wf_name}` ({err_line})",
+            )
             return (f"CI dispatch failed for `{wf_name}`; left PR open", False)
 
     if not wait_for_ci:
@@ -270,7 +320,7 @@ def dispatch_and_gate_pr(
 
     wf_names = [wf_name for wf_name, _ in workflows]
     first_iter = True
-    while time.time() - dispatched_epoch <= ci_timeout_sec:
+    while True:
         if ci_poll_sec > 0:
             time.sleep(min(ci_poll_sec, 5.0) if first_iter else ci_poll_sec)
         first_iter = False
@@ -284,11 +334,15 @@ def dispatch_and_gate_pr(
             check=False,
         )
         if runs_res.returncode != 0 or not runs_res.stdout.strip():
+            if time.time() - dispatched_epoch >= ci_timeout_sec:
+                break
             continue
         try:
             runs_data = json.loads(runs_res.stdout)
             workflow_runs = runs_data.get("workflow_runs", [])
         except (json.JSONDecodeError, TypeError, AttributeError):
+            if time.time() - dispatched_epoch >= ci_timeout_sec:
+                break
             continue
 
         matched_runs: Dict[str, Dict[str, object]] = {}
@@ -310,8 +364,12 @@ def dispatch_and_gate_pr(
                 matched_runs[wf_name] = candidates[0][1]
 
         if len(matched_runs) < len(wf_names):
+            if time.time() - dispatched_epoch >= ci_timeout_sec:
+                break
             continue
         if any(str(r.get("status") or "") != "completed" for r in matched_runs.values()):
+            if time.time() - dispatched_epoch >= ci_timeout_sec:
+                break
             continue
 
         failed = [
@@ -322,6 +380,14 @@ def dispatch_and_gate_pr(
         if failed:
             failed_str = ", ".join(failed)
             print(f"::warning::CI failed on PR {pr_ref}: {failed_str}; leaving PR unmerged.")
+            _record_gate_failure_signal(
+                repo_root,
+                pr_ref,
+                head_branch,
+                base_branch,
+                head_sha,
+                f"CI failed ({failed_str})",
+            )
             return (f"CI failed ({failed_str}); PR left open", False)
 
         checks_res = run_gh(
@@ -356,6 +422,8 @@ def dispatch_and_gate_pr(
                 c for c in deduped_checks if str(c.get("status") or "") != "completed"
             ]
             if pending_checks:
+                if time.time() - dispatched_epoch >= ci_timeout_sec:
+                    break
                 continue
             bad_checks = [
                 c
@@ -366,6 +434,14 @@ def dispatch_and_gate_pr(
                 name = str(bad_checks[0].get("name") or "unknown")
                 conclusion = str(bad_checks[0].get("conclusion") or "unknown")
                 print(f"::warning::check-run '{name}' failed ({conclusion}) on PR {pr_ref}; leaving PR unmerged.")
+                _record_gate_failure_signal(
+                    repo_root,
+                    pr_ref,
+                    head_branch,
+                    base_branch,
+                    head_sha,
+                    f"check-run `{name}`={conclusion}",
+                )
                 return (f"check-run `{name}`={conclusion}; PR left open", False)
 
         view_res = run_gh(
@@ -382,6 +458,7 @@ def dispatch_and_gate_pr(
                 state = str(pr_info.get("state") or "")
                 is_draft = bool(pr_info.get("isDraft"))
                 head_oid = str(pr_info.get("headRefOid") or "")
+                # Both "" and None (null when required_approving_review_count == 0) pass.
                 review_decision = str(pr_info.get("reviewDecision") or "")
                 if state != "OPEN" or is_draft:
                     return (f"CI green; PR not mergeable (state={state}, draft={is_draft})", False)
@@ -407,6 +484,14 @@ def dispatch_and_gate_pr(
         return (f"CI green; merge blocked ({first_line})", False)
 
     print(f"::warning::Timed out waiting for CI on PR {pr_ref}; leaving PR open.")
+    _record_gate_failure_signal(
+        repo_root,
+        pr_ref,
+        head_branch,
+        base_branch,
+        head_sha,
+        f"CI poll timed out after {ci_timeout_sec}s",
+    )
     return ("CI poll timed out; PR left open", False)
 
 
@@ -522,7 +607,7 @@ def open_or_update_pr(
     changed_files: Optional[List[str]] = None,
     dispatch_ci: bool = False,
     wait_for_ci: bool = True,
-    ci_timeout_sec: float = 2700.0,
+    ci_timeout_sec: float = DEFAULT_CI_TIMEOUT_SEC,
     ci_poll_sec: float = 20.0,
     remote: str = "origin",
     dispatch_cascade_on_merge: bool = True,
@@ -817,7 +902,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         changed_files=[],
         dispatch_ci=True,
         wait_for_ci=not bool(getattr(args, "no_wait_for_ci", False)),
-        ci_timeout_sec=float(getattr(args, "ci_timeout_sec", 2700.0)),
+        ci_timeout_sec=float(getattr(args, "ci_timeout_sec", DEFAULT_CI_TIMEOUT_SEC)),
         ci_poll_sec=float(getattr(args, "ci_poll_sec", 20.0)),
         remote=remote,
         dispatch_cascade_on_merge=True,
@@ -967,7 +1052,7 @@ def cmd_merge_upstream(args: argparse.Namespace) -> int:
         changed_files=changed_files,
         dispatch_ci=True,
         wait_for_ci=not bool(getattr(args, "no_wait_for_ci", False)),
-        ci_timeout_sec=float(getattr(args, "ci_timeout_sec", 2700.0)),
+        ci_timeout_sec=float(getattr(args, "ci_timeout_sec", DEFAULT_CI_TIMEOUT_SEC)),
         ci_poll_sec=float(getattr(args, "ci_poll_sec", 20.0)),
         remote=remote,
         dispatch_cascade_on_merge=True,
@@ -1230,7 +1315,7 @@ def cmd_promote_main(args: argparse.Namespace) -> int:
         changed_files=changed_files,
         dispatch_ci=True,
         wait_for_ci=not bool(getattr(args, "no_wait_for_ci", False)),
-        ci_timeout_sec=float(getattr(args, "ci_timeout_sec", 2700.0)),
+        ci_timeout_sec=float(getattr(args, "ci_timeout_sec", DEFAULT_CI_TIMEOUT_SEC)),
         ci_poll_sec=float(getattr(args, "ci_poll_sec", 20.0)),
         remote=remote,
         dispatch_cascade_on_merge=True,
@@ -1269,7 +1354,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true", default=False)
     parser.add_argument("--summary", action="store_true", default=False)
     parser.add_argument("--no-wait-for-ci", action="store_true", default=False)
-    parser.add_argument("--ci-timeout-sec", type=float, default=2700.0)
+    parser.add_argument("--ci-timeout-sec", type=float, default=DEFAULT_CI_TIMEOUT_SEC)
     parser.add_argument("--ci-poll-sec", type=float, default=20.0)
     sub = parser.add_subparsers(dest="command", required=True)
 

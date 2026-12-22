@@ -111,13 +111,15 @@ class FakeGh:
         self,
         fail_pr_create_msg: Optional[str] = None,
         ci_conclusion: str = "success",
-        review_decision: str = "",
+        run_status: str = "completed",
+        review_decision: Optional[str] = "",
         fail_workflow_dispatch: bool = False,
         expected_head_sha: Optional[str] = None,
     ) -> None:
         self.calls: List[List[str]] = []
         self.fail_pr_create_msg = fail_pr_create_msg
         self.ci_conclusion = ci_conclusion
+        self.run_status = run_status
         self.review_decision = review_decision
         self.fail_workflow_dispatch = fail_workflow_dispatch
         self.expected_head_sha = expected_head_sha
@@ -178,8 +180,8 @@ class FakeGh:
                 runs = [
                     {
                         "path": f".github/workflows/{wf}",
-                        "status": "completed",
-                        "conclusion": self.ci_conclusion,
+                        "status": self.run_status,
+                        "conclusion": self.ci_conclusion if self.run_status == "completed" else None,
                         "created_at": "2099-01-01T00:00:00Z",
                     }
                     for wf in self.dispatched_workflows
@@ -565,14 +567,14 @@ class UpstreamSyncTest(unittest.TestCase):
         _git(["push", "origin", "origin/chore/anchor-upstream-main:refs/heads/main"], self.work)
         _git(["fetch", "origin"], self.work)
 
-        # Upstream adds src/stirling/foo.cc so pem_kpi.yaml is also selected.
+        # Upstream adds a non-stirling doc file to verify ALL 7 workflows still run unconditionally.
         _git(["fetch", str(self.origin), "refs/heads/upstream/main:refs/heads/um"], self.work)
         _git(["checkout", "um"], self.work)
-        stirling_file = self.work / "src" / "stirling" / "foo.cc"
-        stirling_file.parent.mkdir(parents=True, exist_ok=True)
-        stirling_file.write_text("int foo() { return 0; }\n", encoding="utf-8")
-        _git(["add", "src/stirling/foo.cc"], self.work)
-        _git(["commit", "-m", "upstream stirling change"], self.work, env=_commit_env(1700000400))
+        doc_file = self.work / "docs" / "foo.md"
+        doc_file.parent.mkdir(parents=True, exist_ok=True)
+        doc_file.write_text("# Doc change\n", encoding="utf-8")
+        _git(["add", "docs/foo.md"], self.work)
+        _git(["commit", "-m", "upstream doc change"], self.work, env=_commit_env(1700000400))
         _git(["push", "origin", "HEAD:refs/heads/upstream/main"], self.work)
         _git(["fetch", "origin"], self.work)
 
@@ -582,17 +584,60 @@ class UpstreamSyncTest(unittest.TestCase):
             "filename_linter.yaml",
             "pr_description_linter.yaml",
             "pr_linter.yml",
-            "trivy_fs.yaml",
             "pr_genfiles.yml",
+            "trivy_fs.yaml",
+            "stirling_test.yaml",
             "pem_kpi.yaml",
         }
 
+        def _assert_durable_failure_signal(gh_inst: FakeGh) -> None:
+            self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh_inst.calls))
+            label_edits = [
+                c
+                for c in gh_inst.calls
+                if c[:2] == ["pr", "edit"]
+                and "--add-label" in c
+                and upstream_sync.CONFLICT_LABEL in c
+            ]
+            self.assertTrue(label_edits, f"Expected PR conflict label edit, got: {gh_inst.calls}")
+            issue_creates = [
+                c
+                for c in gh_inst.calls
+                if c[:2] == ["issue", "create"]
+                and "--label" in c
+                and upstream_sync.CONFLICT_LABEL in c
+            ]
+            self.assertEqual(len(issue_creates), 1, f"Expected 1 conflict issue, got: {gh_inst.calls}")
+
         with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
-            # Case 1: CI green -> all 6 workflows dispatched, PR merged after CI, cascade dispatched.
-            gh_ok = FakeGh(ci_conclusion="success")
+            # Case 0: Unconditional 7-workflow selection even on 0-diff anchor.
+            zero_diff_wfs = upstream_sync.select_ci_workflows(
+                "chore/anchor-upstream-main", "a" * 40, "main", "123", []
+            )
+            self.assertEqual({name for name, _ in zero_diff_wfs}, expected_wfs)
+
+            # Case 1: CI green with reviewDecision=None (JSON null) -> all 7 workflows dispatched,
+            # stirling_test & pem_kpi get config/suite and 40-char head SHA, PR merged, cascade dispatched.
+            gh_ok = FakeGh(ci_conclusion="success", review_decision=None)
             with mock.patch.object(upstream_sync, "run_gh", gh_ok):
                 self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
-            self.assertTrue(expected_wfs.issubset(set(gh_ok.dispatched_workflows)))
+            gate_dispatched = [
+                wf for wf in gh_ok.dispatched_workflows if wf != "release_channels.yaml"
+            ]
+            self.assertEqual(len(gate_dispatched), 7)
+            self.assertEqual(set(gate_dispatched), expected_wfs)
+            wf_calls = {
+                c[2]: c for c in gh_ok.calls if c[:2] == ["workflow", "run"] and len(c) >= 3
+            }
+            stirling_call = wf_calls["stirling_test.yaml"]
+            self.assertIn("config=clang", stirling_call)
+            stirling_ref = [a for a in stirling_call if a.startswith("ref=")]
+            self.assertEqual(len(stirling_ref), 1)
+            self.assertRegex(stirling_ref[0], r"^ref=[0-9a-f]{40}$")
+            pem_call = wf_calls["pem_kpi.yaml"]
+            self.assertIn("suite=smoke", pem_call)
+            pem_ref = [a for a in pem_call if a.startswith("ref=")]
+            self.assertEqual(pem_ref, stirling_ref)
             merge_idxs = [i for i, c in enumerate(gh_ok.calls) if c[:2] == ["pr", "merge"] and "--merge" in c]
             api_idxs = [i for i, c in enumerate(gh_ok.calls) if c[:1] == ["api"] and "/actions/runs?" in c[1]]
             self.assertEqual(len(merge_idxs), 1)
@@ -604,23 +649,45 @@ class UpstreamSyncTest(unittest.TestCase):
             ]
             self.assertEqual(len(cascade_calls), 1)
 
-            # Case 2: CI failure -> PR merge never called.
+            # Case 1b: CI green with reviewDecision="" -> also passes and merges.
+            gh_empty_review = FakeGh(ci_conclusion="success", review_decision="")
+            with mock.patch.object(upstream_sync, "run_gh", gh_empty_review):
+                self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
+            self.assertTrue(any(c[:2] == ["pr", "merge"] and "--merge" in c for c in gh_empty_review.calls))
+
+            # Case 2: CI failure -> fail-closed, PR merge never called, label + issue recorded.
             gh_fail = FakeGh(ci_conclusion="failure")
             with mock.patch.object(upstream_sync, "run_gh", gh_fail):
                 self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
-            self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh_fail.calls))
+            _assert_durable_failure_signal(gh_fail)
 
-            # Case 3: Review decision blocks merge -> PR merge never called.
+            # Case 3: Review decision blocks merge -> PR merge never called, no failure issue opened.
             gh_review = FakeGh(ci_conclusion="success", review_decision="CHANGES_REQUESTED")
             with mock.patch.object(upstream_sync, "run_gh", gh_review):
                 self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
             self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh_review.calls))
+            self.assertFalse(any(c[:2] == ["issue", "create"] for c in gh_review.calls))
 
-            # Case 4: Workflow dispatch fails -> fail-closed, PR merge never called.
+            # Case 4: Workflow dispatch fails -> fail-closed, PR merge never called, label + issue recorded.
             gh_dispatch_fail = FakeGh(fail_workflow_dispatch=True)
             with mock.patch.object(upstream_sync, "run_gh", gh_dispatch_fail):
                 self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
-            self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh_dispatch_fail.calls))
+            _assert_durable_failure_signal(gh_dispatch_fail)
+
+            # Case 5: Poll timeout -> fail-closed, PR merge never called, label + issue recorded.
+            timeout_args = parser.parse_args([
+                "--repo-root",
+                str(self.work),
+                "--ci-poll-sec",
+                "0",
+                "--ci-timeout-sec",
+                "0",
+                "merge-upstream",
+            ])
+            gh_timeout = FakeGh(run_status="in_progress")
+            with mock.patch.object(upstream_sync, "run_gh", gh_timeout):
+                self.assertEqual(upstream_sync.cmd_merge_upstream(timeout_args), 0)
+            _assert_durable_failure_signal(gh_timeout)
 
     def test_generated_pr_bodies_pass_pr_description_linter(self) -> None:
         resolved = Path(__file__).resolve()

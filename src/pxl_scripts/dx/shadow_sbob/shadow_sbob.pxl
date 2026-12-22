@@ -334,7 +334,7 @@ def alerts_by_surface(start_time: str, clickhouse_dsn: str, namespace: str, work
     df = _alerts(start_time, clickhouse_dsn, namespace, workload, container)
     agg = df.groupby(['surface', 'RuleID']).agg(alerts=('RuleID', px.count))
     seed = px.DataFrame(
-        'dx_profiles__latest',
+        'dx_profiles__meta',
         select=['name'],
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,

@@ -27,7 +27,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -400,6 +400,144 @@ def _parse_iso8601_utc(ts_str: str) -> float:
     return 0.0
 
 
+def _review_user_dict(review: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    for key in ("user", "author"):
+        val = review.get(key)
+        if isinstance(val, Mapping):
+            return val
+    return None
+
+
+def _is_bot_reviewer(review: Mapping[str, Any]) -> bool:
+    author = _review_user_dict(review)
+    if author is None:
+        return True
+    login = str(author.get("login") or "").strip().lower()
+    if not login:
+        return True
+    if bool(author.get("is_bot")):
+        return True
+    typename = str(author.get("__typename") or author.get("type") or "").strip().lower()
+    if typename == "bot":
+        return True
+    if login.endswith("[bot]") or login in ("github-actions", "dependabot", "renovate"):
+        return True
+    return False
+
+
+def _parse_approver_allowlist(raw: Optional[str] = None) -> Set[str]:
+    source = os.environ.get("UPSTREAM_SYNC_APPROVERS", "") if raw is None else raw
+    allowed: Set[str] = set()
+    for token in re.split(r"[,\s]+", source):
+        cleaned = token.strip().lstrip("@").lower()
+        if cleaned and not cleaned.endswith("[bot]"):
+            allowed.add(cleaned)
+    return allowed
+
+
+def _flatten_reviews_payload(parsed: object) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if not isinstance(parsed, list):
+        return out
+    for item in parsed:
+        if isinstance(item, list):
+            for sub in item:
+                if isinstance(sub, dict):
+                    out.append(sub)
+        elif isinstance(item, dict):
+            out.append(item)
+    return out
+
+
+def _check_pr_approval(
+    pr_info: Mapping[str, Any],
+    reviews: Sequence[Mapping[str, Any]],
+    head_sha: str,
+    approvers_raw: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Verify explicit allowlisted human approval pinned to exact head_sha.
+
+    Requires:
+    1. Non-empty reviewDecision (if present) == "APPROVED" (veto when non-empty).
+    2. Zero active CHANGES_REQUESTED reviews across all reviewers.
+    3. Explicit non-empty UPSTREAM_SYNC_APPROVERS allowlist (fail-closed when unset).
+    4. >= 1 non-bot allowlisted reviewer whose latest actionable review is APPROVED
+       with commit_id == head_sha (prevents stale approvals across force-pushes).
+    """
+    review_decision = str(pr_info.get("reviewDecision") or "").strip()
+    if review_decision and review_decision != "APPROVED":
+        return (False, review_decision)
+
+    latest_by_user: Dict[str, Mapping[str, Any]] = {}
+    for rev in reviews:
+        if not isinstance(rev, Mapping):
+            continue
+        author = _review_user_dict(rev)
+        if author is None:
+            continue
+        login = str(author.get("login") or "").strip().lower()
+        if not login:
+            continue
+        state = str(rev.get("state") or "").strip().upper()
+        if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest_by_user[login] = rev
+
+    for rev in latest_by_user.values():
+        if str(rev.get("state") or "").strip().upper() == "CHANGES_REQUESTED":
+            return (False, "CHANGES_REQUESTED")
+
+    allowlist = _parse_approver_allowlist(approvers_raw)
+    if not allowlist:
+        return (False, "UNAPPROVED: UPSTREAM_SYNC_APPROVERS unset")
+
+    expected_oid = head_sha.strip().lower()
+    if not expected_oid:
+        return (False, "UNAPPROVED: empty head SHA")
+
+    saw_stale = False
+    for login, rev in latest_by_user.items():
+        if str(rev.get("state") or "").strip().upper() != "APPROVED":
+            continue
+        if _is_bot_reviewer(rev) or login not in allowlist:
+            continue
+        commit_oid = str(rev.get("commit_id") or "").strip().lower()
+        if not commit_oid:
+            commit_obj = rev.get("commit")
+            if isinstance(commit_obj, Mapping):
+                commit_oid = str(commit_obj.get("oid") or "").strip().lower()
+        if commit_oid == expected_oid:
+            return (True, "APPROVED")
+        saw_stale = True
+
+    if saw_stale:
+        return (False, "STALE_APPROVAL")
+    return (False, review_decision or "UNREVIEWED")
+
+
+def _reuse_existing_merge_head(
+    repo_root: Path,
+    remote: str,
+    branch_name: str,
+    parent_a: str,
+    parent_b: str,
+    candidate_head: str,
+) -> Optional[str]:
+    """Return existing remote branch SHA if it already cleanly represents candidate_head."""
+    remote_ref = f"refs/remotes/{remote}/{branch_name}"
+    if not ref_exists(repo_root, remote_ref):
+        return None
+    existing_sha = run_git(["rev-parse", f"{remote_ref}^{{commit}}"], cwd=repo_root).stdout.strip()
+    if not (
+        is_ancestor(repo_root, parent_a, existing_sha)
+        and is_ancestor(repo_root, parent_b, existing_sha)
+    ):
+        return None
+    diff_res = run_git(["diff", "--quiet", candidate_head, existing_sha], cwd=repo_root, check=False)
+    if diff_res.returncode != 0:
+        return None
+    return existing_sha
+
+
 def _first_line(res: subprocess.CompletedProcess[str]) -> str:
     text = (res.stderr or res.stdout).strip()
     return text.splitlines()[0] if text else f"exit {res.returncode}"
@@ -575,7 +713,13 @@ def dispatch_and_gate_pr(
                 return (f"check-run `{name}`={conclusion}; PR left open", False)
 
         view_res = run_gh(
-            ["pr", "view", pr_ref, "--json", "state,isDraft,reviewDecision,headRefOid"],
+            [
+                "pr",
+                "view",
+                pr_ref,
+                "--json",
+                "number,state,isDraft,reviewDecision,headRefOid",
+            ],
             cwd=repo_root,
             check=False,
         )
@@ -588,14 +732,41 @@ def dispatch_and_gate_pr(
                 state = str(pr_info.get("state") or "")
                 is_draft = bool(pr_info.get("isDraft"))
                 head_oid = str(pr_info.get("headRefOid") or "")
-                # Both "" and None (null when required_approving_review_count == 0) pass.
-                review_decision = str(pr_info.get("reviewDecision") or "")
+                resolved_num = pr_number or (
+                    str(pr_info["number"]) if pr_info.get("number") is not None else None
+                )
                 if state != "OPEN" or is_draft:
                     return (f"CI green; PR not mergeable (state={state}, draft={is_draft})", False)
                 if head_oid and head_oid != head_sha:
                     return ("PR head changed during CI; skipped merge", False)
-                if review_decision in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
-                    return (f"CI green; awaiting review ({review_decision})", False)
+                if not resolved_num:
+                    return ("CI green; unable to determine PR number for review check", False)
+                revs_res = run_gh(
+                    [
+                        "api",
+                        "--paginate",
+                        "--slurp",
+                        f"repos/{repo_slug}/pulls/{resolved_num}/reviews?per_page=100",
+                    ],
+                    cwd=repo_root,
+                    check=False,
+                )
+                if revs_res.returncode != 0 or not revs_res.stdout.strip():
+                    return ("CI green; unable to query PR reviews", False)
+                try:
+                    reviews_list = _flatten_reviews_payload(json.loads(revs_res.stdout))
+                except (json.JSONDecodeError, TypeError):
+                    return ("CI green; unable to parse PR reviews", False)
+                approved, review_status = _check_pr_approval(pr_info, reviews_list, head_sha)
+                if not approved:
+                    return (
+                        f"CI green; awaiting review ({review_status})",
+                        False,
+                    )
+            else:
+                return ("CI green; unable to parse PR review metadata", False)
+        else:
+            return ("CI green; unable to query PR review metadata", False)
 
         merge_res = run_gh(["pr", "merge", pr_ref, "--merge"], cwd=repo_root, check=False)
         if merge_res.returncode == 0:
@@ -1002,6 +1173,12 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
 
     anchor_head = run_git(["rev-parse", "HEAD"], cwd=repo_root).stdout.strip()
     anchor_branch = "chore/anchor-upstream-main"
+    target_sha_for_anchor = run_git(["rev-parse", f"{target_remote_ref}^{{commit}}"], cwd=repo_root).stdout.strip()
+    reused_anchor = _reuse_existing_merge_head(
+        repo_root, remote, anchor_branch, target_sha_for_anchor, mirror_sha, anchor_head
+    )
+    if reused_anchor:
+        anchor_head = reused_anchor
     lines.append(
         f"- **Anchor commit**: `{anchor_head[:12]}` "
         f"(0 tree diff, merges `{mirror_short}` into `{target_branch}`)"
@@ -1012,7 +1189,8 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         emit_summary("\n".join(lines), use_summary)
         return 0
 
-    run_git(["push", "-f", remote, f"HEAD:refs/heads/{anchor_branch}"], cwd=repo_root)
+    if not reused_anchor:
+        run_git(["push", "-f", remote, f"HEAD:refs/heads/{anchor_branch}"], cwd=repo_root)
     pr_body = "\n".join([
         f"Summary: Anchor `{mirror_branch}` (`{mirror_short}`) as merge-base of `{target_branch}` with 0 tree diff.",
         "",
@@ -1157,7 +1335,13 @@ def cmd_merge_upstream(args: argparse.Namespace) -> int:
 
     sync_branch = f"chore/upstream-sync-{mirror_short}"
     merge_head = run_git(["rev-parse", "HEAD"], cwd=repo_root).stdout.strip()
-    run_git(["push", "-f", remote, f"HEAD:refs/heads/{sync_branch}"], cwd=repo_root)
+    reused_sync = _reuse_existing_merge_head(
+        repo_root, remote, sync_branch, target_sha, mirror_sha, merge_head
+    )
+    if reused_sync:
+        merge_head = reused_sync
+    else:
+        run_git(["push", "-f", remote, f"HEAD:refs/heads/{sync_branch}"], cwd=repo_root)
     pr_title = f"chore(upstream): merge {DEFAULT_MIRROR_BRANCH} ({mirror_short}) into {target_branch}"
     pr_body = "\n".join([
         f"Summary: Automated 3-way merge of `{mirror_ref}` (`{mirror_short}`) into `{target_branch}`.",
@@ -1170,7 +1354,7 @@ def cmd_merge_upstream(args: argparse.Namespace) -> int:
         "",
         "Type of change: /kind cleanup",
         "",
-        "Test Plan: Verify CI passes; PR is configured for auto-merge once required checks are green.",
+        "Test Plan: Verify CI passes and await review approval before merge.",
     ])
     pr_url, used_issue = open_or_update_pr(
         repo_root,
@@ -1419,12 +1603,19 @@ def cmd_promote_main(args: argparse.Namespace) -> int:
         return 0
 
     promo_branch = f"chore/promote-main-{src_sha[:8]}"
+    target_sha_for_promo = run_git(["rev-parse", f"{target_remote_ref}^{{commit}}"], cwd=repo_root).stdout.strip()
     changed_files = [
         p
         for p in run_git(["diff", "--name-only", target_remote_ref, sim_sha], cwd=repo_root).stdout.splitlines()
         if p
     ]
-    run_git(["push", "-f", remote, f"HEAD:refs/heads/{promo_branch}"], cwd=repo_root)
+    reused_promo = _reuse_existing_merge_head(
+        repo_root, remote, promo_branch, target_sha_for_promo, src_sha, sim_sha
+    )
+    if reused_promo:
+        sim_sha = reused_promo
+    else:
+        run_git(["push", "-f", remote, f"HEAD:refs/heads/{promo_branch}"], cwd=repo_root)
     pr_title = f"chore(main): promote {source_ref} ({src_short}) into {target_branch}"
     pr_body = "\n".join([
         f"Summary: Promote verified changes from `{source_ref}` (`{src_short}`) into `{target_branch}`.",
@@ -1433,7 +1624,7 @@ def cmd_promote_main(args: argparse.Namespace) -> int:
         "",
         "Type of change: /kind cleanup",
         "",
-        "Test Plan: Verified via channel_guard main-guard checks; auto-merge enabled if allowed.",
+        "Test Plan: Verify CI passes and await review approval before merge.",
     ])
     pr_url, used_issue = open_or_update_pr(
         repo_root,

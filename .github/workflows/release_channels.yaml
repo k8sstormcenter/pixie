@@ -157,6 +157,7 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         RELEASE_TAG_TOKEN: ${{ secrets.BUILDBOT_GH_API_TOKEN }}
+        UPSTREAM_SYNC_APPROVERS: ${{ vars.UPSTREAM_SYNC_APPROVERS }}
       shell: bash
       run: |
         set -euo pipefail

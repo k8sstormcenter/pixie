@@ -84,6 +84,13 @@ func handleMsg(srv vzconnpb.VZConnService_NATSBridgeServer, msg *vzconnpb.V2CBri
 		if err != nil {
 			return err
 		}
+		// Send keepalive responses first; the bridge must swallow them without publishing to c2v.*
+		if err := srv.Send(&vzconnpb.C2VBridgeMessage{Topic: "heartbeatAck"}); err != nil {
+			return err
+		}
+		if err := marshalAndSend(srv, "GetCronScriptsCheckSumResponse:bridge-keepalive", &cvmsgspb.GetCronScriptsChecksumResponse{Checksum: "deadbeef"}); err != nil {
+			return err
+		}
 		return marshalAndSend(srv, "randomtopicNeedsResponseAck", unmarshal)
 	}
 

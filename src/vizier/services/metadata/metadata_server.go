@@ -70,8 +70,8 @@ const (
 func init() {
 	pflag.String("md_etcd_server", "https://pl-etcd-client.pl.svc:2379", "The address to metadata etcd server.")
 	pflag.String("cluster_id", "", "The Cluster ID to use for Pixie Cloud")
-	pflag.Duration("max_expected_clock_skew", 2000, "Duration in ms of expected maximum clock skew in a cluster")
-	pflag.Duration("renew_period", 5000, "Duration in ms of the time to wait to renew lease")
+	pflag.Duration("max_expected_clock_skew", 5000, "Duration in ms of expected maximum clock skew in a cluster")
+	pflag.Duration("renew_period", 30000, "Duration in ms of the time to wait to renew lease")
 	pflag.String("pod_namespace", "pl", "The namespace this pod runs in. Used for leader elections")
 	pflag.String("nats_url", "pl-nats", "The URL of NATS")
 	pflag.Bool("use_etcd_operator", false, "Whether the etcd operator should be used instead of the persistent version.")

@@ -34,30 +34,23 @@ bazel run -c opt //src/utils/artifacts/versions_gen:versions_gen -- \
       --repo_path "${repo_path}" --artifact_name operator --versions_file "${versions_file}"
 
 # Find the previous bundle version, which this release should replace.
-tags=$(git for-each-ref --sort='-*authordate' --format '%(refname:short)' refs/tags \
-    | grep "release/operator" | grep -v "\-" || true)
+tags=$(git for-each-ref --sort='-version:refname' --format '%(refname:short)' refs/tags \
+    | grep "^release/operator/v" | grep -v "\-" | grep -vx "${TAG_NAME}" || true)
 
 image_repo="${IMAGE_REPO:-ghcr.io/pixie-io}"
-image_paths=$(bazel cquery //k8s/operator:image_bundle \
+image_paths=$(bazel run -c opt //k8s/operator:list_image_bundle \
   --//k8s:image_repository="${image_repo}" \
-  --//k8s:image_version="${release_tag}" \
-  --output=starlark \
-  --starlark:expr="'\n'.join(providers(target)['@io_bazel_rules_docker//container:providers.bzl%BundleInfo'].container_images.keys())")
+  --//k8s:image_version="${release_tag}")
 image_path=$(echo "${image_paths}" | grep -v deleter)
 deleter_image_path=$(echo "${image_paths}" | grep deleter)
 
 channel="stable"
 channels="stable,dev"
-# The previous version should be the 2nd item in the tags. Since this is a release build,
-# the first item in the tag is the current release.
-prev_tag=$(echo "$tags" | sed -n '2 p')
+prev_tag=$(echo "$tags" | sed -n '1 p')
 
 if [[ $release_tag == *"-"* ]]; then
   channel="dev"
   channels="dev"
-  # The previous version should be the 1st item in the tags. Since this is a non-release build,
-  # the first item in the tags is the previous release.
-  prev_tag=$(echo "$tags" | sed -n '1 p')
 fi
 
 push_all_multiarch_images "//k8s/operator:operator_images_push" "//k8s/operator:list_image_bundle" "${release_tag}" "${image_repo}"
@@ -106,12 +99,15 @@ faq -f yaml -o yaml --slurp '
   --kwargs image="${image_path}" > "${tmp_dir}/manifests/csv.yaml"
 faq -f yaml -o yaml --slurp '.[0]' "${kustomize_dir}/crd.yaml" > "${tmp_dir}/manifests/crd.yaml"
 
-# Update deleter template image tag.
-#shellcheck disable=SC2016
-faq -f yaml -o yaml --slurp '.[0].spec.template.spec.containers[0].image = $imagePath | .[0]' \
-  "$(pwd)/k8s/operator/helm/templates/deleter.yaml" \
-  --kwargs imagePath="${deleter_image_path}" > "$(pwd)/k8s/operator/helm/templates/deleter_tmp.yaml"
-mv "$(pwd)/k8s/operator/helm/templates/deleter_tmp.yaml" "$(pwd)/k8s/operator/helm/templates/deleter.yaml"
+operator_image_repo="${image_path%:*}"
+deleter_image_repo="${deleter_image_path%:*}"
+faq -f yaml -o yaml --slurp \
+  '.[0].operator.image.repository = $opRepo | .[0].operator.image.tag = $tag | .[0].deleter.image.repository = $delRepo | .[0].deleter.image.tag = $tag | .[0]' \
+  "$(pwd)/k8s/operator/chart/values.yaml" \
+  --kwargs opRepo="${operator_image_repo}" \
+  --kwargs delRepo="${deleter_image_repo}" \
+  --kwargs tag="${release_tag}" > "$(pwd)/k8s/operator/chart/values_tmp.yaml"
+mv "$(pwd)/k8s/operator/chart/values_tmp.yaml" "$(pwd)/k8s/operator/chart/values.yaml"
 
 # Build and push bundle.
 cd "${tmp_dir}"

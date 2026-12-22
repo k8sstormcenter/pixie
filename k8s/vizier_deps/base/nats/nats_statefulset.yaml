@@ -26,6 +26,13 @@ data:
     pid_file: "/var/run/nats/nats.pid"
     http: 8222
 
+    # Keep clustering enabled from day 1 so scaling 1 -> 3 members only adds
+    # routes and never requires restarting pl-nats-0 (nats-server v2.9.25 cannot
+    # hot-reload cluster.port).
+    cluster {
+      port: 6222
+    }
+
     tls {
       ca_file: "/etc/nats-server-tls-certs/ca.crt",
       cert_file: "/etc/nats-server-tls-certs/server.crt",
@@ -209,3 +216,12 @@ spec:
         operator: "Equal"
         value: "arm64"
         effect: "NoExecute"
+      # Spread members across nodes when multiple nodes exist; ScheduleAnyway
+      # keeps single-node clusters schedulable.
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            name: pl-nats

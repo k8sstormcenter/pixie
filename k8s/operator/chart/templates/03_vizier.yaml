@@ -1,0 +1,109 @@
+{{- if .Values.vizier.create }}
+apiVersion: px.dev/v1alpha1
+kind: Vizier
+metadata:
+  name: {{ .Values.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pixie-operator.labels" . | nindent 4 }}
+spec:
+  {{- if .Values.version }}
+  version: {{ .Values.version | quote }}
+  {{- end }}
+  {{- if .Values.deployKey }}
+  deployKey: {{ .Values.deployKey | quote }}
+  {{- end }}
+  {{- if .Values.customDeployKeySecret }}
+  customDeployKeySecret: {{ .Values.customDeployKeySecret | quote }}
+  {{- end }}
+  cloudAddr: {{ .Values.cloudAddr | quote }}
+  disableAutoUpdate: {{ .Values.disableAutoUpdate }}
+  disableNATSAutoScale: {{ .Values.disableNATSAutoScale }}
+  useEtcdOperator: {{ .Values.useEtcdOperator }}
+  {{- if (.Values.global).cluster }}
+  clusterName: {{ .Values.global.cluster | quote }}
+  {{- else if .Values.clusterName }}
+  clusterName: {{ .Values.clusterName | quote }}
+  {{- end }}
+  {{- if .Values.devCloudNamespace }}
+  devCloudNamespace: {{ .Values.devCloudNamespace | quote }}
+  {{- end }}
+  {{- if .Values.pemMemoryLimit }}
+  pemMemoryLimit: {{ .Values.pemMemoryLimit | quote }}
+  {{- end }}
+  {{- if .Values.pemMemoryRequest }}
+  pemMemoryRequest: {{ .Values.pemMemoryRequest | quote }}
+  {{- end }}
+  {{- if .Values.dataAccess }}
+  dataAccess: {{ .Values.dataAccess | quote }}
+  {{- end }}
+  {{- if .Values.patches }}
+  patches:
+    {{- toYaml .Values.patches | nindent 4 }}
+  {{- end }}
+  {{- if ((.Values.global).images).registry }}
+  registry: {{ .Values.global.images.registry | quote }}
+  {{- else if .Values.registry }}
+  registry: {{ .Values.registry | quote }}
+  {{- end }}
+  {{- if .Values.autopilot }}
+  autopilot: {{ .Values.autopilot }}
+  {{- end }}
+  {{- if or .Values.dataCollectorParams.datastreamBufferSize (or .Values.dataCollectorParams.datastreamBufferSpikeSize .Values.dataCollectorParams.customPEMFlags) }}
+  dataCollectorParams:
+    {{- if .Values.dataCollectorParams.datastreamBufferSize }}
+    datastreamBufferSize: {{ .Values.dataCollectorParams.datastreamBufferSize }}
+    {{- end }}
+    {{- if .Values.dataCollectorParams.datastreamBufferSpikeSize }}
+    datastreamBufferSpikeSize: {{ .Values.dataCollectorParams.datastreamBufferSpikeSize }}
+    {{- end }}
+    {{- if .Values.dataCollectorParams.customPEMFlags }}
+    customPEMFlags:
+      {{- range $key, $value := .Values.dataCollectorParams.customPEMFlags }}
+      {{ $key }}: {{ $value | quote }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+  {{- if .Values.leadershipElectionParams.electionPeriodMs }}
+  leadershipElectionParams:
+    electionPeriodMs: {{ .Values.leadershipElectionParams.electionPeriodMs }}
+  {{- end }}
+  {{- if or .Values.pod.securityContext (or .Values.pod.nodeSelector (or .Values.pod.tolerations (or .Values.pod.annotations (or .Values.pod.labels .Values.pod.resources)))) }}
+  pod:
+    {{- if .Values.pod.annotations }}
+    annotations:
+      {{- toYaml .Values.pod.annotations | nindent 6 }}
+    {{- end }}
+    {{- if .Values.pod.labels }}
+    labels:
+      {{- toYaml .Values.pod.labels | nindent 6 }}
+    {{- end }}
+    {{- if .Values.pod.resources }}
+    resources:
+      {{- toYaml .Values.pod.resources | nindent 6 }}
+    {{- end }}
+    {{- if .Values.pod.nodeSelector }}
+    nodeSelector:
+      {{- toYaml .Values.pod.nodeSelector | nindent 6 }}
+    {{- end }}
+    {{- if .Values.pod.tolerations }}
+    tolerations:
+      {{- toYaml .Values.pod.tolerations | nindent 6 }}
+    {{- end }}
+    {{- if .Values.pod.securityContext }}
+    securityContext:
+      enabled: {{ .Values.pod.securityContext.enabled | default false }}
+      {{- if .Values.pod.securityContext.enabled }}
+      {{- if .Values.pod.securityContext.fsGroup }}
+      fsGroup: {{ .Values.pod.securityContext.fsGroup }}
+      {{- end }}
+      {{- if .Values.pod.securityContext.runAsUser }}
+      runAsUser: {{ .Values.pod.securityContext.runAsUser }}
+      {{- end }}
+      {{- if .Values.pod.securityContext.runAsGroup }}
+      runAsGroup: {{ .Values.pod.securityContext.runAsGroup }}
+      {{- end }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}

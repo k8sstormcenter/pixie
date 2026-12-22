@@ -43,6 +43,23 @@ union sockaddr_t {
 
 // This struct contains information collected when a connection is established,
 // via an accept() syscall.
+struct tls_record_scan_t {
+  uint64_t buf;
+  uint64_t buf_size;
+  uint64_t bytes_count;
+  uint64_t pos;
+  uint64_t chunk;
+};
+
+struct tls_record_state_t {
+  uint32_t remaining;
+  uint32_t header;
+  uint8_t header_len;
+  bool synced;
+  bool tls;
+  uint32_t handshake_bytes;
+};
+
 struct conn_info_t {
   // Connection identifier (PID, FD, etc.).
   struct conn_id_t conn_id;
@@ -63,13 +80,26 @@ struct conn_info_t {
 
   enum ssl_source_t ssl_source;
 
-  // The number of bytes written/read on this connection.
+  // The position in the traced data stream, per direction: syscall bytes until a TLS library
+  // carries the connection, the library's plaintext bytes after that.
   int64_t wr_bytes;
   int64_t rd_bytes;
+
+  // The number of bytes socket syscalls wrote/read on this connection. Reported in conn_stats.
+  int64_t wire_wr_bytes;
+  int64_t wire_rd_bytes;
 
   // The previously reported values of bytes written/read.
   // Used for determining when to send updated conn_stats values.
   int64_t last_reported_bytes;
+  uint64_t last_reported_ns;
+
+  // The number of bytes passed to socket syscalls, by where they fall in the TLS record layer.
+  int64_t wire_tls_bytes;
+  int64_t wire_non_tls_bytes;
+  int64_t wire_unexamined_bytes;
+
+  struct tls_record_state_t tls_record_state[2];
 
   // The number of bytes written by application (for uprobe) on this connection.
   int64_t app_wr_bytes;
@@ -238,6 +268,11 @@ struct conn_stats_event_t {
   // The number of bytes read on this connection.
   int64_t rd_bytes;
 
+  // See conn_info_t for descriptions of the members.
+  int64_t wire_tls_bytes;
+  int64_t wire_non_tls_bytes;
+  int64_t wire_unexamined_bytes;
+
   // Bitmask of flags specifying whether conn open or close have been observed.
   uint32_t conn_events;
 };
@@ -313,6 +348,14 @@ struct nested_syscall_fd_t {
 struct wolfssl_fd_key_t {
   uint64_t tgid;
   uint64_t ssl_ptr;
+};
+
+// Tracks an active SSL_read/SSL_write call across nested socket syscalls on the same thread.
+// Ordered without unnamed padding holes so Linux 4.14 BPF stack verification always succeeds.
+struct nested_syscall_fd_t {
+  uint64_t start_boottime;
+  int32_t fd;
+  uint32_t mismatched_fds;
 };
 
 struct close_args_t {

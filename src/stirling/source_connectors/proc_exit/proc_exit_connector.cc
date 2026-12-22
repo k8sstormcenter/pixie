@@ -63,6 +63,7 @@ namespace stirling {
 namespace proc_exit_tracer {
 
 constexpr uint32_t kPerfBufferPerCPUSizeBytes = 128 * 1024;
+constexpr uint32_t kForkPerfBufferPerCPUSizeBytes = 1024 * 1024;
 constexpr uint32_t kCgroupPerfBufferPerCPUSizeBytes = 256 * 1024;
 
 const auto kTracepointSpecs = MakeArray<bpf_tools::TracepointSpec>({
@@ -73,10 +74,21 @@ const auto kTracepointSpecs = MakeArray<bpf_tools::TracepointSpec>({
     {std::string("cgroup:cgroup_rmdir"), std::string("tracepoint__cgroup__cgroup_rmdir")},
 });
 
+const auto kProbeSpecs = MakeArray<bpf_tools::KProbeSpec>({
+    {"wake_up_new_task", bpf_tools::BPFProbeAttachType::kEntry, "probe_wake_up_new_task",
+     /*is_syscall*/ false},
+});
+
 void HandleProcExitEvent(void* cb_cookie, void* data, int /*data_size*/) {
   auto* connector = reinterpret_cast<ProcExitConnector*>(cb_cookie);
   auto* event = reinterpret_cast<struct proc_exit_event_t*>(data);
   connector->AcceptProcExitEvent(*event);
+}
+
+void HandleProcForkEvent(void* cb_cookie, void* data, int /*data_size*/) {
+  auto* connector = reinterpret_cast<ProcExitConnector*>(cb_cookie);
+  auto* event = reinterpret_cast<struct proc_fork_event_t*>(data);
+  connector->AcceptProcForkEvent(*event);
 }
 
 void HandleCgroupEvent(void* cb_cookie, void* data, int /*data_size*/) {
@@ -93,6 +105,11 @@ void HandleCgroupEventLoss(void* cb_cookie, uint64_t lost) {
 void HandleProcExitEventLoss(void* cb_cookie, uint64_t lost) {
   DCHECK(cb_cookie != nullptr);
   static_cast<ProcExitConnector*>(cb_cookie)->AcceptProcExitEventLoss(lost);
+}
+
+void HandleProcForkEventLoss(void* cb_cookie, uint64_t lost) {
+  auto* connector = reinterpret_cast<ProcExitConnector*>(cb_cookie);
+  connector->AcceptProcForkEventLoss(lost);
 }
 
 // Use char array to meet the user's interface, which expects std::string.
@@ -137,6 +154,10 @@ ProcExitConnector::ProcExitConnector(std::string_view name)
 
 void ProcExitConnector::AcceptProcExitEvent(const struct proc_exit_event_t& event) {
   events_.push_back(event);
+}
+
+void ProcExitConnector::AcceptProcForkEvent(const struct proc_fork_event_t& event) {
+  fork_events_.push_back(event);
 }
 
 void ProcExitConnector::AcceptCgroupEvent(const struct cgroup_event_t& event) {
@@ -189,11 +210,14 @@ Status ProcExitConnector::InitImpl() {
   const auto perf_buffer_specs = MakeArray<bpf_tools::PerfBufferSpec>({
       {"proc_exit_events", HandleProcExitEvent, HandleProcExitEventLoss, this,
        kPerfBufferPerCPUSizeBytes, bpf_tools::PerfBufferSizeCategory::kControl},
+      {"proc_fork_events", HandleProcForkEvent, HandleProcForkEventLoss, this,
+       kForkPerfBufferPerCPUSizeBytes, bpf_tools::PerfBufferSizeCategory::kControl},
       {"cgroup_events", HandleCgroupEvent, HandleCgroupEventLoss, this,
        kCgroupPerfBufferPerCPUSizeBytes, bpf_tools::PerfBufferSizeCategory::kControl},
   });
 
   PX_RETURN_IF_ERROR(bcc_->AttachTracepoints(kTracepointSpecs));
+  PX_RETURN_IF_ERROR(bcc_->AttachKProbes(kProbeSpecs));
   PX_RETURN_IF_ERROR(bcc_->OpenPerfBuffers(perf_buffer_specs));
 
   return Status::OK();
@@ -443,12 +467,21 @@ void ProcExitConnector::TransferDataImpl(ConnectorContext* ctx) {
 
   SyncCgroupStormMetrics();
 
+  for (const auto& event : fork_events_) {
+    ctx->AddProcessParent(event.upid.ToMetadataUPID(ctx->GetASID()),
+                          event.parent_upid.ToMetadataUPID(ctx->GetASID()));
+  }
+  ClearStagingVector(&fork_events_);
+
   DataTable* data_table = data_tables_[0];
   for (auto& event : events_) {
     event.timestamp_ns = ConvertToRealTime(event.timestamp_ns);
     DataTable::RecordBuilder<&kProcExitEventsTable> r(data_table, event.timestamp_ns);
     r.Append<proc_exit_tracer::kTimeIdx>(event.timestamp_ns);
     md::UPID upid(ctx->GetASID(), event.upid.pid, event.upid.start_time_ticks);
+    auto cgroup_path_it = cgroup_paths_.find(event.cgroup_id);
+    ctx->AddProcessCgroup(upid, event.cgroup_id,
+                          cgroup_path_it == cgroup_paths_.end() ? "" : cgroup_path_it->second.path);
     r.Append<proc_exit_tracer::kUPIDIdx>(upid.value());
     // Exit code and signals are encoded in the exit_code field of the task_struct of the process.
     // See the description below:

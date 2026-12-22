@@ -22,12 +22,15 @@
 #include <string_view>
 
 #include <absl/functional/bind_front.h>
+#include <absl/strings/match.h>
+#include <absl/strings/str_cat.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "src/shared/metadata/metadata.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp"
 
+#include "src/common/testing/temp_dir.h"
 #include "src/common/testing/testing.h"
 #include "src/stirling/core/connector_context.h"
 #include "src/stirling/core/data_tables.h"
@@ -41,7 +44,12 @@ namespace stirling {
 
 namespace http = protocols::http;
 
+using ::testing::AllOf;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
+using ::testing::Not;
+using ::testing::UnorderedElementsAre;
 
 using ::px::stirling::testing::RecordBatchSizeIs;
 
@@ -222,6 +230,530 @@ TEST_F(SocketTraceConnectorTest, Basic) {
   ASSERT_THAT(records, RecordBatchSizeIs(1));
   EXPECT_THAT(ToStringVector(records[kHTTPReqBodyIdx]), ElementsAre("I have a message body"));
   EXPECT_THAT(ToStringVector(records[kHTTPRespBodyIdx]), ElementsAre("foo"));
+}
+
+auto ToUInt128Vector(const types::SharedColumnWrapper& col) {
+  std::vector<absl::uint128> result;
+  for (size_t i = 0; i < col->Size(); ++i) {
+    result.push_back(col->Get<types::UInt128Value>(i).val);
+  }
+  return result;
+}
+
+TEST_F(SocketTraceConnectorTest, EveryTableButTheAggregateHasTheConnectionID) {
+  for (const auto& table : SocketTraceConnector::kTables) {
+    bool has_conn_id = false;
+    for (const auto& element : table.elements()) {
+      has_conn_id |= element.name() == "conn_id";
+    }
+    EXPECT_EQ(has_conn_id, table.name() != kConnStatsTable.name()) << table.name();
+  }
+}
+
+TEST_F(SocketTraceConnectorTest, HTTPRecordsCarryTheConnectionID) {
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  source_->AcceptControlEvent(conn);
+  source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kReq0));
+  source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kJSONResp));
+  source_->AcceptControlEvent(event_gen_.InitClose());
+
+  connector_->TransferData(ctx_.get());
+
+  std::vector<TaggedRecordBatch> tablets = http_table_->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+  EXPECT_THAT(ToUInt128Vector(records[kHTTPTable.ColIndex("conn_id")]),
+              ElementsAre(absl::MakeUint128(conn.conn_id.fd, conn.conn_id.tsid)));
+}
+
+class SocketTraceConnectorHandshakeTest : public SocketTraceConnectorTest {
+ protected:
+  void SetUp() override {
+    FLAGS_stirling_enable_tls_tracing = true;
+    SocketTraceConnectorTest::SetUp();
+  }
+
+  void TearDown() override { FLAGS_stirling_enable_tls_tracing = false; }
+
+  DataTable* tls_table_ = data_tables_[SocketTraceConnector::kTLSTableNum];
+};
+
+TEST_F(SocketTraceConnectorHandshakeTest, OneConnectionYieldsItsHandshakeAndItsHTTPRecords) {
+  const std::string random(32, '\x7b');
+  const std::string client_hello = std::string("\x16\x03\x01\x00\x2f\x01\x00\x00\x2b\x03\x03", 11) +
+                                   random + std::string("\x00\x00\x02\x13\x01\x01\x00\x00\x00", 9);
+  const std::string server_hello = std::string("\x16\x03\x03\x00\x2c\x02\x00\x00\x28\x03\x03", 11) +
+                                   random + std::string("\x00\x13\x01\x00\x00\x00", 6);
+  const std::string_view client_hello_view(client_hello);
+
+  testing::EventGenerator handshake_gen(&mock_clock_);
+  handshake_gen.InitConn();
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  source_->AcceptControlEvent(conn);
+  source_->AcceptDataEvent(
+      handshake_gen.InitSendEvent<kProtocolTLS>(client_hello_view.substr(0, 5)));
+  source_->AcceptDataEvent(handshake_gen.InitSendEvent<kProtocolTLS>(client_hello_view.substr(5)));
+  source_->AcceptDataEvent(handshake_gen.InitRecvEvent<kProtocolTLS>(server_hello));
+  source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kReq0));
+  source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kJSONResp));
+  source_->AcceptControlEvent(event_gen_.InitClose());
+
+  connector_->TransferData(ctx_.get());
+
+  const absl::uint128 conn_id = absl::MakeUint128(conn.conn_id.fd, conn.conn_id.tsid);
+  {
+    std::vector<TaggedRecordBatch> tablets = tls_table_->ConsumeRecords();
+    ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+    EXPECT_THAT(ToUInt128Vector(records[kTLSTable.ColIndex("conn_id")]), ElementsAre(conn_id));
+  }
+  {
+    std::vector<TaggedRecordBatch> tablets = http_table_->ConsumeRecords();
+    ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+    EXPECT_THAT(ToUInt128Vector(records[kHTTPTable.ColIndex("conn_id")]), ElementsAre(conn_id));
+  }
+}
+
+TEST_F(SocketTraceConnectorHandshakeTest, ServerConnectionWithoutContentYieldsItsHandshake) {
+  const std::string random(32, '\x7b');
+  const std::string client_hello = std::string("\x16\x03\x01\x00\x2f\x01\x00\x00\x2b\x03\x03", 11) +
+                                   random + std::string("\x00\x00\x02\x13\x01\x01\x00\x00\x00", 9);
+  const std::string server_hello = std::string("\x16\x03\x03\x00\x2c\x02\x00\x00\x28\x03\x03", 11) +
+                                   random + std::string("\x00\x13\x01\x00\x00\x00", 6);
+
+  struct socket_control_event_t conn = event_gen_.InitConn(kRoleServer);
+  source_->AcceptControlEvent(conn);
+  source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolTLS, kRoleServer>(client_hello));
+  source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolTLS, kRoleServer>(server_hello));
+
+  connector_->TransferData(ctx_.get());
+
+  std::vector<TaggedRecordBatch> tablets = tls_table_->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+  EXPECT_THAT(ToUInt128Vector(records[kTLSTable.ColIndex("conn_id")]),
+              ElementsAre(absl::MakeUint128(conn.conn_id.fd, conn.conn_id.tsid)));
+}
+
+TEST_F(SocketTraceConnectorTest, ConnectionsTableHasOneRowPerChangedConnection) {
+  struct conn_stats_event_t event = {};
+  event.conn_id.upid.pid = kPID;
+  event.conn_id.upid.start_time_ticks = kPIDStartTimeTicks;
+  event.role = kRoleServer;
+  event.raddr.in4.sin_family = AF_INET;
+  event.raddr.in4.sin_port = htons(40000);
+  event.raddr.in4.sin_addr.s_addr = 0x01010101;
+  event.conn_events = CONN_OPEN;
+  event.timestamp_ns = 1;
+
+  event.conn_id.fd = 7;
+  event.conn_id.tsid = 100;
+  event.wr_bytes = 20;
+  event.rd_bytes = 10;
+  event.wire_tls_bytes = 30;
+  source_->AcceptConnStatsEvent(event);
+
+  event.conn_id.fd = 8;
+  event.conn_id.tsid = 200;
+  event.wr_bytes = 2;
+  event.rd_bytes = 1;
+  event.wire_tls_bytes = 0;
+  event.wire_non_tls_bytes = 3;
+  source_->AcceptConnStatsEvent(event);
+
+  connector_->TransferData(ctx_.get());
+
+  DataTable* connections_table = data_tables_[SocketTraceConnector::kConnectionsTableNum];
+  std::vector<TaggedRecordBatch> tablets = connections_table->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+  EXPECT_THAT(ToUInt128Vector(records[kConnectionsTable.ColIndex("conn_id")]),
+              UnorderedElementsAre(absl::MakeUint128(7, 100), absl::MakeUint128(8, 200)));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kConnectionsTable.ColIndex("remote_port")]),
+              ElementsAre(40000, 40000));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kConnectionsTable.ColIndex("bytes_sent")]),
+              UnorderedElementsAre(20, 2));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kConnectionsTable.ColIndex("bytes_recv")]),
+              UnorderedElementsAre(10, 1));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kConnectionsTable.ColIndex("wire_tls_bytes")]),
+              UnorderedElementsAre(30, 0));
+  EXPECT_THAT(
+      ToIntVector<types::Int64Value>(records[kConnectionsTable.ColIndex("wire_non_tls_bytes")]),
+      UnorderedElementsAre(0, 3));
+
+  connector_->TransferData(ctx_.get());
+
+  EXPECT_THAT(connections_table->ConsumeRecords(), IsEmpty());
+}
+
+TEST_F(SocketTraceConnectorTest, ConnectionsTableHasRowForProcessNotYetInContext) {
+  struct conn_stats_event_t event = {};
+  event.conn_id.upid.pid = kPID + 1;
+  event.conn_id.upid.start_time_ticks = kPIDStartTimeTicks;
+  event.conn_id.fd = 7;
+  event.conn_id.tsid = 100;
+  event.role = kRoleServer;
+  event.raddr.in4.sin_family = AF_INET;
+  event.raddr.in4.sin_port = htons(40000);
+  event.raddr.in4.sin_addr.s_addr = 0x01010101;
+  event.conn_events = CONN_OPEN;
+  event.timestamp_ns = 1;
+  event.wr_bytes = 20;
+  event.rd_bytes = 10;
+  source_->AcceptConnStatsEvent(event);
+
+  connector_->TransferData(ctx_.get());
+
+  DataTable* connections_table = data_tables_[SocketTraceConnector::kConnectionsTableNum];
+  std::vector<TaggedRecordBatch> tablets = connections_table->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+  EXPECT_THAT(ToUInt128Vector(records[kConnectionsTable.ColIndex("conn_id")]),
+              ElementsAre(absl::MakeUint128(7, 100)));
+}
+
+// A process that opens, uses and closes a connection between two metadata scans (a curl in a shell
+// loop) is in no UPID set while its connection has activity. Its connection must still reach
+// conn_stats once its container is known from its exit (proc_exit reports the cgroup of the exiting
+// task through AddProcessCgroup).
+TEST_F(SocketTraceConnectorTest, ConnStatsRowForProcessKnownOnlyAfterItExited) {
+  constexpr uint32_t kShortLivedPID = kPID + 2;
+  const md::UPID short_lived(kASID, kShortLivedPID, kPIDStartTimeTicks);
+
+  struct conn_stats_event_t event = {};
+  event.conn_id.upid.pid = kShortLivedPID;
+  event.conn_id.upid.start_time_ticks = kPIDStartTimeTicks;
+  event.conn_id.fd = 5;
+  event.conn_id.tsid = 300;
+  event.role = kRoleClient;
+  event.raddr.in4.sin_family = AF_INET;
+  event.raddr.in4.sin_port = htons(80);
+  event.raddr.in4.sin_addr.s_addr = 0x01010101;
+  event.conn_events = CONN_OPEN;
+  event.timestamp_ns = 1;
+  event.wr_bytes = 86;
+  event.rd_bytes = 853;
+  source_->AcceptConnStatsEvent(event);
+  event.conn_events = CONN_CLOSE;
+  event.timestamp_ns = 2;
+  source_->AcceptConnStatsEvent(event);
+
+  DataTable* conn_stats_table = data_tables_[SocketTraceConnector::kConnStatsTableNum];
+
+  // No metadata set knows the process yet.
+  connector_->TransferData(ctx_.get());
+  EXPECT_THAT(conn_stats_table->ConsumeRecords(), IsEmpty());
+
+  // The process exits; proc_exit reports its cgroup, and the metadata knows its container.
+  ctx_->AddProcessCgroup(short_lived, /*cgroup_id*/ 4242,
+                         "/kubepods/besteffort/pod0f0f/cri-containerd-abcdef0123456789.scope");
+  connector_->TransferData(ctx_.get());
+
+  std::vector<TaggedRecordBatch> tablets = conn_stats_table->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+  EXPECT_THAT(ToUInt128Vector(records[kConnStatsTable.ColIndex("upid")]),
+              ElementsAre(short_lived.value()));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kConnStatsTable.ColIndex("trace_role")]),
+              ElementsAre(kRoleClient));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kConnStatsTable.ColIndex("conn_open")]),
+              ElementsAre(1));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kConnStatsTable.ColIndex("conn_close")]),
+              ElementsAre(1));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kConnStatsTable.ColIndex("bytes_sent")]),
+              ElementsAre(86));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kConnStatsTable.ColIndex("bytes_recv")]),
+              ElementsAre(853));
+
+  // Exported once.
+  connector_->TransferData(ctx_.get());
+  EXPECT_THAT(conn_stats_table->ConsumeRecords(), IsEmpty());
+}
+
+// Sends the open and the close of one client connection of the process (pid, start_time_ticks).
+void SendShortLivedConnection(SocketTraceConnectorFriend* source, uint32_t pid,
+                              uint64_t start_time_ticks, int32_t fd, uint64_t tsid) {
+  struct conn_stats_event_t event = {};
+  event.conn_id.upid.pid = pid;
+  event.conn_id.upid.start_time_ticks = start_time_ticks;
+  event.conn_id.fd = fd;
+  event.conn_id.tsid = tsid;
+  event.role = kRoleClient;
+  event.raddr.in4.sin_family = AF_INET;
+  event.raddr.in4.sin_port = htons(80);
+  event.raddr.in4.sin_addr.s_addr = 0x01010101;
+  event.conn_events = CONN_OPEN;
+  event.timestamp_ns = 1;
+  event.wr_bytes = 86;
+  event.rd_bytes = 853;
+  source->AcceptConnStatsEvent(event);
+  event.conn_events = CONN_CLOSE;
+  event.timestamp_ns = 2;
+  source->AcceptConnStatsEvent(event);
+}
+
+// The held stats are counted, and the export after the exit is counted.
+TEST_F(SocketTraceConnectorTest, ConnStatsHeldAndExportedAreCounted) {
+  const md::UPID short_lived(kASID, kPID + 2, kPIDStartTimeTicks);
+  SendShortLivedConnection(source_, kPID + 2, kPIDStartTimeTicks, 5, 300);
+
+  connector_->TransferData(ctx_.get());
+  EXPECT_EQ(source_->ConnStatsUnattributedHeld(), 1);
+  EXPECT_EQ(source_->NumUnattributedConnStats(), 1);
+
+  ctx_->AddProcessCgroup(short_lived, 4242, "/kubepods/besteffort/pod0f0f/cri-containerd-ab.scope");
+  connector_->TransferData(ctx_.get());
+  EXPECT_EQ(source_->ConnStatsUnattributedExported(), 1);
+  EXPECT_EQ(source_->ConnStatsUnattributedDropped(), 0);
+  EXPECT_EQ(source_->NumUnattributedConnStats(), 0);
+}
+
+// A process whose container never becomes known: its stats are held for the hold time, then
+// dropped and counted. Nothing is exported, also not after the hold.
+TEST_F(SocketTraceConnectorTest, ConnStatsOfAProcessNeverAttributedAreDroppedAndCounted) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_conn_stats_unattributed_hold_s, 15);
+  const md::UPID never_known(kASID, kPID + 3, kPIDStartTimeTicks);
+  SendShortLivedConnection(source_, kPID + 3, kPIDStartTimeTicks, 5, 300);
+  DataTable* conn_stats_table = data_tables_[SocketTraceConnector::kConnStatsTableNum];
+
+  connector_->TransferData(ctx_.get());
+  EXPECT_THAT(conn_stats_table->ConsumeRecords(), IsEmpty());
+  EXPECT_EQ(source_->NumUnattributedConnStats(), 1);
+
+  // Within the hold: still held.
+  mock_clock_.advance(10ULL * 1000 * 1000 * 1000);
+  connector_->TransferData(ctx_.get());
+  EXPECT_THAT(conn_stats_table->ConsumeRecords(), IsEmpty());
+  EXPECT_EQ(source_->NumUnattributedConnStats(), 1);
+
+  // Past the hold: dropped and counted.
+  mock_clock_.advance(6ULL * 1000 * 1000 * 1000);
+  connector_->TransferData(ctx_.get());
+  EXPECT_THAT(conn_stats_table->ConsumeRecords(), IsEmpty());
+  EXPECT_EQ(source_->ConnStatsUnattributedDropped(), 1);
+  EXPECT_EQ(source_->NumUnattributedConnStats(), 0);
+
+  // A late exit report does not bring the dropped stats back.
+  ctx_->AddProcessCgroup(never_known, 4242, "/kubepods/besteffort/pod0f0f/cri-containerd-ab.scope");
+  connector_->TransferData(ctx_.get());
+  EXPECT_THAT(conn_stats_table->ConsumeRecords(), IsEmpty());
+}
+
+// The PID of the dead process is reused by another process (another start time) whose exit is
+// reported: the held stats belong to the first process and are never attributed to the second.
+TEST_F(SocketTraceConnectorTest, ConnStatsHeldAreNotAttributedThroughAReusedPID) {
+  constexpr uint32_t kReusedPID = kPID + 4;
+  SendShortLivedConnection(source_, kReusedPID, kPIDStartTimeTicks, 5, 300);
+  DataTable* conn_stats_table = data_tables_[SocketTraceConnector::kConnStatsTableNum];
+
+  connector_->TransferData(ctx_.get());
+  EXPECT_THAT(conn_stats_table->ConsumeRecords(), IsEmpty());
+
+  ctx_->AddProcessCgroup(md::UPID(kASID, kReusedPID, kPIDStartTimeTicks + 1000), 4242,
+                         "/kubepods/besteffort/pod0f0f/cri-containerd-ab.scope");
+  connector_->TransferData(ctx_.get());
+  EXPECT_THAT(conn_stats_table->ConsumeRecords(), IsEmpty());
+  EXPECT_EQ(source_->NumUnattributedConnStats(), 1);
+  EXPECT_EQ(source_->ConnStatsUnattributedExported(), 0);
+}
+
+// At most stirling_conn_stats_unattributed_max keys are held; past it the stats of another unknown
+// process are dropped at once and counted.
+TEST_F(SocketTraceConnectorTest, ConnStatsHoldIsBounded) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_conn_stats_unattributed_max, 1);
+  SendShortLivedConnection(source_, kPID + 5, kPIDStartTimeTicks, 5, 300);
+  SendShortLivedConnection(source_, kPID + 6, kPIDStartTimeTicks, 6, 301);
+
+  connector_->TransferData(ctx_.get());
+  EXPECT_EQ(source_->NumUnattributedConnStats(), 1);
+  EXPECT_EQ(source_->ConnStatsUnattributedHeld(), 1);
+  EXPECT_EQ(source_->ConnStatsUnattributedOverCap(), 1);
+}
+
+TEST_F(SocketTraceConnectorTest, HTTPCredentialsAreRedacted) {
+  const std::string_view kCredReq =
+      "POST /login?access_token=cs-canary-20 HTTP/1.1\r\n"
+      "Host: auth\r\n"
+      "Authorization: Bearer cs-canary-21\r\n"
+      "Content-Type: application/json\r\n"
+      "Content-Length: 27\r\n"
+      "\r\n"
+      "{\"password\":\"cs-canary-22\"}";
+  const std::string_view kCredResp =
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: application/json\r\n"
+      "Set-Cookie: session=cs-canary-23; HttpOnly\r\n"
+      "Content-Length: 31\r\n"
+      "\r\n"
+      "{\"access_token\":\"cs-canary-24\"}";
+
+  source_->AcceptControlEvent(event_gen_.InitConn());
+  source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kCredReq));
+  source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kCredResp));
+  source_->AcceptControlEvent(event_gen_.InitClose());
+
+  connector_->TransferData(ctx_.get());
+
+  std::vector<TaggedRecordBatch> tablets = http_table_->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+  ASSERT_THAT(records, RecordBatchSizeIs(1));
+  for (int idx : {kHTTPReqHeadersIdx, kHTTPReqPathIdx, kHTTPReqBodyIdx, kHTTPRespHeadersIdx,
+                  kHTTPRespBodyIdx}) {
+    EXPECT_THAT(ToStringVector(records[idx]), ElementsAre(Not(HasSubstr("cs-canary"))));
+  }
+  EXPECT_THAT(ToStringVector(records[kHTTPReqHeadersIdx]),
+              ElementsAre(HasSubstr("Bearer <cred:sha256=")));
+}
+
+class SocketTraceConnectorWebSocketTest : public SocketTraceConnectorTest {
+ protected:
+  RecordBatch TransferUpgradedServerFrames(std::string_view frames) {
+    source_->AcceptControlEvent(event_gen_.InitConn());
+    source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(testing::kHTTPUpgradeReq));
+    source_->AcceptDataEvent(
+        event_gen_.InitRecvEvent<kProtocolHTTP>(absl::StrCat(testing::kHTTPUpgradeResp, frames)));
+    connector_->TransferData(ctx_.get());
+    connector_->TransferData(ctx_.get());
+    std::vector<TaggedRecordBatch> tablets = websocket_table_->ConsumeRecords();
+    if (tablets.empty()) {
+      return {};
+    }
+    return tablets[0].records;
+  }
+
+  DataTable* websocket_table_ = data_tables_[SocketTraceConnector::kWebSocketTableNum];
+};
+
+TEST_F(SocketTraceConnectorWebSocketTest, UpgradedConnectionProducesWebSocketEvents) {
+  using std::string_view_literals::operator""sv;
+  constexpr std::string_view kServerText = "\x81\x02hi"sv;
+  constexpr std::string_view kClientMaskedText = "\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58"sv;
+
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  std::unique_ptr<SocketDataEvent> req =
+      event_gen_.InitSendEvent<kProtocolHTTP>(testing::kHTTPUpgradeReq);
+  std::unique_ptr<SocketDataEvent> resp =
+      event_gen_.InitRecvEvent<kProtocolHTTP>(absl::StrCat(testing::kHTTPUpgradeResp, kServerText));
+  std::unique_ptr<SocketDataEvent> client_msg =
+      event_gen_.InitSendEvent<kProtocolHTTP>(kClientMaskedText);
+
+  source_->AcceptControlEvent(conn);
+  source_->AcceptDataEvent(std::move(req));
+  source_->AcceptDataEvent(std::move(resp));
+  source_->AcceptDataEvent(std::move(client_msg));
+  connector_->TransferData(ctx_.get());
+  connector_->TransferData(ctx_.get());
+
+  std::vector<TaggedRecordBatch> http_tablets = http_table_->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & http_records, http_tablets);
+  ASSERT_THAT(http_records, RecordBatchSizeIs(1));
+
+  std::vector<TaggedRecordBatch> tablets = websocket_table_->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+  ASSERT_THAT(records, RecordBatchSizeIs(2));
+  EXPECT_THAT(ToStringVector(records[kWebSocketPayloadIdx]), ElementsAre("hi", "Hello"));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kWebSocketDirectionIdx]), ElementsAre(2, 1));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kWebSocketOpcodeIdx]), ElementsAre(1, 1));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kWebSocketPayloadSizeIdx]), ElementsAre(2, 5));
+}
+
+TEST_F(SocketTraceConnectorWebSocketTest, TextPayloadCredentialsAreRedacted) {
+  RecordBatch records =
+      TransferUpgradedServerFrames(absl::StrCat("\x81\x18", R"({"token":"cs-canary-25"})"));
+  ASSERT_THAT(records, RecordBatchSizeIs(1));
+  EXPECT_THAT(ToStringVector(records[kWebSocketPayloadIdx]),
+              ElementsAre(AllOf(HasSubstr("<cred:sha256="), Not(HasSubstr("cs-canary")))));
+}
+
+TEST_F(SocketTraceConnectorWebSocketTest, NonTextPayloadsAreEscaped) {
+  using std::string_view_literals::operator""sv;
+  constexpr std::string_view kServerStdout = "\x82\x04\x01hi\n"sv;
+  constexpr std::string_view kServerClose = "\x88\x02\x03\xe8"sv;
+
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  std::unique_ptr<SocketDataEvent> req =
+      event_gen_.InitSendEvent<kProtocolHTTP>(testing::kHTTPUpgradeReq);
+  std::unique_ptr<SocketDataEvent> resp = event_gen_.InitRecvEvent<kProtocolHTTP>(
+      absl::StrCat(testing::kHTTPUpgradeResp, kServerStdout, kServerClose));
+
+  source_->AcceptControlEvent(conn);
+  source_->AcceptDataEvent(std::move(req));
+  source_->AcceptDataEvent(std::move(resp));
+  connector_->TransferData(ctx_.get());
+  connector_->TransferData(ctx_.get());
+
+  std::vector<TaggedRecordBatch> tablets = websocket_table_->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+  ASSERT_THAT(records, RecordBatchSizeIs(2));
+  EXPECT_THAT(ToStringVector(records[kWebSocketPayloadIdx]),
+              ElementsAre("\\x01hi\\x0A", "\\x03\\xE8"));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kWebSocketPayloadSizeIdx]), ElementsAre(4, 2));
+}
+
+TEST_F(SocketTraceConnectorWebSocketTest, K8sExecSessionProducesCommandRows) {
+  using std::string_view_literals::operator""sv;
+  constexpr std::string_view kExecReq =
+      "GET /exec/ns/pod/ctr?command=sh&input=1&output=1&tty=1 HTTP/1.1\r\n"
+      "Connection: Upgrade\r\n"
+      "Upgrade: websocket\r\n"
+      "Sec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+      "\r\n";
+  constexpr std::string_view kExecResp =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+      "\r\n";
+  constexpr std::string_view kPrompt = "\x82\x05\x01/ # "sv;
+  constexpr std::string_view kStdinId = "\x82\x03\x00id"sv;
+  constexpr std::string_view kEchoId = "\x82\x03\x01id"sv;
+  constexpr std::string_view kStdinEnter = "\x82\x02\x00\r"sv;
+  constexpr std::string_view kStdout = "\x82\x0e\x01\r\nuid=0\r\n/ # "sv;
+  constexpr std::string_view kStatus =
+      "\x82\x23\x03"
+      R"({"metadata":{},"status":"Success"})"sv;
+
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  source_->AcceptControlEvent(conn);
+  source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kExecReq));
+  source_->AcceptDataEvent(
+      event_gen_.InitRecvEvent<kProtocolHTTP>(absl::StrCat(kExecResp, kPrompt)));
+  connector_->TransferData(ctx_.get());
+  source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kStdinId));
+  source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kEchoId));
+  source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kStdinEnter));
+  source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kStdout));
+  source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kStatus));
+  connector_->TransferData(ctx_.get());
+
+  std::vector<TaggedRecordBatch> tablets = websocket_table_->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+  ASSERT_THAT(records, RecordBatchSizeIs(3));
+  EXPECT_THAT(ToStringVector(records[kWebSocketKindIdx]), ElementsAre("exec", "input", "exit"));
+  EXPECT_THAT(ToStringVector(records[kWebSocketSubprotocolIdx]),
+              ElementsAre("v5.channel.k8s.io", "v5.channel.k8s.io", "v5.channel.k8s.io"));
+  EXPECT_THAT(ToStringVector(records[kWebSocketPayloadIdx]),
+              ElementsAre("sh", "id", R"({"metadata":{},"status":"Success"})"));
+  EXPECT_THAT(ToStringVector(records[kWebSocketOutputIdx]), ElementsAre("", "uid=0\n", ""));
+}
+
+TEST_F(SocketTraceConnectorWebSocketTest, LargeBinaryPayloadIsTruncatedBeforeEscaping) {
+  std::string frame = {'\x82', '\x7e', '\x0f', '\xa0'};
+  frame.append(4000, '\x01');
+
+  RecordBatch records = TransferUpgradedServerFrames(frame);
+
+  ASSERT_THAT(records, RecordBatchSizeIs(1));
+  std::string payload = records[kWebSocketPayloadIdx]->Get<types::StringValue>(0);
+  EXPECT_TRUE(absl::StartsWith(payload, "\\x01\\x01"));
+  EXPECT_TRUE(absl::EndsWith(payload, DataTable::kTruncatedMsg));
+  EXPECT_LE(payload.size(), FLAGS_max_body_bytes + strlen(DataTable::kTruncatedMsg));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kWebSocketPayloadSizeIdx]), ElementsAre(4000));
+}
+
+TEST_F(SocketTraceConnectorWebSocketTest, CompressedPayloadIsRemoved) {
+  using std::string_view_literals::operator""sv;
+  constexpr std::string_view kCompressedText = "\xc1\x07\xf2\x48\xcd\xc9\xc9\x07\x00"sv;
+
+  RecordBatch records = TransferUpgradedServerFrames(kCompressedText);
+
+  ASSERT_THAT(records, RecordBatchSizeIs(1));
+  EXPECT_THAT(ToStringVector(records[kWebSocketPayloadIdx]), ElementsAre("<removed: compressed>"));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kWebSocketPayloadSizeIdx]), ElementsAre(7));
 }
 
 TEST_F(SocketTraceConnectorTest, HTTPDelayedRespBody) {
@@ -934,6 +1466,41 @@ TEST_F(SocketTraceConnectorTest, UntrackedUPIDDoesNotTransferData) {
 
   // Should not transfer any data anymore.
   ASSERT_TRUE(http_table_->ConsumeRecords().empty());
+}
+
+constexpr std::string_view kTestProcPath = "src/common/system/testdata/proc";
+
+TEST_F(SocketTraceConnectorTest, UProbeTargetsAreContextUPIDsWhenHostProcessesAreOff) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_deploy_uprobes_on_host_processes, false);
+  PX_SET_FOR_SCOPE(FLAGS_proc_path, ::px::testing::BazelRunfilePath(kTestProcPath).string());
+
+  EXPECT_THAT(source_->UProbeTargetUPIDs(ctx_.get()),
+              UnorderedElementsAre(md::UPID(kASID, kPID, kPIDStartTimeTicks)));
+}
+
+TEST_F(SocketTraceConnectorTest, UProbeTargetsIncludeHostProcessesByDefault) {
+  PX_SET_FOR_SCOPE(FLAGS_proc_path, ::px::testing::BazelRunfilePath(kTestProcPath).string());
+
+  EXPECT_THAT(source_->UProbeTargetUPIDs(ctx_.get()),
+              UnorderedElementsAre(md::UPID(kASID, kPID, kPIDStartTimeTicks),
+                                   md::UPID(kASID, 123, 14329), md::UPID(kASID, 1, 13),
+                                   md::UPID(kASID, 456, 17594622), md::UPID(kASID, 789, 46120203)));
+}
+
+TEST_F(SocketTraceConnectorTest, HostUProbeTargetsRefreshPeriodically) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_deploy_uprobes_on_host_processes, true);
+  PX_SET_FOR_SCOPE(FLAGS_proc_path, ::px::testing::BazelRunfilePath(kTestProcPath).string());
+  EXPECT_EQ(source_->UProbeTargetUPIDs(ctx_.get()).size(), 5);
+
+  ::px::testing::TempDir empty_proc;
+  FLAGS_proc_path = empty_proc.path().string();
+
+  mock_clock_.advance(std::chrono::nanoseconds(std::chrono::seconds(5)).count());
+  EXPECT_EQ(source_->UProbeTargetUPIDs(ctx_.get()).size(), 5);
+
+  mock_clock_.advance(std::chrono::nanoseconds(std::chrono::seconds(10)).count());
+  EXPECT_THAT(source_->UProbeTargetUPIDs(ctx_.get()),
+              UnorderedElementsAre(md::UPID(kASID, kPID, kPIDStartTimeTicks)));
 }
 
 TEST_F(SocketTraceConnectorTest, MySQLServerSplitHeaderInference) {

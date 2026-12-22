@@ -39,8 +39,8 @@ pl_cc_bpf_test(
     srcs = ["bpf_map_leak_bpf_test.cc"],
     data = [
         "//src/stirling/source_connectors/socket_tracer/testing/containers/ssl:certs",
-        "//src/stirling/source_connectors/socket_tracer/testing/wolfssl:wolfssl_static_app",
         "//src/stirling/testing/demo_apps/leaky_http_server:server",
+        "//src/stirling/testing/demo_apps/leaky_http_server:tls_server",
         "//src/stirling/testing/demo_apps/leaky_http_unix_socket_server:server",
     ],
     flaky = True,

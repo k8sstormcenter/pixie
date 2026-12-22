@@ -308,8 +308,8 @@ TEST_F(BPFMapInFlightStressTest, SigkillMidReadAndMidSSLReadNoBlackout) {
 
   ConfigureBPFCapture(kProtocolHTTP, kRoleClient | kRoleServer);
 
-  const std::filesystem::path static_tls_app = BazelRunfilePath(
-      "src/stirling/source_connectors/socket_tracer/testing/wolfssl/wolfssl_static_app");
+  const std::filesystem::path static_tls_app =
+      BazelRunfilePath("src/stirling/testing/demo_apps/leaky_http_server/tls_server");
   const std::filesystem::path cert_path = BazelRunfilePath(
       "src/stirling/source_connectors/socket_tracer/testing/containers/ssl/server.crt");
   const std::filesystem::path key_path = BazelRunfilePath(

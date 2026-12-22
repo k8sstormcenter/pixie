@@ -64,6 +64,28 @@ TEST(ProtocolInferenceTest, HTTP) {
   EXPECT_EQ(kResponse, infer_http_message(kResp, sizeof(kResp)));
 }
 
+TEST(ProtocolInferenceTest, HTTPPatchAndOptions) {
+  constexpr char kPatch[] =
+      "PATCH /items/7 HTTP/1.1\r\n"
+      "content-type: application/json\r\n"
+      "content-length: 2\r\n"
+      "\r\n"
+      "{}";
+
+  constexpr char kOptions[] =
+      "OPTIONS /items HTTP/1.1\r\n"
+      "Origin: http://a.example\r\n"
+      "\r\n";
+
+  constexpr char kPatchLike[] =
+      "PATCHX /items/7 HTTP/1.1\r\n"
+      "\r\n";
+
+  EXPECT_EQ(kRequest, infer_http_message(kPatch, sizeof(kPatch)));
+  EXPECT_EQ(kRequest, infer_http_message(kOptions, sizeof(kOptions)));
+  EXPECT_EQ(kUnknown, infer_http_message(kPatchLike, sizeof(kPatchLike)));
+}
+
 TEST(ProtocolInferenceTest, Postgres) {
   constexpr char kStartupMessage[] =
       "\x00\x00\x00\x54\x00\x03\x00\x00\x75\x73\x65\x72\x00\x70\x6f\x73"
@@ -508,29 +530,5 @@ TEST(ProtocolInferenceTest, AMQPResponse) {
   auto protocol_message =
       infer_protocol(reinterpret_cast<const char*>(kRespFrame), sizeof(kRespFrame), &conn_info);
   EXPECT_EQ(protocol_message.protocol, kProtocolAMQP);
-  EXPECT_EQ(protocol_message.type, kResponse);
-}
-
-TEST(ProtocolInferenceTest, TLSRequest) {
-  struct conn_info_t conn_info = {};
-  // TLS Client Hello
-  constexpr uint8_t kReqFrame[] = {
-      0x16, 0x03, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0xfc, 0x03, 0x03, 0x7b, 0x7b, 0x7b,
-  };
-  auto protocol_message =
-      infer_protocol(reinterpret_cast<const char*>(kReqFrame), sizeof(kReqFrame), &conn_info);
-  EXPECT_EQ(protocol_message.protocol, kProtocolTLS);
-  EXPECT_EQ(protocol_message.type, kRequest);
-}
-
-TEST(ProtocolInferenceTest, TLSResponse) {
-  struct conn_info_t conn_info = {};
-  // TLS Server Hello
-  constexpr uint8_t kRespFrame[] = {
-      0x16, 0x03, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00, 0xfc, 0x03, 0x03, 0x7b, 0x7b, 0x7b,
-  };
-  auto protocol_message =
-      infer_protocol(reinterpret_cast<const char*>(kRespFrame), sizeof(kRespFrame), &conn_info);
-  EXPECT_EQ(protocol_message.protocol, kProtocolTLS);
   EXPECT_EQ(protocol_message.type, kResponse);
 }

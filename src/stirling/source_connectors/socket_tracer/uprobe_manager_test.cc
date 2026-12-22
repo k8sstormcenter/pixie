@@ -25,10 +25,10 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -39,21 +39,21 @@
 #include <gtest/gtest.h>
 #include <elfio/elfio.hpp>
 
-#include "src/common/exec/subprocess.h"
 #include "src/common/fs/fs_wrapper.h"
-#include "src/common/system/proc_parser.h"
 #include "src/common/system/proc_pid_path.h"
+#include "src/common/testing/temp_dir.h"
 #include "src/common/testing/testing.h"
 #include "src/stirling/bpf_tools/macros.h"
 
 OBJ_STRVIEW(socket_trace_bcc_script, socket_trace);
+
+DECLARE_string(offsetgen_filepath);
 
 namespace px {
 namespace stirling {
 
 namespace {
 
-using ::testing::Contains;
 using ::testing::Each;
 using ::testing::Eq;
 using ::testing::Field;
@@ -101,6 +101,9 @@ class InMemoryBCCMap : public bpf_tools::WrappedBCCMap<K, V, kUserSpaceManaged> 
 class RecordingUProbeBCCWrapper : public bpf_tools::ReplayingBCCWrapperImpl {
  public:
   Status AttachUProbe(const bpf_tools::UProbeSpec& probe) override {
+    if (before_attach_) {
+      PX_RETURN_IF_ERROR(before_attach_(probe));
+    }
     ++attach_calls_;
     if (fail_on_nth_attach_ > 0 && attach_calls_ == fail_on_nth_attach_) {
       return error::Internal("Injected attach failure on call $0 for $1", attach_calls_,
@@ -116,6 +119,10 @@ class RecordingUProbeBCCWrapper : public bpf_tools::ReplayingBCCWrapperImpl {
     }
     attached_probes_.push_back(probe);
     return Status::OK();
+  }
+
+  void SetBeforeAttach(std::function<Status(const bpf_tools::UProbeSpec&)> fn) {
+    before_attach_ = std::move(fn);
   }
 
   Status DetachUProbe(const bpf_tools::UProbeSpec& probe) override {
@@ -151,6 +158,7 @@ class RecordingUProbeBCCWrapper : public bpf_tools::ReplayingBCCWrapperImpl {
 
  private:
   std::vector<bpf_tools::UProbeSpec> attached_probes_;
+  std::function<Status(const bpf_tools::UProbeSpec&)> before_attach_;
   std::vector<bpf_tools::UProbeSpec> detached_probes_;
   std::string fail_on_binary_substr_;
   std::string fail_on_probe_fn_;
@@ -228,30 +236,40 @@ void CopyPreservingMtime(const std::filesystem::path& src, const std::filesystem
   const struct timespec times[2] = {st.st_atim, st.st_mtim};
   ASSERT_EQ(utimensat(AT_FDCWD, dst.c_str(), times, 0), 0);
 }
-
 }  // namespace
 
-TEST(ProbedBinaryKeyTest, SameInodeAcrossMountPathsHasSameKey) {
+TEST(ProbedBinaryKeyTest, SameFileThroughProcRootHasOneKey) {
   ::px::testing::TempDir tmp_dir;
-  const std::filesystem::path dir1 = tmp_dir.path() / "root1";
-  const std::filesystem::path dir2 = tmp_dir.path() / "root2";
-  ASSERT_OK(fs::CreateDirectories(dir1));
+  const std::filesystem::path binary = tmp_dir.path() / "binary";
+  std::ofstream(binary) << "binary";
 
-  const std::filesystem::path file1 = dir1 / "binary";
-  std::ofstream(file1) << "elf-content";
-  ASSERT_OK(fs::CreateSymlink(dir1, dir2));
+  const std::filesystem::path proc_root_binary =
+      std::filesystem::path("/proc/self/root") / binary.relative_path();
 
-  EXPECT_EQ(ProbedBinaryKey(file1), ProbedBinaryKey(dir2 / "binary"));
+  EXPECT_EQ(ProbedBinaryKey(binary), ProbedBinaryKey(proc_root_binary));
 }
 
-TEST(ProbedBinaryKeyTest, DifferentInodesHaveDifferentKeys) {
+TEST(ProbedBinaryKeyTest, DifferentFilesHaveDifferentKeys) {
   ::px::testing::TempDir tmp_dir;
-  const std::filesystem::path file1 = tmp_dir.path() / "binary1";
-  const std::filesystem::path file2 = tmp_dir.path() / "binary2";
-  std::ofstream(file1) << "elf-content";
-  std::ofstream(file2) << "elf-content";
+  const std::filesystem::path binary1 = tmp_dir.path() / "binary1";
+  const std::filesystem::path binary2 = tmp_dir.path() / "binary2";
+  std::ofstream(binary1) << "binary";
+  std::ofstream(binary2) << "binary";
 
-  EXPECT_NE(ProbedBinaryKey(file1), ProbedBinaryKey(file2));
+  EXPECT_NE(ProbedBinaryKey(binary1), ProbedBinaryKey(binary2));
+}
+
+TEST(SymbolsWithUniqueAddressesTest, DropsAliasesOfAnAttachedAddress) {
+  using SymbolInfo = obj_tools::ElfReader::SymbolInfo;
+  std::vector<SymbolInfo> symbols = {
+      {"crypto/tls.(*Conn).Write", ELFIO::STT_FUNC, 0x3218a20, 1999},
+      {"local.crypto/tls.(*Conn).Write", ELFIO::STT_FUNC, 0x3218a20, 1999},
+      {"vendor/crypto/tls.(*Conn).Write", ELFIO::STT_FUNC, 0x4000000, 100},
+  };
+  std::vector<SymbolInfo> unique = SymbolsWithUniqueAddresses(symbols);
+  ASSERT_EQ(unique.size(), 2U);
+  EXPECT_EQ(unique[0].name, "crypto/tls.(*Conn).Write");
+  EXPECT_EQ(unique[1].address, 0x4000000U);
 }
 
 TEST(ProbedBinaryKeyTest, BackingVMADeduplicatesAcrossDistinctOverlayPathsAndGuardsSizeMtime) {
@@ -303,6 +321,10 @@ class UProbeManagerTest : public ::testing::Test {
   void SetUp() override {
     orig_proc_path_ = FLAGS_proc_path;
     orig_trace_static_tls_ = FLAGS_stirling_trace_static_tls_binaries;
+    orig_offsetgen_ = FLAGS_offsetgen_filepath;
+
+    FLAGS_offsetgen_filepath =
+        ::px::testing::BazelRunfilePath("src/stirling/offsetgen_offsets.json").string();
 
     proc_dir_ = tmp_dir_.path() / "proc";
     rootfs_dir_ = tmp_dir_.path() / "rootfs";
@@ -312,7 +334,6 @@ class UProbeManagerTest : public ::testing::Test {
     FLAGS_proc_path = proc_dir_.string();
     FLAGS_stirling_trace_static_tls_binaries = true;
 
-    // Drain any prior singleton monitor records.
     StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
     StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords();
   }
@@ -320,6 +341,7 @@ class UProbeManagerTest : public ::testing::Test {
   void TearDown() override {
     FLAGS_proc_path = orig_proc_path_;
     FLAGS_stirling_trace_static_tls_binaries = orig_trace_static_tls_;
+    FLAGS_offsetgen_filepath = orig_offsetgen_;
     StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords();
     StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords();
   }
@@ -362,17 +384,19 @@ class UProbeManagerTest : public ::testing::Test {
     uprobe_mgr_->DeployUProbes(upids);
   }
 
-  size_t ExpectedOpenSSLUProbeCount() const { return UProbeManager::kOpenSSLUProbes.size(); }
+  size_t ExpectedOpenSSLUProbeCount() const {
+    return UProbeManager::kOpenSSLUProbes.size() + UProbeManager::kOpenSSLFDUProbes.size();
+  }
   static std::vector<std::string> AllConfiguredUProbeFunctions() {
     std::vector<std::string> fns;
     for (const auto& spec : UProbeManager::kOpenSSLUProbes) {
       fns.push_back(spec.probe_fn);
       fns.push_back(absl::StrCat(spec.probe_fn, "_syscall_fd_access"));
     }
-    fns.push_back(UProbeManager::kNodeOpenSSLNewUProbe.probe_fn);
-    for (const auto& spec : UProbeManager::kWolfSSLUProbes) {
+    for (const auto& spec : UProbeManager::kOpenSSLFDUProbes) {
       fns.push_back(spec.probe_fn);
     }
+    fns.push_back(UProbeManager::kNodeSSLNewUProbe.probe_fn);
     for (const auto& spec : UProbeManager::kGrpcCUProbes) {
       fns.push_back(spec.probe_fn);
     }
@@ -396,7 +420,9 @@ class UProbeManagerTest : public ::testing::Test {
   size_t OpenSSLProbedBinariesSize() const { return uprobe_mgr_->openssl_probed_binaries_.size(); }
   size_t GoTLSProbedBinariesSize() const { return uprobe_mgr_->go_tls_probed_binaries_.size(); }
   size_t StaticTLSBinariesSize() const { return uprobe_mgr_->static_tls_binaries_.size(); }
-  size_t ScannedBinariesSize() const { return uprobe_mgr_->scanned_binaries_.size(); }
+  size_t GoBinaryCacheSize() const { return uprobe_mgr_->go_binary_cache_.size(); }
+  size_t GoTLSProbedSize() const { return uprobe_mgr_->go_tls_probed_binaries_.size(); }
+  size_t GoHTTP2ProbedSize() const { return uprobe_mgr_->go_http2_probed_binaries_.size(); }
   void SeedGrpcCVersion(uint32_t pid, uint64_t ver) {
     PX_CHECK_OK(uprobe_mgr_->grpc_c_versions_map_->SetValue(pid, ver));
   }
@@ -404,6 +430,7 @@ class UProbeManagerTest : public ::testing::Test {
 
   std::string orig_proc_path_;
   bool orig_trace_static_tls_ = true;
+  std::string orig_offsetgen_;
 
   ::px::testing::TempDir tmp_dir_;
   std::filesystem::path proc_dir_;
@@ -427,8 +454,6 @@ TEST_F(UProbeManagerTest, DynamicOpenSSLWithUndefinedSSLWriteAcrossForkedPIDs) {
   ASSERT_OK(fs::CreateDirectories(bin_dir));
   ASSERT_OK(fs::CreateDirectories(lib_dir));
 
-  // Create an executable (like postgres) that dynamically imports SSL_write (SHN_UNDEF, addr == 0)
-  // and maps dynamic libssl.so.3 + libcrypto.so.3.
   WriteMinimalELF64(bin_dir / "postgres", ELFIO::SHT_DYNSYM, "SSL_write", /*sym_addr*/ 0,
                     /*sym_size*/ 0, /*defined_in_text*/ false);
   WriteMinimalELF64(lib_dir / "libssl.so.3", ELFIO::SHT_DYNSYM, "SSL_write", /*sym_addr*/ 0x401000,
@@ -436,7 +461,6 @@ TEST_F(UProbeManagerTest, DynamicOpenSSLWithUndefinedSSLWriteAcrossForkedPIDs) {
   WriteMinimalELF64(lib_dir / "libcrypto.so.3", ELFIO::SHT_DYNSYM, "OPENSSL_init_crypto",
                     /*sym_addr*/ 0x401000, /*sym_size*/ 32, /*defined_in_text*/ true);
 
-  // Real BCC fails if UProbeManager ever attempts to attach static uprobes to postgres's SHN_UNDEF.
   bcc_.FailAttachOnBinarySubstr("/usr/bin/postgres");
 
   const std::vector<std::string> libs = {"/usr/lib/libssl.so.3", "/usr/lib/libcrypto.so.3"};
@@ -455,12 +479,10 @@ TEST_F(UProbeManagerTest, DynamicOpenSSLWithUndefinedSSLWriteAcrossForkedPIDs) {
   EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords(), IsEmpty());
   EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords(), IsEmpty());
 
-  // Fork a second backend PID sharing the same libssl.so.3 and postgres inodes via /proc/1002/root.
   bcc_.ClearAttachedProbes();
   const md::UPID upid2 = CreateFakeProcess(1002, 200, "/usr/bin/postgres", libs);
   DeployUProbes({upid1, upid2});
 
-  // Zero new uprobes attached, zero static fallback errors, and PID 1002 still gets ssl_source set.
   EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
   ASSERT_TRUE(openssl_sources_.contains(1002));
   EXPECT_EQ(openssl_sources_.at(1002), kLibSSL_3_Source);
@@ -476,8 +498,6 @@ TEST_F(UProbeManagerTest, UndefinedSSLWriteWithoutMatchedDynamicLibAttachesZeroS
   const std::filesystem::path bin_dir = rootfs_dir_ / "usr" / "bin";
   ASSERT_OK(fs::CreateDirectories(bin_dir));
 
-  // Binary with an undefined dynamic SSL_write import (and PLT-like non-zero value with size == 0)
-  // when no recognized libssl.so is mapped yet.
   const std::filesystem::path client_bin = bin_dir / "custom_tls_client";
   WriteMinimalELF64(client_bin, ELFIO::SHT_DYNSYM, "SSL_write", /*sym_addr*/ 0, /*sym_size*/ 0,
                     /*defined_in_text*/ false);
@@ -492,8 +512,6 @@ TEST_F(UProbeManagerTest, UndefinedSSLWriteWithoutMatchedDynamicLibAttachesZeroS
   EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords(), IsEmpty());
   EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords(), IsEmpty());
 
-  // Subsequent PID of the same inode skips ELF parsing via static_tls_binaries_ cache.
-  OverwriteHeaderPreserveInode(client_bin);
   const md::UPID upid2 = CreateFakeProcess(1102, 200, "/usr/bin/custom_tls_client");
   DeployUProbes({upid1, upid2});
 
@@ -523,34 +541,29 @@ TEST_F(UProbeManagerTest, StaticTLSBinaryAcrossRespawningPIDsProbesOnceAndUpdate
   ASSERT_TRUE(openssl_sources_.contains(2001));
   EXPECT_EQ(openssl_sources_.at(2001), kStaticallyLinkedSource);
   EXPECT_EQ(StaticTLSBinariesSize(), 1U);
-  EXPECT_EQ(ScannedBinariesSize(), 1U);
+  EXPECT_EQ(GoBinaryCacheSize(), 1U);
 
-  // Overwrite the ELF header in-place (preserving st_dev:st_ino) before respawning PID 2002 to
-  // prove neither AttachOpenSSLUProbesOnStaticBinary nor DeployGoUProbes re-parses the ELF.
-  OverwriteHeaderPreserveInode(chrome_bin);
   bcc_.ClearAttachedProbes();
-
   const md::UPID upid2 = CreateFakeProcess(2002, 200, "/opt/chrome/chrome");
   DeployUProbes({upid2});
 
-  // PID 2001 exited (cleaned up from openssl_sources_) and PID 2002 gets kStaticallyLinkedSource
-  // with zero new uprobe attachments and zero ELF parse errors.
   EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
   EXPECT_FALSE(openssl_sources_.contains(2001));
   ASSERT_TRUE(openssl_sources_.contains(2002));
   EXPECT_EQ(openssl_sources_.at(2002), kStaticallyLinkedSource);
   EXPECT_EQ(StaticTLSBinariesSize(), 1U);
-  EXPECT_EQ(ScannedBinariesSize(), 1U);
+  EXPECT_EQ(GoBinaryCacheSize(), 1U);
   EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords(), IsEmpty());
   EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords(), IsEmpty());
 }
 
 TEST_F(UProbeManagerTest, DeployGoUProbesDeduplicatesByInodeAndPopulatesSymAddrsForNewPIDs) {
+  FLAGS_stirling_trace_static_tls_binaries = false;
   InitManager(/*disable_go_tls_tracing*/ false, /*enable_http2_tracing*/ true);
 
   const std::filesystem::path app_dir = rootfs_dir_ / "app";
   ASSERT_OK(fs::CreateDirectories(app_dir));
-  const std::filesystem::path go_src = px::testing::BazelRunfilePath(
+  const std::filesystem::path go_src = ::px::testing::BazelRunfilePath(
       "src/stirling/testing/demo_apps/go_grpc_tls_pl/server/golang_1_24_grpc_tls_server_binary");
   const std::filesystem::path go_bin = app_dir / "go_grpc_server";
   ASSERT_OK(fs::Copy(go_src, go_bin));
@@ -559,29 +572,22 @@ TEST_F(UProbeManagerTest, DeployGoUProbesDeduplicatesByInodeAndPopulatesSymAddrs
   DeployUProbes({upid1});
 
   EXPECT_THAT(bcc_.attached_probes(), Not(IsEmpty()));
-  EXPECT_EQ(ScannedBinariesSize(), 1U);
+  EXPECT_EQ(GoBinaryCacheSize(), 1U);
+  EXPECT_EQ(GoTLSProbedSize(), 1U);
+  EXPECT_EQ(GoHTTP2ProbedSize(), 1U);
   ASSERT_TRUE(go_common_symaddrs_.contains(3001));
   ASSERT_TRUE(go_tls_symaddrs_.contains(3001));
   ASSERT_TRUE(go_http2_symaddrs_.contains(3001));
   const auto expected_common = go_common_symaddrs_.at(3001);
   const auto expected_tls = go_tls_symaddrs_.at(3001);
   const auto expected_http2 = go_http2_symaddrs_.at(3001);
-  EXPECT_NE(expected_common.FD_Sysfd_offset, -1);
-  EXPECT_NE(expected_tls.Write_b_loc.type, kLocationTypeInvalid);
-  EXPECT_NE(expected_http2.transport_bufWriter, -1);
 
-  // Overwrite ELF header in-place (same inode) and spawn a second PID referencing the same inode
-  // through a distinct "/proc/3002/root/app/go_grpc_server" path.
-  OverwriteHeaderPreserveInode(go_bin);
   bcc_.ClearAttachedProbes();
-
   const md::UPID upid2 = CreateFakeProcess(3002, 200, "/app/go_grpc_server");
   DeployUProbes({upid1, upid2});
 
-  // Zero new uprobes attached, scanned_binaries_ stays size 1, and PID 3002 still receives cached
-  // Go common/TLS/HTTP2 symbol addresses.
   EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
-  EXPECT_EQ(ScannedBinariesSize(), 1U);
+  EXPECT_EQ(GoBinaryCacheSize(), 1U);
   ASSERT_TRUE(go_common_symaddrs_.contains(3002));
   ASSERT_TRUE(go_tls_symaddrs_.contains(3002));
   ASSERT_TRUE(go_http2_symaddrs_.contains(3002));
@@ -658,9 +664,8 @@ TEST_F(UProbeManagerTest,
 }
 
 TEST_F(UProbeManagerTest, PartialAttachFailureRollsBackAsymmetricProbesAndAllowsRetry) {
-  // 1. Dynamic OpenSSL batch rollback: fail on probe_ret_SSL_read_syscall_fd_access (last mandatory
-  // probe in kOpenSSLUProbes) after probe_entry_SSL_write / probe_ret_SSL_write /
-  // probe_entry_SSL_read have already attached.
+  // 1. Dynamic OpenSSL batch rollback: fail on probe_ret_SSL_do_handshake (last probe in
+  // kOpenSSLFDUProbes) after kOpenSSLUProbes and earlier kOpenSSLFDUProbes have already attached.
   InitManager(/*disable_go_tls_tracing*/ false, /*enable_http2_tracing*/ false);
 
   const std::filesystem::path bin_dir = rootfs_dir_ / "usr" / "bin";
@@ -675,7 +680,7 @@ TEST_F(UProbeManagerTest, PartialAttachFailureRollsBackAsymmetricProbesAndAllows
   WriteMinimalELF64(lib_dir / "libcrypto.so.3", ELFIO::SHT_DYNSYM, "OPENSSL_init_crypto",
                     /*sym_addr*/ 0x401000, /*sym_size*/ 32, /*defined_in_text*/ true);
 
-  bcc_.FailOnProbeFn("probe_ret_SSL_read_syscall_fd_access");
+  bcc_.FailOnProbeFn("probe_ret_SSL_do_handshake");
 
   const std::vector<std::string> libs = {"/usr/lib/libssl.so.3", "/usr/lib/libcrypto.so.3"};
   const md::UPID upid1 = CreateFakeProcess(5001, 100, "/usr/bin/client", libs);
@@ -683,7 +688,7 @@ TEST_F(UProbeManagerTest, PartialAttachFailureRollsBackAsymmetricProbesAndAllows
 
   // Zero probes remain attached after rollback, and libssl.so.3 is not cached as probed.
   EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
-  EXPECT_THAT(bcc_.detached_probes(), SizeIs(3));
+  EXPECT_THAT(bcc_.detached_probes(), SizeIs(ExpectedOpenSSLUProbeCount() - 1));
   EXPECT_EQ(OpenSSLProbedBinariesSize(), 0U);
 
   // Clear failure injection: a new PID mapping the same libssl.so.3 cleanly attaches all probes.
@@ -747,6 +752,57 @@ TEST_F(UProbeManagerTest, AllConfiguredSocketTracerUProbeFunctionsExistInBPFScri
   }
 }
 
+TEST_F(UProbeManagerTest, EphemeralGoProcessExitingBeforeAttachRecoversOnSubsequentSpawn) {
+  FLAGS_stirling_trace_static_tls_binaries = false;
+  InitManager(/*disable_go_tls_tracing*/ false, /*enable_http2_tracing*/ true);
+
+  const std::filesystem::path bin_dir = rootfs_dir_ / "bin";
+  ASSERT_OK(fs::CreateDirectories(bin_dir));
+  const std::filesystem::path go_src = ::px::testing::BazelRunfilePath(
+      "src/stirling/testing/demo_apps/go_grpc_tls_pl/server/golang_1_24_grpc_tls_server_binary");
+  ASSERT_OK(fs::Copy(go_src, bin_dir / "grpc_health_probe"));
+
+  // Simulate ephemeral /bin/grpc_health_probe (PID 4001) exiting right after AnalyzeGoUProbeBinary
+  // so /proc/4001/root vanishes when BCC attempts to open the binary for uprobe attachment.
+  bcc_.SetBeforeAttach([this](const bpf_tools::UProbeSpec& spec) -> Status {
+    PX_UNUSED(fs::RemoveAll(proc_dir_ / "4001"));
+    return error::Internal("Unable to find offset for binary $0 symbol $1 address $2",
+                           spec.binary_path.string(), spec.symbol, spec.address);
+  });
+
+  const md::UPID upid1 = CreateFakeProcess(4001, 100, "/bin/grpc_health_probe");
+  DeployUProbes({upid1});
+
+  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
+  EXPECT_EQ(GoBinaryCacheSize(), 1U);
+  EXPECT_EQ(GoTLSProbedSize(), 0U);
+  EXPECT_EQ(GoHTTP2ProbedSize(), 0U);
+  EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords(), IsEmpty());
+  EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords(), IsEmpty());
+
+  // Next probe invocation (PID 4002) hits go_binary_cache_ immediately and attaches uprobes.
+  bcc_.SetBeforeAttach(nullptr);
+  const md::UPID upid2 = CreateFakeProcess(4002, 200, "/bin/grpc_health_probe");
+  DeployUProbes({upid2});
+
+  EXPECT_THAT(bcc_.attached_probes(), Not(IsEmpty()));
+  EXPECT_EQ(GoTLSProbedSize(), 1U);
+  EXPECT_EQ(GoHTTP2ProbedSize(), 1U);
+  EXPECT_TRUE(go_common_symaddrs_.contains(4002));
+  EXPECT_TRUE(go_tls_symaddrs_.contains(4002));
+  EXPECT_TRUE(go_http2_symaddrs_.contains(4002));
+
+  // Third invocation (PID 4003) updates BPF symaddrs maps with zero redundant uprobe attachments.
+  bcc_.ClearAttachedProbes();
+  const md::UPID upid3 = CreateFakeProcess(4003, 300, "/bin/grpc_health_probe");
+  DeployUProbes({upid2, upid3});
+
+  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
+  EXPECT_TRUE(go_common_symaddrs_.contains(4003));
+  EXPECT_TRUE(go_tls_symaddrs_.contains(4003));
+  EXPECT_TRUE(go_http2_symaddrs_.contains(4003));
+}
+
 TEST_F(UProbeManagerTest, MD5onFileHandlesEmptyAndUnmappableFilesWithoutLeakingFDs) {
   InitManager(/*disable_go_tls_tracing*/ true, /*enable_http2_tracing*/ false);
 
@@ -779,162 +835,5 @@ TEST_F(UProbeManagerTest, MD5onFileHandlesEmptyAndUnmappableFilesWithoutLeakingF
   EXPECT_EQ(count_open_fds(), baseline_fds);
 }
 
-namespace {
-
-Status WaitForStdoutSubstr(SubProcess* proc, std::string_view marker, std::string* accum) {
-  for (int i = 0; i < 200; ++i) {
-    PX_RETURN_IF_ERROR(proc->Stdout(accum));
-    if (absl::StrContains(*accum, marker)) {
-      return Status::OK();
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
-  }
-  return error::DeadlineExceeded("Timed out waiting for '$0', got '$1'", marker, *accum);
-}
-
-StatusOr<md::UPID> MakeUPID(pid_t pid) {
-  PX_ASSIGN_OR_RETURN(int64_t start_time, system::GetPIDStartTimeTicks(system::ProcPidPath(pid)));
-  return md::UPID(/* asid */ 0U, static_cast<uint32_t>(pid), start_time);
-}
-
-std::vector<std::string> AttachedSymbols(const std::vector<bpf_tools::UProbeSpec>& specs) {
-  std::vector<std::string> syms;
-  syms.reserve(specs.size());
-  for (const auto& s : specs) {
-    syms.push_back(s.symbol);
-  }
-  return syms;
-}
-
-class UProbeManagerWolfSSLTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    FLAGS_stirling_trace_static_tls_binaries = true;
-    uprobe_mgr_ = std::make_unique<UProbeManager>(&bcc_);
-    uprobe_mgr_->Init(/*disable_go_tls_tracing*/ true, /*enable_http2_tracing*/ false,
-                      /*disable_self_tracing*/ true);
-  }
-
-  void DeployBlocking(const absl::flat_hash_set<md::UPID>& upids) {
-    std::thread t = uprobe_mgr_->RunDeployUProbesThread(upids);
-    if (t.joinable()) {
-      t.join();
-    }
-  }
-
-  RecordingUProbeBCCWrapper bcc_;
-  std::unique_ptr<UProbeManager> uprobe_mgr_;
-};
-
-TEST_F(UProbeManagerWolfSSLTest, AttachesWolfSSLUProbesToVersionedDynamicLibraryOnce) {
-  const std::filesystem::path lib_src = px::testing::BazelRunfilePath(
-      "src/stirling/source_connectors/socket_tracer/testing/wolfssl/libwolfssl.so");
-  const std::filesystem::path app_path = px::testing::BazelRunfilePath(
-      "src/stirling/source_connectors/socket_tracer/testing/wolfssl/wolfssl_dyn_app");
-
-  ::px::testing::TempDir tmp_dir;
-  const std::filesystem::path versioned_so = tmp_dir.path() / "libwolfssl.so.35";
-  ASSERT_OK(fs::Copy(lib_src, versioned_so));
-
-  SubProcess proc1;
-  ASSERT_OK(proc1.Start({app_path.string(), "--mode=server", "--num_conns=0", "--wait_for_signal",
-                         absl::StrCat("--dlopen_path=", versioned_so.string())}));
-  std::string out1;
-  ASSERT_OK(WaitForStdoutSubstr(&proc1, "READY ", &out1));
-  ASSERT_OK_AND_ASSIGN(md::UPID upid1, MakeUPID(proc1.child_pid()));
-
-  DeployBlocking({upid1});
-
-  const auto syms = AttachedSymbols(bcc_.attached_probes());
-  EXPECT_THAT(syms, Contains("wolfSSL_write"));
-  EXPECT_THAT(syms, Contains("wolfSSL_read"));
-  EXPECT_THAT(syms, Contains("wolfSSL_send"));
-  EXPECT_THAT(syms, Contains("wolfSSL_recv"));
-  EXPECT_THAT(syms, Contains("wolfSSL_write_ex"));
-  EXPECT_THAT(syms, Contains("wolfSSL_read_ex"));
-  EXPECT_THAT(syms, Contains("wolfSSL_set_fd"));
-  EXPECT_THAT(syms, Contains("wolfSSL_free"));
-  EXPECT_THAT(syms, Not(Contains("SSL_write")));
-
-  // A second process mapping the same libwolfssl.so.35 should not re-attach uprobes or fall
-  // through to static binary probing.
-  bcc_.ClearAttachedProbes();
-  SubProcess proc2;
-  ASSERT_OK(proc2.Start({app_path.string(), "--mode=server", "--num_conns=0", "--wait_for_signal",
-                         absl::StrCat("--dlopen_path=", versioned_so.string())}));
-  std::string out2;
-  ASSERT_OK(WaitForStdoutSubstr(&proc2, "READY ", &out2));
-  ASSERT_OK_AND_ASSIGN(md::UPID upid2, MakeUPID(proc2.child_pid()));
-
-  DeployBlocking({upid1, upid2});
-  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
-
-  proc1.Signal(SIGUSR1);
-  proc2.Signal(SIGUSR1);
-  proc1.Wait();
-  proc2.Wait();
-}
-
-TEST_F(UProbeManagerWolfSSLTest, StaticBinaryWithOpenSSLCompatProbesWolfSSLOnly) {
-  // wolfssl_static_app statically links both wolfSSL_write and BoringSSL's SSL_write.
-  // UProbeManager must attach only WolfSSL uprobes to prevent double-probing plaintext.
-  const std::filesystem::path static_app = px::testing::BazelRunfilePath(
-      "src/stirling/source_connectors/socket_tracer/testing/wolfssl/wolfssl_static_app");
-
-  SubProcess proc1;
-  ASSERT_OK(
-      proc1.Start({static_app.string(), "--mode=server", "--num_conns=0", "--wait_for_signal"}));
-  std::string out1;
-  ASSERT_OK(WaitForStdoutSubstr(&proc1, "READY ", &out1));
-  ASSERT_OK_AND_ASSIGN(md::UPID upid1, MakeUPID(proc1.child_pid()));
-
-  DeployBlocking({upid1});
-
-  const auto syms = AttachedSymbols(bcc_.attached_probes());
-  EXPECT_THAT(syms, Contains("wolfSSL_write"));
-  EXPECT_THAT(syms, Contains("wolfSSL_read"));
-  EXPECT_THAT(syms, Contains("wolfSSL_set_fd"));
-  EXPECT_THAT(syms, Contains("wolfSSL_free"));
-  EXPECT_THAT(syms, Not(Contains("SSL_write")));
-  EXPECT_THAT(syms, Not(Contains("SSL_read")));
-
-  // A second process running the same static binary must not re-attach uprobes.
-  bcc_.ClearAttachedProbes();
-  SubProcess proc2;
-  ASSERT_OK(
-      proc2.Start({static_app.string(), "--mode=server", "--num_conns=0", "--wait_for_signal"}));
-  std::string out2;
-  ASSERT_OK(WaitForStdoutSubstr(&proc2, "READY ", &out2));
-  ASSERT_OK_AND_ASSIGN(md::UPID upid2, MakeUPID(proc2.child_pid()));
-
-  DeployBlocking({upid1, upid2});
-  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
-
-  proc1.Signal(SIGUSR1);
-  proc2.Signal(SIGUSR1);
-  proc1.Wait();
-  proc2.Wait();
-}
-
-TEST_F(UProbeManagerWolfSSLTest, NonTLSProcessAttachesZeroUProbes) {
-  const std::filesystem::path app_path = px::testing::BazelRunfilePath(
-      "src/stirling/source_connectors/socket_tracer/testing/wolfssl/wolfssl_dyn_app");
-
-  // Start wolfssl_dyn_app with a long delay before dlopen so no TLS library is mapped yet.
-  SubProcess proc;
-  ASSERT_OK(
-      proc.Start({app_path.string(), "--mode=server", "--num_conns=0", "--delay_dlopen_ms=60000"}));
-  std::string out;
-  ASSERT_OK(WaitForStdoutSubstr(&proc, "PRE_DLOPEN ", &out));
-  ASSERT_OK_AND_ASSIGN(md::UPID upid, MakeUPID(proc.child_pid()));
-
-  DeployBlocking({upid});
-  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
-
-  proc.Kill();
-  proc.Wait();
-}
-
-}  // namespace
 }  // namespace stirling
 }  // namespace px

@@ -18,6 +18,10 @@
 
 #pragma once
 
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -28,6 +32,7 @@ namespace stirling {
 namespace utils {
 
 static constexpr char kPixieBPFProbeMarker[] = "__pixie__";
+using ProbeWriteFn = std::function<ssize_t(int, const void*, size_t)>;
 
 /**
  * Reads sysfs to create a list of currently deployed probes with the specified marker in the name.
@@ -52,7 +57,11 @@ Status SearchForAttachedProbes(const char* file_path, std::string_view marker,
  * @param probes vector of probes to remove.
  * @return error if there were issues accessing sysfs.
  */
-Status RemoveProbes(const char* file_path, std::vector<std::string> probes);
+Status RemoveProbes(const char* file_path, std::vector<std::string> probes,
+                    size_t* busy_count = nullptr, ProbeWriteFn write_fn = ::write);
+
+Status CleanProbesFromSysFile(const char* file_path, std::string_view marker,
+                              ProbeWriteFn write_fn = ::write);
 
 /**
  * Searches for and removes any kprobe with the specified marker.

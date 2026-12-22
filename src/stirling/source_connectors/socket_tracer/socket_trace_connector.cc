@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <limits>
 #include <thread>
 #include <utility>
 
@@ -47,8 +48,10 @@
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp"
 #include "src/stirling/source_connectors/socket_tracer/conn_stats.h"
 #include "src/stirling/source_connectors/socket_tracer/proto/sock_event.pb.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/http/credentials.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/utils.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/grpc.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
 #include "src/stirling/utils/linux_headers.h"
 #include "src/stirling/utils/proc_path_tools.h"
 
@@ -124,6 +127,11 @@ DEFINE_int32(
     gflags::Int32FromEnv("PX_STIRLING_ENABLE_TLS_TRACING", px::stirling::TraceMode::Off),
     "If true, stirling will trace and process TLS protocol (not the TLS payload) messages. Note: "
     "this disables tracing the plaintext within encrypted connections until gh#2095 is addressed.");
+DEFINE_int32(stirling_enable_websocket_tracing,
+             gflags::Int32FromEnv("PX_STIRLING_ENABLE_WEBSOCKET_TRACING",
+                                  px::stirling::TraceMode::On),
+             "If true, stirling will trace and process WebSocket messages on upgraded HTTP "
+             "connections.");
 DEFINE_bool(stirling_disable_golang_tls_tracing,
             gflags::BoolFromEnv("PX_STIRLING_DISABLE_GOLANG_TLS_TRACING", false),
             "If true, stirling will not trace TLS traffic for Go applications. This implies "
@@ -184,11 +192,30 @@ DEFINE_bool(
     stirling_trace_static_tls_binaries, gflags::BoolFromEnv("PX_TRACE_STATIC_TLS_BINARIES", true),
     "If true, stirling will tls trace binaries statically linked with OpenSSL or BoringSSL");
 
+DEFINE_bool(stirling_deploy_uprobes_on_host_processes,
+            gflags::BoolFromEnv("PX_DEPLOY_UPROBES_ON_HOST_PROCESSES", true),
+            "If true, stirling also deploys uprobes on processes that are not in a container, such "
+            "as the kubelet");
+
 DEFINE_bool(
     stirling_debug_tls_sources, gflags::BoolFromEnv("PX_DEBUG_TLS_SOURCES", false),
     "If true, stirling will add additional prometheus metrics regarding the traced tls sources");
 
-DEFINE_uint32(stirling_bpf_loop_limit, 37,
+DEFINE_int32(
+    stirling_conn_stats_unattributed_hold_s,
+    gflags::Int32FromEnv("PX_STIRLING_CONN_STATS_UNATTRIBUTED_HOLD_S", 15),
+    "How long, in seconds, the conn_stats of a process no metadata scan saw are held while "
+    "its container is not known. A process that lives between two scans (5 s apart) is "
+    "attributed from the cgroup proc_exit reports at its exit, which reaches the metadata "
+    "with its next update. Past this time the stats are dropped and counted. 0 disables "
+    "holding (the stats of such a process are dropped, as before).");
+
+DEFINE_int32(stirling_conn_stats_unattributed_max,
+             gflags::Int32FromEnv("PX_STIRLING_CONN_STATS_UNATTRIBUTED_MAX", 4096),
+             "The most conn_stats keys held at once (see stirling_conn_stats_unattributed_hold_s). "
+             "Past it, the stats of another unknown process are dropped at once and counted.");
+
+DEFINE_uint32(stirling_bpf_loop_limit, 34,
               "The maximum number of iovecs to capture for syscalls. "
               "Set conservatively for older kernels by default to keep the instruction count below "
               "BPF's limit for version 4 kernels (4096 per probe).");
@@ -305,6 +332,10 @@ void SocketTraceConnector::InitProtocolTransferSpecs() {
                                   kTLSTableNum,
                                   {kRoleClient, kRoleServer},
                                   TRANSFER_STREAM_PROTOCOL(tls)}},
+      {kProtocolWebSocket, TransferSpec{FLAGS_stirling_enable_websocket_tracing,
+                                        kWebSocketTableNum,
+                                        {kRoleClient, kRoleServer},
+                                        TRANSFER_STREAM_PROTOCOL(websocket)}},
       {kProtocolUnknown, TransferSpec{/* trace_mode */ px::stirling::TraceMode::Off,
                                       /* table_num */ static_cast<uint32_t>(-1),
                                       /* trace_roles */ {},
@@ -623,7 +654,7 @@ void SocketTraceConnector::InitContextImpl(ConnectorContext* ctx) {
   while (uprobe_mgr_.ThreadsRunning()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  std::thread thread = RunDeployUProbesThread(ctx->GetUPIDs());
+  std::thread thread = RunDeployUProbesThread(UProbeTargetUPIDs(ctx));
 
   // On the first context, we want to make sure all uprobes deploy before returning.
   if (thread.joinable()) {
@@ -646,6 +677,21 @@ Status SocketTraceConnector::StopImpl() {
   // that will cause races and undefined behavior.
   bcc_->Close();
   return Status::OK();
+}
+
+absl::flat_hash_set<md::UPID> SocketTraceConnector::UProbeTargetUPIDs(ConnectorContext* ctx) {
+  absl::flat_hash_set<md::UPID> upids = ctx->GetUPIDs();
+  if (!FLAGS_stirling_deploy_uprobes_on_host_processes) {
+    return upids;
+  }
+  const auto now = now_fn_();
+  if (!host_upids_refresh_time_.has_value() ||
+      now - host_upids_refresh_time_.value() >= kHostUPIDsRefreshPeriod) {
+    host_upids_ = ListUPIDs(system::ProcPath(), ctx->GetASID());
+    host_upids_refresh_time_ = now;
+  }
+  upids.insert(host_upids_.begin(), host_upids_.end());
+  return upids;
 }
 
 std::thread SocketTraceConnector::RunDeployUProbesThread(
@@ -733,7 +779,7 @@ void SocketTraceConnector::UpdateCommonState(ConnectorContext* ctx) {
   }
 
   // Deploy uprobes on newly discovered PIDs.
-  std::thread thread = RunDeployUProbesThread(ctx->GetUPIDs());
+  std::thread thread = RunDeployUProbesThread(UProbeTargetUPIDs(ctx));
   // Let it run in the background.
   if (thread.joinable()) {
     thread.detach();
@@ -835,7 +881,7 @@ void SocketTraceConnector::TransferDataImpl(ConnectorContext* ctx) {
   DataTable* conn_stats_table = data_tables_[kConnStatsTableNum];
   if (conn_stats_table != nullptr &&
       sampling_freq_mgr_.count() % FLAGS_stirling_conn_stats_sampling_ratio == 0) {
-    TransferConnStats(ctx, conn_stats_table);
+    TransferConnStats(ctx, conn_stats_table, data_tables_[kConnectionsTableNum]);
   }
 
   if ((sampling_freq_mgr_.count() + 1) % FLAGS_stirling_socket_tracer_stats_logging_ratio == 0) {
@@ -860,7 +906,7 @@ void SocketTraceConnector::TransferDataImpl(ConnectorContext* ctx) {
     // Ensure records are within the time window, in order to ensure the order between record
     // batches. Exception: conn_stats table does not need cutoff time, because its timestamps
     // are assigned artificially.
-    if (i != kConnStatsTableNum && data_table != nullptr) {
+    if (i != kConnStatsTableNum && i != kConnectionsTableNum && data_table != nullptr) {
       data_table->SetConsumeRecordsCutoffTime(perf_buffer_drain_time_);
     }
   }
@@ -891,12 +937,19 @@ void SocketTraceConnector::TransferDataImpl(ConnectorContext* ctx) {
     if (transfer_spec.transfer_fn != nullptr) {
       current_conn_tracker_buffer_size +=
           transfer_spec.transfer_fn(*this, ctx, conn_tracker, data_table);
+      if (protocol_transfer_specs_[kProtocolWebSocket].enabled) {
+        conn_tracker->MaybeUpgradeToWebSocket();
+      }
     } else {
       // If there's no transfer function, then the tracker should not be holding any data.
       // http::ProtocolTraits is used as a placeholder; the frames deque is expected to be
       // std::monostate.
       DCHECK((conn_tracker->send_data().Empty<stream_id_t, message_t>()));
       DCHECK((conn_tracker->recv_data().Empty<stream_id_t, message_t>()));
+    }
+
+    if (protocol_transfer_specs_[kProtocolTLS].enabled) {
+      TransferHandshake(ctx, conn_tracker, data_tables_[kTLSTableNum]);
     }
 
     conn_tracker->IterationPostTick();
@@ -1353,6 +1406,16 @@ int64_t AMQPCalculateLatency(const int64_t req_timestamp_ns, const int64_t resp_
   return latency_ns;
 }
 
+constexpr size_t kNoTruncation = std::numeric_limits<size_t>::max();
+
+std::string RedactedBody(std::string_view body) {
+  if (body.size() <= FLAGS_max_body_bytes) {
+    return protocols::http::RedactCredentialBody(body);
+  }
+  return absl::StrCat(protocols::http::RedactCredentialBody(body.substr(0, FLAGS_max_body_bytes)),
+                      DataTable::kTruncatedMsg);
+}
+
 template <typename TRecordType>
 std::string PXInfoString(const ConnTracker& conn_tracker, const TRecordType& record) {
   return absl::Substitute("conn_tracker=$0 record=$1", conn_tracker.ToString(), record.ToString());
@@ -1370,6 +1433,8 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   // Note that we do this after filtering to avoid burning CPU cycles unnecessarily.
   protocols::http::PreProcessRespMessage(&resp_message);
   protocols::http::PreProcessReqMessage(&req_message);
+  protocols::http::RedactCredentials(&req_message.headers);
+  protocols::http::RedactCredentials(&resp_message.headers);
 
   md::UPID upid(ctx->GetASID(), conn_tracker.conn_id().upid.pid,
                 conn_tracker.conn_id().upid.start_time_ticks);
@@ -1382,6 +1447,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   DataTable::RecordBuilder<&kHTTPTable> r(data_table, resp_message.timestamp_ns);
   r.Append<r.ColIndex("time_")>(resp_message.timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   // Note that there is a string copy here,
   // But std::move is not allowed because we re-use conn object.
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
@@ -1395,14 +1461,14 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   r.Append<r.ColIndex("content_type")>(static_cast<uint64_t>(content_type));
   r.Append<r.ColIndex("req_headers")>(ToJSONString(req_message.headers), kMaxHTTPHeadersBytes);
   r.Append<r.ColIndex("req_method")>(std::move(req_message.req_method));
-  r.Append<r.ColIndex("req_path")>(std::move(req_message.req_path));
+  r.Append<r.ColIndex("req_path")>(protocols::http::RedactCredentialPath(req_message.req_path));
   r.Append<r.ColIndex("req_body_size")>(req_message.body_size);
-  r.Append<r.ColIndex("req_body")>(std::move(req_message.body), FLAGS_max_body_bytes);
+  r.Append<r.ColIndex("req_body")>(RedactedBody(req_message.body), kNoTruncation);
   r.Append<r.ColIndex("resp_headers")>(ToJSONString(resp_message.headers), kMaxHTTPHeadersBytes);
   r.Append<r.ColIndex("resp_status")>(resp_message.resp_status);
   r.Append<r.ColIndex("resp_message")>(std::move(resp_message.resp_message));
   r.Append<r.ColIndex("resp_body_size")>(resp_message.body_size);
-  r.Append<r.ColIndex("resp_body")>(std::move(resp_message.body), FLAGS_max_body_bytes);
+  r.Append<r.ColIndex("resp_body")>(RedactedBody(resp_message.body), kNoTruncation);
   r.Append<r.ColIndex("latency")>(
       CalculateLatency(req_message.timestamp_ns, resp_message.timestamp_ns));
 #ifndef NDEBUG
@@ -1437,6 +1503,8 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   md::UPID upid(ctx->GetASID(), conn_tracker.conn_id().upid.pid,
                 conn_tracker.conn_id().upid.start_time_ticks);
 
+  protocols::http::RedactCredentials(req_stream->mutable_headers());
+  protocols::http::RedactCredentials(resp_stream->mutable_headers());
   std::string path = req_stream->headers().ValueByKey(protocols::http2::headers::kPath);
 
   HTTPContentType content_type = HTTPContentType::kUnknown;
@@ -1449,6 +1517,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   DataTable::RecordBuilder<&kHTTPTable> r(data_table, resp_stream->timestamp_ns);
   r.Append<r.ColIndex("time_")>(resp_stream->timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
   r.Append<r.ColIndex("remote_port")>(conn_tracker.remote_endpoint().port());
   r.Append<r.ColIndex("local_addr")>(conn_tracker.local_endpoint().AddrStr());
@@ -1471,9 +1540,11 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   // Do not apply truncation at this point, as the truncation was already done on serialized
   // protobuf message. This might result into longer text format data here, but the increase is
   // minimal.
-  r.Append<r.ColIndex("req_body")>(req_stream->ConsumeData());
+  r.Append<r.ColIndex("req_body")>(protocols::http::RedactCredentialBody(req_stream->ConsumeData()),
+                                   kNoTruncation);
   r.Append<r.ColIndex("resp_body_size")>(resp_stream->original_data_size());
-  r.Append<r.ColIndex("resp_body")>(resp_stream->ConsumeData());
+  r.Append<r.ColIndex("resp_body")>(
+      protocols::http::RedactCredentialBody(resp_stream->ConsumeData()), kNoTruncation);
   int64_t latency_ns = CalculateLatency(req_stream->timestamp_ns, resp_stream->timestamp_ns);
   r.Append<r.ColIndex("latency")>(latency_ns);
   // TODO(yzhao): Remove once http2::Record::bpf_timestamp_ns is removed.
@@ -1493,6 +1564,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   DataTable::RecordBuilder<&kMySQLTable> r(data_table, entry.resp.timestamp_ns);
   r.Append<r.ColIndex("time_")>(entry.resp.timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
   r.Append<r.ColIndex("remote_port")>(conn_tracker.remote_endpoint().port());
   r.Append<r.ColIndex("local_addr")>(conn_tracker.local_endpoint().AddrStr());
@@ -1519,6 +1591,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   DataTable::RecordBuilder<&kCQLTable> r(data_table, entry.resp.timestamp_ns);
   r.Append<r.ColIndex("time_")>(entry.resp.timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
   r.Append<r.ColIndex("remote_port")>(conn_tracker.remote_endpoint().port());
   r.Append<r.ColIndex("local_addr")>(conn_tracker.local_endpoint().AddrStr());
@@ -1545,6 +1618,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   DataTable::RecordBuilder<&kDNSTable> r(data_table, entry.resp.timestamp_ns);
   r.Append<r.ColIndex("time_")>(entry.resp.timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
   r.Append<r.ColIndex("remote_port")>(conn_tracker.remote_endpoint().port());
   r.Append<r.ColIndex("local_addr")>(conn_tracker.local_endpoint().AddrStr());
@@ -1571,6 +1645,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   DataTable::RecordBuilder<&kPGSQLTable> r(data_table, entry.resp.timestamp_ns);
   r.Append<r.ColIndex("time_")>(entry.resp.timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
   r.Append<r.ColIndex("remote_port")>(conn_tracker.remote_endpoint().port());
   r.Append<r.ColIndex("local_addr")>(conn_tracker.local_endpoint().AddrStr());
@@ -1596,6 +1671,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   DataTable::RecordBuilder<&kMuxTable> r(data_table, entry.resp.timestamp_ns);
   r.Append<r.ColIndex("time_")>(entry.resp.timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
   r.Append<r.ColIndex("remote_port")>(conn_tracker.remote_endpoint().port());
   r.Append<r.ColIndex("local_addr")>(conn_tracker.local_endpoint().AddrStr());
@@ -1620,6 +1696,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
 
   r.Append<r.ColIndex("time_")>(timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
   r.Append<r.ColIndex("remote_port")>(conn_tracker.remote_endpoint().port());
   r.Append<r.ColIndex("local_addr")>(conn_tracker.local_endpoint().AddrStr());
@@ -1674,6 +1751,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   DataTable::RecordBuilder<&kRedisTable> r(data_table, entry.resp.timestamp_ns);
   r.Append<r.ColIndex("time_")>(entry.resp.timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
   r.Append<r.ColIndex("remote_port")>(conn_tracker.remote_endpoint().port());
   r.Append<r.ColIndex("local_addr")>(conn_tracker.local_endpoint().AddrStr());
@@ -1700,6 +1778,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   DataTable::RecordBuilder<&kNATSTable> r(data_table, record.resp.timestamp_ns);
   r.Append<r.ColIndex("time_")>(record.req.timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
   r.Append<r.ColIndex("remote_port")>(conn_tracker.remote_endpoint().port());
   r.Append<r.ColIndex("local_addr")>(conn_tracker.local_endpoint().AddrStr());
@@ -1726,6 +1805,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   DataTable::RecordBuilder<&kKafkaTable> r(data_table, record.resp.timestamp_ns);
   r.Append<r.ColIndex("time_")>(record.req.timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
   r.Append<r.ColIndex("remote_port")>(conn_tracker.remote_endpoint().port());
   r.Append<r.ColIndex("local_addr")>(conn_tracker.local_endpoint().AddrStr());
@@ -1753,6 +1833,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   DataTable::RecordBuilder<&kMongoDBTable> r(data_table, record.resp.timestamp_ns);
   r.Append<r.ColIndex("time_")>(record.req.timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
   r.Append<r.ColIndex("remote_port")>(conn_tracker.remote_endpoint().port());
   r.Append<r.ColIndex("local_addr")>(conn_tracker.local_endpoint().AddrStr());
@@ -1782,6 +1863,7 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   DataTable::RecordBuilder<&kTLSTable> r(data_table, resp_message.timestamp_ns);
   r.Append<r.ColIndex("time_")>(resp_message.timestamp_ns);
   r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   // Note that there is a string copy here,
   // But std::move is not allowed because we re-use conn object.
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
@@ -1794,6 +1876,49 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   r.Append<r.ColIndex("resp_body")>(resp_message.body, kMaxTLSBodyBytes);
   r.Append<r.ColIndex("latency")>(
       CalculateLatency(req_message.timestamp_ns, resp_message.timestamp_ns));
+#ifndef NDEBUG
+  r.Append<r.ColIndex("px_info_")>(PXInfoString(conn_tracker, record));
+#endif
+}
+
+template <>
+void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracker& conn_tracker,
+                                         protocols::websocket::Record record,
+                                         DataTable* data_table) {
+  protocols::websocket::Message& msg = record.msg;
+
+  md::UPID upid(ctx->GetASID(), conn_tracker.conn_id().upid.pid,
+                conn_tracker.conn_id().upid.start_time_ticks);
+
+  DataTable::RecordBuilder<&kWebSocketTable> r(data_table, msg.timestamp_ns);
+  r.Append<r.ColIndex("time_")>(msg.timestamp_ns);
+  r.Append<r.ColIndex("upid")>(upid.value());
+  r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
+  r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
+  r.Append<r.ColIndex("remote_port")>(conn_tracker.remote_endpoint().port());
+  r.Append<r.ColIndex("local_addr")>(conn_tracker.local_endpoint().AddrStr());
+  r.Append<r.ColIndex("local_port")>(conn_tracker.local_endpoint().port());
+  r.Append<r.ColIndex("trace_role")>(conn_tracker.role());
+  r.Append<r.ColIndex("encrypted")>(conn_tracker.ssl());
+  r.Append<r.ColIndex("subprotocol")>(std::move(record.subprotocol));
+  r.Append<r.ColIndex("kind")>(std::string(protocols::websocket::RecordKindName(record.kind)));
+  r.Append<r.ColIndex("direction")>(static_cast<uint64_t>(msg.type));
+  r.Append<r.ColIndex("opcode")>(static_cast<uint64_t>(msg.opcode));
+  r.Append<r.ColIndex("compressed")>(msg.compressed);
+  r.Append<r.ColIndex("fragments")>(msg.fragments);
+  auto printable = [](std::string_view data) {
+    return protocols::websocket::Printable(data.substr(0, FLAGS_max_body_bytes));
+  };
+  if (record.kind == protocols::websocket::RecordKind::kFrame &&
+      msg.opcode == protocols::websocket::Opcode::kText) {
+    r.Append<r.ColIndex("payload")>(RedactedBody(msg.payload), kNoTruncation);
+  } else {
+    r.Append<r.ColIndex("payload")>(printable(msg.payload), FLAGS_max_body_bytes);
+  }
+  r.Append<r.ColIndex("payload_size")>(msg.payload_size);
+  r.Append<r.ColIndex("output")>(printable(record.output), FLAGS_max_body_bytes);
+  r.Append<r.ColIndex("output_size")>(record.output_size);
+  r.Append<r.ColIndex("req_path")>(protocols::http::RedactCredentialPath(record.req_path));
 #ifndef NDEBUG
   r.Append<r.ColIndex("px_info_")>(PXInfoString(conn_tracker, record));
 #endif
@@ -1858,6 +1983,55 @@ void SocketTraceConnector::WriteDataEvent(const SocketDataEvent& event) {
 // TransferData Helpers
 //-----------------------------------------------------------------------------
 
+void SocketTraceConnector::TransferHandshake(ConnectorContext* ctx, ConnTracker* tracker,
+                                             DataTable* data_table) {
+  if (data_table != nullptr && tracker->ShouldTransferHandshake()) {
+    for (auto& record : tracker->ProcessHandshakeToRecords()) {
+      protocols::tls::ProtocolTraits::ConvertTimestamps(
+          &record, [&](uint64_t mono_time) { return ConvertToRealTime(mono_time); });
+      AppendMessage(ctx, *tracker, std::move(record), data_table);
+    }
+  }
+
+  tracker->CleanupHandshake(
+      FLAGS_messages_size_limit_bytes, FLAGS_datastream_buffer_retention_size,
+      iteration_time() - std::chrono::seconds(FLAGS_messages_expiry_duration_secs),
+      iteration_time() - std::chrono::seconds(FLAGS_datastream_buffer_expiry_duration_secs));
+}
+
+namespace {
+
+std::string BreakerHostName() {
+  char name[256] = {};
+  if (gethostname(name, sizeof(name) - 1) != 0) {
+    return "";
+  }
+  return name;
+}
+
+void AnnounceBreaker(ConnectorContext* ctx, ConnTracker* tracker) {
+  std::string pod;
+  std::string container;
+  const md::UPID upid(ctx->GetASID(), tracker->conn_id().upid.pid,
+                      tracker->conn_id().upid.start_time_ticks);
+  const auto& pids = ctx->GetPIDInfoMap();
+  auto it = pids.find(upid);
+  if (it != pids.end() && it->second != nullptr) {
+    const md::K8sMetadataState& k8s = ctx->GetK8SMetadata();
+    const md::ContainerInfo* c = k8s.ContainerInfoByID(it->second->cid());
+    if (c != nullptr) {
+      container = c->name();
+      const md::PodInfo* p = k8s.PodInfoByID(c->pod_id());
+      if (p != nullptr) {
+        pod = absl::StrCat(p->ns(), "/", p->name());
+      }
+    }
+  }
+  tracker->AnnounceBreaker(std::move(pod), std::move(container), BreakerHostName());
+}
+
+}  // namespace
+
 template <typename TProtocolTraits>
 size_t SocketTraceConnector::TransferStream(ConnectorContext* ctx, ConnTracker* tracker,
                                             DataTable* data_table) {
@@ -1881,6 +2055,10 @@ size_t SocketTraceConnector::TransferStream(ConnectorContext* ctx, ConnTracker* 
     }
   }
 
+  if (tracker->BreakerPending()) {
+    AnnounceBreaker(ctx, tracker);
+  }
+
   auto buffer_expiry_timestamp =
       iteration_time() - std::chrono::seconds(FLAGS_datastream_buffer_expiry_duration_secs);
   auto message_expiry_timestamp =
@@ -1892,13 +2070,47 @@ size_t SocketTraceConnector::TransferStream(ConnectorContext* ctx, ConnTracker* 
   return tracker->MemUsage<TProtocolTraits>();
 }
 
-void SocketTraceConnector::TransferConnStats(ConnectorContext* ctx, DataTable* data_table) {
+void SocketTraceConnector::TransferConnStats(ConnectorContext* ctx, DataTable* data_table,
+                                             DataTable* connections_table) {
   namespace idx = ::px::stirling::conn_stats_idx;
 
   absl::flat_hash_set<md::UPID> upids = ctx->GetUPIDs();
   uint64_t time = AdjustedSteadyClockNowNS();
+  // The hold of unattributed stats (below) is measured on now_fn_ (steady; injectable in tests).
+  const uint64_t hold_now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now_fn_().time_since_epoch()).count();
 
   auto& agg_stats = conn_stats_.UpdateStats();
+
+  for (ConnTracker* tracker : conn_stats_.changed_trackers()) {
+    md::UPID upid(ctx->GetASID(), tracker->conn_id().upid.pid,
+                  tracker->conn_id().upid.start_time_ticks);
+    if (connections_table == nullptr) {
+      continue;
+    }
+
+    DataTable::RecordBuilder<&kConnectionsTable> r(connections_table, time);
+    r.Append<r.ColIndex("time_")>(time);
+    r.Append<r.ColIndex("upid")>(upid.value());
+    r.Append<r.ColIndex("conn_id")>(tracker->conn_id_value());
+    r.Append<r.ColIndex("remote_addr")>(tracker->remote_endpoint().AddrStr());
+    r.Append<r.ColIndex("remote_port")>(tracker->remote_endpoint().port());
+    r.Append<r.ColIndex("local_addr")>(tracker->local_endpoint().AddrStr());
+    r.Append<r.ColIndex("local_port")>(tracker->local_endpoint().port());
+    r.Append<r.ColIndex("trace_role")>(tracker->role());
+    r.Append<r.ColIndex("addr_family")>(static_cast<int>(tracker->remote_endpoint().family));
+    r.Append<r.ColIndex("protocol")>(tracker->protocol());
+    r.Append<r.ColIndex("ssl")>(tracker->ssl());
+    r.Append<r.ColIndex("closed")>(tracker->conn_stats().closed());
+    r.Append<r.ColIndex("bytes_sent")>(tracker->conn_stats().bytes_sent());
+    r.Append<r.ColIndex("bytes_recv")>(tracker->conn_stats().bytes_recv());
+    r.Append<r.ColIndex("wire_tls_bytes")>(tracker->conn_stats().wire_tls_bytes());
+    r.Append<r.ColIndex("wire_non_tls_bytes")>(tracker->conn_stats().wire_non_tls_bytes());
+    r.Append<r.ColIndex("wire_unexamined_bytes")>(tracker->conn_stats().wire_unexamined_bytes());
+#ifndef NDEBUG
+    r.Append<r.ColIndex("px_info_")>("");
+#endif
+  }
 
   auto iter = agg_stats.begin();
   while (iter != agg_stats.end()) {
@@ -1912,11 +2124,43 @@ void SocketTraceConnector::TransferConnStats(ConnectorContext* ctx, DataTable* d
 
     bool activity = conn_stats_.Active(stats);
 
+    // A process that lives between two metadata scans (a curl in a shell loop) is in no UPID set
+    // while its connection has activity, and its stats used to be dropped on the next transfer,
+    // once its PID was gone. Hold them until its container is known from its exit (proc_exit
+    // reports the cgroup of the exiting task; the metadata has it after its next update). The key
+    // holds the start time of the process, so a reused PID is a different UPID and never inherits
+    // the dead process's container. What cannot be attributed in time is dropped and counted,
+    // never attributed by guess.
+    bool held = stats.unattributed_since_ns != 0;
+    const bool attributable = active_upid || ((activity || held) && ctx->UPIDHasContainer(upid));
+    if (activity && !attributable && !stats.reported && !held && !stats.hold_done &&
+        FLAGS_stirling_conn_stats_unattributed_hold_s > 0) {
+      if (num_unattributed_conn_stats_ <
+          static_cast<size_t>(std::max(FLAGS_stirling_conn_stats_unattributed_max, 0))) {
+        stats.unattributed_since_ns = hold_now_ns;
+        held = true;
+        ++num_unattributed_conn_stats_;
+        stats_.Increment(StatKey::kConnStatsUnattributedHeld);
+      } else {
+        stats_.Increment(StatKey::kConnStatsUnattributedOverCap);
+      }
+    }
+
     VLOG(1) << absl::Substitute("upid=$0 active=$1 previously_active=$2", upid.String(),
                                 active_upid, stats.reported);
 
-    // Only export this record if there are actual changes.
-    if ((active_upid || stats.reported) && activity) {
+    // Only export this record if there are actual changes, or if it was held for attribution.
+    // After its hold ended, the key of a process in no scan is exported only on a real change of
+    // its counters: exported once after the exit, and never after it was dropped.
+    bool export_now = (attributable || stats.reported) && (activity || held);
+    if (stats.hold_done && !active_upid) {
+      const bool changed = stats.conn_open != stats.hold_done_conn_open ||
+                           stats.conn_close != stats.hold_done_conn_close ||
+                           stats.bytes_sent != stats.hold_done_bytes_sent ||
+                           stats.bytes_recv != stats.hold_done_bytes_recv;
+      export_now = attributable && changed;
+    }
+    if (export_now) {
       DataTable::RecordBuilder<&kConnStatsTable> r(data_table, time);
 
       r.Append<idx::kTime>(time);
@@ -1935,11 +2179,49 @@ void SocketTraceConnector::TransferConnStats(ConnectorContext* ctx, DataTable* d
       r.Append<idx::kConnActive>(stats.conn_open - stats.conn_close);
       r.Append<idx::kBytesSent>(stats.bytes_sent);
       r.Append<idx::kBytesRecv>(stats.bytes_recv);
+      r.Append<idx::kWireTLSBytes>(stats.wire_tls_bytes);
+      r.Append<idx::kWireNonTLSBytes>(stats.wire_non_tls_bytes);
+      r.Append<idx::kWireUnexaminedBytes>(stats.wire_unexamined_bytes);
 #ifndef NDEBUG
       r.Append<idx::kPxInfo>("");
 #endif
 
       stats.reported = true;
+      if (held) {
+        stats.unattributed_since_ns = 0;
+        held = false;
+        stats.hold_done = true;
+        --num_unattributed_conn_stats_;
+        stats_.Increment(StatKey::kConnStatsUnattributedExported);
+      }
+      if (stats.hold_done) {
+        // The counters of the last export: a later export needs a change of them (see above).
+        stats.hold_done_conn_open = stats.conn_open;
+        stats.hold_done_conn_close = stats.conn_close;
+        stats.hold_done_bytes_sent = stats.bytes_sent;
+        stats.hold_done_bytes_recv = stats.bytes_recv;
+      }
+    }
+
+    if (held) {
+      const uint64_t hold_ns =
+          static_cast<uint64_t>(std::max(FLAGS_stirling_conn_stats_unattributed_hold_s, 0)) * 1000 *
+          1000 * 1000;
+      if (hold_now_ns - stats.unattributed_since_ns < hold_ns) {
+        // Still waiting: not subject to the cleanup of dead PIDs below.
+        ++iter;
+        continue;
+      }
+      // Not attributed in time: dropped and counted, never attributed by guess. The key falls
+      // back to the handling of before: erased below once its PID is gone.
+      stats.unattributed_since_ns = 0;
+      stats.hold_done = true;
+      stats.hold_done_conn_open = stats.conn_open;
+      stats.hold_done_conn_close = stats.conn_close;
+      stats.hold_done_bytes_sent = stats.bytes_sent;
+      stats.hold_done_bytes_recv = stats.bytes_recv;
+      --num_unattributed_conn_stats_;
+      stats_.Increment(StatKey::kConnStatsUnattributedDropped);
     }
 
     // Check for pids that may have died.

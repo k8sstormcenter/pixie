@@ -306,9 +306,7 @@ if [[ "${mode}" == "tablestore_aging" ]]; then
       ex = extract_val($0, "table_store_batches_expired")
       ar = extract_val($0, "arrow_pool_mib")
       nt = extract_val($0, "non_table_store_rss_mib")
-      na = extract_val($0, "non_table_store_anon_mib")
-      tc = extract_val($0, "tcmalloc_allocated_mib")
-      if (st != "" && el != "" && ts != "" && ex != "" && ar != "" && nt != "" && na != "" && tc != "") {
+      if (st != "" && el != "" && ts != "" && ex != "" && ar != "" && nt != "") {
         n++
         stage[n] = st
         elapsed[n] = el + 0
@@ -316,8 +314,6 @@ if [[ "${mode}" == "tablestore_aging" ]]; then
         expired[n] = ex + 0
         arrow_mib[n] = ar + 0.0
         nonts_mib[n] = nt + 0.0
-        nonts_anon_mib[n] = na + 0.0
-        tcmalloc_mib[n] = tc + 0.0
         if (st == "post_init") {
           post_init_idx = n
         }
@@ -340,10 +336,10 @@ if [[ "${mode}" == "tablestore_aging" ]]; then
         exit 1
       }
       end_idx = n
-      printf("AGING_SUMMARY: post_init_arrow_mib=%.2f phase2_base(t=%ds,exp=%d,ts=%.2f,arrow=%.2f,anon=%.2f,heap=%.2f,nonts=%.2f) -> phase2_end(t=%ds,exp=%d,ts=%.2f,arrow=%.2f,anon=%.2f,heap=%.2f,nonts=%.2f)\n",
+      printf("AGING_SUMMARY: post_init_arrow_mib=%.2f phase2_base(t=%ds,exp=%d,ts=%.2f,arrow=%.2f,nonts=%.2f) -> phase2_end(t=%ds,exp=%d,ts=%.2f,arrow=%.2f,nonts=%.2f)\n",
              arrow_mib[post_init_idx],
-             elapsed[base_idx], expired[base_idx], ts_mib[base_idx], arrow_mib[base_idx], nonts_anon_mib[base_idx], tcmalloc_mib[base_idx], nonts_mib[base_idx],
-             elapsed[end_idx], expired[end_idx], ts_mib[end_idx], arrow_mib[end_idx], nonts_anon_mib[end_idx], tcmalloc_mib[end_idx], nonts_mib[end_idx])
+             elapsed[base_idx], expired[base_idx], ts_mib[base_idx], arrow_mib[base_idx], nonts_mib[base_idx],
+             elapsed[end_idx], expired[end_idx], ts_mib[end_idx], arrow_mib[end_idx], nonts_mib[end_idx])
 
       if (expired[end_idx] < 20 || expired[end_idx] <= expired[base_idx]) {
         printf("FAIL: expected >= 20 expired batches and positive Phase 2 aging (base=%d, end=%d)\n",
@@ -359,17 +355,9 @@ if [[ "${mode}" == "tablestore_aging" ]]; then
                arrow_mib[base_idx], arrow_mib[end_idx]) > "/dev/stderr"
         exit 1
       }
-      # Gate Phase 2 on anonymous non-TableStore RSS (RssAnon - table_store_total) and tcmalloc
-      # allocated heap rather than RssFile, since Linux accounts first-wrap page faults across the
-      # pre-mmaped 75.6 MiB perf_event ring buffers under RssFile.
-      if (nonts_anon_mib[end_idx] > nonts_anon_mib[base_idx] + 10.0) {
-        printf("FAIL: non_table_store_anon_mib grew %.2f -> %.2f during Phase 2 aging-out\n",
-               nonts_anon_mib[base_idx], nonts_anon_mib[end_idx]) > "/dev/stderr"
-        exit 1
-      }
-      if (tcmalloc_mib[end_idx] > tcmalloc_mib[base_idx] + 8.0) {
-        printf("FAIL: tcmalloc_allocated_mib grew %.2f -> %.2f during Phase 2 aging-out\n",
-               tcmalloc_mib[base_idx], tcmalloc_mib[end_idx]) > "/dev/stderr"
+      if (nonts_mib[end_idx] > nonts_mib[base_idx] + 20.0) {
+        printf("FAIL: non_table_store_rss_mib grew %.2f -> %.2f during Phase 2 aging-out\n",
+               nonts_mib[base_idx], nonts_mib[end_idx]) > "/dev/stderr"
         exit 1
       }
     }

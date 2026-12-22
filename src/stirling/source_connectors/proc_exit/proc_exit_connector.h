@@ -72,6 +72,7 @@ class ProcExitConnector : public BCCSourceConnector {
   ~ProcExitConnector() override = default;
 
   void AcceptProcExitEvent(const struct proc_exit_event_t& event);
+  void AcceptProcForkEvent(const struct proc_fork_event_t& event);
   void AcceptCgroupEvent(const struct cgroup_event_t& event);
   void AcceptProcExitEventLoss(uint64_t lost);
   double ProcExitEventLossCount() const { return proc_exit_event_loss_counter_.Value(); }
@@ -125,6 +126,7 @@ class ProcExitConnector : public BCCSourceConnector {
 
   CgroupDirState CheckCgroupPathState(std::string_view rel_path) const;
   std::vector<struct proc_exit_event_t> events_;
+  std::vector<struct proc_fork_event_t> fork_events_;
   std::vector<struct cgroup_event_t> cgroup_events_;
   absl::flat_hash_map<uint64_t, TrackedCgroupPath> cgroup_paths_;
   std::deque<std::pair<uint64_t, uint64_t>> cgroup_path_order_;

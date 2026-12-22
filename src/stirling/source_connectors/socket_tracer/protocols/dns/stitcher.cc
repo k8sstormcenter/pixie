@@ -142,8 +142,9 @@ void ProcessResp(const Frame& resp_frame, Response* resp) {
     rapidjson::Value answer(rapidjson::kObjectType);
     answer.AddMember("name", rapidjson::StringRef(name.data(), name.size()), d.GetAllocator());
 
-    if (!r.type.empty()) {
-      answer.AddMember("type", rapidjson::StringRef(r.type.data(), r.type.size()),
+    if (!r.ptr.empty()) {
+      std::string_view type_name = "PTR";
+      answer.AddMember("type", rapidjson::StringRef(type_name.data(), type_name.size()),
                        d.GetAllocator());
       answer.AddMember("ptr", rapidjson::StringRef(r.ptr.data(), r.ptr.size()), d.GetAllocator());
     } else if (!r.cname.empty()) {

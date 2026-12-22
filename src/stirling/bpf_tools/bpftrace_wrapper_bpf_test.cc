@@ -16,6 +16,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -192,27 +196,97 @@ TEST(BPFTracerWrapperTest, InconsistentPrintfs) {
   }
 }
 
-TEST(BPFTracerWrapperTest, ConcurrentCompile) {
+constexpr std::string_view kKernelHeaderScript = R"(
+#include <linux/cred.h>
+#include <linux/fs.h>
+#include <linux/nsproxy.h>
+#include <linux/pid_namespace.h>
+#include <linux/sched.h>
+
+interval:ms:100 {
+  $task = (struct task_struct *)curtask;
+  printf("time_:%llu pid:%u pidns:%u\n", nsecs, $task->tgid,
+         $task->nsproxy->pid_ns_for_children->ns.inum);
+}
+)";
+
+TEST(BPFTracerWrapperTest, CompileIsSerializedAcrossInstances) {
+  std::unique_lock<std::mutex> held(BPFTraceWrapper::bpftrace_mutex());
+
+  std::atomic<bool> done = false;
+  BPFTraceWrapper bpftrace_wrapper;
+  std::thread compile([&] {
+    EXPECT_NOT_OK(bpftrace_wrapper.CompileForPrintfOutput("not a bpftrace program"));
+    done = true;
+  });
+
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+  EXPECT_FALSE(done);
+
+  held.unlock();
+  compile.join();
+  EXPECT_TRUE(done);
+}
+
+TEST(BPFTracerWrapperTest, DeployIsSerializedAcrossInstances) {
   constexpr std::string_view kScript = R"(
-    tracepoint:sched:sched_process_exec {
-      printf("pid:%u", pid);
+    interval:ms:100 {
+        printf("%llu\n", nsecs);
     }
-  )";
+    )";
 
-  constexpr int kNumThreads = 4;
-  std::vector<BPFTraceWrapper> wrappers(kNumThreads);
-  std::vector<Status> statuses(kNumThreads);
+  std::chrono::steady_clock::duration unlocked_deploy_time;
+  {
+    BPFTraceWrapper bpftrace_wrapper;
+    ASSERT_OK(bpftrace_wrapper.CompileForMapOutput(kScript));
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_OK(bpftrace_wrapper.Deploy());
+    unlocked_deploy_time = std::chrono::steady_clock::now() - start;
+    bpftrace_wrapper.Stop();
+  }
+
+  BPFTraceWrapper bpftrace_wrapper;
+  ASSERT_OK(bpftrace_wrapper.CompileForMapOutput(kScript));
+
+  std::unique_lock<std::mutex> held(BPFTraceWrapper::bpftrace_mutex());
+
+  std::chrono::steady_clock::time_point deployed_at;
+  std::thread deploy([&] {
+    EXPECT_OK(bpftrace_wrapper.Deploy());
+    deployed_at = std::chrono::steady_clock::now();
+  });
+
+  std::this_thread::sleep_for(3 * unlocked_deploy_time + std::chrono::seconds(1));
+  const auto released_at = std::chrono::steady_clock::now();
+  held.unlock();
+  deploy.join();
+  EXPECT_GE(deployed_at, released_at);
+
+  bpftrace_wrapper.Stop();
+}
+
+TEST(BPFTracerWrapperTest, ConcurrentCompilesWithKernelHeaders) {
+  constexpr int kNumCompiles = 8;
+
+  std::vector<std::unique_ptr<BPFTraceWrapper>> wrappers;
+  for (int i = 0; i < kNumCompiles; ++i) {
+    wrappers.push_back(std::make_unique<BPFTraceWrapper>());
+  }
+
+  std::vector<Status> results(kNumCompiles);
   std::vector<std::thread> threads;
-  threads.reserve(kNumThreads);
-
-  for (int i = 0; i < kNumThreads; ++i) {
-    threads.emplace_back([&, i]() { statuses[i] = wrappers[i].CompileForPrintfOutput(kScript); });
+  for (int i = 0; i < kNumCompiles; ++i) {
+    threads.emplace_back(
+        [&, i] { results[i] = wrappers[i]->CompileForPrintfOutput(kKernelHeaderScript); });
   }
   for (auto& t : threads) {
     t.join();
   }
-  for (int i = 0; i < kNumThreads; ++i) {
-    EXPECT_OK(statuses[i]);
+
+  for (int i = 0; i < kNumCompiles; ++i) {
+    SCOPED_TRACE(i);
+    ASSERT_OK(results[i]);
+    EXPECT_EQ(wrappers[i]->OutputFields().size(), 3);
   }
 }
 

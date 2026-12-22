@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -48,6 +49,7 @@
 #include "src/common/exec/subprocess.h"
 #include "src/common/fs/fs_wrapper.h"
 #include "src/common/system/proc_pid_path.h"
+#include "src/common/testing/temp_dir.h"
 #include "src/common/testing/testing.h"
 #include "src/shared/types/column_wrapper.h"
 #include "src/stirling/bpf_tools/bcc_wrapper.h"
@@ -56,11 +58,116 @@
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp"
 #include "src/stirling/source_connectors/socket_tracer/socket_trace_connector.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/protocol_checkers.h"
+#include "src/stirling/source_connectors/socket_tracer/testing/socket_trace_bpf_test_fixture.h"
 #include "src/stirling/source_connectors/socket_tracer/uprobe_manager.h"
 #include "src/stirling/testing/common.h"
+#include "src/stirling/testing/go_https_server_fixture.h"
+#include "src/stirling/utils/monitor.h"
+
+DECLARE_string(offsetgen_filepath);
 
 namespace px {
 namespace stirling {
+
+using ::px::stirling::testing::GoHTTPSServerFixture;
+
+constexpr std::string_view kServerCert =
+    "src/stirling/testing/demo_apps/go_https/server/server.crt";
+constexpr std::string_view kServerKey = "src/stirling/testing/demo_apps/go_https/server/server.key";
+
+class UProbeManagerBPFTest
+    : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {
+ protected:
+  void SetUp() override {
+    orig_offsetgen_filepath_ = FLAGS_offsetgen_filepath;
+    const std::filesystem::path empty_offsets = offsets_dir_.path() / "offsetgen_offsets.json";
+    std::ofstream(empty_offsets) << R"({"structs": {}, "funcs": {}})";
+    FLAGS_offsetgen_filepath = empty_offsets.string();
+
+    const std::filesystem::path server = GoHTTPSServerFixture::StrippedPath("1_24");
+    StartServer(server, 50101, 50100, &server_);
+    StartServer(server, 50111, 50110, &second_server_);
+
+    SocketTraceBPFTestFixture::SetUp();
+  }
+
+  void TearDown() override {
+    SocketTraceBPFTestFixture::TearDown();
+    for (SubProcess* server : {&server_, &second_server_}) {
+      server->Kill();
+      server->Wait();
+    }
+    FLAGS_offsetgen_filepath = orig_offsetgen_filepath_;
+  }
+
+  void StartServer(const std::filesystem::path& server, int https_port, int http_port,
+                   SubProcess* process) {
+    ASSERT_OK(process->Start(
+        {server.string(),
+         absl::StrCat("--cert=", ::px::testing::BazelRunfilePath(kServerCert).string()),
+         absl::StrCat("--key=", ::px::testing::BazelRunfilePath(kServerKey).string()),
+         absl::StrCat("--https_port=", https_port), absl::StrCat("--http_port=", http_port)}));
+    WaitForExec(*process, server.filename());
+  }
+
+  void WaitForExec(const SubProcess& process, const std::filesystem::path& filename) {
+    const std::filesystem::path exe = system::ProcPidPath(process.child_pid(), "exe");
+    for (int i = 0; i < 100; ++i) {
+      std::error_code ec;
+      if (std::filesystem::read_symlink(exe, ec).filename() == filename) {
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    FAIL() << "Server did not start: " << exe;
+  }
+
+  bool IsServerRecord(const SourceStatusRecord& r) const {
+    return r.context == "UpdateGoCommonSymAddrs" &&
+           (absl::StrContains(r.error, absl::StrCat("/proc/", server_.child_pid(), "/root")) ||
+            absl::StrContains(r.error,
+                              absl::StrCat("/proc/", second_server_.child_pid(), "/root")));
+  }
+
+  std::string orig_offsetgen_filepath_;
+  ::px::testing::TempDir offsets_dir_;
+  SubProcess server_;
+  SubProcess second_server_;
+};
+
+TEST_F(UProbeManagerBPFTest, GoBinaryWithoutOffsetsIsReported) {
+  std::vector<SourceStatusRecord> records =
+      StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords();
+
+  auto record = std::find_if(records.begin(), records.end(),
+                             [&](const SourceStatusRecord& r) { return IsServerRecord(r); });
+  ASSERT_NE(record, records.end());
+  EXPECT_EQ(record->source_connector, "socket_tracer");
+  EXPECT_NE(record->status, px::statuspb::Code::OK);
+}
+
+TEST_F(UProbeManagerBPFTest, GoBinaryFailureIsAnalyzedOncePerFile) {
+  std::vector<SourceStatusRecord> records =
+      StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords();
+
+  EXPECT_EQ(std::count_if(records.begin(), records.end(),
+                          [&](const SourceStatusRecord& r) { return IsServerRecord(r); }),
+            1);
+}
+
+class UProbeLoadBPFTest
+    : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {};
+
+TEST_F(UProbeLoadBPFTest, EveryProbeLoads) {
+  ebpf::BPF* bpf = source_->BCC().BPF().ConsumeValueOrDie();
+
+  for (const std::string& probe_fn : UProbeManager::ProbeFuncs()) {
+    int fd = -1;
+    const ebpf::StatusTuple status = bpf->load_func(probe_fn, BPF_PROG_TYPE_KPROBE, fd);
+    EXPECT_TRUE(status.ok()) << probe_fn << ": " << status.msg();
+  }
+}
+
 namespace {
 
 namespace http = protocols::http;
@@ -87,7 +194,7 @@ int64_t CountOpenPerfEventFDs() {
   return count;
 }
 
-absl::flat_hash_set<std::string> ReadWolfSSLUProbeEvents() {
+absl::flat_hash_set<std::string> ReadTlsOverlayUProbeEvents() {
   absl::flat_hash_set<std::string> events;
   for (const char* path :
        {"/sys/kernel/debug/tracing/uprobe_events", "/sys/kernel/tracing/uprobe_events"}) {
@@ -96,7 +203,7 @@ absl::flat_hash_set<std::string> ReadWolfSSLUProbeEvents() {
       continue;
     }
     for (std::string_view line : absl::StrSplit(content_or.ValueOrDie(), '\n', absl::SkipEmpty())) {
-      if (absl::StrContains(line, "libwolfssl")) {
+      if (absl::StrContains(line, "tls_overlay_app")) {
         events.emplace(line);
       }
     }
@@ -144,7 +251,7 @@ http::Record MakeExpectedRecord(std::string_view method, std::string_view path,
   r.req.body = std::string(req_body);
   r.resp.resp_status = 200;
   r.resp.resp_message = "OK";
-  r.resp.body = absl::StrCat("wolfssl_ok:", path, ":", req_body);
+  r.resp.body = absl::StrCat("tls_ok:", path, ":", req_body);
   return r;
 }
 
@@ -206,14 +313,16 @@ struct CapturedRecords {
 }  // namespace
 
 TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
+  const bool orig_trace_static_tls = FLAGS_stirling_trace_static_tls_binaries;
+  const bool orig_disable_self = FLAGS_stirling_disable_self_tracing;
+  const bool orig_loopback = FLAGS_treat_loopback_as_in_cluster;
+
   FLAGS_stirling_trace_static_tls_binaries = true;
   FLAGS_stirling_disable_self_tracing = true;
   FLAGS_treat_loopback_as_in_cluster = true;
 
-  const std::filesystem::path lib_src = px::testing::BazelRunfilePath(
-      "src/stirling/source_connectors/socket_tracer/testing/wolfssl/libwolfssl.so");
-  const std::filesystem::path dyn_app_src = px::testing::BazelRunfilePath(
-      "src/stirling/source_connectors/socket_tracer/testing/wolfssl/wolfssl_dyn_app");
+  const std::filesystem::path tls_app_src =
+      px::testing::BazelRunfilePath("src/stirling/testing/demo_apps/leaky_http_server/tls_server");
   const std::filesystem::path cert_path = px::testing::BazelRunfilePath(
       "src/stirling/source_connectors/socket_tracer/testing/containers/ssl/server.crt");
   const std::filesystem::path key_path = px::testing::BazelRunfilePath(
@@ -223,11 +332,10 @@ TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
   // one-time offset resolution does not skew baseline comparison.
   PX_UNUSED(bpf_tools::BCCWrapper::ComputeTaskStructOffsets());
   const int64_t baseline_perf_fds = CountOpenPerfEventFDs();
-  const absl::flat_hash_set<std::string> baseline_uprobe_events = ReadWolfSSLUProbeEvents();
+  const absl::flat_hash_set<std::string> baseline_uprobe_events = ReadTlsOverlayUProbeEvents();
 
-  // 2. Mount 3 separate overlayfs mounts over a shared lowerdir containing both the test binary
-  // and libwolfssl.so.35. Stage on a scoped tmpfs so lowerdir/upperdir/workdir are never on QEMU's
-  // 9p virtfs TEST_TMPDIR mount.
+  // 2. Mount 3 separate overlayfs mounts over a shared lowerdir containing the test binary.
+  // Stage on a scoped tmpfs so lowerdir/upperdir/workdir are never on QEMU's 9p virtfs mount.
   ::px::testing::TempDir tmp_dir;
   ScopedOverlayMounts overlay_guard;
   std::filesystem::path backing_root = tmp_dir.path() / "backing";
@@ -238,8 +346,7 @@ TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
   const std::filesystem::path empty_lower_dir = backing_root / "empty_lower";
   ASSERT_OK(fs::CreateDirectories(lower_dir));
   ASSERT_OK(fs::CreateDirectories(empty_lower_dir));
-  CopyPreservingMtime(dyn_app_src, lower_dir / "wolfssl_dyn_app");
-  CopyPreservingMtime(lib_src, lower_dir / "libwolfssl.so.35");
+  CopyPreservingMtime(tls_app_src, lower_dir / "tls_overlay_app");
 
   constexpr int kNumOverlays = 3;
   std::vector<std::filesystem::path> merged_dirs(kNumOverlays);
@@ -255,9 +362,7 @@ TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
       all_overlays_mounted = false;
       LOG(WARNING) << "mount(overlay) unavailable (errno=" << errno
                    << "); falling back to hardlinked directories.";
-      LinkOrCopyPreservingMtime(lower_dir / "wolfssl_dyn_app", merged_dirs[i] / "wolfssl_dyn_app");
-      LinkOrCopyPreservingMtime(lower_dir / "libwolfssl.so.35",
-                                merged_dirs[i] / "libwolfssl.so.35");
+      LinkOrCopyPreservingMtime(lower_dir / "tls_overlay_app", merged_dirs[i] / "tls_overlay_app");
     }
   }
 
@@ -265,16 +370,16 @@ TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
     struct stat st0 = {};
     struct stat st1 = {};
     struct stat st2 = {};
-    ASSERT_EQ(stat((merged_dirs[0] / "libwolfssl.so.35").c_str(), &st0), 0);
-    ASSERT_EQ(stat((merged_dirs[1] / "libwolfssl.so.35").c_str(), &st1), 0);
-    ASSERT_EQ(stat((merged_dirs[2] / "libwolfssl.so.35").c_str(), &st2), 0);
+    ASSERT_EQ(stat((merged_dirs[0] / "tls_overlay_app").c_str(), &st0), 0);
+    ASSERT_EQ(stat((merged_dirs[1] / "tls_overlay_app").c_str(), &st1), 0);
+    ASSERT_EQ(stat((merged_dirs[2] / "tls_overlay_app").c_str(), &st2), 0);
     EXPECT_NE(st0.st_dev, st1.st_dev);
     EXPECT_NE(st1.st_dev, st2.st_dev);
     EXPECT_NE(st0.st_dev, st2.st_dev);
-    EXPECT_EQ(ProbedBinaryKey(merged_dirs[0] / "libwolfssl.so.35"),
-              ProbedBinaryKey(merged_dirs[1] / "libwolfssl.so.35"));
-    EXPECT_EQ(ProbedBinaryKey(merged_dirs[1] / "libwolfssl.so.35"),
-              ProbedBinaryKey(merged_dirs[2] / "libwolfssl.so.35"));
+    EXPECT_EQ(ProbedBinaryKey(merged_dirs[0] / "tls_overlay_app"),
+              ProbedBinaryKey(merged_dirs[1] / "tls_overlay_app"));
+    EXPECT_EQ(ProbedBinaryKey(merged_dirs[1] / "tls_overlay_app"),
+              ProbedBinaryKey(merged_dirs[2] / "tls_overlay_app"));
   }
 
   // Initialize SocketTraceConnector.
@@ -309,9 +414,8 @@ TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
   auto start_overlay_server = [&](int idx, int num_conns) {
     servers[idx] = std::make_unique<SubProcess>();
     ASSERT_OK(servers[idx]->Start({
-        (merged_dirs[idx] / "wolfssl_dyn_app").string(),
+        (merged_dirs[idx] / "tls_overlay_app").string(),
         "--mode=server",
-        absl::StrCat("--dlopen_path=", (merged_dirs[idx] / "libwolfssl.so.35").string()),
         absl::StrCat("--cert=", cert_path.string()),
         absl::StrCat("--key=", key_path.string()),
         absl::StrCat("--num_conns=", num_conns),
@@ -342,7 +446,7 @@ TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
       WrappedBCCMap<uint32_t, ssl_source_t, false>::Create(&source->BCC(), "openssl_source_map");
   for (int i = 0; i < kNumOverlays; ++i) {
     ASSERT_OK_AND_ASSIGN(ssl_source_t src, source_map->GetValue(servers[i]->child_pid()));
-    EXPECT_EQ(src, kLibWolfSSLSource);
+    EXPECT_EQ(src, kStaticallyLinkedSource);
   }
 
   // Start background TransferData polling loop.
@@ -390,9 +494,8 @@ TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
   for (int i = 0; i < kNumOverlays; ++i) {
     phase1_clients[i] = std::make_unique<SubProcess>();
     ASSERT_OK(phase1_clients[i]->Start({
-        (merged_dirs[i] / "wolfssl_dyn_app").string(),
+        (merged_dirs[i] / "tls_overlay_app").string(),
         "--mode=client",
-        absl::StrCat("--dlopen_path=", (merged_dirs[i] / "libwolfssl.so.35").string()),
         absl::StrCat("--port=", ports[i]),
         "--num_requests=2",
     }));
@@ -437,15 +540,14 @@ TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
   const double uprobe_duplicate_factor = std::max(attach_duplicate_factor, event_duplicate_factor);
   EXPECT_DOUBLE_EQ(uprobe_duplicate_factor, 1.0);
 
-  // 4. Coexist with dynamic bpftrace uprobe/uretprobe attach & detach on the same wolfSSL_write
+  // 4. Coexist with dynamic bpftrace uprobe/uretprobe attach & detach on the same SSL_write
   // symbol, terminate instances 0 (initial pid_A) and 1, and run 30 short-lived process churn
   // cycles while instance 2 remains active.
   {
     bpf_tools::BPFTraceWrapper bpftrace;
-    const std::string lib_for_bt = (merged_dirs[2] / "libwolfssl.so.35").string();
+    const std::string bin_for_bt = (merged_dirs[2] / "tls_overlay_app").string();
     const std::string bt_script = absl::Substitute(
-        "uprobe:$0:wolfSSL_write, uretprobe:$0:wolfSSL_write { @wolfssl_ts[0] = nsecs; }",
-        lib_for_bt);
+        "uprobe:$0:SSL_write, uretprobe:$0:SSL_write { @tls_ts[0] = nsecs; }", bin_for_bt);
     ASSERT_OK(bpftrace.CompileForMapOutput(bt_script));
     ASSERT_OK(bpftrace.Deploy());
     bpftrace.Stop();
@@ -472,9 +574,8 @@ TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
       const int ovl_idx = (b * kBatchSize + j) % kNumOverlays;
       batch_procs[j] = std::make_unique<SubProcess>();
       ASSERT_OK(batch_procs[j]->Start({
-          (merged_dirs[ovl_idx] / "wolfssl_dyn_app").string(),
+          (merged_dirs[ovl_idx] / "tls_overlay_app").string(),
           "--mode=server",
-          absl::StrCat("--dlopen_path=", (merged_dirs[ovl_idx] / "libwolfssl.so.35").string()),
           "--num_conns=0",
           "--wait_for_signal",
       }));
@@ -505,16 +606,15 @@ TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
     EXPECT_NOT_OK(source_map->GetValue(cpid));
   }
   ASSERT_OK_AND_ASSIGN(ssl_source_t surviving_src, source_map->GetValue(pid2));
-  EXPECT_EQ(surviving_src, kLibWolfSSLSource);
+  EXPECT_EQ(surviving_src, kStaticallyLinkedSource);
 
   // Send post-churn HTTPS traffic to surviving instance 2 and assert 100% capture.
   captured_by_pid[pid2] = {};
   constexpr int kPostChurnRequests = 2;
   SubProcess post_churn_client;
   ASSERT_OK(post_churn_client.Start({
-      (merged_dirs[2] / "wolfssl_dyn_app").string(),
+      (merged_dirs[2] / "tls_overlay_app").string(),
       "--mode=client",
-      absl::StrCat("--dlopen_path=", (merged_dirs[2] / "libwolfssl.so.35").string()),
       absl::StrCat("--port=", ports[2]),
       absl::StrCat("--num_requests=", kPostChurnRequests),
   }));
@@ -560,7 +660,7 @@ TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
   const size_t remaining_attached_probes = bpf_tools::BCCWrapper::num_attached_probes();
   EXPECT_EQ(remaining_attached_probes, 0U);
 
-  const absl::flat_hash_set<std::string> after_uprobe_events = ReadWolfSSLUProbeEvents();
+  const absl::flat_hash_set<std::string> after_uprobe_events = ReadTlsOverlayUProbeEvents();
   int uprobe_detach_errors = static_cast<int>(remaining_attached_probes);
   for (const auto& ev : after_uprobe_events) {
     if (!baseline_uprobe_events.contains(ev)) {
@@ -578,6 +678,10 @@ TEST(UProbeManagerBPFStressTest, UProbeOverlayfsChurnAndSurvivalStress) {
   servers[2]->Signal(SIGUSR1);
   EXPECT_EQ(0, servers[2]->Wait());
   source.reset();
+
+  FLAGS_stirling_trace_static_tls_binaries = orig_trace_static_tls;
+  FLAGS_stirling_disable_self_tracing = orig_disable_self;
+  FLAGS_treat_loopback_as_in_cluster = orig_loopback;
 
   // 6. Emit PEM_KPI line for pem_kpi_harness.py.
   std::cout << absl::StrFormat(

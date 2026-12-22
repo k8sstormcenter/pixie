@@ -195,6 +195,28 @@ TEST(ProcExitConnectorUnitTest, CgroupStormMetricsDeltasLabelsAndLRUWrap) {
   EXPECT_FALSE(fork_metrics.contains("303"));
 }
 
+namespace {
+
+class RecordingCgroupContext : public StandaloneContext {
+ public:
+  RecordingCgroupContext() : StandaloneContext({md::UPID{0, 1, 1}}) {}
+
+  void AddProcessCgroup(const md::UPID& /*upid*/, uint64_t cgroup_id,
+                        const std::string& cgroup_path) override {
+    seen_paths_[cgroup_id] = cgroup_path;
+  }
+
+  std::string PathFor(uint64_t cgroup_id) const {
+    auto it = seen_paths_.find(cgroup_id);
+    return it == seen_paths_.end() ? "" : it->second;
+  }
+
+ private:
+  absl::flat_hash_map<uint64_t, std::string> seen_paths_;
+};
+
+}  // namespace
+
 TEST(ProcExitConnectorUnitTest, M5_CgroupPaths_ReleasesMapAndHeapWithAndWithoutRmdir) {
   TestOnlyResetMetricsRegistry();
 
@@ -204,7 +226,7 @@ TEST(ProcExitConnectorUnitTest, M5_CgroupPaths_ReleasesMapAndHeapWithAndWithoutR
   auto* proc_connector = static_cast<ProcExitConnector*>(connector.get());
   proc_connector->SetCgroupRootPathForTesting(temp_cgroup_root.path());
 
-  StandaloneContext context({md::UPID{0, 1, 1}});
+  RecordingCgroupContext context;
   DataTables data_tables{ProcExitConnector::kTables};
   connector->set_data_tables(data_tables.tables());
 
@@ -308,7 +330,7 @@ TEST(ProcExitConnectorUnitTest, RulingC_LiveNonEmptyCgroupNeverPrunedPastTTLOrCa
   proc_connector->SetCgroupRootPathForTesting(temp_cgroup_root.path());
   proc_connector->SetMaxTrackedCgroupsForTesting(4);
 
-  StandaloneContext context({md::UPID{0, 1, 1}});
+  RecordingCgroupContext context;
   DataTables data_tables{ProcExitConnector::kTables};
   connector->set_data_tables(data_tables.tables());
 
@@ -362,7 +384,16 @@ TEST(ProcExitConnectorUnitTest, RulingC_LiveNonEmptyCgroupNeverPrunedPastTTLOrCa
   EXPECT_DOUBLE_EQ(3.0, proc_connector->CgroupCapEvictionsCount());
 
   for (size_t i = 1; i <= 8; ++i) {
-    EXPECT_EQ(absl::StrCat("/kubepods/live/pod-", i), proc_connector->CgroupLabel(i));
+    proc_exit_event_t ex{};
+    ex.timestamp_ns = 2000 + i;
+    ex.upid.pid = static_cast<uint32_t>(6000 + i);
+    ex.upid.start_time_ticks = 20 + i;
+    ex.cgroup_id = i;
+    proc_connector->AcceptProcExitEvent(ex);
+  }
+  connector->TransferData(&context);
+  for (size_t i = 1; i <= 8; ++i) {
+    EXPECT_EQ(absl::StrCat("/kubepods/live/pod-", i), context.PathFor(i));
   }
 }
 

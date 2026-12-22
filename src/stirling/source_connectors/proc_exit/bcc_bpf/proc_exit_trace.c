@@ -26,8 +26,10 @@
 #include "src/stirling/upid/upid.h"
 
 BPF_PERF_OUTPUT(proc_exit_events);
+BPF_PERF_OUTPUT(proc_fork_events);
 BPF_PERF_OUTPUT(cgroup_events);
 
+BPF_TABLE("lru_hash", uint64_t, uint32_t, new_process_pids, 16384);
 BPF_TABLE("lru_hash", uint64_t, struct cgroup_storm_state_t, cgroup_storm_map, 4096);
 
 // This array records singular values that are used by probes. We group them together to reduce the
@@ -244,6 +246,23 @@ TRACEPOINT_PROBE(task, task_newtask) {
     return 0;
   }
 
+  uint64_t id = bpf_get_current_pid_tgid();
+  uint32_t pid = args->pid;
+  new_process_pids.update(&id, &pid);
+
+  return 0;
+}
+
+int probe_wake_up_new_task(struct pt_regs* ctx) {
+  uint64_t id = bpf_get_current_pid_tgid();
+
+  uint32_t* pid_ptr = new_process_pids.lookup(&id);
+  if (pid_ptr == NULL) {
+    return 0;
+  }
+  uint32_t child_tgid = *pid_ptr;
+  new_process_pids.delete(&id);
+
   if (storm_breaker_enabled()) {
     uint64_t cgroup_id = bpf_get_current_cgroup_id();
     if (cgroup_id != 0) {
@@ -277,6 +296,16 @@ TRACEPOINT_PROBE(task, task_newtask) {
       }
     }
   }
+
+  struct task_struct* task = (struct task_struct*)PT_REGS_PARM1(ctx);
+  struct proc_fork_event_t event = {};
+
+  event.upid.tgid = child_tgid;
+  event.upid.start_time_ticks = read_start_boottime(task);
+  event.parent_upid.tgid = id >> 32;
+  event.parent_upid.start_time_ticks = get_tgid_start_time();
+
+  proc_fork_events.perf_submit(ctx, &event, sizeof(event));
 
   return 0;
 }

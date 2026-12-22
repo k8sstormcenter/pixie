@@ -515,22 +515,18 @@ void PrintMemoryStats(std::string_view stage, const MemorySnapshot& snap,
       snap.bpf_map_fds, snap.bpf_prog_fds, snap.perf_event_fds);
 
   const double vm_rss_mib = BytesToMiB(snap.vm_rss_bytes);
-  const double rss_anon_mib = BytesToMiB(snap.rss_anon_bytes);
-  const double rss_file_mib = BytesToMiB(snap.rss_file_bytes);
   const double ts_total_mib = BytesToMiB(snap.table_store_total_bytes);
   const double non_ts_rss_mib = std::max(0.0, vm_rss_mib - ts_total_mib);
-  const double non_ts_anon_mib = std::max(0.0, rss_anon_mib - ts_total_mib);
   LOG(INFO) << absl::StrFormat(
-      "[rss_split] stage=%s elapsed_s=%d vm_rss_mib=%0.2f rss_anon_mib=%0.2f rss_file_mib=%0.2f "
-      "table_store_total_mib=%0.2f table_store_hot_mib=%0.2f table_store_cold_mib=%0.2f "
-      "table_store_batches_expired=%d arrow_pool_mib=%0.2f non_table_store_rss_mib=%0.2f "
-      "non_table_store_anon_mib=%0.2f tcmalloc_allocated_mib=%0.2f "
-      "tcmalloc_pageheap_free_mib=%0.2f tcmalloc_pageheap_unmapped_mib=%0.2f "
-      "bpf_map_memlock_mib=%0.2f perf_buffer_mmap_mib=%0.2f",
-      stage, elapsed_secs, vm_rss_mib, rss_anon_mib, rss_file_mib, ts_total_mib,
-      BytesToMiB(snap.table_store_hot_bytes), BytesToMiB(snap.table_store_cold_bytes),
-      snap.table_store_batches_expired, BytesToMiB(snap.arrow_pool_bytes), non_ts_rss_mib,
-      non_ts_anon_mib, BytesToMiB(static_cast<uint64_t>(snap.tcmalloc_allocated_bytes)),
+      "[rss_split] stage=%s elapsed_s=%d vm_rss_mib=%0.2f table_store_total_mib=%0.2f "
+      "table_store_hot_mib=%0.2f table_store_cold_mib=%0.2f table_store_batches_expired=%d "
+      "arrow_pool_mib=%0.2f non_table_store_rss_mib=%0.2f "
+      "tcmalloc_allocated_mib=%0.2f tcmalloc_pageheap_free_mib=%0.2f "
+      "tcmalloc_pageheap_unmapped_mib=%0.2f bpf_map_memlock_mib=%0.2f perf_buffer_mmap_mib=%0.2f",
+      stage, elapsed_secs, vm_rss_mib, ts_total_mib, BytesToMiB(snap.table_store_hot_bytes),
+      BytesToMiB(snap.table_store_cold_bytes), snap.table_store_batches_expired,
+      BytesToMiB(snap.arrow_pool_bytes), non_ts_rss_mib,
+      BytesToMiB(static_cast<uint64_t>(snap.tcmalloc_allocated_bytes)),
       BytesToMiB(static_cast<uint64_t>(snap.tcmalloc_pageheap_free_bytes)),
       BytesToMiB(static_cast<uint64_t>(snap.tcmalloc_pageheap_unmapped_bytes)),
       BytesToMiB(snap.bpf_map_memlock_bytes), BytesToMiB(snap.perf_buffer_mmap_bytes));

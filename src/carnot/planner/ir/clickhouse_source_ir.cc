@@ -27,6 +27,25 @@ namespace px {
 namespace carnot {
 namespace planner {
 
+namespace {
+
+std::string QuoteClickHouseTableIfNeeded(const std::string& name) {
+  if (name.find('.') == std::string::npos && name.find('-') == std::string::npos) {
+    return name;
+  }
+  std::string escaped;
+  escaped.reserve(name.size() + 2);
+  escaped.push_back('`');
+  for (char c : name) {
+    if (c == '`') escaped.push_back('`');
+    escaped.push_back(c);
+  }
+  escaped.push_back('`');
+  return escaped;
+}
+
+}  // namespace
+
 std::string ClickHouseSourceIR::DebugString() const {
   return absl::Substitute("$0(id=$1, table=$2)", type_string(), id(), table_name_);
 }
@@ -61,8 +80,8 @@ Status ClickHouseSourceIR::ToProto(planpb::Operator* op) const {
   }
 
   // Generate SELECT with explicit columns instead of SELECT * to ensure correct column ordering
-  pb->set_query(
-      absl::Substitute("SELECT $0 FROM $1", absl::StrJoin(column_list, ", "), table_name_));
+  pb->set_query(absl::Substitute("SELECT $0 FROM $1", absl::StrJoin(column_list, ", "),
+                                 QuoteClickHouseTableIfNeeded(table_name_)));
 
   if (IsTimeStartSet()) {
     pb->set_start_time(time_start_ns());
@@ -199,7 +218,8 @@ StatusOr<table_store::schema::Relation> ClickHouseSourceIR::InferRelationFromCli
   }
 
   // Query ClickHouse for table schema using DESCRIBE TABLE
-  std::string describe_query = absl::Substitute("DESCRIBE TABLE $0", table_name);
+  std::string describe_query =
+      absl::Substitute("DESCRIBE TABLE $0", QuoteClickHouseTableIfNeeded(table_name));
 
   table_store::schema::Relation relation;
   bool query_executed = false;
@@ -310,14 +330,14 @@ Status ClickHouseSourceIR::ResolveType(CompilerState* compiler_state) {
 
   for (const auto& col_name : column_names_) {
     // Handle special ClickHouse-added columns that don't exist in the source table
-    if (col_name == "hostname") {
+    if (existing_relation && col_name == "hostname") {
       new_table->AddColumn(
           col_name, ValueType::Create(types::DataType::STRING, types::SemanticType::ST_NONE));
       // hostname is added by ClickHouse after all table columns
       column_indices.push_back(table_column_count + (next_count++));
       continue;
     }
-    if (col_name == "event_time") {
+    if (existing_relation && col_name == "event_time") {
       new_table->AddColumn(
           col_name, ValueType::Create(types::DataType::TIME64NS, types::SemanticType::ST_TIME_NS));
       // event_time is added by ClickHouse after hostname

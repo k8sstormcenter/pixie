@@ -26,8 +26,6 @@
 #include <absl/functional/bind_front.h>
 #include <absl/memory/memory.h>
 #include <absl/strings/ascii.h>
-#include <absl/strings/numbers.h>
-#include <absl/strings/str_split.h>
 
 #include "src/common/metrics/metrics.h"
 #include "src/shared/types/typespb/wrapper/types_pb_wrapper.h"
@@ -37,11 +35,6 @@ DEFINE_int64(stirling_dynamic_bpftrace_max_events_per_min,
              "Maximum events per 60-second window accepted by a single DynamicBPFTraceConnector "
              "(<= 0 disables rate cap; default 0 so high-rate probes like dentry_cache rely on "
              "TableStore ring aging unless explicitly capped).");
-DEFINE_string(stirling_dynamic_bpftrace_table_max_events_per_min,
-              gflags::StringFromEnv("PL_STIRLING_DYNAMIC_BPFTRACE_TABLE_MAX_EVENTS_PER_MIN", ""),
-              "Comma-separated table=max_events_per_min overrides (e.g. 'process_forest=100000') "
-              "for DynamicBPFTraceConnector; overrides global flag for listed tables "
-              "(<= 0 disables cap for that table).");
 
 namespace px {
 namespace stirling {
@@ -284,50 +277,8 @@ std::string ResolveInet(int af, const uint8_t* inet) {
 
 }  // namespace
 
-namespace {
-
-std::optional<int64_t> ParseTableMaxEventsOverride(std::string_view spec,
-                                                   std::string_view target_table) {
-  std::optional<int64_t> matched;
-  for (std::string_view raw_entry : absl::StrSplit(spec, ',', absl::SkipEmpty())) {
-    std::string_view entry = absl::StripAsciiWhitespace(raw_entry);
-    if (entry.empty()) {
-      continue;
-    }
-    const size_t eq_pos = entry.find('=');
-    if (eq_pos == std::string_view::npos) {
-      continue;
-    }
-    std::string_view table = absl::StripAsciiWhitespace(entry.substr(0, eq_pos));
-    std::string_view val_str = absl::StripAsciiWhitespace(entry.substr(eq_pos + 1));
-    if (table != target_table) {
-      continue;
-    }
-    int64_t parsed = 0;
-    if (absl::SimpleAtoi(val_str, &parsed)) {
-      matched = parsed;
-    }
-  }
-  return matched;
-}
-
-}  // namespace
-
-int64_t DynamicBPFTraceConnector::EffectiveMaxEventsPerMin() {
-  const std::string& spec = FLAGS_stirling_dynamic_bpftrace_table_max_events_per_min;
-  if (!table_overrides_initialized_ || cached_table_overrides_spec_ != spec) {
-    cached_table_max_events_per_min_ = ParseTableMaxEventsOverride(spec, table_name_);
-    cached_table_overrides_spec_ = spec;
-    table_overrides_initialized_ = true;
-  }
-  if (cached_table_max_events_per_min_.has_value()) {
-    return *cached_table_max_events_per_min_;
-  }
-  return FLAGS_stirling_dynamic_bpftrace_max_events_per_min;
-}
-
 bool DynamicBPFTraceConnector::ShouldThrottleEvent(uint64_t now_ns) {
-  const int64_t max_per_min = EffectiveMaxEventsPerMin();
+  const int64_t max_per_min = FLAGS_stirling_dynamic_bpftrace_max_events_per_min;
   if (max_per_min <= 0) {
     return false;
   }

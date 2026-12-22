@@ -276,6 +276,14 @@ Status PEMManager::PostRegisterHookImpl() {
   stirling_->RegisterAgentMetadataCallback(
       std::bind(&px::md::AgentMetadataStateManager::CurrentAgentMetadataState, mds_manager()));
 
+  stirling_->RegisterProcessParentCallback(
+      std::bind(&px::md::AgentMetadataStateManager::AddProcessParent, mds_manager(),
+                std::placeholders::_1, std::placeholders::_2));
+
+  stirling_->RegisterProcessCgroupCallback(
+      std::bind(&px::md::AgentMetadataStateManager::AddProcessCgroup, mds_manager(),
+                std::placeholders::_1, std::placeholders::_2, std::placeholders::_3));
+
   PX_RETURN_IF_ERROR(InitSchemas());
   PX_RETURN_IF_ERROR(stirling_->RunAsThread());
   auto stirling_wait_s = stirling_->WaitUntilRunning(std::chrono::seconds(30));

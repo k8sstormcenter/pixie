@@ -22,11 +22,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <absl/base/thread_annotations.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/synchronization/mutex.h>
@@ -40,6 +41,7 @@
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/grpc_c.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/symaddrs.h"
+#include "src/stirling/source_connectors/socket_tracer/go_binary_cache.h"
 
 #include "src/stirling/source_connectors/socket_tracer/uprobe_symaddrs.h"
 #include "src/stirling/utils/detect_application.h"
@@ -69,6 +71,9 @@ std::string ResolveBackingBinaryKey(const std::filesystem::path& binary,
 
 std::string ProbedBinaryKey(const std::filesystem::path& binary);
 
+std::vector<obj_tools::ElfReader::SymbolInfo> SymbolsWithUniqueAddresses(
+    std::vector<obj_tools::ElfReader::SymbolInfo> symbols);
+
 /**
  * Describes a UProbe template.
  * In particular, allows for partial symbol matches using SymbolMatchType.
@@ -78,6 +83,7 @@ struct UProbeTmpl {
   obj_tools::SymbolMatchType match_type;
   std::string_view probe_fn;
   bpf_tools::BPFProbeAttachType attach_type = bpf_tools::BPFProbeAttachType::kEntry;
+  std::string_view superseded_by = {};
 };
 
 using px::stirling::bpf_tools::WrappedBCCMap;
@@ -127,15 +133,10 @@ class UProbeManager {
    */
   bool ThreadsRunning() { return num_deploy_uprobes_threads_ != 0; }
 
+  static std::set<std::string> ProbeFuncs();
+
  private:
   friend class UProbeManagerTest;
-
-  struct ScannedGoBinary {
-    bool traceable = false;
-    struct go_common_symaddrs_t common = {};
-    std::optional<struct go_tls_symaddrs_t> tls;
-    std::optional<struct go_http2_symaddrs_t> http2;
-  };
 
   inline static constexpr auto kHTTP2ProbeTmpls = MakeArray<UProbeTmpl>({
       // Probes on Golang net/http2 library.
@@ -158,10 +159,35 @@ class UProbeManager {
           .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
       },
       UProbeTmpl{
+          .symbol = "google.golang.org/grpc/internal/transport.(*framer).writeData",
+          .match_type = obj_tools::SymbolMatchType::kSuffix,
+          .probe_fn = "probe_grpc_framer_write_data",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+      },
+      UProbeTmpl{
+          .symbol = "google.golang.org/grpc/internal/transport.(*http2Client).handleData",
+          .match_type = obj_tools::SymbolMatchType::kSuffix,
+          .probe_fn = "probe_http2_client_handle_data",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+      },
+      UProbeTmpl{
+          .symbol = "google.golang.org/grpc/internal/transport.(*http2Server).handleData",
+          .match_type = obj_tools::SymbolMatchType::kSuffix,
+          .probe_fn = "probe_http2_server_handle_data",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+      },
+      UProbeTmpl{
+          .symbol = "golang.org/x/net/http2.(*Framer).startWriteDataPadded",
+          .match_type = obj_tools::SymbolMatchType::kSuffix,
+          .probe_fn = "probe_http2_framer_write_data",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+      },
+      UProbeTmpl{
           .symbol = "golang.org/x/net/http2.(*Framer).WriteDataPadded",
           .match_type = obj_tools::SymbolMatchType::kSuffix,
           .probe_fn = "probe_http2_framer_write_data",
           .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .superseded_by = "golang.org/x/net/http2.(*Framer).startWriteDataPadded",
       },
       UProbeTmpl{
           .symbol = "golang.org/x/net/http2.(*Framer).checkFrameOrder",
@@ -169,19 +195,50 @@ class UProbeManager {
           .probe_fn = "probe_http2_framer_check_frame_order",
           .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
       },
+      UProbeTmpl{
+          .symbol = "golang.org/x/net/http2.(*Framer).ReadFrameForHeader",
+          .match_type = obj_tools::SymbolMatchType::kSuffix,
+          .probe_fn = "probe_http2_framer_read_frame_for_header",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+      },
+      UProbeTmpl{
+          .symbol = "golang.org/x/net/http2.(*Framer).ReadFrameForHeader",
+          .match_type = obj_tools::SymbolMatchType::kSuffix,
+          .probe_fn = "probe_return_http2_framer_read_frame_for_header",
+          .attach_type = bpf_tools::BPFProbeAttachType::kReturnInsts,
+      },
 
       // Probes on Golang net/http's implementation of http2.
+      UProbeTmpl{
+          .symbol = "net/http.(*http2Framer).startWriteDataPadded",
+          .match_type = obj_tools::SymbolMatchType::kSuffix,
+          .probe_fn = "probe_http_http2framer_write_data",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+      },
       UProbeTmpl{
           .symbol = "net/http.(*http2Framer).WriteDataPadded",
           .match_type = obj_tools::SymbolMatchType::kSuffix,
           .probe_fn = "probe_http_http2framer_write_data",
           .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .superseded_by = "net/http.(*http2Framer).startWriteDataPadded",
       },
       UProbeTmpl{
           .symbol = "net/http.(*http2Framer).checkFrameOrder",
           .match_type = obj_tools::SymbolMatchType::kSuffix,
           .probe_fn = "probe_http_http2framer_check_frame_order",
           .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+      },
+      UProbeTmpl{
+          .symbol = "net/http.(*http2Framer).ReadFrameForHeader",
+          .match_type = obj_tools::SymbolMatchType::kSuffix,
+          .probe_fn = "probe_http_http2framer_read_frame_for_header",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+      },
+      UProbeTmpl{
+          .symbol = "net/http.(*http2Framer).ReadFrameForHeader",
+          .match_type = obj_tools::SymbolMatchType::kSuffix,
+          .probe_fn = "probe_return_http_http2framer_read_frame_for_header",
+          .attach_type = bpf_tools::BPFProbeAttachType::kReturnInsts,
       },
       UProbeTmpl{
           .symbol = "net/http.(*http2writeResHeaders).writeFrame",
@@ -421,6 +478,38 @@ class UProbeManager {
   static StatusOr<std::array<UProbeTmpl, 6>> GetNodeOpensslUProbeTmpls(const SemVer& ver);
 
   // Probes for OpenSSL tracing.
+  inline static const auto kOpenSSLFDUProbes = MakeArray<bpf_tools::UProbeSpec>({
+      bpf_tools::UProbeSpec{
+          .binary_path = "/usr/lib/x86_64-linux-gnu/libssl.so.1.1",
+          .symbol = "SSL_set_fd",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_SSL_set_fd",
+          .is_optional = true,
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "/usr/lib/x86_64-linux-gnu/libssl.so.1.1",
+          .symbol = "SSL_free",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_SSL_free",
+          .is_optional = true,
+      },
+      // For sockets attached with SSL_set_bio: the handshake's own syscalls give the fd.
+      bpf_tools::UProbeSpec{
+          .binary_path = "/usr/lib/x86_64-linux-gnu/libssl.so.1.1",
+          .symbol = "SSL_do_handshake",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_SSL_do_handshake",
+          .is_optional = true,
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "/usr/lib/x86_64-linux-gnu/libssl.so.1.1",
+          .symbol = "SSL_do_handshake",
+          .attach_type = bpf_tools::BPFProbeAttachType::kReturn,
+          .probe_fn = "probe_ret_SSL_do_handshake",
+          .is_optional = true,
+      },
+  });
+
   inline static const auto kOpenSSLUProbes = MakeArray<bpf_tools::UProbeSpec>({
       bpf_tools::UProbeSpec{
           .binary_path = "/usr/lib/x86_64-linux-gnu/libssl.so.1.1",
@@ -479,8 +568,8 @@ class UProbeManager {
       },
   });
 
-  // Used by NodeJS tracing to record the mapping from SSL object to TLSWrap object.
-  inline static const bpf_tools::UProbeSpec kNodeOpenSSLNewUProbe{
+  // Used by node tracing to record the mapping from SSL object to TLSWrap object.
+  inline static const bpf_tools::UProbeSpec kNodeSSLNewUProbe{
       .binary_path = "",
       .symbol = "SSL_new",
       .attach_type = bpf_tools::BPFProbeAttachType::kReturn,
@@ -618,35 +707,27 @@ class UProbeManager {
    * compatible Go binary.
    *
    * @param binary The path to the binary on which to deploy Go HTTP2 probes.
+   * @param binary_key Stable device:inode key of the binary.
    * @param elf_reader ELF reader for the binary.
-   * @param offset_locator DWARF reader for the binary.
-   * @param pids The list of PIDs that are new instances of the binary. Used to populate symbol
-   *             addresses.
-   * @return The number of uprobes deployed, or error. It is not considered an error if the binary
-   *         is not a Go binary or doesn't use a Go HTTP2 library; instead the return value will be
-   *         zero.
+   * @return The number of uprobes deployed, or error. Zero if the binary was probed before.
    */
-  StatusOr<int> AttachGoHTTP2UProbes(
-      const std::string& binary, obj_tools::ElfReader* elf_reader, GoOffsetLocator* offset_locator,
-      const std::vector<int32_t>& pids,
-      std::optional<struct go_http2_symaddrs_t>* symaddrs_out = nullptr);
+  StatusOr<int> AttachGoHTTP2UProbes(const std::string& binary, const std::string& binary_key,
+                                     obj_tools::ElfReader* elf_reader);
 
   /**
    * Attaches the required probes for GoTLS tracing to the specified binary, if it is a compatible
    * Go binary.
    *
    * @param binary The path to the binary on which to deploy Go HTTP2 probes.
+   * @param binary_key Stable device:inode key of the binary.
    * @param elf_reader ELF reader for the binary.
-   * @param offset_locator DWARF reader for the binary.
-   * @param pids The list of PIDs that are new instances of the binary. Used to populate symbol
-   *             addresses.
-   * @return The number of uprobes deployed, or error. It is not an error if the binary
-   *         is not a Go binary or doesn't use Go TLS; instead the return value will be zero.
+   * @return The number of uprobes deployed, or error. Zero if the binary was probed before.
    */
-  StatusOr<int> AttachGoTLSUProbes(const std::string& binary, obj_tools::ElfReader* elf_reader,
-                                   GoOffsetLocator* offset_locator,
-                                   const std::vector<int32_t>& new_pids,
-                                   std::optional<struct go_tls_symaddrs_t>* symaddrs_out = nullptr);
+  StatusOr<int> AttachGoTLSUProbes(const std::string& binary, const std::string& binary_key,
+                                   obj_tools::ElfReader* elf_reader);
+
+  int AttachGoUProbesForBinary(const std::string& binary, const std::string& binary_key,
+                               const GoUProbeSymAddrs& symaddrs, obj_tools::ElfReader* elf_reader);
 
   /**
    * Attaches the required probes for OpenSSL tracing to the specified PID, if it uses OpenSSL.
@@ -654,28 +735,27 @@ class UProbeManager {
    * @param pid The PID of the process whose mount namespace is examined for OpenSSL dynamic library
    * files.
    * @param map_entries Parsed /proc/<pid>/maps entries for pid.
-   * @param matched_lib Optional output set to true if a dynamic OpenSSL-compatible library matched
-   *                    for pid (even if its inode already had uprobes attached).
+   * @param matched_dynamic_lib Optional output set to true if a dynamic OpenSSL-compatible library
+   *                            matched for pid (even if its inode already had uprobes attached).
    * @return The number of uprobes deployed. It is not an error if the binary
    *         does not use OpenSSL; instead the return value will be zero.
    */
   StatusOr<int> AttachOpenSSLUProbesOnDynamicLib(
       uint32_t pid, const std::vector<system::ProcParser::MapEntry>& map_entries,
-      bool* matched_lib = nullptr);
+      bool* matched_dynamic_lib = nullptr);
 
   /**
    * Attaches the required probes for WolfSSL tracing to the specified PID, if it maps libwolfssl.
    */
   StatusOr<int> AttachWolfSSLUProbesOnDynamicLib(
       uint32_t pid, const std::vector<system::ProcParser::MapEntry>& map_entries,
-      bool* matched_lib = nullptr);
+      bool* matched_dynamic_lib = nullptr);
 
   /**
    * Attaches the required probes for OpenSSL tracing the executable of the specified PID.
    * The OpenSSL library is assumed to be statically linked into the executable.
    *
    * @param pid The PID of the process whose executable is attached with the probes.
-   * @param matched_node Optional output set to true if the process is a NodeJS executable.
    * @return The number of uprobes deployed. It is not an error if the binary
    * does not use OpenSSL; instead the return value will be zero.
    */
@@ -721,14 +801,10 @@ class UProbeManager {
 
   Status UpdateOpenSSLSymAddrs(px::stirling::obj_tools::RawFptrManager* fptrManager,
                                std::filesystem::path container_lib, uint32_t pid);
-  StatusOr<struct go_common_symaddrs_t> UpdateGoCommonSymAddrs(obj_tools::ElfReader* elf_reader,
-                                                               GoOffsetLocator* offset_locator,
-                                                               const std::vector<int32_t>& pids);
-  StatusOr<struct go_http2_symaddrs_t> UpdateGoHTTP2SymAddrs(obj_tools::ElfReader* elf_reader,
-                                                             GoOffsetLocator* offset_locator,
-                                                             const std::vector<int32_t>& pids);
-  StatusOr<struct go_tls_symaddrs_t> UpdateGoTLSSymAddrs(GoOffsetLocator* offset_locator,
-                                                         const std::vector<int32_t>& pids);
+  void UpdateGoSymAddrs(const GoUProbeSymAddrs& symaddrs, const std::vector<int32_t>& pids);
+  void CacheGoSymAddrs(const std::string& binary, const FileVersion& version, int binary_fd,
+                       const GoUProbeSymAddrs& symaddrs);
+  void ReportGoAnalysisFailure(const std::string& binary, const GoUProbeSymAddrs& symaddrs);
   StatusOr<struct node_tlswrap_symaddrs_t> UpdateNodeTLSWrapSymAddrs(
       int32_t pid, const std::filesystem::path& node_exe, const SemVer& ver);
 
@@ -756,8 +832,8 @@ class UProbeManager {
   std::unique_ptr<system::ProcParser> proc_parser_;
   ProcTracker proc_tracker_;
 
-  std::mutex upids_with_mmap_mutex_;
-  absl::flat_hash_set<upid_t> upids_with_mmap_;
+  absl::Mutex upids_with_mmap_mutex_;
+  absl::flat_hash_set<upid_t> upids_with_mmap_ ABSL_GUARDED_BY(upids_with_mmap_mutex_);
 
   // Count the number of times PIDsToRescanForUProbes() has been called.
   int rescan_counter_ = 0;
@@ -767,20 +843,21 @@ class UProbeManager {
   // and exponentially grows every time nothing new is found.
   absl::flat_hash_map<md::UPID, int> backoff_map_;
 
-  // Records the binaries (keyed by ProbedBinaryKey st_dev:st_ino) that have been scanned or have
-  // uprobes attached, so we don't re-parse ELFs or re-attach uprobes across PIDs sharing an inode.
-  // TODO(oazizi): How should these sets be cleaned up of old binaries, once they are deleted?
-  //               Without clean-up, these could consume more-and-more memory.
+  // Records the binaries that have uprobes attached, so we don't try to probe them again.
+  // Keyed by ProbedBinaryKey (st_dev:st_ino) so distinct /proc/<pid>/root/... paths for the
+  // same container binary/library share one entry.
   absl::flat_hash_set<std::string> openssl_probed_binaries_;
   absl::flat_hash_set<std::string> wolfssl_probed_binaries_;
   absl::flat_hash_map<std::string, bool> static_tls_binaries_;
-  absl::flat_hash_map<std::string, ScannedGoBinary> scanned_binaries_;
   absl::flat_hash_set<std::string> uprobe_opt_out_;
   absl::flat_hash_set<std::string> go_probed_binaries_;
   absl::flat_hash_set<std::string> go_http2_probed_binaries_;
   absl::flat_hash_set<std::string> go_tls_probed_binaries_;
   absl::flat_hash_map<std::string, struct node_tlswrap_symaddrs_t> nodejs_binaries_;
   absl::flat_hash_map<std::string, enum grpc_c_version_t> grpc_c_probed_binaries_;
+
+  static constexpr size_t kGoBinaryCacheCapacity = 2048;
+  GoBinaryCache go_binary_cache_{kGoBinaryCacheCapacity};
 
   // BPF maps through which the addresses of symbols for a given pid are communicated to uprobes.
   std::unique_ptr<MapT<ssl_source_t>> openssl_source_map_;

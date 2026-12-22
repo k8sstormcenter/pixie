@@ -20,6 +20,9 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
 
 #include <sole.hpp>
 
@@ -35,6 +38,7 @@
 #include "src/shared/version/version.h"
 
 DECLARE_int32(stirling_enable_tls_tracing);
+DECLARE_string(offsetgen_filepath);
 
 DEFINE_string(nats_url, gflags::StringFromEnv("PL_NATS_URL", "pl-nats"),
               "The host address of the nats cluster");
@@ -108,6 +112,25 @@ int main(int argc, char** argv) {
         tls_flag_info.is_default) {
       constexpr int32_t kStirlingTraceModeOn = 1;
       FLAGS_stirling_enable_tls_tracing = kStirlingTraceModeOn;
+    }
+    std::error_code ec;
+    if (!FLAGS_offsetgen_filepath.empty() &&
+        !std::filesystem::exists(FLAGS_offsetgen_filepath, ec)) {
+      std::vector<std::filesystem::path> candidates = {
+          std::filesystem::path("src/stirling/offsetgen_offsets.json"),
+      };
+      if (argc > 0 && argv[0] != nullptr) {
+        const std::filesystem::path bin_path(argv[0]);
+        candidates.push_back(bin_path.parent_path() / "src/stirling/offsetgen_offsets.json");
+        candidates.push_back(std::filesystem::path(
+            std::string(argv[0]) + ".runfiles/px/src/stirling/offsetgen_offsets.json"));
+      }
+      for (const auto& candidate : candidates) {
+        if (std::filesystem::exists(candidate, ec) && !ec) {
+          FLAGS_offsetgen_filepath = candidate.string();
+          break;
+        }
+      }
     }
   }
 

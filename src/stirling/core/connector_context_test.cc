@@ -18,11 +18,20 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
 #include "src/stirling/core/connector_context.h"
 
+#include "src/common/event/real_time_system.h"
 #include "src/common/testing/testing.h"
 
 using ::px::testing::BazelRunfilePath;
+using ::testing::ElementsAre;
+using ::testing::Pair;
 using ::testing::UnorderedElementsAre;
 
 namespace px {
@@ -35,6 +44,39 @@ TEST(SystemWideStandaloneContextTest, ListUPIDs) {
   EXPECT_THAT(ctx.GetUPIDs(),
               UnorderedElementsAre(md::UPID{0, 123, 14329}, md::UPID{0, 1, 13},
                                    md::UPID{0, 456, 17594622}, md::UPID{0, 789, 46120203}));
+}
+
+TEST(AgentContextTest, ForwardsProcessParents) {
+  event::RealTimeSystem time_system;
+  auto state = std::make_shared<md::AgentMetadataState>("myhost", 1, 123, sole::uuid4(), "mypod",
+                                                        sole::uuid4(), "myvizier",
+                                                        "myviziernamespace", &time_system);
+  std::vector<std::pair<md::UPID, md::UPID>> parents;
+  AgentContext ctx(state, [&parents](md::UPID upid, md::UPID parent_upid) {
+    parents.emplace_back(upid, parent_upid);
+  });
+
+  ctx.AddProcessParent(md::UPID{1, 300, 3000}, md::UPID{1, 100, 1000});
+
+  EXPECT_THAT(parents, ElementsAre(Pair(md::UPID{1, 300, 3000}, md::UPID{1, 100, 1000})));
+}
+
+TEST(AgentContextTest, ReportsProcessCgroup) {
+  event::RealTimeSystem time_system;
+  auto state = std::make_shared<md::AgentMetadataState>("myhost", 1, 123, sole::uuid4(), "mypod",
+                                                        sole::uuid4(), "myvizier",
+                                                        "myviziernamespace", &time_system);
+  std::vector<std::tuple<md::UPID, uint64_t, std::string>> cgroups;
+  AgentContext ctx(state, nullptr,
+                   [&cgroups](md::UPID upid, uint64_t cgroup_id, std::string cgroup_path) {
+                     cgroups.emplace_back(upid, cgroup_id, cgroup_path);
+                   });
+
+  ctx.AddProcessCgroup(md::UPID{1, 300, 3000}, 77, "/kubepods/pod1/c1");
+
+  const std::tuple<md::UPID, uint64_t, std::string> expected{md::UPID{1, 300, 3000}, 77,
+                                                             "/kubepods/pod1/c1"};
+  EXPECT_THAT(cgroups, ElementsAre(expected));
 }
 
 }  // namespace stirling

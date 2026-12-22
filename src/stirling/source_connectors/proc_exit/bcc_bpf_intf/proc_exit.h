@@ -41,6 +41,11 @@ struct proc_exit_event_t {
   uint64_t cgroup_id;
 };
 
+struct proc_fork_event_t {
+  struct upid_t upid;
+  struct upid_t parent_upid;
+};
+
 #define MAX_CGROUP_PATH_SIZE 256
 
 struct cgroup_event_t {

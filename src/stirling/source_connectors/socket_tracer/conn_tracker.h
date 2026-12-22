@@ -19,6 +19,7 @@
 #pragma once
 
 #include <absl/container/flat_hash_map.h>
+#include <absl/numeric/int128.h>
 #include <any>
 #include <deque>
 #include <list>
@@ -45,6 +46,8 @@
 #include "src/stirling/utils/stat_counter.h"
 
 DECLARE_bool(treat_loopback_as_in_cluster);
+DECLARE_bool(stirling_conn_trace_client_side_in_cluster);
+DECLARE_uint64(max_body_bytes);
 constexpr int64_t kUnsetPIDFD = -1;
 DECLARE_int64(stirling_conn_trace_pid);
 DECLARE_int64(stirling_conn_trace_fd);
@@ -137,8 +140,17 @@ class ConnTracker : NotCopyMoveable {
 
     void set_bytes_sent(int64_t bytes_sent) { bytes_sent_ = bytes_sent; }
 
+    void set_wire_bytes(int64_t tls, int64_t non_tls, int64_t unexamined) {
+      wire_tls_bytes_ = tls;
+      wire_non_tls_bytes_ = non_tls;
+      wire_unexamined_bytes_ = unexamined;
+    }
+
     int64_t bytes_recv() const { return bytes_recv_; }
     int64_t bytes_sent() const { return bytes_sent_; }
+    int64_t wire_tls_bytes() const { return wire_tls_bytes_; }
+    int64_t wire_non_tls_bytes() const { return wire_non_tls_bytes_; }
+    int64_t wire_unexamined_bytes() const { return wire_unexamined_bytes_; }
     bool closed() const { return closed_; }
 
     bool OpenSinceLastRead() {
@@ -165,13 +177,37 @@ class ConnTracker : NotCopyMoveable {
       return val;
     }
 
+    int64_t WireTLSBytesSinceLastRead() {
+      int64_t val = wire_tls_bytes_ - last_reported_wire_tls_bytes_;
+      last_reported_wire_tls_bytes_ = wire_tls_bytes_;
+      return val;
+    }
+
+    int64_t WireNonTLSBytesSinceLastRead() {
+      int64_t val = wire_non_tls_bytes_ - last_reported_wire_non_tls_bytes_;
+      last_reported_wire_non_tls_bytes_ = wire_non_tls_bytes_;
+      return val;
+    }
+
+    int64_t WireUnexaminedBytesSinceLastRead() {
+      int64_t val = wire_unexamined_bytes_ - last_reported_wire_unexamined_bytes_;
+      last_reported_wire_unexamined_bytes_ = wire_unexamined_bytes_;
+      return val;
+    }
+
    private:
     int64_t bytes_recv_ = 0;
     int64_t bytes_sent_ = 0;
+    int64_t wire_tls_bytes_ = 0;
+    int64_t wire_non_tls_bytes_ = 0;
+    int64_t wire_unexamined_bytes_ = 0;
     bool closed_ = false;
 
     int64_t last_reported_bytes_recv_ = 0;
     int64_t last_reported_bytes_sent_ = 0;
+    int64_t last_reported_wire_tls_bytes_ = 0;
+    int64_t last_reported_wire_non_tls_bytes_ = 0;
+    int64_t last_reported_wire_unexamined_bytes_ = 0;
     bool last_reported_open_ = false;
     bool last_reported_close_ = false;
   };
@@ -213,6 +249,8 @@ class ConnTracker : NotCopyMoveable {
    * @param event The data event from BPF.
    */
   void AddDataEvent(std::unique_ptr<SocketDataEvent> event);
+
+  void AddHandshakeEvent(std::unique_ptr<SocketDataEvent> event);
 
   /**
    * Registers a BPF connection stats event into the tracker.
@@ -266,6 +304,7 @@ class ConnTracker : NotCopyMoveable {
     InitProtocolState<TStateType>();
 
     DataStreamsToFrames<TKey, TFrameType, TStateType>();
+    CheckBreaker();
 
     auto& req_frames = req_data()->Frames<TKey, TFrameType>();
     auto& resp_frames = resp_data()->Frames<TKey, TFrameType>();
@@ -327,6 +366,9 @@ class ConnTracker : NotCopyMoveable {
   }
 
   const conn_id_t& conn_id() const { return conn_id_; }
+  absl::uint128 conn_id_value() const {
+    return absl::MakeUint128(static_cast<uint32_t>(conn_id_.fd), conn_id_.tsid);
+  }
   traffic_protocol_t protocol() const { return protocol_; }
   endpoint_role_t role() const { return role_; }
   bool ssl() const { return ssl_; }
@@ -410,6 +452,10 @@ class ConnTracker : NotCopyMoveable {
    */
   std::string_view disable_reason() const { return disable_reason_; }
 
+  bool BreakerPending() const { return breaker_.open && !breaker_.announced; }
+  void AnnounceBreaker(std::string pod, std::string container, std::string node);
+  void ReEmitBreakerIfDue(int64_t now_ns);
+
   /**
    * Returns a state that determine the operations performed on the traffic traced on the
    * connection.
@@ -443,6 +489,7 @@ class ConnTracker : NotCopyMoveable {
    * Marks the ConnTracker as having reported its final conn stats event.
    */
   void MarkFinalConnStatsReported() { final_conn_stats_reported_ = true; }
+  bool final_conn_stats_reported() const { return final_conn_stats_reported_; }
 
   /**
    * Whether this ConnTracker can be destroyed.
@@ -455,6 +502,8 @@ class ConnTracker : NotCopyMoveable {
     current_time_ = time;
     recv_data_.set_current_time(time);
     send_data_.set_current_time(time);
+    handshake_recv_data_.set_current_time(time);
+    handshake_send_data_.set_current_time(time);
 
     // If there's no previous activity, set to current time.
     if (last_activity_timestamp_.time_since_epoch().count() == 0) {
@@ -480,6 +529,16 @@ class ConnTracker : NotCopyMoveable {
    * Should be called once per sampling, after ProcessToRecords().
    */
   void IterationPostTick();
+
+  bool ShouldTransferHandshake() const;
+
+  std::vector<protocols::tls::Record> ProcessHandshakeToRecords();
+
+  void CleanupHandshake(size_t frame_size_limit_bytes, size_t buffer_size_limit_bytes,
+                        std::chrono::time_point<std::chrono::steady_clock> frame_expiry_timestamp,
+                        std::chrono::time_point<std::chrono::steady_clock> buffer_expiry_timestamp);
+
+  bool MaybeUpgradeToWebSocket();
 
   /**
    * Sets the duration after which a connection is deemed to be inactive.
@@ -632,6 +691,10 @@ class ConnTracker : NotCopyMoveable {
   }
 
  private:
+  void DisableAndReport(std::string_view reason);
+  void CheckBreaker();
+  void EmitBreakerRow(bool open, int64_t now_ns);
+
   /**
    * The iterations given for protocol detection by uprobes. The value is given to the worst
    * situation when the uprobe events are polled after the kprobe events.
@@ -703,6 +766,7 @@ class ConnTracker : NotCopyMoveable {
   bool is_tracked_upid_ = false;
 
   traffic_protocol_t protocol_ = kProtocolUnknown;
+  traffic_protocol_t upgraded_from_ = kProtocolUnknown;
   endpoint_role_t role_ = kRoleUnknown;
   bool ssl_ = false;
   ssl_source_t ssl_source_ = kSSLNone;
@@ -715,6 +779,9 @@ class ConnTracker : NotCopyMoveable {
   // The data collected by the stream, one per direction.
   DataStream send_data_;
   DataStream recv_data_;
+
+  DataStream handshake_send_data_;
+  DataStream handshake_recv_data_;
 
   // Uprobe-based HTTP2 uses a different scheme, where it holds client and server-initiated streams,
   // instead of send and recv messages. As such, we create aliases for HTTP2.
@@ -755,6 +822,18 @@ class ConnTracker : NotCopyMoveable {
   State state_ = State::kCollecting;
 
   std::string disable_reason_;
+
+  struct BreakerState {
+    bool open = false;
+    bool announced = false;
+    std::string reason;
+    int64_t start_ns = 0;
+    int64_t last_emit_ns = 0;
+    std::string pod;
+    std::string container;
+    std::string node;
+  };
+  BreakerState breaker_;
 
   // Iterations before the tracker can be killed.
   int32_t death_countdown_ = -1;

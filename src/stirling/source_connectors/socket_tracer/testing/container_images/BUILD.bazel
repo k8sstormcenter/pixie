@@ -239,6 +239,16 @@ pl_cc_test_library(
 )
 
 pl_cc_test_library(
+    name = "go_grpc_h2c_container",
+    srcs = [],
+    hdrs = ["go_grpc_h2c_container.h"],
+    data = [
+        "//src/stirling/source_connectors/socket_tracer/testing/containers:go_grpc_h2c_image.tar",
+    ],
+    deps = ["//src/common/testing/test_utils:cc_library"],
+)
+
+pl_cc_test_library(
     name = "product_catalog_client_container",
     srcs = [],
     hdrs = ["product_catalog_client_container.h"],
@@ -274,6 +284,36 @@ pl_cc_test_library(
     hdrs = ["python_min_310_container.h"],
     data = [
         "//src/stirling/source_connectors/socket_tracer/testing/containers/ssl:python_min_310_https_server.tar",
+    ],
+    deps = ["//src/common/testing/test_utils:cc_library"],
+)
+
+pl_cc_test_library(
+    name = "python_min_310_memory_bio_container",
+    srcs = [],
+    hdrs = ["python_min_310_memory_bio_container.h"],
+    data = [
+        "//src/stirling/source_connectors/socket_tracer/testing/containers/ssl:python_min_310_https_server_memory_bio.tar",
+    ],
+    deps = ["//src/common/testing/test_utils:cc_library"],
+)
+
+pl_cc_test_library(
+    name = "python_https_server_set_bio_container",
+    srcs = [],
+    hdrs = ["python_https_server_set_bio_container.h"],
+    data = [
+        "//src/stirling/source_connectors/socket_tracer/testing/containers/ssl:python_https_server_set_bio.tar",
+    ],
+    deps = ["//src/common/testing/test_utils:cc_library"],
+)
+
+pl_cc_test_library(
+    name = "tls13_coalesced_client_container",
+    srcs = [],
+    hdrs = ["tls13_coalesced_client_container.h"],
+    data = [
+        "//src/stirling/source_connectors/socket_tracer/testing/containers/ssl:tls13_coalesced_client.tar",
     ],
     deps = ["//src/common/testing/test_utils:cc_library"],
 )
@@ -365,5 +405,21 @@ pl_cc_test_library(
     data = [
         "//src/stirling/source_connectors/socket_tracer/testing/containers:zookeeper_image.tar",
     ],
+    deps = ["//src/common/testing/test_utils:cc_library"],
+)
+
+pl_cc_test_library(
+    name = "go_websocket_server_container",
+    srcs = [],
+    hdrs = ["go_websocket_server_container.h"],
+    data = ["//src/stirling/testing/demo_apps/go_websocket/server:websocket_server_image.tar"],
+    deps = ["//src/common/testing/test_utils:cc_library"],
+)
+
+pl_cc_test_library(
+    name = "go_websocket_client_container",
+    srcs = [],
+    hdrs = ["go_websocket_client_container.h"],
+    data = ["//src/stirling/testing/demo_apps/go_websocket/client:websocket_client_image.tar"],
     deps = ["//src/common/testing/test_utils:cc_library"],
 )

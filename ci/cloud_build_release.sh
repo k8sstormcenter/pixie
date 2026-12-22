@@ -27,6 +27,8 @@ repo_path=$(git rev-parse --show-toplevel)
 repo_path=$(pwd)
 
 release_tag=${TAG_NAME##*/v}
+RELEASE_ARCHS="x86_64"
+export RELEASE_ARCHS
 
 release="true"
 if [[ "${release_tag}" == *"-"* ]]; then
@@ -46,7 +48,7 @@ bazel run -c opt \
 while read -r image;
 do
   image_digest=$(crane digest "${image}")
-  cosign sign --key env://COSIGN_PRIVATE_KEY --yes -r "${image}@${image_digest}"
+  cosign sign --tlog-upload=false --key env://COSIGN_PRIVATE_KEY --yes -r "${image}@${image_digest}"
 done < <(bazel run -c opt \
   --//k8s:image_repository="${image_repo}" \
   --//k8s:image_version="${release_tag}" \

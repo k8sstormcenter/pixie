@@ -17,6 +17,13 @@
  */
 
 #include "src/stirling/obj_tools/go_syms.h"
+
+#include <algorithm>
+#include <iterator>
+#include <string>
+#include <utility>
+
+#include "src/stirling/obj_tools/go_pclntab.h"
 #include "src/stirling/utils/binary_decoder.h"
 
 namespace px {
@@ -41,11 +48,81 @@ struct gostring {
 
 }  // namespace
 
+constexpr std::string_view kGoBuildInfoSection = ".go.buildinfo";
+
 bool IsGoExecutable(ElfReader* elf_reader) {
-  return elf_reader->SearchTheOnlySymbol(obj_tools::kGoBuildVersionSymbol).ok();
+  return elf_reader->SearchTheOnlySymbol(obj_tools::kGoBuildVersionSymbol).ok() ||
+         elf_reader->SectionWithName(kGoBuildInfoSection).ok();
 }
 
-constexpr std::string_view kGoBuildInfoSection = ".go.buildinfo";
+// Prefixes used to search for itable symbols in the binary. Follows the format:
+// <prefix>.<type_name>,<interface_name>. i.e. go.itab.<type_name>,<interface_name>
+constexpr std::array<std::string_view, 2> kITablePrefixes = {
+    "go:itab.",  // Prefix used by Go 1.20 binaries and later.
+    "go.itab.",  // Prefix used by Go 1.19 binaries and earlier.
+};
+
+Status PopulateGoPclntabSymbols(ElfReader* elf_reader) {
+  const bool has_symtab = elf_reader->HasSymtab();
+  if (has_symtab) {
+    for (std::string_view prefix : kITablePrefixes) {
+      auto symtab_itabs = elf_reader->SearchSymbols(
+          prefix, SymbolMatchType::kPrefix, ELFIO::STT_OBJECT, /*stop_at_first_match*/ true);
+      if (symtab_itabs.ok() && !symtab_itabs.ValueOrDie().empty()) {
+        return Status::OK();
+      }
+    }
+  }
+  auto pclntab_or = GoPclntab::Create(elf_reader);
+  if (!pclntab_or.ok() && has_symtab) {
+    VLOG(1) << absl::Substitute("Using the symbol table of binary $0 without pclntab: $1",
+                                elf_reader->binary_path(), pclntab_or.msg());
+    return Status::OK();
+  }
+  PX_ASSIGN_OR_RETURN(std::unique_ptr<GoPclntab> pclntab, std::move(pclntab_or));
+  std::vector<ElfReader::SymbolInfo> symbols;
+  if (!has_symtab) {
+    symbols = pclntab->funcs();
+  }
+  elf_reader->SetFallbackSymbols(symbols);
+  auto itabs = pclntab->ITabs();
+  if (itabs.ok()) {
+    std::vector<ElfReader::SymbolInfo> itab_symbols = itabs.ConsumeValueOrDie();
+    symbols.insert(symbols.end(), std::make_move_iterator(itab_symbols.begin()),
+                   std::make_move_iterator(itab_symbols.end()));
+  } else {
+    VLOG(1) << absl::Substitute("Could not recover itabs from binary $0: $1",
+                                elf_reader->binary_path(), itabs.msg());
+  }
+  elf_reader->SetFallbackSymbols(std::move(symbols));
+  return Status::OK();
+}
+
+constexpr std::string_view kGoTLSAccessFunc = "runtime.asmcgocall";
+
+StatusOr<int32_t> GoGAddrOffset(ElfReader* elf_reader) {
+  if (elf_reader->Machine() != ELFIO::EM_X86_64) {
+    return kGoDefaultGAddrOffset;
+  }
+  PX_ASSIGN_OR_RETURN(std::vector<ElfReader::SymbolInfo> funcs,
+                      elf_reader->ListFuncSymbols(kGoTLSAccessFunc, SymbolMatchType::kExact));
+  constexpr size_t kMovFsDisp32Size = 9;
+  for (const auto& func : funcs) {
+    PX_ASSIGN_OR_RETURN(utils::u8string code, elf_reader->SymbolByteCode(".text", func));
+    for (size_t i = 0; i + kMovFsDisp32Size <= code.size(); ++i) {
+      const bool fs_prefix = code[i] == 0x64;
+      const bool rex_w = code[i + 1] == 0x48 || code[i + 1] == 0x4c;
+      const bool mov_sib_disp32 =
+          code[i + 2] == 0x8b && (code[i + 3] & 0xc7) == 0x04 && code[i + 4] == 0x25;
+      if (fs_prefix && rex_w && mov_sib_disp32) {
+        return ::px::utils::LEndianBytesToInt<int32_t>(u8string_view(code).substr(i + 5, 4));
+      }
+    }
+  }
+  return error::NotFound("No fs-relative g load in $0 of binary=$1", kGoTLSAccessFunc,
+                         elf_reader->binary_path());
+}
+
 // kGoBuildInfoMagic corresponds to "\xff Go buildinf:"
 // https://github.com/golang/go/blob/1dbbafc70fd3e2c284469ab3e0936c1bb56129f6/src/debug/buildinfo/buildinfo.go#L49
 std::string_view kGoBuildInfoMagic =
@@ -174,7 +251,7 @@ StatusOr<BuildInfo> ReadModInfo(const std::string& mod) {
       }
       std::vector<std::string_view> replace_parts = absl::StrSplit(line.substr(3), '\t');
 
-      if (replace_parts.size() != 3) {
+      if (replace_parts.size() != 2 && replace_parts.size() != 3) {
         return error::InvalidArgument(
             absl::Substitute("Invalid module replacement line format: $0", line));
       }
@@ -182,7 +259,9 @@ StatusOr<BuildInfo> ReadModInfo(const std::string& mod) {
       std::unique_ptr<Module> replacement = std::make_unique<Module>();
       replacement->path = replace_parts[0];
       replacement->version = replace_parts[1];
-      replacement->sum = replace_parts[2];
+      if (replace_parts.size() == 3) {
+        replacement->sum = replace_parts[2];
+      }
       last_module->replace = std::move(replacement);
     }
     // TODO(ddelnano): Handle the build flags line in the future
@@ -204,13 +283,18 @@ StatusOr<std::pair<std::string, BuildInfo>> ReadGoBuildInfo(ElfReader* elf_reade
     return ReadBuildVersion(elf_reader);
   }
   auto section = build_info_section_s.ConsumeValueOrDie();
-  int offset = section->get_offset();
-  PX_ASSIGN_OR_RETURN(std::string_view buildInfoByteCode,
-                      elf_reader->BinaryByteCode<char>(offset, 64 * 1024));
+  constexpr size_t kDefaultBuildInfoReadSize = 64 * 1024;
+  constexpr size_t kMaxBuildInfoReadSize = 16 * 1024 * 1024;
+  size_t offset = section->get_offset();
+  size_t read_size = section->get_size() > 0
+                         ? std::min<size_t>(section->get_size(), kMaxBuildInfoReadSize)
+                         : kDefaultBuildInfoReadSize;
+  PX_ASSIGN_OR_RETURN(std::string build_info_bytes,
+                      elf_reader->BinaryByteCode<char>(offset, read_size));
 
-  BinaryDecoder binary_decoder(buildInfoByteCode);
+  BinaryDecoder binary_decoder(build_info_bytes);
 
-  PX_CHECK_OK(binary_decoder.ExtractStringUntil(kGoBuildInfoMagic));
+  PX_RETURN_IF_ERROR(binary_decoder.ExtractStringUntil(kGoBuildInfoMagic));
   PX_ASSIGN_OR_RETURN(uint8_t ptr_size, binary_decoder.ExtractBEInt<uint8_t>());
   PX_ASSIGN_OR_RETURN(uint8_t endianness, binary_decoder.ExtractBEInt<uint8_t>());
 
@@ -221,7 +305,7 @@ StatusOr<std::pair<std::string, BuildInfo>> ReadGoBuildInfo(ElfReader* elf_reade
   // header specified by the varint encoded string data
   if ((endianness & 0x2) != 0) {
     // Skip the remaining 16 bytes of buildinfo header
-    PX_CHECK_OK(binary_decoder.ExtractBufIgnore(16));
+    PX_RETURN_IF_ERROR(binary_decoder.ExtractBufIgnore(16));
 
     PX_ASSIGN_OR_RETURN(uint64_t size, binary_decoder.ExtractUVarInt());
     PX_ASSIGN_OR_RETURN(go_version, binary_decoder.ExtractString(size));
@@ -292,20 +376,13 @@ StatusOr<std::pair<std::string, BuildInfo>> ReadGoBuildInfo(ElfReader* elf_reade
     // contains more than the sentinel strings. This check reflects upstream's implementation
     // https://github.com/golang/go/blob/cb7a091d729eab75ccfdaeba5a0605f05addf422/src/debug/buildinfo/buildinfo.go#L214-L215
     if (mod_size >= 33 && mod_info.at(mod_size - 17) == '\n') {
-      mod_info.erase(0, 16);
+      mod_info = mod_info.substr(16, mod_size - 32);
       PX_ASSIGN_OR_RETURN(build_info, ReadModInfo(mod_info));
     }
   }
   PX_ASSIGN_OR_RETURN(auto s, ExtractSemVer(go_version));
   return std::make_pair(s, std::move(build_info));
 }
-
-// Prefixes used to search for itable symbols in the binary. Follows the format:
-// <prefix>.<type_name>,<interface_name>. i.e. go.itab.<type_name>,<interface_name>
-constexpr std::array<std::string_view, 2> kITablePrefixes = {
-    "go:itab.",  // Prefix used by Go 1.20 binaries and later.
-    "go.itab.",  // Prefix used by Go 1.19 binaries and earlier.
-};
 
 StatusOr<absl::flat_hash_map<std::string, std::vector<IntfImplTypeInfo>>> ExtractGolangInterfaces(
     ElfReader* elf_reader) {

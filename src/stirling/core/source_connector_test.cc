@@ -52,6 +52,30 @@ void AppendRow(DataTable* table, int64_t x) {
   r.template Append<r.ColIndex("x")>(x);
 }
 
+TEST(SourceConnectorTest, PushToUnregisteredTableIdDoesNotAbort) {
+  constexpr uint64_t kUnregisteredTableId = 22;
+  constexpr uint64_t kRegisteredTableId = 23;
+  DataTable unregistered(kUnregisteredTableId, kTableA);
+  DataTable registered(kRegisteredTableId, kTableB);
+  AppendRow<&kTableA>(&unregistered, 1);
+  AppendRow<&kTableB>(&registered, 2);
+
+  TwoTableConnector connector;
+  connector.set_data_tables({&unregistered, &registered});
+
+  std::vector<uint64_t> pushed;
+  connector.PushData([&](uint32_t table_id, types::TabletID,
+                         std::unique_ptr<types::ColumnWrapperRecordBatch>) -> Status {
+    if (table_id == kUnregisteredTableId) {
+      return error::InvalidArgument("Table_id $0 doesn't exist.", table_id);
+    }
+    pushed.push_back(table_id);
+    return Status::OK();
+  });
+
+  EXPECT_EQ(pushed, std::vector<uint64_t>{kRegisteredTableId});
+}
+
 TEST(SourceConnectorTest, DefersPushUntilTableReadyWithoutDroppingRecords) {
   constexpr uint64_t kDynamicTableId = 24;
   DataTable dynamic_table(kDynamicTableId, kTableA);

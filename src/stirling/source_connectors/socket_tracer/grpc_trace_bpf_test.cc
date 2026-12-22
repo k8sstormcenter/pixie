@@ -16,19 +16,24 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <chrono>
 #include <filesystem>
+#include <string>
 #include <thread>
+
+#include <absl/strings/escaping.h>
+#include <gmock/gmock.h>
+#include <grpcpp/grpcpp.h>
+#include <gtest/gtest.h>
 
 #include "src/common/exec/subprocess.h"
 #include "src/common/system/kernel_version.h"
 #include "src/common/system/proc_pid_path.h"
 #include "src/common/testing/testing.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/http/credentials.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/grpc.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/testing/greeter_server.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/testing/proto/greet.grpc.pb.h"
@@ -47,6 +52,7 @@ using ::px::types::ColumnWrapperRecordBatch;
 using ::testing::AllOf;
 using ::testing::AnyOf;
 using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::StrEq;
 
 StatusOr<md::UPID> ToUPID(uint32_t pid) {
@@ -62,7 +68,7 @@ class GRPCServer {
 
   GRPCServer() = default;
 
-  void LaunchServer(std::string go_version, bool use_https) {
+  void LaunchServer(std::string go_version, bool use_https, bool use_creds) {
     std::string server_path = absl::Substitute(kServerPath, go_version);
     server_path = px::testing::BazelRunfilePath(server_path).string();
     CHECK(fs::Exists(server_path));
@@ -71,14 +77,15 @@ class GRPCServer {
     // Let server pick random port in order avoid conflicting.
     const std::string port_flag = "--port=0";
 
-    PX_CHECK_OK(s_.Start({server_path, https_flag, port_flag}));
+    const std::string creds_flag = use_creds ? "--creds=true" : "--creds=false";
+    PX_CHECK_OK(s_.Start({server_path, https_flag, port_flag, creds_flag}));
     LOG(INFO) << "Server PID: " << s_.child_pid();
 
-    // Give some time for the server to start up.
-    sleep(2);
-
     std::string port_str;
-    PX_CHECK_OK(s_.Stdout(&port_str));
+    for (int i = 0; i < 30 && port_str.empty(); ++i) {
+      sleep(1);
+      PX_CHECK_OK(s_.Stdout(&port_str));
+    }
     CHECK(absl::SimpleAtoi(port_str, &port_));
     CHECK_NE(0, port_);
   }
@@ -118,6 +125,7 @@ struct TestParams {
   std::string go_version;
   bool use_compression;
   bool use_https;
+  bool use_creds = false;
 };
 
 using TestFixture = testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false>;
@@ -140,7 +148,7 @@ TEST_P(GRPCTraceTest, CaptureRPCTraceRecord) {
   auto params = GetParam();
 
   PX_SET_FOR_SCOPE(FLAGS_socket_tracer_enable_http2_gzip, params.use_compression);
-  server_.LaunchServer(params.go_version, params.use_https);
+  server_.LaunchServer(params.go_version, params.use_https, params.use_creds);
 
   // Deploy uprobes on the newly launched server.
   RefreshContext(/* blocking_deploy_uprobes */ true);
@@ -183,6 +191,8 @@ TEST_P(GRPCTraceTest, CaptureRPCTraceRecord) {
   EXPECT_EQ(static_cast<uint64_t>(HTTPContentType::kGRPC),
             rb[kHTTPContentTypeIdx]->Get<types::Int64Value>(idx).val);
 
+  EXPECT_EQ(rb[kHTTPReqBodyIdx]->Get<types::StringValue>(idx).string(),
+            "1 {\n  10: 105\n  15: 105\n  12: 0x7362614c\n}");
   EXPECT_EQ(rb[kHTTPRespBodyIdx]->Get<types::StringValue>(idx).string(), R"(1: "Hello PixieLabs")");
 }
 
@@ -192,7 +202,108 @@ INSTANTIATE_TEST_SUITE_P(SecurityModeTest, GRPCTraceTest,
                              // our knowledge, and to minimize test size to reduce flakiness.
                              TestParams{"1_23", true, true}, TestParams{"1_23", true, false},
                              TestParams{"1_24", true, true}, TestParams{"1_24", true, false},
-                             TestParams{"boringcrypto", true, true}));
+                             TestParams{"boringcrypto", true, true},
+                             TestParams{"1_24", true, true, true}));
+
+class GRPCTraceHeaderCapTest : public TestFixture {
+ protected:
+  void TearDown() override {
+    TestFixture::TearDown();
+    server_.s_.Kill();
+    CHECK_EQ(9, server_.s_.Wait()) << "Server should have been killed.";
+  }
+
+  GRPCServer server_;
+};
+
+TEST_F(GRPCTraceHeaderCapTest, LargeHeaderArrivesInFullAndOversizedTokenHasNoPrefixHash) {
+  server_.LaunchServer("1_24", /*use_https=*/false, /*use_creds=*/false);
+  RefreshContext(/* blocking_deploy_uprobes */ true);
+  StartTransferDataThread();
+
+  auto channel = ::grpc::CreateChannel(absl::StrCat("localhost:", server_.port()),
+                                       ::grpc::InsecureChannelCredentials());
+  auto stub = protocols::http2::testing::Greeter::NewStub(channel);
+
+  // 1) >= 1 KiB non-credential header + >= 1 KiB ServiceAccount-sized Bearer JWT (<= 2048B).
+  const std::string kLargeCustomVal(1200, 'v');
+  const std::string jwt_payload = absl::StrCat(
+      R"({"iss":"https://kubernetes.default.svc","sub":"system:serviceaccount:ns:pod-sa",)",
+      R"("kubernetes.io":{"namespace":"ns","pod":{"name":"pod-1","uid":"uid-1"}},)",
+      R"("pad":")", std::string(550, 'p'), R"("})");
+  const std::string jwt_sig = absl::WebSafeBase64Escape(std::string(256, 's'));
+  const std::string jwt_token =
+      absl::StrCat(absl::WebSafeBase64Escape(R"({"alg":"RS256","kid":"k1"})"), ".",
+                   absl::WebSafeBase64Escape(jwt_payload), ".", jwt_sig);
+  ASSERT_GT(jwt_token.size(), 1024U);
+  ASSERT_LE(7U + jwt_token.size(), 2048U);
+
+  {
+    ::grpc::ClientContext ctx;
+    ctx.AddMetadata("x-large-header", kLargeCustomVal);
+    ctx.AddMetadata("authorization", absl::StrCat("Bearer ", jwt_token));
+    protocols::http2::testing::HelloRequest req;
+    req.set_name("LargeHeader");
+    protocols::http2::testing::HelloReply reply;
+    ASSERT_TRUE(stub->SayHello(&ctx, req, &reply).ok());
+  }
+
+  // 2) > 2048B header values: non-credential gets explicit truncation marker,
+  //    and credential header emits <cred:truncated> with NO prefix sha256 fingerprint.
+  const std::string kOversizedCustomVal(2300, 'z');
+  const std::string kOversizedSecret(2300, 'q');
+  {
+    ::grpc::ClientContext ctx;
+    ctx.AddMetadata("x-oversized-header", kOversizedCustomVal);
+    ctx.AddMetadata("authorization", absl::StrCat("Bearer ", kOversizedSecret));
+    protocols::http2::testing::HelloRequest req;
+    req.set_name("OversizedHeader");
+    protocols::http2::testing::HelloReply reply;
+    ASSERT_TRUE(stub->SayHello(&ctx, req, &reply).ok());
+  }
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  StopTransferDataThread();
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kHTTPTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& rb, tablets);
+  const std::vector<size_t> indices = FindRecordIdxMatchesPID(rb, kHTTPUPIDIdx, server_.pid());
+  ASSERT_GE(indices.size(), 2U);
+
+  std::vector<std::string> req_headers_list;
+  for (size_t idx : indices) {
+    req_headers_list.push_back(std::string(rb[kHTTPReqHeadersIdx]->Get<types::StringValue>(idx)));
+  }
+
+  const std::string expected_full_auth =
+      absl::StrCat("Bearer <cred:sha256=", protocols::http::CredentialFingerprint(jwt_token),
+                   R"( jwt={\"alg\":\"RS256\",\"iss\":\"https://kubernetes.default.svc\",)"
+                   R"(\"sub\":\"system:serviceaccount:ns:pod-sa\",)"
+                   R"(\"kubernetes.io\":{\"namespace\":\"ns\",)"
+                   R"(\"pod\":{\"name\":\"pod-1\",\"uid\":\"uid-1\"}}}>)");
+
+  bool saw_large = false;
+  bool saw_oversized = false;
+  for (const std::string& hdrs : req_headers_list) {
+    if (absl::StrContains(hdrs, "x-large-header")) {
+      saw_large = true;
+      EXPECT_THAT(hdrs, HasSubstr(absl::StrCat(R"("x-large-header":")", kLargeCustomVal, R"(")")));
+      EXPECT_THAT(hdrs, HasSubstr(expected_full_auth));
+      EXPECT_THAT(hdrs, Not(HasSubstr(jwt_sig)));
+    }
+    if (absl::StrContains(hdrs, "x-oversized-header")) {
+      saw_oversized = true;
+      EXPECT_THAT(hdrs, HasSubstr(absl::StrCat(R"("x-oversized-header":")",
+                                               kOversizedCustomVal.substr(0, 2048),
+                                               R"(... [TRUNCATED]")")));
+      EXPECT_THAT(hdrs, HasSubstr(R"("authorization":"Bearer <cred:truncated>")"));
+      EXPECT_THAT(hdrs, Not(HasSubstr("sha256=")));
+      EXPECT_THAT(hdrs, Not(HasSubstr(kOversizedSecret.substr(0, 32))));
+    }
+  }
+  EXPECT_TRUE(saw_large);
+  EXPECT_TRUE(saw_oversized);
+}
 
 class PyGRPCTraceTest : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {
  protected:
@@ -202,6 +313,20 @@ class PyGRPCTraceTest : public testing::SocketTraceBPFTestFixture</* TClientSide
 
     // This enables uprobe attachment after stirling has started running.
     FLAGS_stirling_rescan_for_dlopen = true;
+  }
+
+  void WaitForGrpcCProbes(uint32_t pid) {
+    auto versions =
+        bpf_tools::WrappedBCCMap<uint32_t, uint64_t>::Create(&source_->BCC(), "grpc_c_versions");
+    for (int i = 0; i < 1200; ++i) {
+      if (versions->GetValue(pid).ok()) {
+        std::this_thread::sleep_for(kTransferDataPeriod);
+        LOG(INFO) << absl::Substitute("gRPC C probes for pid $0 after $1 ms", pid, 50 * i);
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    FAIL() << "No gRPC C probes for pid " << pid;
   }
 };
 
@@ -226,6 +351,7 @@ TEST_F(PyGRPCTraceTest, VerifyTraceRecords) {
   // First start the server so the process can be detected by socket tracer.
   PX_CHECK_OK(server.Run(std::chrono::seconds{60}, /*options*/ {},
                          /*args*/ {"python", "helloworld/greeter_server.py"}));
+  WaitForGrpcCProbes(server.process_pid());
   PX_CHECK_OK(
       client.Run(std::chrono::seconds{60},
                  /*options*/ {absl::Substitute("--network=container:$0", server.container_name())},

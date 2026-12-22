@@ -23,6 +23,10 @@
 
 // Must be a power of two, otherwise masking will break.
 #define HEADER_FIELD_STR_SIZE 128
+#define HEADER_FIELD_VALUE_STR_SIZE 2048
+// One sentinel byte beyond HEADER_FIELD_VALUE_STR_SIZE lets userspace detect
+// values exceeding 2048 bytes without adding BPF instructions in unrolled loops.
+#define HEADER_FIELD_VALUE_BUF_SIZE (HEADER_FIELD_VALUE_STR_SIZE + 1)
 #define MAX_DATA_SIZE 16384
 
 // These checks are here for compatibility with BPF_LEN_CAP.
@@ -33,6 +37,11 @@ static_assert((MAX_DATA_SIZE & (MAX_DATA_SIZE - 1)) == 0, "MAX_DATA_SIZE must be
 struct header_field_t {
   uint32_t size;
   char msg[HEADER_FIELD_STR_SIZE];
+};
+
+struct header_value_field_t {
+  uint32_t size;
+  char msg[HEADER_FIELD_VALUE_BUF_SIZE];
 };
 
 enum http2_probe_type_t {
@@ -47,6 +56,11 @@ enum http2_probe_type_t {
   k_probe_http_http2Framer_check_frame_order,
   k_probe_http2_framer_write_data,
   k_probe_http_http2Framer_write_data,
+  k_probe_http2_framer_read_frame_for_header,
+  k_probe_http_http2Framer_read_frame_for_header,
+  k_probe_grpc_framer_write_data,
+  k_probe_http2_client_handle_data,
+  k_probe_http2_server_handle_data,
   k_probe_type_other,
 };
 
@@ -65,6 +79,8 @@ struct go_grpc_event_attr_t {
   struct conn_id_t conn_id;
   uint32_t stream_id;
   bool end_stream;
+  bool ssl;
+  enum ssl_source_t ssl_source;
 };
 
 struct go_grpc_http2_header_event_t {
@@ -72,7 +88,7 @@ struct go_grpc_http2_header_event_t {
   struct go_grpc_event_attr_t attr;
 
   struct header_field_t name;
-  struct header_field_t value;
+  struct header_value_field_t value;
 };
 
 struct go_grpc_data_event_t {

@@ -18,10 +18,12 @@
 
 #pragma once
 
+#include <chrono>
 #include <fstream>
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -52,7 +54,10 @@
 #include "src/stirling/utils/proc_tracker.h"
 
 DECLARE_uint32(stirling_conn_stats_sampling_ratio);
+DECLARE_int32(stirling_conn_stats_unattributed_hold_s);
+DECLARE_int32(stirling_conn_stats_unattributed_max);
 DECLARE_bool(stirling_enable_periodic_bpf_map_cleanup);
+DECLARE_bool(stirling_deploy_uprobes_on_host_processes);
 DECLARE_int32(test_only_socket_trace_target_pid);
 DECLARE_string(socket_trace_data_events_output_path);
 DECLARE_int32(stirling_enable_http_tracing);
@@ -67,6 +72,7 @@ DECLARE_int32(stirling_enable_mux_tracing);
 DECLARE_int32(stirling_enable_amqp_tracing);
 DECLARE_int32(stirling_enable_mongodb_tracing);
 DECLARE_int32(stirling_enable_tls_tracing);
+DECLARE_int32(stirling_enable_websocket_tracing);
 DECLARE_bool(stirling_disable_self_tracing);
 DECLARE_string(stirling_role_to_trace);
 
@@ -96,11 +102,13 @@ class SocketTraceConnector : public BCCSourceConnector {
  public:
   static constexpr std::string_view kName = "socket_tracer";
   // PROTOCOL_LIST
-  static constexpr auto kTables = MakeArray(
-      kConnStatsTable, kHTTPTable, kMySQLTable, kCQLTable, kPGSQLTable, kDNSTable, kRedisTable,
-      kNATSTable, kKafkaTable, kMuxTable, kAMQPTable, kMongoDBTable, kTLSTable);
+  static constexpr auto kTables =
+      MakeArray(kConnStatsTable, kHTTPTable, kMySQLTable, kCQLTable, kPGSQLTable, kDNSTable,
+                kRedisTable, kNATSTable, kKafkaTable, kMuxTable, kAMQPTable, kMongoDBTable,
+                kTLSTable, kWebSocketTable, kConnectionsTable);
 
   static constexpr uint32_t kConnStatsTableNum = TableNum(kTables, kConnStatsTable);
+  static constexpr uint32_t kConnectionsTableNum = TableNum(kTables, kConnectionsTable);
   static constexpr uint32_t kHTTPTableNum = TableNum(kTables, kHTTPTable);
   static constexpr uint32_t kMySQLTableNum = TableNum(kTables, kMySQLTable);
   static constexpr uint32_t kCQLTableNum = TableNum(kTables, kCQLTable);
@@ -113,6 +121,7 @@ class SocketTraceConnector : public BCCSourceConnector {
   static constexpr uint32_t kAMQPTableNum = TableNum(kTables, kAMQPTable);
   static constexpr uint32_t kMongoDBTableNum = TableNum(kTables, kMongoDBTable);
   static constexpr uint32_t kTLSTableNum = TableNum(kTables, kTLSTable);
+  static constexpr uint32_t kWebSocketTableNum = TableNum(kTables, kWebSocketTable);
 
   static constexpr auto kSamplingPeriod = std::chrono::milliseconds{200};
   // TODO(yzhao): This is not used right now. Eventually use this to control data push frequency.
@@ -218,7 +227,9 @@ class SocketTraceConnector : public BCCSourceConnector {
 
   template <typename TProtocolTraits>
   size_t TransferStream(ConnectorContext* ctx, ConnTracker* tracker, DataTable* data_table);
-  void TransferConnStats(ConnectorContext* ctx, DataTable* data_table);
+  void TransferHandshake(ConnectorContext* ctx, ConnTracker* tracker, DataTable* data_table);
+  void TransferConnStats(ConnectorContext* ctx, DataTable* data_table,
+                         DataTable* connections_table);
 
   void set_iteration_time(std::chrono::time_point<std::chrono::steady_clock> time) {
     DCHECK(time >= iteration_time_);
@@ -233,6 +244,8 @@ class SocketTraceConnector : public BCCSourceConnector {
                             TRecordType record, DataTable* data_table);
 
   std::thread RunDeployUProbesThread(const absl::flat_hash_set<md::UPID>& pids);
+
+  absl::flat_hash_set<md::UPID> UProbeTargetUPIDs(ConnectorContext* ctx);
 
   // Setups output file stream object writing to the input file path.
   void SetupOutput(const std::filesystem::path& file);
@@ -253,6 +266,10 @@ class SocketTraceConnector : public BCCSourceConnector {
   absl::flat_hash_set<int> pids_to_trace_disable_;
 
   std::function<std::chrono::steady_clock::time_point()> now_fn_ = std::chrono::steady_clock::now;
+
+  static constexpr std::chrono::seconds kHostUPIDsRefreshPeriod{10};
+  absl::flat_hash_set<md::UPID> host_upids_;
+  std::optional<std::chrono::steady_clock::time_point> host_upids_refresh_time_;
 
   struct TransferSpec {
     // TODO(yzhao): Enabling protocol is essentially equivalent to subscribing to DataTable. They
@@ -322,7 +339,16 @@ class SocketTraceConnector : public BCCSourceConnector {
     kPollSocketDataEventSize,
 
     kDroppedSocketDataEvent,
+
+    // conn_stats of processes no metadata scan saw (lived between two scans).
+    kConnStatsUnattributedHeld,      // held, waiting for the container to be known from the exit
+    kConnStatsUnattributedExported,  // exported once the container was known
+    kConnStatsUnattributedDropped,   // dropped: the container did not become known in time
+    kConnStatsUnattributedOverCap,   // dropped at once: too many held already
   };
+
+  // Number of conn_stats keys currently held (see kConnStatsUnattributedHeld).
+  size_t num_unattributed_conn_stats_ = 0;
 
   utils::StatCounter<StatKey> stats_;
 

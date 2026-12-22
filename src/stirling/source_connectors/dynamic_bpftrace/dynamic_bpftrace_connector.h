@@ -20,7 +20,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,7 +30,6 @@
 #include "src/stirling/source_connectors/dynamic_tracer/dynamic_tracing/ir/logicalpb/logical.pb.h"
 
 DECLARE_int64(stirling_dynamic_bpftrace_max_events_per_min);
-DECLARE_string(stirling_dynamic_bpftrace_table_max_events_per_min);
 
 namespace px {
 namespace stirling {
@@ -69,7 +67,6 @@ class DynamicBPFTraceConnector : public SourceConnector {
 
  private:
   void HandleEvent(uint8_t* data);
-  int64_t EffectiveMaxEventsPerMin();
 
   std::string name_;
   std::string table_name_;
@@ -77,9 +74,6 @@ class DynamicBPFTraceConnector : public SourceConnector {
   std::unique_ptr<bpf_tools::BPFTraceWrapper> bpftrace_;
   prometheus::Counter& events_throttled_counter_;
 
-  bool table_overrides_initialized_ = false;
-  std::string cached_table_overrides_spec_;
-  std::optional<int64_t> cached_table_max_events_per_min_;
   uint64_t rate_window_start_ns_ = 0;
   uint64_t events_in_window_ = 0;
   uint64_t throttled_events_total_ = 0;

@@ -62,6 +62,14 @@ pl_cc_test(
     ],
 )
 
+pl_cc_test(
+    name = "probe_cleaner_test",
+    srcs = ["probe_cleaner_test.cc"],
+    deps = [
+        ":cc_library",
+    ],
+)
+
 pl_cc_bpf_test(
     name = "bcc_wrapper_bpf_test",
     srcs = ["bcc_wrapper_bpf_test.cc"],

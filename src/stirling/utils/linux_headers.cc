@@ -138,6 +138,8 @@ Status GenAutoConf(const std::filesystem::path& linux_headers_base,
   // "s/^CONFIG/#define CONFIG/g"
   std::string line;
   bool has_base_small = false;
+  bool has_x86_5level = false;
+  bool pgtable_levels_5 = false;
   while (std::getline(fin, line)) {
     if (!absl::StartsWith(line, "CONFIG_")) {
       continue;
@@ -145,6 +147,14 @@ Status GenAutoConf(const std::filesystem::path& linux_headers_base,
 
     if (absl::StartsWith(line, "CONFIG_BASE_SMALL=")) {
       has_base_small = true;
+    }
+
+    if (absl::StartsWith(line, "CONFIG_X86_5LEVEL=")) {
+      has_x86_5level = true;
+    }
+
+    if (line == "CONFIG_PGTABLE_LEVELS=5") {
+      pgtable_levels_5 = true;
     }
 
     // While scanning, look for HZ value.
@@ -169,6 +179,13 @@ Status GenAutoConf(const std::filesystem::path& linux_headers_base,
   // evaluate CONFIG_BASE_SMALL directly in arithmetic/ternary macros (e.g. linux/xarray.h).
   if (!has_base_small) {
     fout << "#ifndef CONFIG_BASE_SMALL\n#define CONFIG_BASE_SMALL 0\n#endif\n";
+  }
+
+  // Linux 6.14+ removed CONFIG_X86_5LEVEL from Kconfig while keeping
+  // CONFIG_PGTABLE_LEVELS=5. Packaged 6.1.x x86_64 headers gate P4D_SHIFT and
+  // PTRS_PER_P4D on CONFIG_X86_5LEVEL while using them under CONFIG_PGTABLE_LEVELS > 4.
+  if (pgtable_levels_5 && !has_x86_5level) {
+    fout << "#ifndef CONFIG_X86_5LEVEL\n#define CONFIG_X86_5LEVEL 1\n#endif\n";
   }
 
   return Status::OK();

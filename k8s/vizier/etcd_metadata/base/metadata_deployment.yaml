@@ -5,6 +5,8 @@ metadata:
   name: vizier-metadata
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       name: vizier-metadata

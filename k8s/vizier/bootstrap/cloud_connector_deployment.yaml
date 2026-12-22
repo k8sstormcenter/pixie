@@ -5,6 +5,8 @@ metadata:
   name: vizier-cloud-connector
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       name: vizier-cloud-connector

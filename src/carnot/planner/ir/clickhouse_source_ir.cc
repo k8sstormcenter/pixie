@@ -324,8 +324,8 @@ Status ClickHouseSourceIR::ResolveType(CompilerState* compiler_state) {
     existing_relation = true;
   } else {
     return CreateIRNodeError(
-        "Table '$0' not found in relation_map and failed to infer from ClickHouse: $1",
-        table_name_, relation_or.status().msg());
+        "Table '$0' not found in relation_map and failed to infer from ClickHouse: $1", table_name_,
+        relation_or.status().msg());
   }
   auto full_table_type = TableType::Create(table_relation);
   if (select_all()) {

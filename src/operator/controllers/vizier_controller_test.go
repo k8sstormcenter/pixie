@@ -152,75 +152,43 @@ func TestVizierReconciler_DeleteStopsMonitorBeforeDeleteVizier(t *testing.T) {
 	assert.Equal(t, v1alpha1.ReconciliationPhaseNone, fc.vizier.Status.ReconciliationPhase)
 }
 
-func TestVizierReconciler_RecreatedCRRunsCreateEvenWhenVizierPhaseStamped(t *testing.T) {
-	for _, stampedPhase := range []v1alpha1.VizierPhase{
-		v1alpha1.VizierPhaseDisconnected,
-		v1alpha1.VizierPhaseUnhealthy,
-	} {
-		t.Run(string(stampedPhase), func(t *testing.T) {
-			fc := &fakeVizierClient{
-				vizier: &v1alpha1.Vizier{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "pixie",
-						Namespace: "pl",
-						UID:       "uid-new",
-					},
-					Spec: v1alpha1.VizierSpec{
-						Version: "0.14.0",
-					},
-					Status: v1alpha1.VizierStatus{
-						VizierPhase:         stampedPhase,
-						ReconciliationPhase: v1alpha1.ReconciliationPhaseNone,
-					},
-				},
-			}
-
-			staleCtx, staleCancel := context.WithCancel(context.Background())
-			defer staleCancel()
-			staleMonitor := &VizierMonitor{
-				ctx:         staleCtx,
-				cancel:      staleCancel,
-				namespace:   "pl",
-				expectedUID: "uid-old",
-			}
-
-			createCalled := false
-			staleMonitorStoppedBeforeCreate := false
-			updateDeployCalled := false
-
-			var r *VizierReconciler
-			r = &VizierReconciler{
-				Client:  fc,
-				monitor: staleMonitor,
-				createFn: func(ctx context.Context, req ctrl.Request, vz *v1alpha1.Vizier) error {
-					createCalled = true
-					staleMonitorStoppedBeforeCreate = (r.monitor == nil && staleCtx.Err() == context.Canceled)
-					return nil
-				},
-				deployFn: func(ctx context.Context, req ctrl.Request, vz *v1alpha1.Vizier, update bool) error {
-					if update {
-						updateDeployCalled = true
-					}
-					return nil
-				},
-			}
-
-			req := ctrl.Request{NamespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}}
-			_, err := r.Reconcile(context.Background(), req)
-			require.NoError(t, err)
-			assert.True(t, createCalled)
-			assert.True(t, staleMonitorStoppedBeforeCreate)
-			assert.False(t, updateDeployCalled)
-		})
-	}
-}
-
-func TestReconcile_DoesNotRecreateWhenVizierPhaseAlreadySet(t *testing.T) {
-	for _, existingPhase := range []v1alpha1.VizierPhase{
+func TestReconcile_ExistingInstallStatesNeverRecreate(t *testing.T) {
+	nonNoneVizierPhases := []v1alpha1.VizierPhase{
 		v1alpha1.VizierPhaseHealthy,
+		v1alpha1.VizierPhaseUpdating,
+		v1alpha1.VizierPhaseUnhealthy,
 		v1alpha1.VizierPhaseDisconnected,
-	} {
-		t.Run(string(existingPhase), func(t *testing.T) {
+		v1alpha1.VizierPhaseDegraded,
+	}
+	allReconPhases := []v1alpha1.ReconciliationPhase{
+		v1alpha1.ReconciliationPhaseNone,
+		v1alpha1.ReconciliationPhaseReady,
+		v1alpha1.ReconciliationPhaseUpdating,
+		v1alpha1.ReconciliationPhaseFailed,
+	}
+	nonNoneReconPhases := []v1alpha1.ReconciliationPhase{
+		v1alpha1.ReconciliationPhaseReady,
+		v1alpha1.ReconciliationPhaseUpdating,
+		v1alpha1.ReconciliationPhaseFailed,
+	}
+
+	type testCase struct {
+		vzPhase    v1alpha1.VizierPhase
+		reconPhase v1alpha1.ReconciliationPhase
+	}
+	var cases []testCase
+	for _, vp := range nonNoneVizierPhases {
+		for _, rp := range allReconPhases {
+			cases = append(cases, testCase{vzPhase: vp, reconPhase: rp})
+		}
+	}
+	for _, rp := range nonNoneReconPhases {
+		cases = append(cases, testCase{vzPhase: v1alpha1.VizierPhaseNone, reconPhase: rp})
+	}
+
+	for _, tc := range cases {
+		name := fmt.Sprintf("vizier=%s/recon=%s", tc.vzPhase, tc.reconPhase)
+		t.Run(name, func(t *testing.T) {
 			vz := &v1alpha1.Vizier{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "pixie",
@@ -231,8 +199,8 @@ func TestReconcile_DoesNotRecreateWhenVizierPhaseAlreadySet(t *testing.T) {
 					Version: "0.14.0",
 				},
 				Status: v1alpha1.VizierStatus{
-					VizierPhase:         existingPhase,
-					ReconciliationPhase: v1alpha1.ReconciliationPhaseNone,
+					VizierPhase:         tc.vzPhase,
+					ReconciliationPhase: tc.reconPhase,
 				},
 			}
 			checksum, err := getSpecChecksum(vz)
@@ -269,7 +237,7 @@ func TestReconcile_DoesNotRecreateWhenVizierPhaseAlreadySet(t *testing.T) {
 	}
 }
 
-func TestVizierReconciler_MissingCoreResourcesTriggersBootstrap(t *testing.T) {
+func TestVizierReconciler_MissingCoreResourcesTriggersSurgicalRepair(t *testing.T) {
 	cloudCfg := &v1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: cloudConfigMapName, Namespace: "pl"},
 	}
@@ -281,29 +249,39 @@ func TestVizierReconciler_MissingCoreResourcesTriggersBootstrap(t *testing.T) {
 	}
 
 	tests := []struct {
-		name               string
-		objects            []runtime.Object
-		expectDeployCalled bool
+		name                 string
+		objects              []runtime.Object
+		expectRepairCalled   bool
+		expectMissingConfigs bool
+		expectMissingCerts   bool
 	}{
 		{
-			name:               "all core configs and secrets present skips matching checksum",
-			objects:            []runtime.Object{cloudCfg, clusterSec, tlsSec},
-			expectDeployCalled: false,
+			name:                 "all core configs and secrets present skips matching checksum",
+			objects:              []runtime.Object{cloudCfg, clusterSec, tlsSec},
+			expectRepairCalled:   false,
+			expectMissingConfigs: false,
+			expectMissingCerts:   false,
 		},
 		{
-			name:               "missing pl-cloud-config forces reconciliation",
-			objects:            []runtime.Object{clusterSec, tlsSec},
-			expectDeployCalled: true,
+			name:                 "missing pl-cloud-config triggers config-only surgical repair",
+			objects:              []runtime.Object{clusterSec, tlsSec},
+			expectRepairCalled:   true,
+			expectMissingConfigs: true,
+			expectMissingCerts:   false,
 		},
 		{
-			name:               "missing pl-cluster-secrets forces reconciliation",
-			objects:            []runtime.Object{cloudCfg, tlsSec},
-			expectDeployCalled: true,
+			name:                 "missing pl-cluster-secrets triggers config-only surgical repair",
+			objects:              []runtime.Object{cloudCfg, tlsSec},
+			expectRepairCalled:   true,
+			expectMissingConfigs: true,
+			expectMissingCerts:   false,
 		},
 		{
-			name:               "missing service-tls-certs forces reconciliation",
-			objects:            []runtime.Object{cloudCfg, clusterSec},
-			expectDeployCalled: true,
+			name:                 "missing service-tls-certs triggers cert-only surgical repair",
+			objects:              []runtime.Object{cloudCfg, clusterSec},
+			expectRepairCalled:   true,
+			expectMissingConfigs: false,
+			expectMissingCerts:   true,
 		},
 	}
 
@@ -326,6 +304,8 @@ func TestVizierReconciler_MissingCoreResourcesTriggersBootstrap(t *testing.T) {
 			vz.Status.Checksum = checksum
 
 			deployCalled := false
+			repairCalled := false
+			var gotMissingConfigs, gotMissingCerts bool
 			r := &VizierReconciler{
 				Client:       &fakeVizierClient{vizier: vz},
 				k8sClientset: testclient.NewSimpleClientset(tc.objects...),
@@ -333,12 +313,21 @@ func TestVizierReconciler_MissingCoreResourcesTriggersBootstrap(t *testing.T) {
 					deployCalled = true
 					return nil
 				},
+				repairCoreFn: func(ctx context.Context, ns string, vz *v1alpha1.Vizier, missingConfigs, missingCerts bool) error {
+					repairCalled = true
+					gotMissingConfigs = missingConfigs
+					gotMissingCerts = missingCerts
+					return nil
+				},
 			}
 
 			req := ctrl.Request{NamespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}}
 			err = r.updateVizier(context.Background(), req, vz)
 			require.NoError(t, err)
-			assert.Equal(t, tc.expectDeployCalled, deployCalled)
+			assert.False(t, deployCalled, "matching checksum must never trigger full deployVizier")
+			assert.Equal(t, tc.expectRepairCalled, repairCalled)
+			assert.Equal(t, tc.expectMissingConfigs, gotMissingConfigs)
+			assert.Equal(t, tc.expectMissingCerts, gotMissingCerts)
 		})
 	}
 }
@@ -398,145 +387,94 @@ func TestDeployCerts_PreservesExistingJWTSigningKey(t *testing.T) {
 	})
 }
 
-func TestVizierDataPlanePodPredicate(t *testing.T) {
-	pred := vizierDataPlanePodPredicate()
+func TestCoreResourceDeletePredicate(t *testing.T) {
+	pred := coreResourceDeletePredicate()
 
-	pemPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "vizier-pem-1", Labels: map[string]string{"app": "pl-monitoring", "name": vizierPemLabel}}}
-	qbPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "vizier-query-broker-1", Labels: map[string]string{"app": "pl-monitoring", "name": vizierQueryBrokerLabel}}}
-	metadataPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "vizier-metadata-0", Labels: map[string]string{"app": "pl-monitoring", "name": vizierMetadataLabel}}}
-	otherPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "clickhouse-0", Labels: map[string]string{"app": "clickhouse"}}}
-	unlabeledPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "misc"}}
+	cloudCfg := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: cloudConfigMapName, Namespace: "pl"}}
+	otherCfg := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "other-cm", Namespace: "pl"}}
+	clusterSec := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: clusterSecretsName, Namespace: "pl"}}
+	tlsSec := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: serviceTLSCertsSecret, Namespace: "pl"}}
+	otherSec := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "other-secret", Namespace: "pl"}}
 
-	assert.True(t, pred.Create(event.CreateEvent{Object: pemPod}))
-	assert.True(t, pred.Create(event.CreateEvent{Object: qbPod}))
-	assert.False(t, pred.Create(event.CreateEvent{Object: metadataPod}))
-	assert.False(t, pred.Create(event.CreateEvent{Object: otherPod}))
-	assert.False(t, pred.Create(event.CreateEvent{Object: unlabeledPod}))
-	assert.False(t, pred.Generic(event.GenericEvent{Object: pemPod}))
-}
+	// Create, Update, and Generic must always return false even for core resources.
+	for _, obj := range []client.Object{cloudCfg, clusterSec, tlsSec} {
+		assert.False(t, pred.Create(event.CreateEvent{Object: obj}))
+		assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: obj, ObjectNew: obj}))
+		assert.False(t, pred.Generic(event.GenericEvent{Object: obj}))
+	}
 
-func TestPodWatch_50StatusUpdatesWithoutReadyFlipCauseZeroDeploys(t *testing.T) {
+	// Delete returns false for unrelated ConfigMaps and Secrets.
+	assert.False(t, pred.Delete(event.DeleteEvent{Object: otherCfg}))
+	assert.False(t, pred.Delete(event.DeleteEvent{Object: otherSec}))
+
+	// Delete returns true only for the 3 core Vizier objects.
+	assert.True(t, pred.Delete(event.DeleteEvent{Object: cloudCfg}))
+	assert.True(t, pred.Delete(event.DeleteEvent{Object: clusterSec}))
+	assert.True(t, pred.Delete(event.DeleteEvent{Object: tlsSec}))
+
+	// Verify mapCoreResourceDeleteToRequests enqueues Vizier CRs in the same namespace.
 	scheme := runtime.NewScheme()
 	require.NoError(t, v1alpha1.AddToScheme(scheme))
-	require.NoError(t, v1.AddToScheme(scheme))
-
 	vz := &v1alpha1.Vizier{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pixie",
-			Namespace: "pl",
-			UID:       "uid-1",
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl"},
 	}
-	pemPod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "vizier-pem-1",
-			Namespace:       "pl",
-			ResourceVersion: "1",
-			Labels:          map[string]string{"app": "pl-monitoring", "name": vizierPemLabel},
-		},
-		Status: v1.PodStatus{
-			Conditions: []v1.PodCondition{
-				{Type: v1.PodReady, Status: v1.ConditionFalse},
-				{Type: v1.PodScheduled, Status: v1.ConditionTrue},
-				{Type: v1.ContainersReady, Status: v1.ConditionFalse},
-			},
-			ContainerStatuses: []v1.ContainerStatus{
-				{Name: "pem", RestartCount: 0},
-			},
-		},
+	otherVZ := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "other-ns"},
 	}
-	qbPod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "vizier-query-broker-1",
-			Namespace:       "pl",
-			ResourceVersion: "1",
-			Labels:          map[string]string{"app": "pl-monitoring", "name": vizierQueryBrokerLabel},
-		},
-		Status: v1.PodStatus{
-			Conditions: []v1.PodCondition{
-				{Type: v1.PodReady, Status: v1.ConditionFalse},
-				{Type: v1.PodScheduled, Status: v1.ConditionTrue},
-				{Type: v1.ContainersReady, Status: v1.ConditionFalse},
-			},
-			ContainerStatuses: []v1.ContainerStatus{
-				{Name: "query-broker", RestartCount: 0},
-			},
-		},
-	}
-
-	c := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(vz, pemPod, qbPod).
-		Build()
-
-	deployCalls := 0
-	createCalls := 0
 	r := &VizierReconciler{
-		Client: c,
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(vz, otherVZ).Build(),
 		Scheme: scheme,
-		createFn: func(ctx context.Context, req ctrl.Request, vz *v1alpha1.Vizier) error {
-			createCalls++
-			return nil
+	}
+	reqs := r.mapCoreResourceDeleteToRequests(cloudCfg)
+	require.Len(t, reqs, 1)
+	assert.Equal(t, k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}, reqs[0].NamespacedName)
+}
+
+func TestUpdateVizier_TransientDeployErrorDoesNotLockOutRetry(t *testing.T) {
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl", UID: "uid-1"},
+		Spec:       v1alpha1.VizierSpec{Version: "0.14.21"},
+		Status: v1alpha1.VizierStatus{
+			VizierPhase:         v1alpha1.VizierPhaseHealthy,
+			ReconciliationPhase: v1alpha1.ReconciliationPhaseUpdating,
+			Checksum:            []byte("old-checksum"),
 		},
-		deployFn: func(ctx context.Context, req ctrl.Request, vz *v1alpha1.Vizier, update bool) error {
-			deployCalls++
-			return nil
+	}
+
+	k8sClient := &fakeVizierClient{vizier: vz}
+	attempts := 0
+	r := &VizierReconciler{
+		Client: k8sClient,
+		deployFn: func(ctx context.Context, req ctrl.Request, cur *v1alpha1.Vizier, update bool) error {
+			attempts++
+			if attempts == 1 {
+				return fmt.Errorf("transient cloud rpc error")
+			}
+			checksum, err := getSpecChecksum(cur)
+			require.NoError(t, err)
+			cur.Status.Checksum = checksum
+			cur.SetReconciliationPhase(v1alpha1.ReconciliationPhaseReady)
+			return k8sClient.Status().Update(ctx, cur)
 		},
 	}
 
-	pred := vizierDataPlanePodPredicate()
-	prev := pemPod.DeepCopy()
-	for i := 1; i <= 50; i++ {
-		next := prev.DeepCopy()
-		next.ResourceVersion = fmt.Sprintf("%d", i+1)
-		next.Status.PodIP = fmt.Sprintf("10.0.0.%d", i)
-		next.Status.ContainerStatuses[0].RestartCount = int32(i)
-		next.Status.Conditions = []v1.PodCondition{
-			{Type: v1.PodReady, Status: v1.ConditionFalse},
-			{Type: v1.PodScheduled, Status: v1.ConditionTrue, Message: fmt.Sprintf("sched-%d", i)},
-			{Type: v1.ContainersReady, Status: v1.ConditionFalse, Message: fmt.Sprintf("cr-%d", i)},
-		}
-		assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: prev, ObjectNew: next}), "update %d without PodReady flip must be dropped", i)
-		prev = next
-	}
-	assert.Equal(t, 0, deployCalls)
-	assert.Equal(t, 0, createCalls)
+	req := ctrl.Request{NamespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}}
 
-	// Flip PodReady False -> True on vizier-pem and vizier-query-broker.
-	pemReady := prev.DeepCopy()
-	pemReady.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
-	require.True(t, pred.Update(event.UpdateEvent{ObjectOld: prev, ObjectNew: pemReady}))
-	var currentPEM v1.Pod
-	require.NoError(t, c.Get(context.Background(), k8stypes.NamespacedName{Namespace: "pl", Name: "vizier-pem-1"}, &currentPEM))
-	currentPEM.Status.Conditions = pemReady.Status.Conditions
-	require.NoError(t, c.Status().Update(context.Background(), &currentPEM))
+	// First attempt fails transiently and clears ReconciliationPhaseUpdating to Failed.
+	var current v1alpha1.Vizier
+	require.NoError(t, k8sClient.Get(context.Background(), req.NamespacedName, &current))
+	err := r.updateVizier(context.Background(), req, &current)
+	require.Error(t, err)
+	assert.Equal(t, 1, attempts)
 
-	reqs := r.mapVizierPodToRequests(&currentPEM)
-	assert.Empty(t, reqs)
+	require.NoError(t, k8sClient.Get(context.Background(), req.NamespacedName, &current))
+	assert.Equal(t, v1alpha1.ReconciliationPhaseFailed, current.Status.ReconciliationPhase)
 
-	qbReady := qbPod.DeepCopy()
-	qbReady.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
-	require.True(t, pred.Update(event.UpdateEvent{ObjectOld: qbPod, ObjectNew: qbReady}))
-	var currentQB v1.Pod
-	require.NoError(t, c.Get(context.Background(), k8stypes.NamespacedName{Namespace: "pl", Name: "vizier-query-broker-1"}, &currentQB))
-	currentQB.Status.Conditions = qbReady.Status.Conditions
-	require.NoError(t, c.Status().Update(context.Background(), &currentQB))
+	// Immediate retry is NOT blocked by stale Updating phase and succeeds.
+	err = r.updateVizier(context.Background(), req, &current)
+	require.NoError(t, err)
+	assert.Equal(t, 2, attempts)
 
-	reqs = r.mapVizierPodToRequests(&currentQB)
-	assert.Empty(t, reqs)
-	assert.Equal(t, 0, deployCalls)
-	assert.Equal(t, 0, createCalls)
-
-	var updatedVZ v1alpha1.Vizier
-	require.NoError(t, c.Get(context.Background(), k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}, &updatedVZ))
-	var found *metav1.Condition
-	for i := range updatedVZ.Status.Conditions {
-		if updatedVZ.Status.Conditions[i].Type == dataPlaneReadyConditionType {
-			found = &updatedVZ.Status.Conditions[i]
-			break
-		}
-	}
-	require.NotNil(t, found)
-	assert.Equal(t, metav1.ConditionTrue, found.Status)
-	assert.Equal(t, "DataPlaneReady", found.Reason)
+	require.NoError(t, k8sClient.Get(context.Background(), req.NamespacedName, &current))
+	assert.Equal(t, v1alpha1.ReconciliationPhaseReady, current.Status.ReconciliationPhase)
 }

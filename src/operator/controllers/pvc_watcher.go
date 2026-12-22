@@ -23,6 +23,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	v1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
@@ -84,11 +85,15 @@ func metadataPVCState(clientset kubernetes.Interface, pvc *v1.PersistentVolumeCl
 		return &vizierState{Reason: status.MetadataPVCPendingBinding}
 	}
 
-	_, err := clientset.StorageV1().StorageClasses().Get(context.Background(), storageClassName, metav1.GetOptions{})
+	sc, err := clientset.StorageV1().StorageClasses().Get(context.Background(), storageClassName, metav1.GetOptions{})
 	if err != nil && k8serrors.IsNotFound(err) { // If no storage class is available, we cannot dynamically provision the PV.
 		return &vizierState{Reason: status.MetadataPVCStorageClassUnavailable}
 	} else if err != nil {
 		log.WithError(err).Error("Failed to get storageclasses")
+		return &vizierState{Reason: status.MetadataPVCPendingBinding}
+	}
+	if sc != nil && sc.VolumeBindingMode != nil && *sc.VolumeBindingMode == storagev1.VolumeBindingWaitForFirstConsumer {
+		return okState()
 	}
 	return &vizierState{Reason: status.MetadataPVCPendingBinding}
 }
@@ -104,12 +109,26 @@ type pvcWatcher struct {
 	state chan<- *vizierState
 }
 
+func (pw *pvcWatcher) emit(ctx context.Context, st *vizierState) {
+	select {
+	case pw.state <- st:
+	case <-ctx.Done():
+	default:
+	}
+}
+
 func (pw *pvcWatcher) start(ctx context.Context) {
 	informer := pw.factory.Core().V1().PersistentVolumeClaims().Informer()
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    pw.onAdd,
-		UpdateFunc: pw.onUpdate,
-		DeleteFunc: pw.onDelete,
+		AddFunc: func(obj interface{}) {
+			pw.onAdd(ctx, obj)
+		},
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			pw.onUpdate(ctx, oldObj, newObj)
+		},
+		DeleteFunc: func(obj interface{}) {
+			pw.onDelete(ctx, obj)
+		},
 	})
 	informer.Run(ctx.Done())
 }
@@ -122,23 +141,23 @@ func (pw *pvcWatcher) isMetadataPVC(obj interface{}) bool {
 	return pvc.Namespace == pw.namespace && pvc.Name == metadataPVC
 }
 
-func (pw *pvcWatcher) onAdd(obj interface{}) {
+func (pw *pvcWatcher) onAdd(ctx context.Context, obj interface{}) {
 	if !pw.isMetadataPVC(obj) {
 		return
 	}
-	pw.state <- metadataPVCState(pw.clientset, obj.(*v1.PersistentVolumeClaim))
+	pw.emit(ctx, metadataPVCState(pw.clientset, obj.(*v1.PersistentVolumeClaim)))
 }
 
-func (pw *pvcWatcher) onUpdate(oldObj, newObj interface{}) {
+func (pw *pvcWatcher) onUpdate(ctx context.Context, oldObj, newObj interface{}) {
 	if !pw.isMetadataPVC(newObj) {
 		return
 	}
-	pw.state <- metadataPVCState(pw.clientset, newObj.(*v1.PersistentVolumeClaim))
+	pw.emit(ctx, metadataPVCState(pw.clientset, newObj.(*v1.PersistentVolumeClaim)))
 }
 
-func (pw *pvcWatcher) onDelete(obj interface{}) {
+func (pw *pvcWatcher) onDelete(ctx context.Context, obj interface{}) {
 	if !pw.isMetadataPVC(obj) {
 		return
 	}
-	pw.state <- metadataPVCState(pw.clientset, nil)
+	pw.emit(ctx, metadataPVCState(pw.clientset, nil))
 }

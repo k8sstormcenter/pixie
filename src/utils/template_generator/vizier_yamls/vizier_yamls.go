@@ -39,7 +39,7 @@ const (
 	// sure that the table store size is about 60% of the total requested memory.
 	defaultMemoryLimit      = "2Gi"
 	defaultDataAccess       = "Full"
-	defaultElectionPeriodMs = 7500
+	defaultElectionPeriodMs = 30000
 )
 
 // VizierTmplValues are the template values that can be used to fill out templated Vizier YAMLs.

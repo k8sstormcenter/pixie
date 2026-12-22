@@ -61,8 +61,6 @@ const (
 	vizierQueryBrokerLabel = "vizier-query-broker"
 	// The name label for metadata pods.
 	vizierMetadataLabel = "vizier-metadata"
-	// Label selector matching Vizier pods deployed by Pixie.
-	vizierPodLabelSelector = "app=pl-monitoring"
 	// The timeout for pending metadata pods.
 	vizierMetadataTimeout = 5 * time.Minute
 	// The name label for nats pods.
@@ -72,7 +70,7 @@ const (
 	// Grace period after NATS pod/container start before failed :8222 probes count as failures.
 	natsStartupGrace = 90 * time.Second
 	// Consecutive failed :8222 probes required past startup grace before returning NATSPodFailed.
-	natsProbeFailureThreshold = 3
+	natsProbeFailureThreshold = 5
 	// How often we should ping the vizier pods for status updates.
 	statuszCheckInterval = 20 * time.Second
 	// The threshold of number of crashing PEM pods before we declare a cluster degraded.
@@ -188,25 +186,29 @@ func (c *concurrentPodMap) write(nameLabel, k8sName string, p *podWrapper) {
 // VizierMonitor is responsible for watching the k8s API and statusz endpoints to compile a reason and state
 // for the overall Vizier instance.
 type VizierMonitor struct {
-	clientset   kubernetes.Interface
-	restConfig  *rest.Config
-	factory     informers.SharedInformerFactory
-	httpClient  HTTPClient
-	ctx         context.Context
-	cancel      func()
-	cloudClient *grpc.ClientConn
+	clientset    kubernetes.Interface
+	restConfig   *rest.Config
+	factory      informers.SharedInformerFactory
+	httpClientMu sync.RWMutex
+	httpClient   HTTPClient
+	ctx          context.Context
+	cancel       func()
+	cloudClient  *grpc.ClientConn
 
 	namespace         string
 	namespacedName    types.NamespacedName
 	expectedUID       types.UID
 	devCloudNamespace string
 
-	podStates   *concurrentPodMap
-	nodeState   *vizierState
-	pvcState    *vizierState
-	certState   *vizierState
-	natsHealth  *natsHealthTracker
-	reconcileCh chan struct{}
+	podStates          *concurrentPodMap
+	nodeState          *vizierState
+	pvcState           *vizierState
+	certState          *vizierState
+	natsHealth         *natsHealthTracker
+	reconcileCh        chan struct{}
+	dataPlaneFlipMu    sync.Mutex
+	lastDataPlaneReady *bool
+	dataPlaneFlipCh    chan struct{}
 
 	vzUpdate     func(context.Context, client.Object, ...client.SubResourceUpdateOption) error
 	vzGet        func(context.Context, types.NamespacedName, client.Object, ...client.GetOption) error
@@ -216,9 +218,7 @@ type VizierMonitor struct {
 // InitAndStartMonitor initializes and starts the status monitor for the Vizier.
 func (m *VizierMonitor) InitAndStartMonitor(cloudClient *grpc.ClientConn) {
 	// Initialize current state.
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.TLSClientConfig = m.getTLSConfig()
-	m.httpClient = &http.Client{Transport: tr}
+	m.refreshHTTPClientTLS()
 	m.cloudClient = cloudClient
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.podStates = &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
@@ -228,6 +228,7 @@ func (m *VizierMonitor) InitAndStartMonitor(cloudClient *grpc.ClientConn) {
 	m.certState = okState()
 	m.natsHealth = newNATSHealthTracker()
 	m.reconcileCh = make(chan struct{}, 1)
+	m.dataPlaneFlipCh = make(chan struct{}, 1)
 
 	m.factory = informers.NewSharedInformerFactoryWithOptions(m.clientset, 0, informers.WithNamespace(m.namespace))
 
@@ -237,7 +238,7 @@ func (m *VizierMonitor) InitAndStartMonitor(cloudClient *grpc.ClientConn) {
 	m.watchCerts()
 
 	// Start PVC monitor.
-	pvcStateCh := make(chan *vizierState)
+	pvcStateCh := make(chan *vizierState, 1)
 	pvcW := &pvcWatcher{
 		clientset: m.clientset,
 		factory:   m.factory,
@@ -247,7 +248,7 @@ func (m *VizierMonitor) InitAndStartMonitor(cloudClient *grpc.ClientConn) {
 	go pvcW.start(m.ctx)
 
 	// Start node monitor.
-	nodeStateCh := make(chan *vizierState)
+	nodeStateCh := make(chan *vizierState, 1)
 	nodeW := &nodeWatcher{
 		factory: m.factory,
 		state:   nodeStateCh,
@@ -271,6 +272,44 @@ func (m *VizierMonitor) TriggerReconcile() {
 	}
 }
 
+func (m *VizierMonitor) getHTTPClient() HTTPClient {
+	m.httpClientMu.RLock()
+	defer m.httpClientMu.RUnlock()
+	return m.httpClient
+}
+
+func (m *VizierMonitor) refreshHTTPClientTLS() {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = m.getTLSConfig()
+	m.httpClientMu.Lock()
+	m.httpClient = &http.Client{Transport: tr}
+	m.httpClientMu.Unlock()
+}
+
+func isDataPlaneReady(pods *concurrentPodMap) bool {
+	return computeDataPlaneReadyCondition(pods).Status == metav1.ConditionTrue
+}
+
+func (m *VizierMonitor) notifyIfDataPlaneFlipped() {
+	if m == nil || m.podStates == nil || m.dataPlaneFlipCh == nil {
+		return
+	}
+	ready := isDataPlaneReady(m.podStates)
+	m.dataPlaneFlipMu.Lock()
+	if m.lastDataPlaneReady != nil && *m.lastDataPlaneReady == ready {
+		m.dataPlaneFlipMu.Unlock()
+		return
+	}
+	val := ready
+	m.lastDataPlaneReady = &val
+	m.dataPlaneFlipMu.Unlock()
+
+	select {
+	case m.dataPlaneFlipCh <- struct{}{}:
+	default:
+	}
+}
+
 func (m *VizierMonitor) onAddPod(obj interface{}) {
 	pod, ok := obj.(*v1.Pod)
 	if !ok {
@@ -281,7 +320,7 @@ func (m *VizierMonitor) onAddPod(obj interface{}) {
 		return
 	}
 	m.podStates.write(pod.ObjectMeta.Labels["name"], pod.ObjectMeta.Name, &podWrapper{pod: pod})
-	m.TriggerReconcile()
+	m.notifyIfDataPlaneFlipped()
 }
 
 func (m *VizierMonitor) onUpdatePod(oldObj, newObj interface{}) {
@@ -292,11 +331,11 @@ func (m *VizierMonitor) onUpdatePod(oldObj, newObj interface{}) {
 	if pod.Status.Phase == v1.PodFailed {
 		// Remove failed pods, we only care about the currently running or pending pod.
 		m.podStates.delete(pod.ObjectMeta.Labels["name"], pod.ObjectMeta.Name)
-		m.TriggerReconcile()
+		m.notifyIfDataPlaneFlipped()
 		return
 	}
 	m.podStates.write(pod.ObjectMeta.Labels["name"], pod.ObjectMeta.Name, &podWrapper{pod: pod})
-	m.TriggerReconcile()
+	m.notifyIfDataPlaneFlipped()
 }
 
 func (m *VizierMonitor) onDeletePod(obj interface{}) {
@@ -305,7 +344,7 @@ func (m *VizierMonitor) onDeletePod(obj interface{}) {
 		return
 	}
 	m.podStates.delete(pod.ObjectMeta.Labels["name"], pod.ObjectMeta.Name)
-	m.TriggerReconcile()
+	m.notifyIfDataPlaneFlipped()
 }
 
 func (m *VizierMonitor) watchK8sPods() {
@@ -638,7 +677,14 @@ func getPEMResourceLimitsState(pods *concurrentPodMap) *vizierState {
 // getVizierVersionState gets the version of the running Vizier and compares it to the latest version of Vizier.
 // If the vizier version is more than one major version too old, then the cluster is in a degraded state.
 func getVizierVersionState(atClient cloudpb.ArtifactTrackerClient, vz *pixiev1alpha1.Vizier) *vizierState {
-	latest, err := getLatestVizierVersion(context.Background(), atClient)
+	if vz.Spec.DisableAutoUpdate || vz.Spec.Version != "" {
+		return okState()
+	}
+
+	rpcCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	latest, err := getLatestVizierVersion(rpcCtx, atClient)
 	if err != nil {
 		log.WithError(err).Error("Failed to get latest vizier version")
 		return nil
@@ -650,12 +696,14 @@ func getVizierVersionState(atClient cloudpb.ArtifactTrackerClient, vz *pixiev1al
 		return nil
 	}
 
-	currentSemVer, err := semver.Make(current)
+	currentNoMeta, _, _ := strings.Cut(current, "+")
+	currentSemVer, err := semver.Make(currentNoMeta)
 	if err != nil {
 		log.WithError(err).Error("Failed to parse current Vizier version")
 		return nil
 	}
-	latestSemVer, err := semver.Make(latest)
+	latestNoMeta, _, _ := strings.Cut(latest, "+")
+	latestSemVer, err := semver.Make(latestNoMeta)
 	if err != nil {
 		log.WithError(err).Error("Failed to parse latest Vizier version")
 		return nil
@@ -744,7 +792,8 @@ func (m *VizierMonitor) getVizierState(vz *pixiev1alpha1.Vizier) *vizierState {
 		return podState
 	}
 
-	natsState := getNATSStateWithTracker(m.httpClient, m.podStates, m.natsHealth)
+	httpClient := m.getHTTPClient()
+	natsState := getNATSStateWithTracker(httpClient, m.podStates, m.natsHealth)
 	if !isOk(natsState) {
 		return natsState
 	}
@@ -766,7 +815,7 @@ func (m *VizierMonitor) getVizierState(vz *pixiev1alpha1.Vizier) *vizierState {
 		return pemCrashingState
 	}
 
-	ccState := getCloudConnState(m.httpClient, m.podStates)
+	ccState := getCloudConnState(httpClient, m.podStates)
 	if !isOk(ccState) {
 		return ccState
 	}
@@ -783,14 +832,22 @@ func (m *VizierMonitor) matchesExpectedVizier(vz *pixiev1alpha1.Vizier) bool {
 
 func (m *VizierMonitor) statusAggregator(nodeStateCh, pvcStateCh <-chan *vizierState) {
 	for {
+		changed := false
 		select {
 		case <-m.ctx.Done():
 			return
 		case u := <-nodeStateCh:
+			if m.nodeState == nil || m.nodeState.Reason != u.Reason {
+				changed = true
+			}
 			m.nodeState = u
-			m.TriggerReconcile()
 		case u := <-pvcStateCh:
+			if m.pvcState == nil || m.pvcState.Reason != u.Reason {
+				changed = true
+			}
 			m.pvcState = u
+		}
+		if changed {
 			m.TriggerReconcile()
 		}
 
@@ -822,8 +879,23 @@ func (m *VizierMonitor) repairVizier(state *vizierState) error {
 		return nil
 	}
 
-	// Delete pod if nats pod failed
+	// Only delete NATS pod if the pod object itself is stuck in a non-running state.
+	// Never delete a Running pl-nats-0 pod over HTTP probe timeouts (Kubelet owns container restarts).
 	if state.Reason == status.NATSPodFailed { //nolint:staticcheck
+		if m.podStates != nil {
+			m.podStates.mapMu.Lock()
+			var running bool
+			if natsPods, ok := m.podStates.unsafeMap[natsLabel]; ok {
+				if np, exists := natsPods[natsPodName]; exists && np.pod != nil && np.pod.Status.Phase == v1.PodRunning {
+					running = true
+				}
+			}
+			m.podStates.mapMu.Unlock()
+			if running {
+				log.Warn("pl-nats-0 HTTP probe failed while pod is Running; deferring container recovery to Kubelet")
+				return nil
+			}
+		}
 		err := m.clientset.CoreV1().Pods(m.namespace).Delete(m.ctx, natsPodName, metav1.DeleteOptions{})
 		if err != nil {
 			log.WithError(err).Error("Failed to delete NATS pod")
@@ -874,19 +946,11 @@ func (m *VizierMonitor) repairVizier(state *vizierState) error {
 			return nil
 		}
 
-		// Delete etcd, deploy will trigger a new statefulset to startup.
+		// Delete crashing etcd pods via StatefulSet controller instead of corrupting Status.Checksum
+		// (which previously forced a full cluster-wide Vizier redeploy).
 		err = m.clientset.AppsV1().StatefulSets(m.namespace).Delete(m.ctx, "pl-etcd", metav1.DeleteOptions{})
 		if err != nil {
 			log.WithError(err).Error("Failed to delete etcd statefulset")
-			return err
-		}
-		// Trigger redeploy.
-		if len(vz.Status.Checksum) > 2 {
-			vz.Status.Checksum = vz.Status.Checksum[2:]
-		}
-		err = m.vzUpdate(context.Background(), vz)
-		if err != nil {
-			log.WithError(err).Error("Failed to update status with empty checksum")
 			return err
 		}
 	} else if state.Reason == status.TLSCertsExpired {
@@ -909,13 +973,8 @@ func (m *VizierMonitor) repairVizier(state *vizierState) error {
 		if err != nil {
 			log.WithError(err).Error("Failed to update certs")
 		}
+		m.refreshHTTPClientTLS()
 		m.certState = okState()
-
-		log.Info("Bouncing Vizier pods to get certs update")
-		err = k8s.DeletePods(m.clientset, m.namespace, vizierPodLabelSelector)
-		if err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -1003,6 +1062,46 @@ func setVizierCondition(conditions *[]metav1.Condition, next metav1.Condition) {
 	*conditions = append(*conditions, next)
 }
 
+func hasSameCondition(conditions []metav1.Condition, next metav1.Condition) bool {
+	for i := range conditions {
+		if conditions[i].Type == next.Type {
+			return conditions[i].Status == next.Status && conditions[i].Reason == next.Reason
+		}
+	}
+	return false
+}
+
+func (m *VizierMonitor) syncDataPlaneConditionOnly() {
+	if m.ctx != nil && m.ctx.Err() != nil {
+		return
+	}
+
+	vz := &pixiev1alpha1.Vizier{}
+	err := m.vzGet(context.Background(), m.namespacedName, vz)
+	if err != nil {
+		log.WithError(err).Error("Failed to get vizier")
+		return
+	}
+	if !m.matchesExpectedVizier(vz) {
+		log.WithFields(log.Fields{
+			"expectedUID": m.expectedUID,
+			"actualUID":   vz.UID,
+		}).Info("Vizier UID changed, stopping stale data-plane condition sync")
+		m.Quit()
+		return
+	}
+
+	cond := computeDataPlaneReadyCondition(m.podStates)
+	if hasSameCondition(vz.Status.Conditions, cond) {
+		return
+	}
+	setVizierCondition(&vz.Status.Conditions, cond)
+
+	if err := m.vzUpdate(context.Background(), vz); err != nil {
+		log.WithError(err).Error("Failed to update DataPlaneReady condition")
+	}
+}
+
 func (m *VizierMonitor) reconcileStatus() {
 	if m.ctx != nil && m.ctx.Err() != nil {
 		return
@@ -1027,12 +1126,25 @@ func (m *VizierMonitor) reconcileStatus() {
 	if m.ctx != nil && m.ctx.Err() != nil {
 		return
 	}
-	vz.SetStatus(vizierState.Reason)
-	setVizierCondition(&vz.Status.Conditions, computeDataPlaneReadyCondition(m.podStates))
 
-	err = m.vzUpdate(context.Background(), vz)
-	if err != nil {
-		log.WithError(err).Error("Failed to update vizier status")
+	prevPhase := vz.Status.VizierPhase
+	prevReason := vz.Status.VizierReason
+	prevMessage := vz.Status.Message
+	cond := computeDataPlaneReadyCondition(m.podStates)
+
+	ready := cond.Status == metav1.ConditionTrue
+	m.dataPlaneFlipMu.Lock()
+	m.lastDataPlaneReady = &ready
+	m.dataPlaneFlipMu.Unlock()
+
+	vz.SetStatus(vizierState.Reason)
+	condUnchanged := hasSameCondition(vz.Status.Conditions, cond)
+	if vz.Status.VizierPhase != prevPhase || vz.Status.VizierReason != prevReason || vz.Status.Message != prevMessage || !condUnchanged {
+		setVizierCondition(&vz.Status.Conditions, cond)
+		err = m.vzUpdate(context.Background(), vz)
+		if err != nil {
+			log.WithError(err).Error("Failed to update vizier status")
+		}
 	}
 
 	if !isOk(vizierState) {
@@ -1052,6 +1164,8 @@ func (m *VizierMonitor) runReconciler() {
 		case <-m.ctx.Done():
 			log.Info("Received cancel, stopping status reconciler")
 			return
+		case <-m.dataPlaneFlipCh:
+			m.syncDataPlaneConditionOnly()
 		case <-m.reconcileCh:
 			m.reconcileStatus()
 		case <-t.C:

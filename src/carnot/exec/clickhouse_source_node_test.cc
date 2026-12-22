@@ -23,6 +23,7 @@
 #include <arrow/memory_pool.h>
 #include <chrono>
 #include <memory>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -44,6 +45,10 @@
 #include "src/shared/types/types.h"
 #include "src/shared/types/typespb/types.pb.h"
 
+DECLARE_string(clickhouse_dsn);
+DECLARE_string(clickhouse_everyday_dsn);
+DECLARE_bool(allow_unrestricted_clickhouse_dsn);
+
 namespace px {
 namespace carnot {
 namespace exec {
@@ -56,11 +61,17 @@ using ::testing::_;
 class ClickHouseSourceNodeTest : public ::testing::Test {
  protected:
   static constexpr char kClickHouseImage[] =
-      "src/stirling/source_connectors/socket_tracer/testing/container_images/clickhouse/clickhouse.tar";
+      "src/stirling/source_connectors/socket_tracer/testing/container_images/clickhouse/"
+      "clickhouse.tar";
   static constexpr char kClickHouseReadyMessage[] = "Ready for connections";
   static constexpr int kClickHousePort = 9000;
 
   void SetUp() override {
+    flag_saver_ = std::make_unique<gflags::FlagSaver>();
+    FLAGS_clickhouse_dsn = "";
+    FLAGS_clickhouse_everyday_dsn = "";
+    FLAGS_allow_unrestricted_clickhouse_dsn = true;
+
     // Set up function registry and exec state
     func_registry_ = std::make_unique<udf::Registry>("test_registry");
     auto table_store = std::make_shared<table_store::TableStore>();
@@ -94,6 +105,7 @@ class ClickHouseSourceNodeTest : public ::testing::Test {
     if (client_) {
       client_.reset();
     }
+    flag_saver_.reset();
   }
 
   void SetupClickHouseClient() {
@@ -181,6 +193,7 @@ class ClickHouseSourceNodeTest : public ::testing::Test {
     }
   }
 
+  std::unique_ptr<gflags::FlagSaver> flag_saver_;
   std::unique_ptr<ContainerRunner> clickhouse_server_;
   std::unique_ptr<clickhouse::Client> client_;
   std::unique_ptr<ExecState> exec_state_;
@@ -253,6 +266,7 @@ TEST_F(ClickHouseSourceNodeTest, EmptyResultSet) {
   ch_op->set_username("default");
   ch_op->set_password("test_password");
   ch_op->set_database("default");
+  ch_op->set_insecure(true);
   ch_op->set_query("SELECT id, name, value FROM empty_table");
   ch_op->set_batch_size(1024);
   ch_op->set_streaming(false);
@@ -300,6 +314,7 @@ TEST_F(ClickHouseSourceNodeTest, FilteredQuery) {
   ch_op->set_username("default");
   ch_op->set_password("test_password");
   ch_op->set_database("default");
+  ch_op->set_insecure(true);
   ch_op->set_query("SELECT id, name, value FROM test_table WHERE value > 15.0 ORDER BY id");
   ch_op->set_batch_size(1024);
   ch_op->set_streaming(false);
@@ -335,6 +350,282 @@ TEST_F(ClickHouseSourceNodeTest, FilteredQuery) {
 
   EXPECT_EQ(2, tester.node()->RowsProcessed());
   EXPECT_GT(tester.node()->BytesProcessed(), 0);
+}
+
+namespace {
+
+class TestableClickHouseSourceNode : public ClickHouseSourceNode {
+ public:
+  using ClickHouseSourceNode::database;
+  using ClickHouseSourceNode::host;
+  using ClickHouseSourceNode::insecure;
+  using ClickHouseSourceNode::password;
+  using ClickHouseSourceNode::port;
+  using ClickHouseSourceNode::username;
+};
+
+std::unique_ptr<plan::Operator> MakeClickHousePlanNode(const std::string& host, int port,
+                                                       const std::string& username,
+                                                       const std::string& password,
+                                                       const std::string& database,
+                                                       bool insecure = false) {
+  planpb::Operator op;
+  op.set_op_type(planpb::OperatorType::CLICKHOUSE_SOURCE_OPERATOR);
+  auto* ch_op = op.mutable_clickhouse_source_op();
+  ch_op->set_host(host);
+  ch_op->set_port(port);
+  ch_op->set_username(username);
+  ch_op->set_password(password);
+  ch_op->set_database(database);
+  ch_op->set_insecure(insecure);
+  ch_op->set_query("SELECT id FROM test_table");
+  ch_op->set_batch_size(1024);
+  ch_op->add_column_names("id");
+  ch_op->add_column_types(types::DataType::INT64);
+  return plan::ClickHouseSourceOperator::FromProto(op, 1);
+}
+
+}  // namespace
+
+TEST(ClickHouseSourceNodeLockdownTest, FailClosedWhenUnconfigured) {
+  gflags::FlagSaver saver;
+  FLAGS_clickhouse_dsn = "";
+  FLAGS_clickhouse_everyday_dsn = "";
+  FLAGS_allow_unrestricted_clickhouse_dsn = false;
+
+  auto plan_node = MakeClickHousePlanNode("localhost", 9000, "default", "secret", "default");
+  RowDescriptor output_rd({types::DataType::INT64});
+  TestableClickHouseSourceNode node;
+  Status status = node.Init(*plan_node, output_rd, {});
+  ASSERT_NOT_OK(status);
+  EXPECT_EQ(status.code(), statuspb::Code::PERMISSION_DENIED);
+}
+
+TEST(ClickHouseSourceNodeLockdownTest, RejectsSSRFEndpointOverride) {
+  gflags::FlagSaver saver;
+  FLAGS_clickhouse_dsn = "admin:server_pass@clickhouse.internal:9000/pixie";
+  FLAGS_clickhouse_everyday_dsn = "";
+  FLAGS_allow_unrestricted_clickhouse_dsn = false;
+
+  RowDescriptor output_rd({types::DataType::INT64});
+
+  for (const auto& evil_host : std::vector<std::string>{"169.254.169.254", "evil.internal"}) {
+    auto plan_node = MakeClickHousePlanNode(evil_host, 9000, "admin", "forged_pass", "pixie");
+    TestableClickHouseSourceNode node;
+    Status status = node.Init(*plan_node, output_rd, {});
+    ASSERT_NOT_OK(status) << "Expected SSRF rejection for host: " << evil_host;
+    EXPECT_EQ(status.code(), statuspb::Code::PERMISSION_DENIED);
+  }
+}
+
+TEST(ClickHouseSourceNodeLockdownTest, DualCredentialsAllowsEverydayDSN) {
+  gflags::FlagSaver saver;
+  FLAGS_clickhouse_dsn = "admin:adm@in_secret@clickhouse.internal:9000/pixie";
+  FLAGS_clickhouse_everyday_dsn = "everyday:every@day_secret@clickhouse.internal:9000/pixie";
+  FLAGS_allow_unrestricted_clickhouse_dsn = false;
+
+  RowDescriptor output_rd({types::DataType::INT64});
+
+  // Matching everyday endpoint selects server-configured everyday credentials.
+  auto everyday_plan =
+      MakeClickHousePlanNode("clickhouse.internal", 9000, "everyday", "forged_pass", "pixie");
+  TestableClickHouseSourceNode everyday_node;
+  ASSERT_OK(everyday_node.Init(*everyday_plan, output_rd, {}));
+  EXPECT_EQ(everyday_node.host(), "clickhouse.internal");
+  EXPECT_EQ(everyday_node.port(), 9000);
+  EXPECT_EQ(everyday_node.username(), "everyday");
+  EXPECT_EQ(everyday_node.password(), "every@day_secret");
+  EXPECT_EQ(everyday_node.database(), "pixie");
+
+  // Unauthenticated plan claiming primary user or default user downgrades to everyday role
+  // (never escalates to admin_secret).
+  for (const auto& unauth_user : std::vector<std::string>{"default", "admin"}) {
+    auto unauth_plan =
+        MakeClickHousePlanNode("clickhouse.internal", 9000, unauth_user, "forged_pass", "pixie");
+    TestableClickHouseSourceNode unauth_node;
+    ASSERT_OK(unauth_node.Init(*unauth_plan, output_rd, {}));
+    EXPECT_EQ(unauth_node.username(), "everyday");
+    EXPECT_EQ(unauth_node.password(), "every@day_secret");
+  }
+
+  // Server-authorized plan carrying primary credentials receives primary role.
+  auto primary_plan =
+      MakeClickHousePlanNode("clickhouse.internal", 9000, "admin", "adm@in_secret", "pixie");
+  TestableClickHouseSourceNode primary_node;
+  ASSERT_OK(primary_node.Init(*primary_plan, output_rd, {}));
+  EXPECT_EQ(primary_node.host(), "clickhouse.internal");
+  EXPECT_EQ(primary_node.port(), 9000);
+  EXPECT_EQ(primary_node.username(), "admin");
+  EXPECT_EQ(primary_node.password(), "adm@in_secret");
+  EXPECT_EQ(primary_node.database(), "pixie");
+}
+
+TEST(ClickHouseSourceNodeLockdownTest, PreservesExplicitPlanDatabaseWithServerDSN) {
+  gflags::FlagSaver saver;
+  FLAGS_clickhouse_dsn = "admin:server_pass@clickhouse.internal:9000/default";
+  FLAGS_clickhouse_everyday_dsn = "";
+  FLAGS_allow_unrestricted_clickhouse_dsn = false;
+
+  RowDescriptor output_rd({types::DataType::INT64});
+
+  auto plan_node = MakeClickHousePlanNode("clickhouse.internal", 9000, "forged_user", "forged_pass",
+                                          "forensic_db");
+  TestableClickHouseSourceNode node;
+  ASSERT_OK(node.Init(*plan_node, output_rd, {}));
+  EXPECT_EQ(node.host(), "clickhouse.internal");
+  EXPECT_EQ(node.port(), 9000);
+  EXPECT_EQ(node.username(), "admin");
+  EXPECT_EQ(node.password(), "server_pass");
+  EXPECT_EQ(node.database(), "forensic_db");
+}
+
+TEST(ClickHouseSourceNodeLockdownTest,
+     PlannerDSNSetButExecNodeMissingEnvGivesExplicitPermissionDenied) {
+  gflags::FlagSaver saver;
+  FLAGS_clickhouse_dsn = "";
+  FLAGS_clickhouse_everyday_dsn = "";
+  FLAGS_allow_unrestricted_clickhouse_dsn = false;
+
+  auto plan_node =
+      MakeClickHousePlanNode("clickhouse.internal", 9000, "admin", "server_pass", "forensic_db");
+  RowDescriptor output_rd({types::DataType::INT64});
+  TestableClickHouseSourceNode node;
+  Status status = node.Init(*plan_node, output_rd, {});
+  ASSERT_NOT_OK(status);
+  EXPECT_EQ(status.code(), statuspb::Code::PERMISSION_DENIED);
+  EXPECT_THAT(status.msg(), ::testing::HasSubstr("PL_CLICKHOUSE_DSN"));
+}
+
+TEST(ClickHouseSourceNodeLockdownTest, ServerDSNControlsTLSMode) {
+  gflags::FlagSaver saver;
+  FLAGS_clickhouse_everyday_dsn = "";
+  FLAGS_allow_unrestricted_clickhouse_dsn = false;
+  RowDescriptor output_rd({types::DataType::INT64});
+
+  // Server DSN without insecure=true enforces TLS even if plan asks for insecure=true.
+  FLAGS_clickhouse_dsn = "clickhouses://admin:server_pass@clickhouse.internal:9440/default";
+  auto tls_plan = MakeClickHousePlanNode("clickhouse.internal", 9440, "admin", "server_pass",
+                                         "forensic_db", /*insecure*/ true);
+  TestableClickHouseSourceNode tls_node;
+  ASSERT_OK(tls_node.Init(*tls_plan, output_rd, {}));
+  EXPECT_FALSE(tls_node.insecure());
+
+  // Server DSN explicitly opting into plaintext sets insecure=true.
+  FLAGS_clickhouse_dsn =
+      "clickhouse://admin:server_pass@clickhouse.internal:9000/default?insecure=true";
+  auto plain_plan = MakeClickHousePlanNode("clickhouse.internal", 9000, "admin", "server_pass",
+                                           "forensic_db", /*insecure*/ false);
+  TestableClickHouseSourceNode plain_node;
+  ASSERT_OK(plain_node.Init(*plain_plan, output_rd, {}));
+  EXPECT_TRUE(plain_node.insecure());
+}
+
+namespace {
+
+// The operator of the two tests below: the rows of one partition of test_table.
+planpb::Operator PartitionedSourceOperatorPB(int port) {
+  planpb::Operator op;
+  op.set_op_type(planpb::OperatorType::CLICKHOUSE_SOURCE_OPERATOR);
+  auto* ch_op = op.mutable_clickhouse_source_op();
+  ch_op->set_host("localhost");
+  ch_op->set_port(port);
+  ch_op->set_username("default");
+  ch_op->set_password("test_password");
+  ch_op->set_database("default");
+  ch_op->set_insecure(true);
+  ch_op->set_query("SELECT id, name, value FROM test_table");
+  ch_op->set_batch_size(1024);
+  ch_op->set_streaming(false);
+  ch_op->add_column_names("id");
+  ch_op->add_column_names("name");
+  ch_op->add_column_names("value");
+  ch_op->add_column_types(types::DataType::INT64);
+  ch_op->add_column_types(types::DataType::STRING);
+  ch_op->add_column_types(types::DataType::FLOAT64);
+  ch_op->set_timestamp_column("timestamp");
+  ch_op->set_partition_column("partition_key");
+  ch_op->set_start_time(1000000000000000000LL);  // Year 2001 in nanoseconds
+  ch_op->set_end_time(9223372036854775807LL);    // Max int64
+  return op;
+}
+
+}  // namespace
+
+TEST_F(ClickHouseSourceNodeTest, PartitionIsTheNodeName) {
+  ASSERT_EQ(0, setenv("PL_NODE_NAME", "partition_a", 1));
+
+  std::unique_ptr<plan::Operator> plan_node =
+      plan::ClickHouseSourceOperator::FromProto(PartitionedSourceOperatorPB(kClickHousePort), 1);
+  RowDescriptor output_rd(
+      {types::DataType::INT64, types::DataType::STRING, types::DataType::FLOAT64});
+
+  auto tester = exec::ExecNodeTester<ClickHouseSourceNode, plan::ClickHouseSourceOperator>(
+      *plan_node, output_rd, std::vector<RowDescriptor>({}), exec_state_.get());
+
+  EXPECT_TRUE(tester.node()->HasBatchesRemaining());
+
+  // The rows of partition_a, and not the row of partition_b.
+  tester.GenerateNextResult().ExpectRowBatch(
+      RowBatchBuilder(output_rd, 2, /*eow*/ true, /*eos*/ true)
+          .AddColumn<types::Int64Value>({1, 2})
+          .AddColumn<types::StringValue>({"test1", "test2"})
+          .AddColumn<types::Float64Value>({10.5, 20.5})
+          .get());
+
+  EXPECT_FALSE(tester.node()->HasBatchesRemaining());
+  tester.Close();
+
+  EXPECT_EQ(2, tester.node()->RowsProcessed());
+  ASSERT_EQ(0, unsetenv("PL_NODE_NAME"));
+}
+
+TEST_F(ClickHouseSourceNodeTest, PartitionIsTheHostnameWithoutNodeName) {
+  ASSERT_EQ(0, unsetenv("PL_NODE_NAME"));
+
+  char hostname[256] = {};
+  ASSERT_EQ(0, gethostname(hostname, sizeof(hostname) - 1));
+
+  auto id_col = std::make_shared<clickhouse::ColumnUInt64>();
+  auto name_col = std::make_shared<clickhouse::ColumnString>();
+  auto value_col = std::make_shared<clickhouse::ColumnFloat64>();
+  auto timestamp_col = std::make_shared<clickhouse::ColumnDateTime>();
+  auto partition_key_col = std::make_shared<clickhouse::ColumnString>();
+  id_col->Append(4);
+  name_col->Append("test4");
+  value_col->Append(40.5);
+  timestamp_col->Append(std::time(nullptr));
+  partition_key_col->Append(hostname);
+
+  clickhouse::Block block;
+  block.AppendColumn("id", id_col);
+  block.AppendColumn("name", name_col);
+  block.AppendColumn("value", value_col);
+  block.AppendColumn("timestamp", timestamp_col);
+  block.AppendColumn("partition_key", partition_key_col);
+  client_->Insert("test_table", block);
+
+  std::unique_ptr<plan::Operator> plan_node =
+      plan::ClickHouseSourceOperator::FromProto(PartitionedSourceOperatorPB(kClickHousePort), 1);
+  RowDescriptor output_rd(
+      {types::DataType::INT64, types::DataType::STRING, types::DataType::FLOAT64});
+
+  auto tester = exec::ExecNodeTester<ClickHouseSourceNode, plan::ClickHouseSourceOperator>(
+      *plan_node, output_rd, std::vector<RowDescriptor>({}), exec_state_.get());
+
+  EXPECT_TRUE(tester.node()->HasBatchesRemaining());
+
+  // The row written under this machine's hostname, and none of the others.
+  tester.GenerateNextResult().ExpectRowBatch(
+      RowBatchBuilder(output_rd, 1, /*eow*/ true, /*eos*/ true)
+          .AddColumn<types::Int64Value>({4})
+          .AddColumn<types::StringValue>({"test4"})
+          .AddColumn<types::Float64Value>({40.5})
+          .get());
+
+  EXPECT_FALSE(tester.node()->HasBatchesRemaining());
+  tester.Close();
+
+  EXPECT_EQ(1, tester.node()->RowsProcessed());
 }
 
 }  // namespace exec

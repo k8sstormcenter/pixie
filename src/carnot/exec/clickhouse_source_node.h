@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "src/carnot/clickhouse/tls.h"
 #include "src/carnot/exec/exec_node.h"
 #include "src/carnot/exec/exec_state.h"
 #include "src/carnot/plan/operators.h"
@@ -55,7 +56,17 @@ class ClickHouseSourceNode : public SourceNode {
   Status CloseImpl(ExecState* exec_state) override;
   Status GenerateNextImpl(ExecState* exec_state) override;
 
+  const std::string& host() const { return host_; }
+  int port() const { return port_; }
+  const std::string& username() const { return username_; }
+  const std::string& password() const { return password_; }
+  const std::string& database() const { return database_; }
+  bool insecure() const { return insecure_; }
+
  private:
+  // Validate and resolve connection parameters against server-configured DSN flags.
+  Status ResolveAndValidateConnectionConfig(const plan::ClickHouseSourceOperator& plan_node);
+
   // Convert ClickHouse column types to Pixie data types
   StatusOr<types::DataType> ClickHouseTypeToPixieType(const clickhouse::TypeRef& ch_type);
 
@@ -75,6 +86,7 @@ class ClickHouseSourceNode : public SourceNode {
   std::string username_;
   std::string password_;
   std::string database_;
+  bool insecure_ = false;
   std::string base_query_;
 
   // Batch size and cursor tracking
@@ -89,6 +101,7 @@ class ClickHouseSourceNode : public SourceNode {
   std::string partition_column_;  // Column used for partitioning
 
   // ClickHouse client
+  clickhouse_tls::SSLContext ssl_ctx_;
   std::unique_ptr<clickhouse::Client> client_;
 
   // Current batch results

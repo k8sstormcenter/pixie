@@ -18,8 +18,11 @@
 
 #include "src/carnot/planner/logical_planner.h"
 
+#include <cstdlib>
+#include <string>
 #include <utility>
 
+#include "src/carnot/plan/clickhouse_dsn.h"
 #include "src/carnot/planner/compiler_state/compiler_state.h"
 #include "src/carnot/planner/ir/ast_utils.h"
 #include "src/carnot/planner/otel_generator/otel_generator.h"
@@ -60,6 +63,18 @@ static inline RedactionOptions RedactionOptionsFromPb(
   options.use_full_redaction = redaction_options.use_full_redaction();
   options.use_px_redact_pii_best_effort = redaction_options.use_px_redact_pii_best_effort();
   return options;
+}
+
+static StatusOr<planpb::ClickHouseConfig> ClickHouseConfigFromDSN(std::string_view dsn_str) {
+  PX_ASSIGN_OR_RETURN(plan::ParsedClickHouseDSN parsed, plan::ParseClickHouseDSN(dsn_str));
+  planpb::ClickHouseConfig config;
+  config.set_host(parsed.host);
+  config.set_port(parsed.port);
+  config.set_username(parsed.username);
+  config.set_password(parsed.password);
+  config.set_database(parsed.database);
+  config.set_insecure(parsed.insecure);
+  return config;
 }
 
 StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
@@ -103,6 +118,9 @@ StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
     debug_info.otel_debug_attrs.push_back({debug_info_pb.name(), debug_info_pb.value()});
   }
 
+  const RedactionOptions redaction_options =
+      RedactionOptionsFromPb(logical_state.redaction_options());
+
   std::unique_ptr<planpb::ClickHouseConfig> clickhouse_config = nullptr;
   if (logical_state.has_clickhouse_config()) {
     clickhouse_config = std::make_unique<planpb::ClickHouseConfig>();
@@ -112,6 +130,30 @@ StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
     clickhouse_config->set_username(logical_state.clickhouse_config().username());
     clickhouse_config->set_password(logical_state.clickhouse_config().password());
     clickhouse_config->set_database(logical_state.clickhouse_config().database());
+  } else {
+    const char* primary_dsn_env = std::getenv("PL_CLICKHOUSE_DSN");
+    if (primary_dsn_env != nullptr && primary_dsn_env[0] != '\0') {
+      PX_ASSIGN_OR_RETURN(planpb::ClickHouseConfig primary_cfg,
+                          ClickHouseConfigFromDSN(primary_dsn_env));
+      clickhouse_config = std::make_unique<planpb::ClickHouseConfig>(std::move(primary_cfg));
+    }
+  }
+
+  if (redaction_options.use_full_redaction || redaction_options.use_px_redact_pii_best_effort) {
+    const char* everyday_dsn_env = std::getenv("PL_CLICKHOUSE_EVERYDAY_DSN");
+    if (everyday_dsn_env != nullptr && everyday_dsn_env[0] != '\0') {
+      PX_ASSIGN_OR_RETURN(planpb::ClickHouseConfig everyday_cfg,
+                          ClickHouseConfigFromDSN(everyday_dsn_env));
+      if (clickhouse_config == nullptr) {
+        clickhouse_config = std::make_unique<planpb::ClickHouseConfig>();
+      }
+      clickhouse_config->set_host(everyday_cfg.host());
+      clickhouse_config->set_port(everyday_cfg.port());
+      clickhouse_config->set_username(everyday_cfg.username());
+      clickhouse_config->set_password(everyday_cfg.password());
+      clickhouse_config->set_database(everyday_cfg.database());
+      clickhouse_config->set_insecure(everyday_cfg.insecure());
+    }
   }
 
   // Create a CompilerState obj using the relation map and grabbing the current time.
@@ -120,7 +162,7 @@ StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
       max_output_rows_per_table, logical_state.result_address(),
       logical_state.result_ssl_targetname(),
       // TODO(philkuz) add an endpoint config to logical_state and pass that in here.
-      RedactionOptionsFromPb(logical_state.redaction_options()), std::move(otel_endpoint_config),
+      redaction_options, std::move(otel_endpoint_config),
       // TODO(philkuz) propagate the otel debug attributes here.
       std::move(plugin_config), debug_info, std::move(clickhouse_config));
 }

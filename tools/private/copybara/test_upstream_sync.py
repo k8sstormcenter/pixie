@@ -25,7 +25,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import unittest
 from unittest import mock
 
@@ -113,7 +113,7 @@ class FakeGh:
         ci_conclusion: str = "success",
         run_status: str = "completed",
         review_decision: Optional[str] = "",
-        latest_reviews: Optional[List[Dict[str, object]]] = None,
+        latest_reviews: Optional[Sequence[Mapping[str, Any]]] = None,
         fail_workflow_dispatch: bool = False,
         expected_head_sha: Optional[str] = None,
     ) -> None:
@@ -123,11 +123,11 @@ class FakeGh:
         self.run_status = run_status
         self.review_decision = review_decision
         if latest_reviews is None:
-            self.latest_reviews: List[Dict[str, object]] = [
-                {"author": {"login": "entlein"}, "state": "APPROVED"}
+            self.latest_reviews: List[Dict[str, Any]] = [
+                {"user": {"login": "maintainer", "type": "User"}, "state": "APPROVED"}
             ]
         else:
-            self.latest_reviews = list(latest_reviews)
+            self.latest_reviews = [dict(r) for r in latest_reviews]
         self.fail_workflow_dispatch = fail_workflow_dispatch
         self.expected_head_sha = expected_head_sha
         self.open_issues: List[Dict[str, object]] = []
@@ -167,7 +167,6 @@ class FakeGh:
                 "state": "OPEN",
                 "isDraft": False,
                 "reviewDecision": self.review_decision,
-                "latestReviews": self.latest_reviews,
                 "headRefOid": head_oid,
             }
             return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
@@ -180,7 +179,7 @@ class FakeGh:
                 self.dispatched_workflows.append(args[2])
             return subprocess.CompletedProcess(args, 0, "", "")
         if args[:1] == ["api"] and len(args) >= 2:
-            endpoint = args[1]
+            endpoint = args[-1]
             if "/actions/runs?" in endpoint:
                 sha_match = re.search(r"head_sha=([0-9a-fA-F]+)", endpoint)
                 if sha_match:
@@ -204,6 +203,17 @@ class FakeGh:
                     }
                 ]
                 return subprocess.CompletedProcess(args, 0, json.dumps({"check_runs": checks}), "")
+            if "/pulls/" in endpoint and "/reviews" in endpoint:
+                head_oid = self.expected_head_sha or self._last_head_sha
+                rendered_reviews: List[Dict[str, Any]] = []
+                for r in self.latest_reviews:
+                    entry = dict(r)
+                    if "commit_id" not in entry and "commit" not in entry:
+                        entry["commit_id"] = head_oid
+                    rendered_reviews.append(entry)
+                if "--slurp" in args:
+                    return subprocess.CompletedProcess(args, 0, json.dumps([rendered_reviews]), "")
+                return subprocess.CompletedProcess(args, 0, json.dumps(rendered_reviews), "")
             return subprocess.CompletedProcess(args, 0, "{}", "")
         if args[:2] == ["issue", "list"]:
             return subprocess.CompletedProcess(args, 0, json.dumps(self.open_issues), "")
@@ -269,7 +279,13 @@ class UpstreamSyncTest(unittest.TestCase):
         if extra_args:
             argv.extend(extra_args)
         args = parser.parse_args(argv)
-        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GITHUB_REPOSITORY": "k8sstormcenter/pixie",
+                "UPSTREAM_SYNC_APPROVERS": "maintainer",
+            },
+        ):
             with mock.patch.object(upstream_sync, "run_gh", gh):
                 return upstream_sync.cmd_bootstrap(args)
 
@@ -334,7 +350,13 @@ class UpstreamSyncTest(unittest.TestCase):
         gh2 = FakeGh()
         parser = upstream_sync.build_parser()
         args = parser.parse_args(["--repo-root", str(self.work), "--ci-poll-sec", "0", "merge-upstream"])
-        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GITHUB_REPOSITORY": "k8sstormcenter/pixie",
+                "UPSTREAM_SYNC_APPROVERS": "maintainer",
+            },
+        ):
             with mock.patch.object(upstream_sync, "run_gh", gh2):
                 rc = upstream_sync.cmd_merge_upstream(args)
         self.assertEqual(rc, 0)
@@ -617,7 +639,13 @@ class UpstreamSyncTest(unittest.TestCase):
             ]
             self.assertEqual(len(issue_creates), 1, f"Expected 1 conflict issue, got: {gh_inst.calls}")
 
-        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GITHUB_REPOSITORY": "k8sstormcenter/pixie",
+                "UPSTREAM_SYNC_APPROVERS": "maintainer",
+            },
+        ):
             # Case 0: Unconditional 7-workflow selection even on 0-diff anchor.
             zero_diff_wfs = upstream_sync.select_ci_workflows(
                 "chore/anchor-upstream-main", "a" * 40, "main", "123", []
@@ -625,11 +653,14 @@ class UpstreamSyncTest(unittest.TestCase):
             self.assertEqual({name for name, _ in zero_diff_wfs}, expected_wfs)
 
             # Case 1: CI green with reviewDecision="" (required_approving_review_count=0)
-            # and latestReviews=[human APPROVED] -> all 7 workflows dispatched, PR merged, cascade run.
+            # and allowlisted human APPROVED on exact head_sha -> all 7 workflows run, PR merges.
             gh_ok = FakeGh(
                 ci_conclusion="success",
                 review_decision="",
-                latest_reviews=[{"author": {"login": "entlein"}, "state": "APPROVED"}],
+                latest_reviews=[
+                    {"user": {"login": "maintainer", "type": "User"}, "state": "APPROVED"},
+                    {"user": {"login": "maintainer", "type": "User"}, "state": "COMMENTED"},
+                ],
             )
             with mock.patch.object(upstream_sync, "run_gh", gh_ok):
                 self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
@@ -655,7 +686,7 @@ class UpstreamSyncTest(unittest.TestCase):
             pem_ref = [a for a in pem_call if a.startswith("ref=")]
             self.assertEqual(pem_ref, stirling_ref)
             merge_idxs = [i for i, c in enumerate(gh_ok.calls) if c[:2] == ["pr", "merge"] and "--merge" in c]
-            api_idxs = [i for i, c in enumerate(gh_ok.calls) if c[:1] == ["api"] and "/actions/runs?" in c[1]]
+            api_idxs = [i for i, c in enumerate(gh_ok.calls) if c[:1] == ["api"] and "/actions/runs?" in c[-1]]
             self.assertEqual(len(merge_idxs), 1)
             self.assertTrue(api_idxs and api_idxs[0] < merge_idxs[0])
             cascade_calls = [
@@ -665,24 +696,58 @@ class UpstreamSyncTest(unittest.TestCase):
             ]
             self.assertEqual(len(cascade_calls), 1)
 
-            # Case 1b: CI green without human APPROVED review (empty reviews or bot-only approvals)
-            # -> PR left open, no issue opened.
-            unapproved_cases = [
+            # Case 1a: Empty default UPSTREAM_SYNC_APPROVERS -> fail-closed even with APPROVED review.
+            gh_unset_allowlist = FakeGh(
+                ci_conclusion="success",
+                review_decision="",
+                latest_reviews=[
+                    {"user": {"login": "maintainer", "type": "User"}, "state": "APPROVED"}
+                ],
+            )
+            with mock.patch.dict(os.environ, {"UPSTREAM_SYNC_APPROVERS": ""}):
+                with mock.patch.object(upstream_sync, "run_gh", gh_unset_allowlist):
+                    self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
+            self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh_unset_allowlist.calls))
+            self.assertFalse(any(c[:2] == ["issue", "create"] for c in gh_unset_allowlist.calls))
+
+            # Case 1b: CI green without valid allowlisted head-pinned APPROVED review -> blocked.
+            unapproved_cases: List[Tuple[Optional[str], List[Dict[str, Any]]]] = [
                 ("", []),
                 (None, []),
-                ("", [{"author": {"login": "github-actions[bot]"}, "state": "APPROVED"}]),
-                ("", [{"author": {"login": "helper", "is_bot": True}, "state": "APPROVED"}]),
-                ("", [{"author": {"login": "ci-app", "__typename": "Bot"}, "state": "APPROVED"}]),
+                ("", [{"user": {"login": "github-actions[bot]"}, "state": "APPROVED"}]),
+                ("", [{"user": {"login": "helper", "is_bot": True}, "state": "APPROVED"}]),
+                ("", [{"user": {"login": "ci-app", "type": "Bot"}, "state": "APPROVED"}]),
+                # Non-allowlisted User account (e.g. automation/agent account) -> blocked!
+                ("", [{"user": {"login": "unlisted-reviewer", "type": "User"}, "state": "APPROVED"}]),
+                # Stale approval on an older commit_id != head_sha -> blocked!
                 (
                     "",
                     [
-                        {"author": {"login": "entlein"}, "state": "APPROVED"},
-                        {"author": {"login": "reviewer2"}, "state": "CHANGES_REQUESTED"},
+                        {
+                            "user": {"login": "maintainer", "type": "User"},
+                            "state": "APPROVED",
+                            "commit_id": "0" * 40,
+                        }
+                    ],
+                ),
+                # Dismissed approval -> blocked!
+                (
+                    "",
+                    [
+                        {"user": {"login": "maintainer", "type": "User"}, "state": "APPROVED"},
+                        {"user": {"login": "maintainer", "type": "User"}, "state": "DISMISSED"},
+                    ],
+                ),
+                (
+                    "",
+                    [
+                        {"user": {"login": "maintainer", "type": "User"}, "state": "APPROVED"},
+                        {"user": {"login": "reviewer2", "type": "User"}, "state": "CHANGES_REQUESTED"},
                     ],
                 ),
                 (
                     "REVIEW_REQUIRED",
-                    [{"author": {"login": "entlein"}, "state": "APPROVED"}],
+                    [{"user": {"login": "maintainer", "type": "User"}, "state": "APPROVED"}],
                 ),
             ]
             for rev_dec, revs in unapproved_cases:
@@ -1010,8 +1075,12 @@ class UpstreamSyncTest(unittest.TestCase):
         args = parser.parse_args(["--repo-root", str(self.work), "--ci-poll-sec", "0", "merge-upstream"])
 
         # Night 1: PR created, CI green, 0 reviews -> left open, not merged.
+        env_vars = {
+            "GITHUB_REPOSITORY": "k8sstormcenter/pixie",
+            "UPSTREAM_SYNC_APPROVERS": "maintainer",
+        }
         gh_stateful = FakeGh(ci_conclusion="success", review_decision="", latest_reviews=[])
-        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+        with mock.patch.dict(os.environ, env_vars):
             with mock.patch.object(upstream_sync, "run_gh", gh_stateful):
                 self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
         self.assertEqual(len(gh_stateful.open_prs), 1)
@@ -1020,24 +1089,59 @@ class UpstreamSyncTest(unittest.TestCase):
         _git(["fetch", "origin"], self.work)
         night1_sha = _git(["rev-parse", sync_branch_ref], self.work)
 
-        # Hours later: human reviewer approves PR #1; reviewDecision stays "" (count=0 ruleset).
-        gh_stateful.latest_reviews = [{"author": {"login": "entlein"}, "state": "APPROVED"}]
+        # Hours later: allowlisted maintainer approves night1_sha; reviewDecision stays "".
+        gh_stateful.latest_reviews = [
+            {
+                "user": {"login": "maintainer", "type": "User"},
+                "state": "APPROVED",
+                "commit_id": night1_sha,
+            }
+        ]
         gh_stateful.calls.clear()
         gh_stateful.dispatched_workflows.clear()
 
-        # Night 2: re-runs on existing open PR without force-pushing a new commit SHA, re-gates, and merges!
-        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "k8sstormcenter/pixie"}):
+        # Suppose main advances BEFORE Night 2, forcing a new merge commit night2_sha != night1_sha:
+        # stale approval on night1_sha MUST NOT merge night2_sha!
+        _git(["checkout", "-B", "main", "origin/main"], self.work)
+        (self.work / "main_advance.txt").write_text("new main commit\n", encoding="utf-8")
+        _git(["add", "main_advance.txt"], self.work)
+        _git(["commit", "-m", "main advance invalidating old sha"], self.work, env=_commit_env(1700002100))
+        _git(["push", "origin", "HEAD:refs/heads/main"], self.work)
+        _git(["fetch", "origin"], self.work)
+
+        with mock.patch.dict(os.environ, env_vars):
             with mock.patch.object(upstream_sync, "run_gh", gh_stateful):
                 self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
 
         _git(["fetch", "origin"], self.work)
         night2_sha = _git(["rev-parse", sync_branch_ref], self.work)
-        self.assertEqual(night2_sha, night1_sha)
+        self.assertNotEqual(night2_sha, night1_sha)
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh_stateful.calls))
+        self.assertFalse(any(c[:2] == ["issue", "create"] for c in gh_stateful.calls))
+
+        # Maintainer now approves night2_sha; Night 3 re-runs without force-pushing a new SHA and merges!
+        gh_stateful.latest_reviews = [
+            {
+                "user": {"login": "maintainer", "type": "User"},
+                "state": "APPROVED",
+                "commit_id": night2_sha,
+            }
+        ]
+        gh_stateful.calls.clear()
+        gh_stateful.dispatched_workflows.clear()
+
+        with mock.patch.dict(os.environ, env_vars):
+            with mock.patch.object(upstream_sync, "run_gh", gh_stateful):
+                self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
+
+        _git(["fetch", "origin"], self.work)
+        night3_sha = _git(["rev-parse", sync_branch_ref], self.work)
+        self.assertEqual(night3_sha, night2_sha)
         self.assertFalse(any(c[:2] == ["pr", "create"] for c in gh_stateful.calls))
         self.assertTrue(any(c[:2] == ["pr", "edit"] and c[2] == "1" for c in gh_stateful.calls))
         self.assertTrue(
             any(
-                c[:3] == ["workflow", "run", "stirling_test.yaml"] and f"ref={night1_sha}" in c
+                c[:3] == ["workflow", "run", "stirling_test.yaml"] and f"ref={night2_sha}" in c
                 for c in gh_stateful.calls
             )
         )

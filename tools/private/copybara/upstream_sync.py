@@ -27,7 +27,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -400,9 +400,17 @@ def _parse_iso8601_utc(ts_str: str) -> float:
     return 0.0
 
 
-def _is_bot_reviewer(review: Dict[str, object]) -> bool:
-    author = review.get("author")
-    if not isinstance(author, dict):
+def _review_user_dict(review: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    for key in ("user", "author"):
+        val = review.get(key)
+        if isinstance(val, Mapping):
+            return val
+    return None
+
+
+def _is_bot_reviewer(review: Mapping[str, Any]) -> bool:
+    author = _review_user_dict(review)
+    if author is None:
         return True
     login = str(author.get("login") or "").strip().lower()
     if not login:
@@ -417,36 +425,92 @@ def _is_bot_reviewer(review: Dict[str, object]) -> bool:
     return False
 
 
-def _check_pr_approval(pr_info: Dict[str, object]) -> Tuple[bool, str]:
-    """Check PR approval from latestReviews plus non-empty reviewDecision veto.
+def _parse_approver_allowlist(raw: Optional[str] = None) -> Set[str]:
+    source = os.environ.get("UPSTREAM_SYNC_APPROVERS", "") if raw is None else raw
+    allowed: Set[str] = set()
+    for token in re.split(r"[,\s]+", source):
+        cleaned = token.strip().lstrip("@").lower()
+        if cleaned and not cleaned.endswith("[bot]"):
+            allowed.add(cleaned)
+    return allowed
 
-    When a branch ruleset sets required_approving_review_count = 0, GitHub leaves
-    reviewDecision empty ("") even after human APPROVED reviews. Require >= 1
-    non-bot APPROVED review in latestReviews, 0 CHANGES_REQUESTED reviews, and
-    treat a non-empty reviewDecision != "APPROVED" as an explicit veto.
+
+def _flatten_reviews_payload(parsed: object) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if not isinstance(parsed, list):
+        return out
+    for item in parsed:
+        if isinstance(item, list):
+            for sub in item:
+                if isinstance(sub, dict):
+                    out.append(sub)
+        elif isinstance(item, dict):
+            out.append(item)
+    return out
+
+
+def _check_pr_approval(
+    pr_info: Mapping[str, Any],
+    reviews: Sequence[Mapping[str, Any]],
+    head_sha: str,
+    approvers_raw: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Verify explicit allowlisted human approval pinned to exact head_sha.
+
+    Requires:
+    1. Non-empty reviewDecision (if present) == "APPROVED" (veto when non-empty).
+    2. Zero active CHANGES_REQUESTED reviews across all reviewers.
+    3. Explicit non-empty UPSTREAM_SYNC_APPROVERS allowlist (fail-closed when unset).
+    4. >= 1 non-bot allowlisted reviewer whose latest actionable review is APPROVED
+       with commit_id == head_sha (prevents stale approvals across force-pushes).
     """
     review_decision = str(pr_info.get("reviewDecision") or "").strip()
     if review_decision and review_decision != "APPROVED":
         return (False, review_decision)
 
-    latest_reviews = pr_info.get("latestReviews")
-    if not isinstance(latest_reviews, list):
-        if review_decision == "APPROVED":
-            return (True, "APPROVED")
-        return (False, review_decision or "UNREVIEWED")
-
-    human_approved = 0
-    for rev in latest_reviews:
-        if not isinstance(rev, dict):
+    latest_by_user: Dict[str, Mapping[str, Any]] = {}
+    for rev in reviews:
+        if not isinstance(rev, Mapping):
+            continue
+        author = _review_user_dict(rev)
+        if author is None:
+            continue
+        login = str(author.get("login") or "").strip().lower()
+        if not login:
             continue
         state = str(rev.get("state") or "").strip().upper()
-        if state == "CHANGES_REQUESTED":
-            return (False, "CHANGES_REQUESTED")
-        if state == "APPROVED" and not _is_bot_reviewer(rev):
-            human_approved += 1
+        if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest_by_user[login] = rev
 
-    if human_approved >= 1:
-        return (True, "APPROVED")
+    for rev in latest_by_user.values():
+        if str(rev.get("state") or "").strip().upper() == "CHANGES_REQUESTED":
+            return (False, "CHANGES_REQUESTED")
+
+    allowlist = _parse_approver_allowlist(approvers_raw)
+    if not allowlist:
+        return (False, "UNAPPROVED: UPSTREAM_SYNC_APPROVERS unset")
+
+    expected_oid = head_sha.strip().lower()
+    if not expected_oid:
+        return (False, "UNAPPROVED: empty head SHA")
+
+    saw_stale = False
+    for login, rev in latest_by_user.items():
+        if str(rev.get("state") or "").strip().upper() != "APPROVED":
+            continue
+        if _is_bot_reviewer(rev) or login not in allowlist:
+            continue
+        commit_oid = str(rev.get("commit_id") or "").strip().lower()
+        if not commit_oid:
+            commit_obj = rev.get("commit")
+            if isinstance(commit_obj, Mapping):
+                commit_oid = str(commit_obj.get("oid") or "").strip().lower()
+        if commit_oid == expected_oid:
+            return (True, "APPROVED")
+        saw_stale = True
+
+    if saw_stale:
+        return (False, "STALE_APPROVAL")
     return (False, review_decision or "UNREVIEWED")
 
 
@@ -654,7 +718,7 @@ def dispatch_and_gate_pr(
                 "view",
                 pr_ref,
                 "--json",
-                "state,isDraft,reviewDecision,latestReviews,headRefOid",
+                "number,state,isDraft,reviewDecision,headRefOid",
             ],
             cwd=repo_root,
             check=False,
@@ -668,11 +732,32 @@ def dispatch_and_gate_pr(
                 state = str(pr_info.get("state") or "")
                 is_draft = bool(pr_info.get("isDraft"))
                 head_oid = str(pr_info.get("headRefOid") or "")
+                resolved_num = pr_number or (
+                    str(pr_info["number"]) if pr_info.get("number") is not None else None
+                )
                 if state != "OPEN" or is_draft:
                     return (f"CI green; PR not mergeable (state={state}, draft={is_draft})", False)
                 if head_oid and head_oid != head_sha:
                     return ("PR head changed during CI; skipped merge", False)
-                approved, review_status = _check_pr_approval(pr_info)
+                if not resolved_num:
+                    return ("CI green; unable to determine PR number for review check", False)
+                revs_res = run_gh(
+                    [
+                        "api",
+                        "--paginate",
+                        "--slurp",
+                        f"repos/{repo_slug}/pulls/{resolved_num}/reviews?per_page=100",
+                    ],
+                    cwd=repo_root,
+                    check=False,
+                )
+                if revs_res.returncode != 0 or not revs_res.stdout.strip():
+                    return ("CI green; unable to query PR reviews", False)
+                try:
+                    reviews_list = _flatten_reviews_payload(json.loads(revs_res.stdout))
+                except (json.JSONDecodeError, TypeError):
+                    return ("CI green; unable to parse PR reviews", False)
+                approved, review_status = _check_pr_approval(pr_info, reviews_list, head_sha)
                 if not approved:
                     return (
                         f"CI green; awaiting review ({review_status})",

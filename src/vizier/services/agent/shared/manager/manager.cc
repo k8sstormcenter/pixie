@@ -58,6 +58,9 @@ px::StatusOr<std::string> GetHostname() {
 
 }  // namespace
 
+DEFINE_bool(standalone_pem, gflags::BoolFromEnv("PL_STANDALONE_PEM", false),
+            "If true, run PEM in standalone mode without Vizier NATS or cloud control plane.");
+
 DEFINE_string(jwt_signing_key, gflags::StringFromEnv("PL_JWT_SIGNING_KEY", ""),
               "The JWT signing key for outgoing requests");
 

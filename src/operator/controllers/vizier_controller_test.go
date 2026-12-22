@@ -21,7 +21,6 @@ package controllers
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -36,11 +35,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	testclient "k8s.io/client-go/kubernetes/fake"
+	metadatafake "k8s.io/client-go/metadata/fake"
+	"k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"px.dev/pixie/src/operator/apis/px.dev/v1alpha1"
 )
@@ -389,74 +387,87 @@ func TestDeployCerts_PreservesExistingJWTSigningKey(t *testing.T) {
 	})
 }
 
-func TestCoreResourceDeletePredicate(t *testing.T) {
-	pred := coreResourceDeletePredicate()
+func TestNamespaceCoreDeleteWatch_MetadataOnlyAndNamespaced(t *testing.T) {
+	assert.True(t, isCoreVizierResourceName("configmaps", cloudConfigMapName))
+	assert.False(t, isCoreVizierResourceName("configmaps", "other-cm"))
+	assert.True(t, isCoreVizierResourceName("secrets", clusterSecretsName))
+	assert.True(t, isCoreVizierResourceName("secrets", serviceTLSCertsSecret))
+	assert.False(t, isCoreVizierResourceName("secrets", "other-secret"))
 
-	cloudCfg := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: cloudConfigMapName, Namespace: "pl"}}
-	otherCfg := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "other-cm", Namespace: "pl"}}
-	clusterSec := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: clusterSecretsName, Namespace: "pl"}}
-	tlsSec := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: serviceTLSCertsSecret, Namespace: "pl"}}
-	otherSec := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "other-secret", Namespace: "pl"}}
+	tombstoneName, ok := extractDeletedObjectName(cache.DeletedFinalStateUnknown{
+		Key: "pl/" + cloudConfigMapName,
+		Obj: &metav1.PartialObjectMetadata{
+			ObjectMeta: metav1.ObjectMeta{Name: cloudConfigMapName, Namespace: "pl"},
+		},
+	})
+	require.True(t, ok)
+	assert.Equal(t, cloudConfigMapName, tombstoneName)
 
-	// Create, Update, and Generic must always return false even for core resources.
-	for _, obj := range []client.Object{cloudCfg, clusterSec, tlsSec} {
-		assert.False(t, pred.Create(event.CreateEvent{Object: obj}))
-		assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: obj, ObjectNew: obj}))
-		assert.False(t, pred.Generic(event.GenericEvent{Object: obj}))
-	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, metav1.AddMetaToScheme(scheme))
 
-	// Delete returns false for unrelated ConfigMaps and Secrets.
-	assert.False(t, pred.Delete(event.DeleteEvent{Object: otherCfg}))
-	assert.False(t, pred.Delete(event.DeleteEvent{Object: otherSec}))
-
-	// Delete returns true only for the 3 core Vizier objects (both typed and PartialObjectMetadata from builder.OnlyMetadata).
-	assert.True(t, pred.Delete(event.DeleteEvent{Object: cloudCfg}))
-	assert.True(t, pred.Delete(event.DeleteEvent{Object: clusterSec}))
-	assert.True(t, pred.Delete(event.DeleteEvent{Object: tlsSec}))
-
-	partialCM := &metav1.PartialObjectMetadata{
+	plCloudCM := &metav1.PartialObjectMetadata{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{Name: cloudConfigMapName, Namespace: "pl"},
 	}
-	partialClusterSec := &metav1.PartialObjectMetadata{
+	plOtherSec := &metav1.PartialObjectMetadata{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
-		ObjectMeta: metav1.ObjectMeta{Name: clusterSecretsName, Namespace: "pl"},
+		ObjectMeta: metav1.ObjectMeta{Name: "unrelated-secret", Namespace: "pl"},
 	}
-	partialOtherSec := &metav1.PartialObjectMetadata{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
-		ObjectMeta: metav1.ObjectMeta{Name: "other-secret", Namespace: "pl"},
+	otherNSCloudCM := &metav1.PartialObjectMetadata{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{Name: cloudConfigMapName, Namespace: "other-ns"},
 	}
-	assert.True(t, pred.Delete(event.DeleteEvent{Object: partialCM}))
-	assert.True(t, pred.Delete(event.DeleteEvent{Object: partialClusterSec}))
-	assert.False(t, pred.Delete(event.DeleteEvent{Object: partialOtherSec}))
 
-	// Verify coreResourceWatchOptions enforces builder.OnlyMetadata so Secret/ConfigMap contents are never cached in memory.
-	opts := coreResourceWatchOptions()
-	hasOnlyMetadata := false
-	for _, opt := range opts {
-		if reflect.DeepEqual(opt, builder.OnlyMetadata) {
-			hasOnlyMetadata = true
-			break
+	mc := metadatafake.NewSimpleMetadataClient(scheme, plCloudCM, plOtherSec, otherNSCloudCM)
+	r := &VizierReconciler{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	nn := k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}
+	mon := &VizierMonitor{
+		ctx:            ctx,
+		cancel:         cancel,
+		namespace:      "pl",
+		namespacedName: nn,
+		metadataClient: mc,
+		onCoreDelete: func() {
+			r.enqueueCoreRepair(nn)
+		},
+	}
+	mon.startNamespaceCoreDeleteWatch()
+
+	// Wait briefly for initial namespace-scoped metadata informer sync.
+	time.Sleep(100 * time.Millisecond)
+
+	cmGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	secGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+
+	// Deleting pl-cloud-config in another namespace or an unrelated Secret in pl must NOT enqueue repair.
+	require.NoError(t, mc.Resource(cmGVR).Namespace("other-ns").Delete(ctx, cloudConfigMapName, metav1.DeleteOptions{}))
+	require.NoError(t, mc.Resource(secGVR).Namespace("pl").Delete(ctx, "unrelated-secret", metav1.DeleteOptions{}))
+	select {
+	case ev := <-r.ensureRepairChannel():
+		t.Fatalf("unexpected repair event for non-target delete: %+v", ev)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Deleting pl/pl-cloud-config MUST enqueue a repair event for pl/pixie.
+	require.NoError(t, mc.Resource(cmGVR).Namespace("pl").Delete(ctx, cloudConfigMapName, metav1.DeleteOptions{}))
+	select {
+	case ev := <-r.ensureRepairChannel():
+		assert.Equal(t, "pl", ev.Object.GetNamespace())
+		assert.Equal(t, "pixie", ev.Object.GetName())
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected repair event on pl/pl-cloud-config deletion")
+	}
+
+	// Verify metadata informer never issued cluster-scoped (empty-namespace) List/Watch actions.
+	for _, act := range mc.Actions() {
+		if act.GetVerb() == "list" || act.GetVerb() == "watch" {
+			assert.Equal(t, "pl", act.GetNamespace(), "metadata informer List/Watch must be strictly scoped to Vizier namespace")
 		}
 	}
-	assert.True(t, hasOnlyMetadata, "Secret and ConfigMap watches must use builder.OnlyMetadata")
-
-	// Verify mapCoreResourceDeleteToRequests enqueues Vizier CRs in the same namespace.
-	scheme := runtime.NewScheme()
-	require.NoError(t, v1alpha1.AddToScheme(scheme))
-	vz := &v1alpha1.Vizier{
-		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl"},
-	}
-	otherVZ := &v1alpha1.Vizier{
-		ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "other-ns"},
-	}
-	r := &VizierReconciler{
-		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(vz, otherVZ).Build(),
-		Scheme: scheme,
-	}
-	reqs := r.mapCoreResourceDeleteToRequests(cloudCfg)
-	require.Len(t, reqs, 1)
-	assert.Equal(t, k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}, reqs[0].NamespacedName)
 }
 
 func TestUpdateVizier_TransientDeployErrorDoesNotLockOutRetry(t *testing.T) {

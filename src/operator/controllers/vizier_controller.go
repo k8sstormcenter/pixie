@@ -43,15 +43,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"px.dev/pixie/src/api/proto/cloudpb"
@@ -102,6 +100,8 @@ type VizierReconciler struct {
 	lastChecksum     []byte
 	deployMu         sync.Mutex
 	deployInProgress bool
+	repairChMu       sync.Mutex
+	repairCh         chan event.GenericEvent
 	K8sVersion       string
 
 	sentryFlush  func()
@@ -283,11 +283,12 @@ func (r *VizierReconciler) coreClientset() kubernetes.Interface {
 	return nil
 }
 
-func (r *VizierReconciler) missingCoreVizierResources(ctx context.Context, namespace string) (missingConfigs bool, missingCerts bool) {
+func (r *VizierReconciler) missingCoreVizierResources(ctx context.Context, namespace string) (bool, bool) {
 	cs := r.coreClientset()
 	if cs == nil {
 		return false, false
 	}
+	var missingConfigs, missingCerts bool
 	if _, err := cs.CoreV1().ConfigMaps(namespace).Get(ctx, cloudConfigMapName, metav1.GetOptions{}); k8serrors.IsNotFound(err) {
 		missingConfigs = true
 	}
@@ -390,9 +391,10 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			r.sentryFlush = setupSentry(ctx, cloudClient, r.Clientset)
 		}
 
+		nn := req.NamespacedName
 		mon := &VizierMonitor{
 			namespace:         req.Namespace,
-			namespacedName:    req.NamespacedName,
+			namespacedName:    nn,
 			expectedUID:       vizier.UID,
 			devCloudNamespace: vizier.Spec.DevCloudNamespace,
 			vzUpdate:          r.Status().Update,
@@ -400,6 +402,9 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			clientset:         r.Clientset,
 			vzSpecUpdate:      r.Update,
 			restConfig:        r.RestConfig,
+			onCoreDelete: func() {
+				r.enqueueCoreRepair(nn)
+			},
 		}
 		mon.InitAndStartMonitor(cloudClient)
 
@@ -1256,84 +1261,41 @@ func (r *VizierReconciler) watchForFailedVizierUpdates() {
 	}
 }
 
-func isCoreVizierResource(obj client.Object) bool {
-	if obj == nil {
-		return false
+func (r *VizierReconciler) ensureRepairChannel() chan event.GenericEvent {
+	r.repairChMu.Lock()
+	defer r.repairChMu.Unlock()
+	if r.repairCh == nil {
+		r.repairCh = make(chan event.GenericEvent, 16)
 	}
-	gvk := obj.GetObjectKind().GroupVersionKind()
-	switch {
-	case (gvk.Group == "" && gvk.Kind == "ConfigMap"):
-		return obj.GetName() == cloudConfigMapName
-	case (gvk.Group == "" && gvk.Kind == "Secret"):
-		return obj.GetName() == clusterSecretsName || obj.GetName() == serviceTLSCertsSecret
-	}
-	switch obj.(type) {
-	case *v1.ConfigMap:
-		return obj.GetName() == cloudConfigMapName
-	case *v1.Secret:
-		return obj.GetName() == clusterSecretsName || obj.GetName() == serviceTLSCertsSecret
+	return r.repairCh
+}
+
+func (r *VizierReconciler) enqueueCoreRepair(nn k8stypes.NamespacedName) {
+	ch := r.ensureRepairChannel()
+	select {
+	case ch <- event.GenericEvent{
+		Object: &v1alpha1.Vizier{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      nn.Name,
+				Namespace: nn.Namespace,
+			},
+		},
+	}:
 	default:
-		return false
 	}
-}
-
-func coreResourceWatchOptions() []builder.WatchesOption {
-	return []builder.WatchesOption{
-		builder.WithPredicates(coreResourceDeletePredicate()),
-		builder.OnlyMetadata,
-	}
-}
-
-func coreResourceDeletePredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool {
-			return false
-		},
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			return false
-		},
-		DeleteFunc: func(e event.DeleteEvent) bool {
-			return isCoreVizierResource(e.Object)
-		},
-		GenericFunc: func(e event.GenericEvent) bool {
-			return false
-		},
-	}
-}
-
-func (r *VizierReconciler) mapCoreResourceDeleteToRequests(obj client.Object) []reconcile.Request {
-	if obj == nil {
-		return nil
-	}
-	ns := obj.GetNamespace()
-	var viziers v1alpha1.VizierList
-	if err := r.List(context.Background(), &viziers, client.InNamespace(ns)); err != nil {
-		log.WithError(err).WithField("namespace", ns).Warn("Failed to list Viziers for core resource deletion")
-		return nil
-	}
-	reqs := make([]reconcile.Request, 0, len(viziers.Items))
-	for i := range viziers.Items {
-		reqs = append(reqs, reconcile.Request{
-			NamespacedName: client.ObjectKeyFromObject(&viziers.Items[i]),
-		})
-	}
-	return reqs
 }
 
 // SetupWithManager sets up the reconciler.
+// Core Secret/ConfigMap delete watches are scoped strictly to the Vizier namespace inside
+// VizierMonitor (via PartialObjectMetadata metadatainformer) and bridged through repairCh,
+// avoiding cluster-wide Secret/ConfigMap list/watch RBAC requirements and Secret .Data caching.
 func (r *VizierReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	go r.watchForFailedVizierUpdates()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.Vizier{}).
 		Watches(
-			&source.Kind{Type: &v1.ConfigMap{}},
-			handler.EnqueueRequestsFromMapFunc(r.mapCoreResourceDeleteToRequests),
-			coreResourceWatchOptions()...,
-		).
-		Watches(
-			&source.Kind{Type: &v1.Secret{}},
-			handler.EnqueueRequestsFromMapFunc(r.mapCoreResourceDeleteToRequests),
-			coreResourceWatchOptions()...,
+			&source.Channel{Source: r.ensureRepairChannel()},
+			&handler.EnqueueRequestForObject{},
 		).
 		Complete(r)
 }

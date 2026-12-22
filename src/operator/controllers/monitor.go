@@ -37,10 +37,14 @@ import (
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/grpc"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
+	"k8s.io/client-go/metadata/metadatainformer"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -186,14 +190,15 @@ func (c *concurrentPodMap) write(nameLabel, k8sName string, p *podWrapper) {
 // VizierMonitor is responsible for watching the k8s API and statusz endpoints to compile a reason and state
 // for the overall Vizier instance.
 type VizierMonitor struct {
-	clientset    kubernetes.Interface
-	restConfig   *rest.Config
-	factory      informers.SharedInformerFactory
-	httpClientMu sync.RWMutex
-	httpClient   HTTPClient
-	ctx          context.Context
-	cancel       func()
-	cloudClient  *grpc.ClientConn
+	clientset      kubernetes.Interface
+	metadataClient metadata.Interface
+	restConfig     *rest.Config
+	factory        informers.SharedInformerFactory
+	httpClientMu   sync.RWMutex
+	httpClient     HTTPClient
+	ctx            context.Context
+	cancel         func()
+	cloudClient    *grpc.ClientConn
 
 	namespace         string
 	namespacedName    types.NamespacedName
@@ -213,6 +218,7 @@ type VizierMonitor struct {
 	vzUpdate     func(context.Context, client.Object, ...client.SubResourceUpdateOption) error
 	vzGet        func(context.Context, types.NamespacedName, client.Object, ...client.GetOption) error
 	vzSpecUpdate func(context.Context, client.Object, ...client.UpdateOption) error
+	onCoreDelete func()
 }
 
 // InitAndStartMonitor initializes and starts the status monitor for the Vizier.
@@ -234,6 +240,9 @@ func (m *VizierMonitor) InitAndStartMonitor(cloudClient *grpc.ClientConn) {
 
 	// Watch for pod updates in the namespace.
 	go m.watchK8sPods()
+
+	// Watch metadata-only delete events on the 3 core Vizier ConfigMap/Secrets in m.namespace.
+	m.startNamespaceCoreDeleteWatch()
 
 	m.watchCerts()
 
@@ -345,6 +354,64 @@ func (m *VizierMonitor) onDeletePod(obj interface{}) {
 	}
 	m.podStates.delete(pod.ObjectMeta.Labels["name"], pod.ObjectMeta.Name)
 	m.notifyIfDataPlaneFlipped()
+}
+
+func isCoreVizierResourceName(resource, name string) bool {
+	switch resource {
+	case "configmaps":
+		return name == cloudConfigMapName
+	case "secrets":
+		return name == clusterSecretsName || name == serviceTLSCertsSecret
+	default:
+		return false
+	}
+}
+
+func extractDeletedObjectName(obj interface{}) (string, bool) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	accessor, err := meta.Accessor(obj)
+	if err != nil || accessor == nil {
+		return "", false
+	}
+	return accessor.GetName(), true
+}
+
+func (m *VizierMonitor) startNamespaceCoreDeleteWatch() {
+	if m.onCoreDelete == nil || m.namespace == "" {
+		return
+	}
+	mc := m.metadataClient
+	if mc == nil && m.restConfig != nil {
+		var err error
+		mc, err = metadata.NewForConfig(m.restConfig)
+		if err != nil {
+			log.WithError(err).Warn("Failed to create metadata client for core resource delete watch")
+			return
+		}
+		m.metadataClient = mc
+	}
+	if mc == nil {
+		return
+	}
+
+	metaFactory := metadatainformer.NewFilteredSharedInformerFactory(mc, 0, m.namespace, nil)
+	for _, gvr := range []schema.GroupVersionResource{
+		{Group: "", Version: "v1", Resource: "configmaps"},
+		{Group: "", Version: "v1", Resource: "secrets"},
+	} {
+		resource := gvr.Resource
+		inf := metaFactory.ForResource(gvr).Informer()
+		_, _ = inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+			DeleteFunc: func(obj interface{}) {
+				if name, ok := extractDeletedObjectName(obj); ok && isCoreVizierResourceName(resource, name) {
+					m.onCoreDelete()
+				}
+			},
+		})
+	}
+	metaFactory.Start(m.ctx.Done())
 }
 
 func (m *VizierMonitor) watchK8sPods() {

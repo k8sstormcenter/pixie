@@ -3,15 +3,33 @@ name: pr-description-linter
 on:
   pull_request:
     types: [opened, reopened, edited, synchronize]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Pull request number to lint'
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
   lint-pr-description:
     if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     env:
-      PR_BODY: ${{github.event.pull_request.body}}
+      EVENT_PR_BODY: ${{ github.event.pull_request.body }}
+      DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
     - id: run-pr-description-linter
-      run: ./tools/linters/pr_description_linter.sh
+      run: |
+        if [[ -n "${DISPATCH_PR_NUMBER}" ]]; then
+          PR_BODY="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${DISPATCH_PR_NUMBER}" --jq '.body // ""')"
+          export PR_BODY
+        else
+          export PR_BODY="${EVENT_PR_BODY}"
+        fi
+        ./tools/linters/pr_description_linter.sh

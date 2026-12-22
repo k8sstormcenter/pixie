@@ -107,10 +107,6 @@ spec:
                 description: DisableAutoUpdate specifies whether auto update should
                   be enabled for the Vizier instance.
                 type: boolean
-              disableNATSAutoScale:
-                description: DisableNATSAutoScale disables automatic scaling of NATS
-                  from 1 to 3 members on saturation.
-                type: boolean
               leadershipElectionParams:
                 description: LeadershipElectionParams specifies configurable values
                   for the K8s leaderships elections which Vizier uses manage pod leadership.
@@ -313,8 +309,8 @@ spec:
                 format: byte
                 type: string
               conditions:
-                description: Conditions reports notable lifecycle and auto-repair
-                  conditions such as NATSAutoScaled.
+                description: Conditions represent the latest available observations
+                  of the Vizier's state.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

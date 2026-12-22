@@ -18,7 +18,6 @@ spec:
   {{- end }}
   cloudAddr: {{ .Values.cloudAddr | quote }}
   disableAutoUpdate: {{ .Values.disableAutoUpdate }}
-  disableNATSAutoScale: {{ .Values.disableNATSAutoScale }}
   useEtcdOperator: {{ .Values.useEtcdOperator }}
   {{- if (.Values.global).cluster }}
   clusterName: {{ .Values.global.cluster | quote }}

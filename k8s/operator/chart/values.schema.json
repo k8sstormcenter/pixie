@@ -18,7 +18,10 @@
         "image": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["repository", "tag"],
+          "required": [
+            "repository",
+            "tag"
+          ],
           "properties": {
             "repository": {
               "type": "string",
@@ -30,7 +33,11 @@
             },
             "pullPolicy": {
               "type": "string",
-              "enum": ["Always", "IfNotPresent", "Never"]
+              "enum": [
+                "Always",
+                "IfNotPresent",
+                "Never"
+              ]
             }
           }
         },
@@ -91,7 +98,10 @@
         "image": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["repository", "tag"],
+          "required": [
+            "repository",
+            "tag"
+          ],
           "properties": {
             "repository": {
               "type": "string",
@@ -103,7 +113,11 @@
             },
             "pullPolicy": {
               "type": "string",
-              "enum": ["Always", "IfNotPresent", "Never"]
+              "enum": [
+                "Always",
+                "IfNotPresent",
+                "Never"
+              ]
             }
           }
         }
@@ -137,9 +151,6 @@
     "disableAutoUpdate": {
       "type": "boolean"
     },
-    "disableNATSAutoScale": {
-      "type": "boolean"
-    },
     "useEtcdOperator": {
       "type": "boolean"
     },
@@ -158,7 +169,11 @@
     },
     "dataAccess": {
       "type": "string",
-      "enum": ["Full", "Restricted", "PIIRestricted"]
+      "enum": [
+        "Full",
+        "Restricted",
+        "PIIRestricted"
+      ]
     },
     "registry": {
       "type": "string"

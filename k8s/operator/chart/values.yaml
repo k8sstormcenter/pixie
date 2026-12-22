@@ -32,7 +32,6 @@ version: ""
 deployKey: ""
 customDeployKeySecret: ""
 disableAutoUpdate: false
-disableNATSAutoScale: false
 useEtcdOperator: false
 cloudAddr: "withpixie.ai:443"
 devCloudNamespace: ""

@@ -1,0 +1,31 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sc
+spec:
+  template:
+    spec:
+      containers:
+      - name: cloudsql-proxy
+        # yamllint disable-line rule:line-length
+        image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.11.3@sha256:698174c37a5d4da797123a20bd5dc2b70fcaeae63c4cd634bdc9a70ce3282cbf
+        args:
+        - "--private-ip"
+        - "--auto-iam-authn"
+        - "--credentials-file=/secrets/cloudsql/db_service_account.json"
+        - "pl-pixies:us-west1:pixie-cloud-testing-db-pg13"
+        # [START cloudsql_security_context]
+        securityContext:
+          runAsUser: 2  # non-root user
+          allowPrivilegeEscalation: false
+        # [END cloudsql_security_context]
+        volumeMounts:
+        - name: pl-db-secrets
+          mountPath: /secrets/cloudsql
+          readOnly: true
+      # [END proxy_container]
+      volumes:
+      - name: pl-db-secrets
+        secret:
+          secretName: pl-db-secrets

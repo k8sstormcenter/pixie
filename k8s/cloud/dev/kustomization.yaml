@@ -1,0 +1,37 @@
+---
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: plc-dev
+replicas:
+- name: api-server
+  count: 1
+- name: auth-server
+  count: 1
+- name: profile-server
+  count: 1
+- name: cloud-proxy
+  count: 1
+- name: project-manager-server
+  count: 1
+- name: vzmgr-server
+  count: 1
+- name: scriptmgr-server
+  count: 1
+resources:
+- ../base
+- ../overlays/exposed_services_ilb
+- plugin_db_updater_job.yaml
+labels:
+- includeSelectors: true
+  pairs:
+    app: pl-cloud
+patches:
+- path: auth_deployment_patch.yaml
+- path: db_config.yaml
+- path: indexer_config.yaml
+- path: ory_service_config.yaml
+- path: script_bundles_config.yaml
+- path: proxy_envoy.yaml
+- path: service_config.yaml
+# bq_config is useful for testing, but we don't want dev clusters to typically send data to bq.
+# - path: bq_config.yaml

@@ -1,0 +1,6 @@
+---
+# The order of the list is important, as its the order of the mirrors.
+# So the first mirror in the list will be pulled from first.
+- name: gh-releases
+  type: gh-releases
+  url_format: 'https://github.com/${gh_repo}/releases/download/release/${component}/v${version}/${artifact_name}'

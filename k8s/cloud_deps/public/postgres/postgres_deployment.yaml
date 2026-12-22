@@ -1,0 +1,43 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+spec:
+  selector:
+    matchLabels:
+      name: postgres
+  template:
+    metadata:
+      labels:
+        name: postgres
+    spec:
+      containers:
+      - name: postgres
+        # TODO(ddelnano): This image was rebuilt from https://github.com/docker-library/postgres 14-alpine
+        # to remediate a critical vulnerability. Switch back to upstream once fixed.
+        # yamllint disable-line rule:line-length
+        image: ghcr.io/pixie-io/postgres:14-alpine-pl1@sha256:237c5fcf79b230979e12fe02f46e0ad29565b4ecb7cb15047197cbb9a6549e8d
+        ports:
+        - containerPort: 5432
+        env:
+        - name: POSTGRES_DB
+          value: pl
+        - name: POSTGRES_USER
+          valueFrom:
+            secretKeyRef:
+              key: PL_POSTGRES_USERNAME
+              name: pl-db-secrets
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              key: PL_POSTGRES_PASSWORD
+              name: pl-db-secrets
+        volumeMounts:
+        - mountPath: /var/lib/postgresql/data
+          subPath: data
+          name: postgres-pv-claim
+      volumes:
+      - name: postgres-pv-claim
+        persistentVolumeClaim:
+          claimName: postgres-pv-claim

@@ -55,7 +55,13 @@ func (s *AuthContext) UseJWTAuth(signingKey string, tokenString string, audience
 		if err != nil {
 			hsErr = err
 		} else {
-			token, err := jwt.Parse([]byte(tokenString), jwt.WithVerify(jwa.HS256, key), jwt.WithAudience(audience), jwt.WithValidate(true))
+			token, err := jwt.Parse(
+				[]byte(tokenString),
+				jwt.WithVerify(jwa.HS256, key),
+				jwt.WithAudience(audience),
+				jwt.WithValidate(true),
+				jwt.WithAcceptableSkew(utils.DefaultJWTAcceptableSkew),
+			)
 			if err == nil {
 				s.Claims, err = utils.TokenToProto(token)
 				if err != nil {

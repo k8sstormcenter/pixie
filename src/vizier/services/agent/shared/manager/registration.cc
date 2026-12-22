@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cstdlib>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -119,9 +120,16 @@ void RegistrationHandler::RegisterAgent(bool reregister) {
   // metadata service all at the same time when Vizier first starts up.
   std::random_device rnd_device;
   std::mt19937_64 eng{rnd_device()};
+  int32_t max_wait_ms = kMaxWaitTimeMillis;
+  if (const char* env_max = std::getenv("PL_AGENT_REGISTRATION_MAX_WAIT_MS")) {
+    int32_t parsed = std::atoi(env_max);
+    if (parsed >= kMinWaitTimeMillis) {
+      max_wait_ms = parsed;
+    }
+  }
   std::uniform_int_distribution<> dist{
       kMinWaitTimeMillis,
-      kMaxWaitTimeMillis};  // Wait a random amount of time between 10ms to 1min.
+      max_wait_ms};  // Default 10ms..2s so schemas register promptly at boot.
 
   registration_wait_->EnableTimer(std::chrono::milliseconds{dist(eng)});
 }

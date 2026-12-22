@@ -66,7 +66,7 @@ class RegistrationHandler : public Manager::MessageHandler {
   static constexpr std::chrono::seconds kRegistrationPeriod{30};
   // Min and max wait times, in ms, to wait before registering.
   static const int32_t kMinWaitTimeMillis = 10;
-  static const int32_t kMaxWaitTimeMillis = 60000;
+  static const int32_t kMaxWaitTimeMillis = 2000;
 };
 
 }  // namespace agent

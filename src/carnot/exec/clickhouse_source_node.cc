@@ -230,10 +230,8 @@ StatusOr<types::DataType> ClickHouseSourceNode::ClickHouseTypeToPixieType(
   }
 
   // String types
-  if (type_name == "String" || type_name == "FixedString" ||
-      type_name.find("FixedString(") == 0 ||
-      type_name == "LowCardinality(String)" ||
-      type_name.find("LowCardinality(FixedString") == 0) {
+  if (type_name == "String" || type_name == "FixedString" || type_name.find("FixedString(") == 0 ||
+      type_name == "LowCardinality(String)" || type_name.find("LowCardinality(FixedString") == 0) {
     return types::DataType::STRING;
   }
 

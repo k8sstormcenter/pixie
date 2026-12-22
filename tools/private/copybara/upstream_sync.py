@@ -588,14 +588,16 @@ def dispatch_and_gate_pr(
                 state = str(pr_info.get("state") or "")
                 is_draft = bool(pr_info.get("isDraft"))
                 head_oid = str(pr_info.get("headRefOid") or "")
-                # Both "" and None (null when required_approving_review_count == 0) pass.
                 review_decision = str(pr_info.get("reviewDecision") or "")
                 if state != "OPEN" or is_draft:
                     return (f"CI green; PR not mergeable (state={state}, draft={is_draft})", False)
                 if head_oid and head_oid != head_sha:
                     return ("PR head changed during CI; skipped merge", False)
-                if review_decision in ("CHANGES_REQUESTED", "REVIEW_REQUIRED"):
-                    return (f"CI green; awaiting review ({review_decision})", False)
+                if review_decision != "APPROVED":
+                    return (
+                        f"CI green; awaiting review ({review_decision or 'UNREVIEWED'})",
+                        False,
+                    )
 
         merge_res = run_gh(["pr", "merge", pr_ref, "--merge"], cwd=repo_root, check=False)
         if merge_res.returncode == 0:
@@ -1170,7 +1172,7 @@ def cmd_merge_upstream(args: argparse.Namespace) -> int:
         "",
         "Type of change: /kind cleanup",
         "",
-        "Test Plan: Verify CI passes; PR is configured for auto-merge once required checks are green.",
+        "Test Plan: Verify CI passes and await review approval before merge.",
     ])
     pr_url, used_issue = open_or_update_pr(
         repo_root,
@@ -1433,7 +1435,7 @@ def cmd_promote_main(args: argparse.Namespace) -> int:
         "",
         "Type of change: /kind cleanup",
         "",
-        "Test Plan: Verified via channel_guard main-guard checks; auto-merge enabled if allowed.",
+        "Test Plan: Verify CI passes and await review approval before merge.",
     ])
     pr_url, used_issue = open_or_update_pr(
         repo_root,

@@ -112,7 +112,7 @@ class FakeGh:
         fail_pr_create_msg: Optional[str] = None,
         ci_conclusion: str = "success",
         run_status: str = "completed",
-        review_decision: Optional[str] = "",
+        review_decision: Optional[str] = "APPROVED",
         fail_workflow_dispatch: bool = False,
         expected_head_sha: Optional[str] = None,
     ) -> None:
@@ -616,9 +616,9 @@ class UpstreamSyncTest(unittest.TestCase):
             )
             self.assertEqual({name for name, _ in zero_diff_wfs}, expected_wfs)
 
-            # Case 1: CI green with reviewDecision=None (JSON null) -> all 7 workflows dispatched,
+            # Case 1: CI green with reviewDecision="APPROVED" -> all 7 workflows dispatched,
             # stirling_test & pem_kpi get config/suite and 40-char head SHA, PR merged, cascade dispatched.
-            gh_ok = FakeGh(ci_conclusion="success", review_decision=None)
+            gh_ok = FakeGh(ci_conclusion="success", review_decision="APPROVED")
             with mock.patch.object(upstream_sync, "run_gh", gh_ok):
                 self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
             gate_dispatched = [
@@ -653,11 +653,19 @@ class UpstreamSyncTest(unittest.TestCase):
             ]
             self.assertEqual(len(cascade_calls), 1)
 
-            # Case 1b: CI green with reviewDecision="" -> also passes and merges.
-            gh_empty_review = FakeGh(ci_conclusion="success", review_decision="")
-            with mock.patch.object(upstream_sync, "run_gh", gh_empty_review):
-                self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
-            self.assertTrue(any(c[:2] == ["pr", "merge"] and "--merge" in c for c in gh_empty_review.calls))
+            # Case 1b: CI green without APPROVED review ("", None) -> PR left open, no issue opened.
+            for unapproved in ("", None):
+                gh_unapproved = FakeGh(ci_conclusion="success", review_decision=unapproved)
+                with mock.patch.object(upstream_sync, "run_gh", gh_unapproved):
+                    self.assertEqual(upstream_sync.cmd_merge_upstream(args), 0)
+                self.assertFalse(
+                    any(c[:2] == ["pr", "merge"] for c in gh_unapproved.calls),
+                    f"Expected no merge for reviewDecision={unapproved!r}",
+                )
+                self.assertFalse(
+                    any(c[:2] == ["issue", "create"] for c in gh_unapproved.calls),
+                    f"Expected no issue for reviewDecision={unapproved!r}",
+                )
 
             # Case 2: CI failure -> fail-closed, PR merge never called, label + issue recorded.
             gh_fail = FakeGh(ci_conclusion="failure")

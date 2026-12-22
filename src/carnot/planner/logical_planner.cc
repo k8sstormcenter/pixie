@@ -69,13 +69,18 @@ StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
                       MakeRelationMapFromDistributedState(logical_state.distributed_state()));
 
   SensitiveColumnMap sensitive_columns = {
+      {"amqp_events", {"req_msg", "resp_msg"}},
       {"cql_events", {"req_body", "resp_body"}},
+      {"dns_events", {"req_header", "req_body", "resp_header", "resp_body"}},
+      {"http2_messages.beta", {"headers", "body"}},
       {"http_events", {"req_headers", "req_body", "resp_headers", "resp_body"}},
       {"kafka_events.beta", {"req_body", "resp"}},
+      {"mongodb_events", {"req_body", "resp_body"}},
       {"mysql_events", {"req_body", "resp_body"}},
       {"nats_events.beta", {"body", "resp"}},
       {"pgsql_events", {"req", "resp"}},
-      {"redis_events", {"req_args", "resp"}}};
+      {"redis_events", {"req_args", "resp"}},
+      {"tls_events", {"req_body", "resp_body"}}};
 
   std::unique_ptr<planpb::OTelEndpointConfig> otel_endpoint_config = nullptr;
   if (logical_state.has_otel_endpoint_config()) {

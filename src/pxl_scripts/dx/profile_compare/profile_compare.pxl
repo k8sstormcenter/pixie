@@ -38,7 +38,7 @@ def _all(clickhouse_dsn: str):
     return df
 
 
-def pairings(start_time: str, clickhouse_dsn: str):
+def pairings(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):
     """How many profiles of each pairing. Read this first.
 
     paired          a learned profile and an authored one for the same workload
@@ -49,6 +49,8 @@ def pairings(start_time: str, clickhouse_dsn: str):
     learned_unkeyed learned, carrying no workload labels to key on
     """
     df = _all(clickhouse_dsn)
+    df = df[px.contains(df.pairing, pairing)]
+    df = df[px.contains(df.workload, workload)]
     # Divergence is only meaningful where both sides exist. A learned_only profile
     # has nothing to differ from, so counting its whole content would
     # report every unbound container as drifting from a profile it does not
@@ -114,13 +116,15 @@ def divergence(start_time: str, clickhouse_dsn: str, pairing: str, workload: str
                'only_in_shadow_capabilities', 'only_in_sbob_capabilities']]
 
 
-def freshness(start_time: str, clickhouse_dsn: str):
+def freshness(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):
     """Seconds since the newest profile was mirrored, over the retention period.
 
     Always one row. An empty result means the store holds no profiles at all,
     never that none were mirrored recently.
     """
     df = _all(clickhouse_dsn)
+    df = df[px.contains(df.pairing, pairing)]
+    df = df[px.contains(df.workload, workload)]
     df.one = 1
     agg = df.groupby(['one']).agg(newest=('event_time', px.max),
                                   profiles=('namespace', px.count))

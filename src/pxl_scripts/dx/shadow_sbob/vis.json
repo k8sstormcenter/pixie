@@ -352,6 +352,18 @@
           {
             "name": "clickhouse_dsn",
             "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
+          },
+          {
+            "name": "container",
+            "variable": "container"
           }
         ]
       }

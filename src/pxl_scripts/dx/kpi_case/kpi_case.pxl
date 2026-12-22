@@ -34,7 +34,7 @@ def _alert(start_time: str, clickhouse_dsn: str, logs_table: str, keys):
     raw = px.DataFrame(logs_table, clickhouse_dsn=clickhouse_dsn, start_time=start_time)
     raw = raw[raw.event_time >= px.now() + px.parse_duration(start_time)]
     raw.uid = px.pluck(raw.BaseRuntimeMetadata, 'uniqueID')
-    raw.ns = px.pluck(raw.RuntimeK8sDetails, 'podNamespace')
+    raw.ns = px.pluck(raw.RuntimeK8sDetails, 'namespace')
     raw.pn = px.pluck(raw.RuntimeK8sDetails, 'podName')
     raw.pod = raw.ns + '/' + raw.pn
     raw = raw[['event_time', 'uid', 'pod', 'RuleID', 'message', 'hostname', 'BaseRuntimeMetadata',
@@ -57,7 +57,7 @@ def alerts(start_time: str, end_time: str, clickhouse_dsn: str, logs_table: str,
     raw = raw[raw.event_time >= px.now() + px.parse_duration(start_time)]
     raw = raw[raw.event_time <= px.now() + px.parse_duration(end_time)]
     raw.uid = px.pluck(raw.BaseRuntimeMetadata, 'uniqueID')
-    raw.ns = px.pluck(raw.RuntimeK8sDetails, 'podNamespace')
+    raw.ns = px.pluck(raw.RuntimeK8sDetails, 'namespace')
     raw.pn = px.pluck(raw.RuntimeK8sDetails, 'podName')
     raw.pod = raw.ns + '/' + raw.pn
     raw = raw[px.contains(raw.pod, pod)]

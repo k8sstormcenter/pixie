@@ -31,11 +31,18 @@ def _fragment_class(kind, workload_container):
     )
 
 
-def _summary(clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
-    df = px.DataFrame('dx_profiles__entry_summary', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+def _summary(clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str, status: str):
+    df = px.DataFrame(
+        'dx_profiles__entry_summary',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
     df = df[px.contains(df.name, fragment_name)]
     df = df[px.select(frag_class == '', True, df.frag_class == frag_class)]
     df = df[px.select(surface == '', True, df.surface == surface)]
+    df.bound_n = px.select(status == 'residual', 0, df.bound_n)
+    df.residual_n = px.select(status == 'bound', 0, df.residual_n)
+    df.total_n = px.select(status == '', df.total_n, df.bound_n + df.residual_n)
     return df
 
 
@@ -58,20 +65,23 @@ def _meta(clickhouse_dsn: str, fragment_name: str, frag_class: str):
     return df
 
 
-def kpi_total(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
-    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface)
+def kpi_total(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+              surface: str, status: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     df.one = 'all'
     return df.groupby('one').agg(total=('total_n', px.sum))[['total']]
 
 
-def kpi_bound(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
-    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface)
+def kpi_bound(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+              surface: str, status: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     df.one = 'all'
     return df.groupby('one').agg(total=('bound_n', px.sum))[['total']]
 
 
-def kpi_residual(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
-    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface)
+def kpi_residual(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+                 surface: str, status: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     df.one = 'all'
     return df.groupby('one').agg(total=('residual_n', px.sum))[['total']]
 
@@ -83,8 +93,9 @@ def kpi_signed(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_cl
     return df.groupby('one').agg(total=('is_signed', px.sum))[['total']]
 
 
-def split_bars(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
-    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface)
+def split_bars(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+               surface: str, status: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     agg = df.groupby('surface').agg(bound=('bound_n', px.sum), residual=('residual_n', px.sum))
     b = agg[['surface', 'bound']]
     b.bucket = 'bound'
@@ -95,8 +106,9 @@ def split_bars(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_cl
     return b[['surface', 'bucket', 'count']].append(r[['surface', 'bucket', 'count']])
 
 
-def surface_split(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
-    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface)
+def surface_split(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+                  surface: str, status: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     return df.groupby('surface').agg(
         total=('total_n', px.sum),
         bound=('bound_n', px.sum),
@@ -104,9 +116,10 @@ def surface_split(start_time: str, clickhouse_dsn: str, fragment_name: str, frag
     )[['surface', 'total', 'bound', 'residual']]
 
 
-def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str):
+def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+             surface: str, status: str):
     df = _meta(clickhouse_dsn, fragment_name, frag_class)
-    s = _summary(clickhouse_dsn, fragment_name, frag_class, surface)
+    s = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     counts = s.groupby('name').agg(
         total=('total_n', px.sum),
         bound=('bound_n', px.sum),

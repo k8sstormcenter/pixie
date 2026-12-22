@@ -84,6 +84,10 @@
           {
             "name": "leave_out",
             "variable": "graph_leave_out"
+          },
+          {
+            "name": "container",
+            "variable": "container"
           }
         ]
       }
@@ -104,6 +108,10 @@
           {
             "name": "shadow_id",
             "variable": "shadow_id"
+          },
+          {
+            "name": "container",
+            "variable": "container"
           }
         ]
       }
@@ -128,6 +136,10 @@
           {
             "name": "leave_out",
             "variable": "leave_out"
+          },
+          {
+            "name": "container",
+            "variable": "container"
           }
         ]
       }
@@ -148,6 +160,10 @@
           {
             "name": "shadow_id",
             "variable": "shadow_id"
+          },
+          {
+            "name": "container",
+            "variable": "container"
           }
         ]
       }
@@ -164,6 +180,462 @@
           {
             "name": "clickhouse_dsn",
             "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_api_on_pod",
+      "func": {
+        "name": "api_on_pod",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          },
+          {
+            "name": "live_window",
+            "variable": "live_window"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_websocket_of_pod",
+      "func": {
+        "name": "websocket_of_pod",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          },
+          {
+            "name": "live_window",
+            "variable": "live_window"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_dentry_cache",
+      "func": {
+        "name": "dentry_cache",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_stacks",
+      "func": {
+        "name": "stacks",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_conn",
+      "func": {
+        "name": "conn",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_dns",
+      "func": {
+        "name": "dns",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_http",
+      "func": {
+        "name": "http",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_redis",
+      "func": {
+        "name": "redis",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_pgsql",
+      "func": {
+        "name": "pgsql",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_amqp",
+      "func": {
+        "name": "amqp",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_http2",
+      "func": {
+        "name": "http2",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_mysql",
+      "func": {
+        "name": "mysql",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_cql",
+      "func": {
+        "name": "cql",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_mongodb",
+      "func": {
+        "name": "mongodb",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_kafka",
+      "func": {
+        "name": "kafka",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_mux",
+      "func": {
+        "name": "mux",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_tls",
+      "func": {
+        "name": "tls",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_creds",
+      "func": {
+        "name": "creds",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_processes",
+      "func": {
+        "name": "processes",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_forest",
+      "func": {
+        "name": "forest",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          },
+          {
+            "name": "container",
+            "variable": "container"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "g_nsswitch",
+      "func": {
+        "name": "nsswitch",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "shadow_id",
+            "variable": "shadow_id"
+          },
+          {
+            "name": "container",
+            "variable": "container"
           }
         ]
       }
@@ -285,30 +757,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "api_on_pod",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          },
-          {
-            "name": "live_window",
-            "variable": "live_window"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_api_on_pod"
     },
     {
       "name": "WEBSOCKET OF THIS POD",
@@ -318,30 +770,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "websocket_of_pod",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          },
-          {
-            "name": "live_window",
-            "variable": "live_window"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_websocket_of_pod"
     },
     {
       "name": "dentry_cache",
@@ -351,26 +783,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "dentry_cache",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_dentry_cache"
     },
     {
       "name": "stack_trace (only around alerts about code or CPU)",
@@ -380,26 +796,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "stacks",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_stacks"
     },
     {
       "name": "conn_stats",
@@ -409,26 +809,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "conn",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_conn"
     },
     {
       "name": "dns",
@@ -438,26 +822,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "dns",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_dns"
     },
     {
       "name": "http",
@@ -467,26 +835,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "http",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_http"
     },
     {
       "name": "redis",
@@ -496,26 +848,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "redis",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_redis"
     },
     {
       "name": "pgsql",
@@ -525,26 +861,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "pgsql",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_pgsql"
     },
     {
       "name": "amqp",
@@ -554,26 +874,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "amqp",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_amqp"
     },
     {
       "name": "http2",
@@ -583,26 +887,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "http2",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_http2"
     },
     {
       "name": "mysql",
@@ -612,26 +900,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "mysql",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_mysql"
     },
     {
       "name": "cql",
@@ -641,26 +913,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "cql",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_cql"
     },
     {
       "name": "mongodb",
@@ -670,26 +926,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "mongodb",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_mongodb"
     },
     {
       "name": "kafka",
@@ -699,26 +939,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "kafka",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_kafka"
     },
     {
       "name": "mux",
@@ -728,26 +952,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "mux",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_mux"
     },
     {
       "name": "tls",
@@ -757,26 +965,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "tls",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_tls"
     },
     {
       "name": "creds_change",
@@ -786,26 +978,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "creds",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_creds"
     },
     {
       "name": "PROCESSES",
@@ -815,26 +991,10 @@
         "w": 12,
         "h": 3
       },
-      "func": {
-        "name": "processes",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_processes"
     },
     {
       "name": "FOREST",
@@ -844,26 +1004,10 @@
         "w": 12,
         "h": 4
       },
-      "func": {
-        "name": "forest",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_forest"
     },
     {
       "name": "nsswitch",
@@ -873,26 +1017,10 @@
         "w": 6,
         "h": 3
       },
-      "func": {
-        "name": "nsswitch",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "shadow_id",
-            "variable": "shadow_id"
-          }
-        ]
-      },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
-      }
+      },
+      "globalFuncOutputName": "g_nsswitch"
     }
   ]
 }

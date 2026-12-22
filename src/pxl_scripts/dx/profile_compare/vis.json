@@ -38,6 +38,14 @@
           {
             "name": "clickhouse_dsn",
             "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "pairing",
+            "variable": "pairing"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
           }
         ]
       }
@@ -54,6 +62,14 @@
           {
             "name": "clickhouse_dsn",
             "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "pairing",
+            "variable": "pairing"
+          },
+          {
+            "name": "workload",
+            "variable": "workload"
           }
         ]
       }

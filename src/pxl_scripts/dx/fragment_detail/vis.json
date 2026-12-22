@@ -62,6 +62,10 @@
           {
             "name": "surface",
             "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
           }
         ]
       }
@@ -90,6 +94,10 @@
           {
             "name": "surface",
             "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
           }
         ]
       }
@@ -118,6 +126,10 @@
           {
             "name": "surface",
             "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
           }
         ]
       }
@@ -170,6 +182,10 @@
           {
             "name": "surface",
             "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
           }
         ]
       }
@@ -198,6 +214,10 @@
           {
             "name": "surface",
             "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
           }
         ]
       }
@@ -226,6 +246,10 @@
           {
             "name": "surface",
             "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
           }
         ]
       }

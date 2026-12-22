@@ -529,11 +529,20 @@ def alert_detail(start_time: str, clickhouse_dsn: str, namespace: str, workload:
                'pod', 'comm', 'message']]
 
 
-def trust_anchors(start_time: str, clickhouse_dsn: str):
+def trust_anchors(start_time: str, clickhouse_dsn: str, namespace: str, workload: str,
+                  container: str):
+    sel = _fragments(clickhouse_dsn, namespace, workload, container)
+    classes = sel.groupby('frag_class').agg(profiles=('name', px.count))
     df = px.DataFrame(
         'dx_trust__latest',
         select=['class', 'signer_key', 'allowed_paths'],
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,
     )
-    return df[['class', 'signer_key', 'allowed_paths']]
+    return df.merge(
+        classes,
+        how='inner',
+        left_on=['class'],
+        right_on=['frag_class'],
+        suffixes=['', '_c'],
+    )[['class', 'signer_key', 'allowed_paths']]

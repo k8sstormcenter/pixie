@@ -211,8 +211,10 @@ class FakeGh:
                     if "commit_id" not in entry and "commit" not in entry:
                         entry["commit_id"] = head_oid
                     rendered_reviews.append(entry)
-                if "--slurp" in args:
-                    return subprocess.CompletedProcess(args, 0, json.dumps([rendered_reviews]), "")
+                if len(rendered_reviews) > 1:
+                    # Simulate multi-page gh api --paginate concatenated JSON arrays (gh < 2.48).
+                    concat = "".join(json.dumps([item]) + "\n" for item in rendered_reviews)
+                    return subprocess.CompletedProcess(args, 0, concat, "")
                 return subprocess.CompletedProcess(args, 0, json.dumps(rendered_reviews), "")
             return subprocess.CompletedProcess(args, 0, "{}", "")
         if args[:2] == ["issue", "list"]:

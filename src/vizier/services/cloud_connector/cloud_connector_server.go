@@ -24,6 +24,9 @@ import (
 	"fmt"
 	"net/http"
 	_ "net/http/pprof"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/gofrs/uuid"
@@ -139,14 +142,33 @@ func main() {
 	}
 	// Cancel callback causes leader to resign.
 	leaderCtx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	campaignDoneCh := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-sigCh:
+			log.WithField("signal", sig).Info("Received shutdown signal while campaigning for leadership")
+			cancel()
+		case <-campaignDoneCh:
+		}
+	}()
 	err = leaderMgr.Campaign(leaderCtx)
+	signal.Stop(sigCh)
+	close(campaignDoneCh)
 	if err != nil {
+		if leaderCtx.Err() != nil {
+			cancel()
+			leaderMgr.WaitStopped(5 * time.Second)
+			return
+		}
 		log.WithError(err).Fatal("Failed to become leader")
 	}
 
 	resign := func() {
 		log.Info("Resigning leadership")
 		cancel()
+		leaderMgr.WaitStopped(5 * time.Second)
 	}
 	// Resign leadership after the server stops.
 	defer resign()

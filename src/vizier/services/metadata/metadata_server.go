@@ -212,6 +212,9 @@ func main() {
 		// do everything that the leader does, except write to the metadata store
 		err := leaderMgr.Campaign(leaderCtx)
 		if err != nil {
+			if leaderCtx.Err() != nil {
+				return
+			}
 			log.WithError(err).Fatal("Failed to become leader")
 		}
 		log.Info("Gained leadership")
@@ -223,6 +226,7 @@ func main() {
 		log.Info("Resigning leadership")
 		isLeader.Store(false)
 		cancel()
+		leaderMgr.WaitStopped(5 * time.Second)
 	}()
 
 	var dataStore datastore.MultiGetterSetterDeleterCloser

@@ -16,6 +16,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <sys/resource.h>
+
+#include <algorithm>
 #include <cstdlib>
 
 #include <sole.hpp>
@@ -54,6 +57,18 @@ using ::px::vizier::agent::TerminationHandler;
 
 int main(int argc, char** argv) {
   px::EnvironmentGuard env_guard(&argc, argv);
+
+  struct rlimit rlim {};
+  if (getrlimit(RLIMIT_NOFILE, &rlim) == 0) {
+    constexpr rlim_t kTargetNofile = 1048576;
+    const rlim_t desired = std::min(rlim.rlim_max, kTargetNofile);
+    if (rlim.rlim_cur < desired) {
+      rlim.rlim_cur = desired;
+      if (setrlimit(RLIMIT_NOFILE, &rlim) == 0) {
+        LOG(INFO) << "Raised RLIMIT_NOFILE soft limit to " << rlim.rlim_cur;
+      }
+    }
+  }
 
   if (!FLAGS_pem_heap_profile_prefix.empty() && FLAGS_pem_heap_profile_include_init) {
     if (px::profiler::Heap::ProfilerAvailable()) {

@@ -52,6 +52,8 @@ type K8sLeaderElectionMgr struct {
 	renewDeadline time.Duration
 	// Duration in ms before attempting to retry acquiring the lease.
 	retryPeriod time.Duration
+	// Closed when runElection exits after releasing the lease.
+	stoppedCh chan struct{}
 }
 
 // NewK8sLeaderElectionMgr creates a K8sLeaderElectionMgr.
@@ -67,6 +69,7 @@ func NewK8sLeaderElectionMgr(electionNamespace string, expectedMaxSkew, renewDur
 		renewDeadline: renewDuration,
 		retryPeriod:   renewDuration / 4,
 		kubeConfig:    "",
+		stoppedCh:     make(chan struct{}),
 	}, nil
 }
 
@@ -86,8 +89,21 @@ func buildConfig(kubeconfig string) (*rest.Config, error) {
 	return cfg, nil
 }
 
+// WaitStopped waits up to timeout for the election loop to finish releasing the lease after context cancellation.
+func (le *K8sLeaderElectionMgr) WaitStopped(timeout time.Duration) {
+	if le == nil || le.stoppedCh == nil {
+		return
+	}
+	select {
+	case <-le.stoppedCh:
+	case <-time.After(timeout):
+		log.Warn("Timed out waiting for leader election release")
+	}
+}
+
 // runElection manages the election.
 func (le *K8sLeaderElectionMgr) runElection(ctx context.Context, callback func(string), id string) {
+	defer close(le.stoppedCh)
 	// leader election uses the Kubernetes API by writing to a
 	// lock object.
 	// Conflicting writes are detected and each client handles those actions
@@ -133,6 +149,10 @@ func (le *K8sLeaderElectionMgr) runElection(ctx context.Context, callback func(s
 			},
 			OnStoppedLeading: func() {
 				// we can do cleanup here
+				if ctx.Err() != nil {
+					log.Info("Released leadership on context cancellation.")
+					return
+				}
 				log.Warn(fmt.Sprintf("Leadership lost. This can occur when the K8s API has heavy resource utilization or high network latency and fails to respond within %dms. This usually resolves by itself after some time. Terminating to retry...", le.retryPeriod))
 				os.Exit(1)
 			},
@@ -143,9 +163,15 @@ func (le *K8sLeaderElectionMgr) runElection(ctx context.Context, callback func(s
 
 // Campaign blocks until this node is the leader.
 func (le *K8sLeaderElectionMgr) Campaign(ctx context.Context) error {
-	ch := make(chan string)
+	ch := make(chan string, 1)
+	doneCh := make(chan struct{})
+	defer close(doneCh)
 	fn := func(str string) {
-		ch <- str
+		select {
+		case ch <- str:
+		case <-doneCh:
+		case <-ctx.Done():
+		}
 	}
 
 	// Get the hostname of this pod.
@@ -157,13 +183,20 @@ func (le *K8sLeaderElectionMgr) Campaign(ctx context.Context) error {
 	go le.runElection(ctx, fn, podHostname)
 
 	// Loop until we are elected.
-	for newName := range ch {
-		// If the leader is the pod then we exit the loop.
-		if newName == podHostname {
-			log.Infof("Pod '%s' is now leader.", podHostname)
-			return nil
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case newName, ok := <-ch:
+			if !ok {
+				return fmt.Errorf("Channel closed before '%s' elected leader", podHostname)
+			}
+			// If the leader is the pod then we exit the loop.
+			if newName == podHostname {
+				log.Infof("Pod '%s' is now leader.", podHostname)
+				return nil
+			}
+			log.Infof("Pod '%s' not yet elected leader. Current leader is '%s'.", podHostname, newName)
 		}
-		log.Infof("Pod '%s' not yet elected leader. Current leader is '%s'.", podHostname, newName)
 	}
-	return fmt.Errorf("Channel closed before '%s' elected leader", podHostname)
 }

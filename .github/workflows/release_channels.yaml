@@ -38,6 +38,7 @@ on:
         options:
         - none
         - vizier
+        - operator
         - cloud
         - both
       release_version:

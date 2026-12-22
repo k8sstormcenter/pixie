@@ -43,12 +43,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -322,15 +322,21 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
+	replacedStaleMonitor := false
 	r.monitorMu.Lock()
 	if r.monitor != nil && r.monitor.namespace == req.Namespace && r.monitor.expectedUID != vizier.UID {
 		r.monitor.Quit()
 		r.monitor = nil
+		replacedStaleMonitor = true
 	}
 	r.monitorMu.Unlock()
 
 	// Check if vizier already exists, if not create a new vizier.
-	if vizier.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseNone {
+	// Only allow non-None VizierPhase to enter createVizier when a stale monitor from a
+	// previous UID raced on a freshly recreated CR (#177); an existing Vizier whose monitor
+	// already wrote VizierPhase must never re-run createVizier.
+	if vizier.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseNone &&
+		(vizier.Status.VizierPhase == v1alpha1.VizierPhaseNone || replacedStaleMonitor) {
 		// We are creating a new vizier instance.
 		err := r.createVizier(ctx, req, &vizier)
 		if err != nil {
@@ -1194,11 +1200,89 @@ func (r *VizierReconciler) watchForFailedVizierUpdates() {
 	}
 }
 
-func vizierPodLabelPredicate() predicate.Predicate {
-	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
-		labels := obj.GetLabels()
-		return labels != nil && labels["app"] == "pl-monitoring"
-	})
+func asDataPlanePod(obj client.Object) (*v1.Pod, bool) {
+	pod, ok := obj.(*v1.Pod)
+	if !ok || pod == nil {
+		return nil, false
+	}
+	labels := pod.GetLabels()
+	if labels == nil || labels["app"] != "pl-monitoring" {
+		return nil, false
+	}
+	nameLabel := labels["name"]
+	if nameLabel != vizierPemLabel && nameLabel != vizierQueryBrokerLabel {
+		return nil, false
+	}
+	return pod, true
+}
+
+func vizierDataPlanePodPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			_, ok := asDataPlanePod(e.Object)
+			return ok
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPod, okOld := asDataPlanePod(e.ObjectOld)
+			newPod, okNew := asDataPlanePod(e.ObjectNew)
+			if !okOld || !okNew {
+				return false
+			}
+			return isPodReady(oldPod) != isPodReady(newPod) ||
+				(oldPod.DeletionTimestamp == nil) != (newPod.DeletionTimestamp == nil)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			_, ok := asDataPlanePod(e.Object)
+			return ok
+		},
+		GenericFunc: func(e event.GenericEvent) bool {
+			return false
+		},
+	}
+}
+
+func (r *VizierReconciler) refreshDataPlaneConditionOnly(ctx context.Context, ns string) {
+	var viziers v1alpha1.VizierList
+	if err := r.List(ctx, &viziers, client.InNamespace(ns)); err != nil {
+		log.WithError(err).WithField("namespace", ns).Warn("Failed to list Viziers for data-plane readiness refresh")
+		return
+	}
+	if len(viziers.Items) == 0 {
+		return
+	}
+
+	var podList v1.PodList
+	if err := r.List(ctx, &podList, client.InNamespace(ns), client.MatchingLabels{"app": "pl-monitoring"}); err != nil {
+		log.WithError(err).WithField("namespace", ns).Warn("Failed to list pods for data-plane readiness refresh")
+		return
+	}
+
+	podMap := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if pod.DeletionTimestamp == nil {
+			podMap.write(pod.Labels["name"], pod.Name, &podWrapper{pod: pod})
+		}
+	}
+
+	cond := computeDataPlaneReadyCondition(podMap)
+	for i := range viziers.Items {
+		vz := viziers.Items[i]
+		unchanged := false
+		for _, existing := range vz.Status.Conditions {
+			if existing.Type == cond.Type && existing.Status == cond.Status && existing.Reason == cond.Reason {
+				unchanged = true
+				break
+			}
+		}
+		if unchanged {
+			continue
+		}
+		setVizierCondition(&vz.Status.Conditions, cond)
+		if err := r.Status().Update(ctx, &vz); err != nil {
+			log.WithError(err).WithField("namespace", ns).WithField("vizier", vz.Name).Warn("Failed to update DataPlaneReady condition")
+		}
+	}
 }
 
 func (r *VizierReconciler) mapVizierPodToRequests(obj client.Object) []reconcile.Request {
@@ -1210,21 +1294,8 @@ func (r *VizierReconciler) mapVizierPodToRequests(obj client.Object) []reconcile
 		mon.TriggerReconcile()
 		return nil
 	}
-	var viziers v1alpha1.VizierList
-	if err := r.List(context.Background(), &viziers, client.InNamespace(ns)); err != nil {
-		log.WithError(err).WithField("namespace", ns).Warn("Failed to list Viziers for pod watch event")
-		return nil
-	}
-	reqs := make([]reconcile.Request, 0, len(viziers.Items))
-	for _, vz := range viziers.Items {
-		reqs = append(reqs, reconcile.Request{
-			NamespacedName: k8stypes.NamespacedName{
-				Namespace: vz.Namespace,
-				Name:      vz.Name,
-			},
-		})
-	}
-	return reqs
+	r.refreshDataPlaneConditionOnly(context.Background(), ns)
+	return nil
 }
 
 // SetupWithManager sets up the reconciler.
@@ -1235,7 +1306,7 @@ func (r *VizierReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&source.Kind{Type: &v1.Pod{}},
 			handler.EnqueueRequestsFromMapFunc(r.mapVizierPodToRequests),
-			builder.WithPredicates(vizierPodLabelPredicate()),
+			builder.WithPredicates(vizierDataPlanePodPredicate()),
 		).
 		Complete(r)
 }

@@ -18,16 +18,18 @@
 
 #include "src/carnot/exec/clickhouse_source_node.h"
 
-#include <arrow/array.h>
-#include <arrow/builder.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include <absl/strings/str_join.h>
 #include <absl/strings/substitute.h>
+#include <arrow/array.h>
+#include <arrow/builder.h>
+#include <clickhouse/columns/lowcardinality.h>
 
 #include "src/carnot/plan/clickhouse_dsn.h"
 #include "src/carnot/planpb/plan.pb.h"
@@ -228,7 +230,10 @@ StatusOr<types::DataType> ClickHouseSourceNode::ClickHouseTypeToPixieType(
   }
 
   // String types
-  if (type_name == "String" || type_name == "FixedString") {
+  if (type_name == "String" || type_name == "FixedString" ||
+      type_name.find("FixedString(") == 0 ||
+      type_name == "LowCardinality(String)" ||
+      type_name.find("LowCardinality(FixedString") == 0) {
     return types::DataType::STRING;
   }
 
@@ -312,14 +317,25 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
     // Figure out how to handle that properly
     if (type_name == "UInt8") {
       auto typed_col = ch_column->As<clickhouse::ColumnUInt8>();
-      arrow::BooleanBuilder builder;
-      PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
-      for (size_t i = 0; i < num_rows; ++i) {
-        builder.UnsafeAppend(typed_col->At(i) != 0);
+      if (expected_type == types::DataType::BOOLEAN) {
+        arrow::BooleanBuilder builder;
+        PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
+        for (size_t i = 0; i < num_rows; ++i) {
+          builder.UnsafeAppend(typed_col->At(i) != 0);
+        }
+        std::shared_ptr<arrow::Array> array;
+        PX_RETURN_IF_ERROR(builder.Finish(&array));
+        PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
+      } else {
+        arrow::Int64Builder builder;
+        PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
+        for (size_t i = 0; i < num_rows; ++i) {
+          builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(i)));
+        }
+        std::shared_ptr<arrow::Array> array;
+        PX_RETURN_IF_ERROR(builder.Finish(&array));
+        PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
       }
-      std::shared_ptr<arrow::Array> array;
-      PX_RETURN_IF_ERROR(builder.Finish(&array));
-      PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
     } else if (type_name == "UInt16") {
       auto typed_col = ch_column->As<clickhouse::ColumnUInt16>();
       arrow::Int64Builder builder;
@@ -401,6 +417,36 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
         PX_RETURN_IF_ERROR(builder.Append(value));
       }
 
+      std::shared_ptr<arrow::Array> array;
+      PX_RETURN_IF_ERROR(builder.Finish(&array));
+      PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
+
+    } else if (type_name == "FixedString" || type_name.find("FixedString(") == 0) {
+      auto typed_col = ch_column->As<clickhouse::ColumnFixedString>();
+      arrow::StringBuilder builder;
+      PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
+
+      for (size_t i = 0; i < num_rows; ++i) {
+        std::string value(typed_col->At(i));
+        PX_RETURN_IF_ERROR(builder.Append(value));
+      }
+
+      std::shared_ptr<arrow::Array> array;
+      PX_RETURN_IF_ERROR(builder.Finish(&array));
+      PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
+
+    } else if (type_name == "LowCardinality(String)" ||
+               type_name.find("LowCardinality(FixedString") == 0) {
+      auto typed_col = ch_column->As<clickhouse::ColumnLowCardinality>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnLowCardinality for type: $0", type_name);
+      }
+      arrow::StringBuilder builder;
+      PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
+      for (size_t i = 0; i < num_rows; ++i) {
+        std::string value(typed_col->GetItem(i).get<std::string_view>());
+        PX_RETURN_IF_ERROR(builder.Append(value));
+      }
       std::shared_ptr<arrow::Array> array;
       PX_RETURN_IF_ERROR(builder.Finish(&array));
       PX_RETURN_IF_ERROR(row_batch->AddColumn(array));

@@ -62,6 +62,11 @@ class RelationInfoManager {
 
   bool has_updates() const { return has_updates_; }
 
+  bool has_relations() const {
+    absl::base_internal::SpinLockHolder lock(&relation_info_map_lock_);
+    return !relation_info_map_.empty();
+  }
+
  private:
   mutable std::atomic<bool> has_updates_ = false;
   mutable absl::base_internal::SpinLock relation_info_map_lock_;

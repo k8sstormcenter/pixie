@@ -63,6 +63,7 @@ class MemorySourceNode : public SourceNode {
   std::unique_ptr<Table::Cursor> cursor_;
 
   std::unique_ptr<plan::MemorySourceOperator> plan_node_;
+  std::shared_ptr<table_store::Table> table_shared_;
   table_store::Table* table_ = nullptr;
 };
 

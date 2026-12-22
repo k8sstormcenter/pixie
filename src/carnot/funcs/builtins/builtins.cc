@@ -27,6 +27,7 @@
 #include "src/carnot/funcs/builtins/pprof_ops.h"
 #include "src/carnot/funcs/builtins/regex_ops.h"
 #include "src/carnot/funcs/builtins/request_path_ops.h"
+#include "src/carnot/funcs/builtins/rule_match_ops.h"
 #include "src/carnot/funcs/builtins/sql_ops.h"
 #include "src/carnot/funcs/builtins/string_ops.h"
 #include "src/carnot/funcs/builtins/uri_ops.h"
@@ -49,6 +50,7 @@ void RegisterBuiltinsOrDie(udf::Registry* registry) {
   RegisterRequestPathOpsOrDie(registry);
   RegisterSQLOpsOrDie(registry);
   RegisterRegexOpsOrDie(registry);
+  RegisterRuleMatchOpsOrDie(registry);
   RegisterPIIOpsOrDie(registry);
   RegisterURIOpsOrDie(registry);
   RegisterUtilOpsOrDie(registry);

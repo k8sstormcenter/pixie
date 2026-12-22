@@ -109,6 +109,12 @@ class TableStore {
   table_store::Table* GetTable(uint64_t table_id,
                                const types::TabletID& tablet_id = kDefaultTablet) const;
 
+  std::shared_ptr<table_store::Table> GetTableShared(
+      const std::string& table_name, const types::TabletID& tablet_id = kDefaultTablet) const;
+
+  std::shared_ptr<table_store::Table> GetTableShared(
+      uint64_t table_id, const types::TabletID& tablet_id = kDefaultTablet) const;
+
   /**
    * Add a table under the given name and optionally tablet id.
    *

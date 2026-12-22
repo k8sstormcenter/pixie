@@ -312,6 +312,48 @@ TEST_F(HeartbeatMessageHandlerTest, HandleHeartbeatRelationUpdates) {
   EXPECT_EQ(3, hb.update_info().schema().size());
 }
 
+TEST_F(HeartbeatMessageHandlerTest, KelvinAdvertisesRegisteredRelationsOnlyWhenPresent) {
+  agent::Info kelvin_info{};
+  kelvin_info.capabilities.set_collects_data(false);
+
+  auto empty_dispatcher = api_->AllocateDispatcher("kelvin_empty");
+  auto empty_relations = std::make_unique<RelationInfoManager>();
+  auto empty_nats = std::make_unique<FakeNATSConnector<px::vizier::messages::VizierMessage>>();
+  auto empty_hb_handler = std::make_unique<HeartbeatMessageHandler>(
+      empty_dispatcher.get(), mds_manager_.get(), empty_relations.get(), &kelvin_info,
+      empty_nats.get());
+
+  empty_dispatcher->Run(event::Dispatcher::RunType::NonBlock);
+  ASSERT_EQ(1, empty_nats->published_msgs().size());
+  EXPECT_EQ(0, empty_nats->published_msgs()[0].heartbeat().update_info().schema().size());
+  EXPECT_FALSE(empty_nats->published_msgs()[0].heartbeat().update_info().does_update_schema());
+  empty_hb_handler->DisableHeartbeats();
+  empty_dispatcher->Exit();
+
+  auto kelvin_dispatcher = api_->AllocateDispatcher("kelvin_rel");
+  auto kelvin_relations = std::make_unique<RelationInfoManager>();
+  Relation profile_rel({types::TIME64NS, types::STRING}, {"time_", "profile_name"});
+  EXPECT_OK(kelvin_relations->AddRelationInfo(
+      RelationInfo("workload_profiles", /* id */ 100, "Workload profiles", profile_rel)));
+  EXPECT_OK(kelvin_relations->AddRelationInfo(
+      RelationInfo("custom_profiles_table", /* id */ 101, "Custom profiles", profile_rel)));
+
+  auto kelvin_nats = std::make_unique<FakeNATSConnector<px::vizier::messages::VizierMessage>>();
+  auto kelvin_hb_handler = std::make_unique<HeartbeatMessageHandler>(
+      kelvin_dispatcher.get(), mds_manager_.get(), kelvin_relations.get(), &kelvin_info,
+      kelvin_nats.get());
+
+  kelvin_dispatcher->Run(event::Dispatcher::RunType::NonBlock);
+  ASSERT_EQ(1, kelvin_nats->published_msgs().size());
+  const auto& update_info = kelvin_nats->published_msgs()[0].heartbeat().update_info();
+  EXPECT_TRUE(update_info.does_update_schema());
+  ASSERT_EQ(2, update_info.schema().size());
+  EXPECT_EQ("custom_profiles_table", update_info.schema(0).name());
+  EXPECT_EQ("workload_profiles", update_info.schema(1).name());
+  kelvin_hb_handler->DisableHeartbeats();
+  kelvin_dispatcher->Exit();
+}
+
 class HeartbeatNackMessageHandlerTest : public ::testing::Test {
  protected:
   void TearDown() override { dispatcher_->Exit(); }

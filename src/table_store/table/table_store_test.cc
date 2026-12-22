@@ -322,5 +322,33 @@ TEST_F(TableStoreTest, ConcurrentAddTableAndAppendData) {
   EXPECT_TRUE(table_store.HasTable(24));
 }
 
+TEST_F(TableStoreTest, AtomicTableSwapPreservesSharedSnapshot) {
+  TableStore table_store;
+  const uint64_t kTableID = 42;
+  table_store.AddTable(table1, "snapshot_table", kTableID);
+  EXPECT_OK(table_store.AppendData(kTableID, "", MakeRel1ColumnWrapperBatch()));
+
+  auto pinned_old = table_store.GetTableShared("snapshot_table");
+  ASSERT_NE(pinned_old, nullptr);
+  EXPECT_EQ(pinned_old->GetTableStats().batches_added, 1);
+
+  Table::Cursor old_cursor(pinned_old.get());
+  EXPECT_FALSE(old_cursor.Done());
+
+  // Replace the table atomically with a fresh empty snapshot.
+  auto replacement = Table::Create("snapshot_table", rel1);
+  table_store.AddTable(replacement, "snapshot_table", kTableID);
+
+  auto current = table_store.GetTableShared("snapshot_table");
+  ASSERT_NE(current, nullptr);
+  EXPECT_EQ(current.get(), replacement.get());
+  EXPECT_EQ(current->GetTableStats().batches_added, 0);
+
+  // Concurrent reader holding pinned_old continues reading the previous snapshot safely.
+  ASSERT_OK_AND_ASSIGN(auto batch, old_cursor.GetNextRowBatch({0, 1}));
+  EXPECT_EQ(batch->num_rows(), 3);
+  EXPECT_TRUE(old_cursor.Done());
+}
+
 }  // namespace table_store
 }  // namespace px

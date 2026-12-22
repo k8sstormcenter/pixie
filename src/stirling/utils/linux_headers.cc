@@ -137,9 +137,14 @@ Status GenAutoConf(const std::filesystem::path& linux_headers_base,
   // grep "^CONFIG" fin | sed -e "s/=y/ 1/g" -e "s/=m/_MODULE 1/g" -e "s/=/ /g" -e
   // "s/^CONFIG/#define CONFIG/g"
   std::string line;
+  bool has_base_small = false;
   while (std::getline(fin, line)) {
     if (!absl::StartsWith(line, "CONFIG_")) {
       continue;
+    }
+
+    if (absl::StartsWith(line, "CONFIG_BASE_SMALL=")) {
+      has_base_small = true;
     }
 
     // While scanning, look for HZ value.
@@ -158,6 +163,12 @@ Status GenAutoConf(const std::filesystem::path& linux_headers_base,
     // Prefix line with a #define
     line_out = absl::StrCat("#define ", line_out);
     fout << line_out << '\n';
+  }
+
+  // Linux 6.11+ removed CONFIG_BASE_SMALL from Kconfig, while packaged 5.x headers
+  // evaluate CONFIG_BASE_SMALL directly in arithmetic/ternary macros (e.g. linux/xarray.h).
+  if (!has_base_small) {
+    fout << "#ifndef CONFIG_BASE_SMALL\n#define CONFIG_BASE_SMALL 0\n#endif\n";
   }
 
   return Status::OK();
@@ -368,11 +379,29 @@ Status FindOrInstallLinuxHeaders() {
   PX_RETURN_STATUS_OK_IF_OK(find_err, FindLinuxHeadersDirectory(pem_ns_lib_modules_dir));
   LOG(INFO) << absl::Substitute(find_err.ToString());
 
-  PX_RETURN_STATUS_OK_IF_OK(link_err, LinkHostLinuxHeaders(pem_ns_lib_modules_dir));
-  LOG(INFO) << absl::Substitute(link_err.ToString());
+  // Linux 6.11+ host headers use -fms-extensions anonymous struct declarations and newer kernel
+  // changes that break BCC's embedded Clang. Prefer packaged headers on >= 6.11 and only fall back
+  // to host headers if packaged headers cannot be installed.
+  const StatusOr<system::KernelVersion> kernel_version = system::GetKernelVersion();
+  const bool prefer_packaged_headers =
+      kernel_version.ok() &&
+      kernel_version.ValueOrDie().code() >= system::KernelVersion{6, 11, 0}.code();
+  if (!prefer_packaged_headers) {
+    PX_RETURN_STATUS_OK_IF_OK(link_err, LinkHostLinuxHeaders(pem_ns_lib_modules_dir));
+    LOG(INFO) << absl::Substitute(link_err.ToString());
+  } else {
+    LOG(INFO) << absl::Substitute(
+        "Skipping host Linux headers on kernel $0 (>= 6.11.0); preferring packaged headers.",
+        kernel_version.ValueOrDie().ToString());
+  }
 
   PX_RETURN_STATUS_OK_IF_OK(install_err, InstallPackagedLinuxHeaders(pem_ns_lib_modules_dir));
   LOG(INFO) << absl::Substitute(install_err.ToString());
+
+  if (prefer_packaged_headers) {
+    PX_RETURN_STATUS_OK_IF_OK(link_err, LinkHostLinuxHeaders(pem_ns_lib_modules_dir));
+    LOG(INFO) << absl::Substitute(link_err.ToString());
+  }
 
   return error::Internal("Could not find any linux headers to use.");
 }

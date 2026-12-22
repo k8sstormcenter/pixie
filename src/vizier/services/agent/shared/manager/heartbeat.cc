@@ -105,7 +105,7 @@ Status HeartbeatMessageHandler::SendHeartbeatInternal() {
   auto* update_info = hb->mutable_update_info();
 
   ConsumeAgentPIDUpdates(update_info);
-  if (agent_info()->capabilities.collects_data() &&
+  if ((agent_info()->capabilities.collects_data() || relation_info_manager_->has_relations()) &&
       (!sent_schema_ || relation_info_manager_->has_updates())) {
     sent_schema_ = true;
     pending_schema_seq_num_ = heartbeat_info_.last_sent_seq_num;

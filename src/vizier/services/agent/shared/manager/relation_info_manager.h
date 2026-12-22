@@ -75,6 +75,11 @@ class RelationInfoManager {
   uint64_t schema_version() const;
   uint64_t acked_version() const;
 
+  bool has_relations() const {
+    absl::base_internal::SpinLockHolder lock(&relation_info_map_lock_);
+    return !relation_info_map_.empty();
+  }
+
  private:
   uint64_t schema_version_ ABSL_GUARDED_BY(relation_info_map_lock_) = 0;
   mutable uint64_t pending_sent_version_ ABSL_GUARDED_BY(relation_info_map_lock_) = 0;

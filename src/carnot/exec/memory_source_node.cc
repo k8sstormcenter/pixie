@@ -17,7 +17,6 @@
  */
 
 #include "src/carnot/exec/memory_source_node.h"
-#include "src/table_store/table/table.h"
 
 #include <limits>
 #include <string>
@@ -27,6 +26,7 @@
 
 #include "src/carnot/planpb/plan.pb.h"
 #include "src/common/base/base.h"
+#include "src/table_store/table/table.h"
 
 namespace px {
 namespace carnot {
@@ -52,7 +52,9 @@ Status MemorySourceNode::InitImpl(const plan::Operator& plan_node) {
 Status MemorySourceNode::PrepareImpl(ExecState*) { return Status::OK(); }
 
 Status MemorySourceNode::OpenImpl(ExecState* exec_state) {
-  table_ = exec_state->table_store()->GetTable(plan_node_->TableName(), plan_node_->Tablet());
+  table_shared_ =
+      exec_state->table_store()->GetTableShared(plan_node_->TableName(), plan_node_->Tablet());
+  table_ = table_shared_.get();
   DCHECK(table_ != nullptr);
 
   streaming_ = plan_node_->streaming();
@@ -91,6 +93,9 @@ Status MemorySourceNode::OpenImpl(ExecState* exec_state) {
 }
 
 Status MemorySourceNode::CloseImpl(ExecState*) {
+  cursor_.reset();
+  table_ = nullptr;
+  table_shared_.reset();
   stats()->AddExtraInfo("streaming", streaming_ ? "true" : "false");
   return Status::OK();
 }

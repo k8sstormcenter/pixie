@@ -1,0 +1,745 @@
+/*
+ * Copyright 2018- The Pixie Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package k8smeta
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gogo/protobuf/proto"
+	"github.com/gogo/protobuf/types"
+	"github.com/nats-io/nats.go"
+	log "github.com/sirupsen/logrus"
+	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
+)
+
+const (
+	// WorkloadProfileUpdatesTopic is the NATS subject where vizier-metadata publishes workload profile snapshots.
+	WorkloadProfileUpdatesTopic = "KelvinWorkloadProfileUpdates"
+	// WorkloadProfileSyncRequestTopic is the NATS subject where Kelvin requests a full snapshot replay.
+	WorkloadProfileSyncRequestTopic = "KelvinWorkloadProfileSyncRequest"
+	// WorkloadProfileMaxChunkBytes bounds each NATS slice well below the default 1 MB NATS max_payload limit.
+	WorkloadProfileMaxChunkBytes = 384 * 1024
+
+	profileLeaderPollInterval = 250 * time.Millisecond
+	profileRetryMissingCRD    = 30 * time.Second
+	profileRetryTransientErr  = 5 * time.Second
+)
+
+// WorkloadProfileWatcherConfig configures the optional Kubernetes custom resource watched for workload profiles.
+type WorkloadProfileWatcherConfig struct {
+	Group          string
+	Version        string
+	Resource       string
+	RoleAnnotation string
+	ExcludeRole    string
+	BindingKey     string
+	ChunkSize      int
+}
+
+// WorkloadProfileConfigFromEnv builds a WorkloadProfileWatcherConfig from PL_WORKLOAD_PROFILE_* environment variables.
+func WorkloadProfileConfigFromEnv() WorkloadProfileWatcherConfig {
+	return WorkloadProfileWatcherConfig{
+		Group:          strings.TrimSpace(os.Getenv("PL_WORKLOAD_PROFILE_GROUP")),
+		Version:        envOrDefault("PL_WORKLOAD_PROFILE_VERSION", "v1beta1"),
+		Resource:       envOrDefault("PL_WORKLOAD_PROFILE_RESOURCE", "runtimeprofiles"),
+		RoleAnnotation: envOrDefault("PL_WORKLOAD_PROFILE_ROLE_ANNOTATION", "profile-role"),
+		ExcludeRole:    strings.TrimSpace(os.Getenv("PL_WORKLOAD_PROFILE_EXCLUDE_ROLE")),
+		BindingKey:     envOrDefault("PL_WORKLOAD_PROFILE_BINDING_KEY", "runtime-profile"),
+		ChunkSize:      WorkloadProfileMaxChunkBytes,
+	}
+}
+
+func envOrDefault(key string, fallback string) string {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback
+	}
+	return val
+}
+
+// GVR returns the GroupVersionResource configured for this watcher.
+func (c WorkloadProfileWatcherConfig) GVR() schema.GroupVersionResource {
+	ver := c.Version
+	if ver == "" {
+		ver = "v1beta1"
+	}
+	res := c.Resource
+	if res == "" {
+		res = "runtimeprofiles"
+	}
+	return schema.GroupVersionResource{
+		Group:    c.Group,
+		Version:  ver,
+		Resource: res,
+	}
+}
+
+type workloadProfileSyncEnvelope struct {
+	Type       string `json:"type"`
+	Epoch      string `json:"epoch,omitempty"`
+	Ns         string `json:"ns,omitempty"`
+	Name       string `json:"name,omitempty"`
+	RV         string `json:"rv,omitempty"`
+	ChunkIdx   int    `json:"chunk_idx"`
+	ChunkCount int    `json:"chunk_count"`
+	Data       string `json:"data,omitempty"`
+}
+
+type cachedWorkloadProfile struct {
+	ns      string
+	name    string
+	rv      string
+	rawJSON string
+}
+
+// WorkloadProfileWatcher watches configured workload profile custom resources, fetches full .spec via individual
+// GET calls per namespace/name, and streams snapshots and deltas to the singleton Kelvin instance over NATS.
+type WorkloadProfileWatcher struct {
+	namespaces []string
+	dynClient  dynamic.Interface
+	nc         *nats.Conn
+	isLeader   *bool
+	cfg        WorkloadProfileWatcherConfig
+
+	mu       sync.RWMutex
+	cache    map[string]cachedWorkloadProfile
+	synced   bool
+	epochSeq atomic.Uint64
+
+	sub      *nats.Subscription
+	cancelFn context.CancelFunc
+	wg       sync.WaitGroup
+	stopOnce sync.Once
+}
+
+// NewWorkloadProfileWatcher creates and starts an env-configured in-cluster workload profile watcher.
+// When PL_WORKLOAD_PROFILE_GROUP is unset (default ""), K8s watching is a clean no-op.
+func NewWorkloadProfileWatcher(
+	namespaces []string,
+	nc *nats.Conn,
+	isLeader *bool,
+) (*WorkloadProfileWatcher, error) {
+	cfg := WorkloadProfileConfigFromEnv()
+	if cfg.Group == "" {
+		return NewWorkloadProfileWatcherWithConfig(namespaces, nil, nc, isLeader, cfg)
+	}
+	kubeConfig, err := rest.InClusterConfig()
+	if err != nil {
+		return nil, err
+	}
+	dynClient, err := dynamic.NewForConfig(kubeConfig)
+	if err != nil {
+		return nil, err
+	}
+	return NewWorkloadProfileWatcherWithConfig(namespaces, dynClient, nc, isLeader, cfg)
+}
+
+// NewWorkloadProfileWatcherWithConfig creates and starts a WorkloadProfileWatcher with explicit client and config.
+func NewWorkloadProfileWatcherWithConfig(
+	namespaces []string,
+	dynClient dynamic.Interface,
+	nc *nats.Conn,
+	isLeader *bool,
+	cfg WorkloadProfileWatcherConfig,
+) (*WorkloadProfileWatcher, error) {
+	if len(namespaces) == 0 {
+		namespaces = []string{v1.NamespaceAll}
+	}
+	if cfg.Version == "" {
+		cfg.Version = "v1beta1"
+	}
+	if cfg.Resource == "" {
+		cfg.Resource = "runtimeprofiles"
+	}
+	if cfg.RoleAnnotation == "" {
+		cfg.RoleAnnotation = "profile-role"
+	}
+	if cfg.BindingKey == "" {
+		cfg.BindingKey = "runtime-profile"
+	}
+	if cfg.ChunkSize <= 0 {
+		cfg.ChunkSize = WorkloadProfileMaxChunkBytes
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &WorkloadProfileWatcher{
+		namespaces: namespaces,
+		dynClient:  dynClient,
+		nc:         nc,
+		isLeader:   isLeader,
+		cfg:        cfg,
+		cache:      make(map[string]cachedWorkloadProfile),
+		synced:     cfg.Group == "" || dynClient == nil,
+		cancelFn:   cancel,
+	}
+
+	if nc != nil {
+		sub, err := nc.Subscribe(WorkloadProfileSyncRequestTopic, w.handleSyncRequest)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		w.sub = sub
+	}
+
+	if cfg.Group != "" && dynClient != nil {
+		w.wg.Add(1)
+		go w.run(ctx)
+	}
+	return w, nil
+}
+
+// Stop terminates background watch loops and unsubscribes from NATS.
+func (w *WorkloadProfileWatcher) Stop() {
+	w.stopOnce.Do(func() {
+		if w.sub != nil {
+			_ = w.sub.Unsubscribe()
+		}
+		w.cancelFn()
+		w.wg.Wait()
+	})
+}
+
+func lookupMetaByKeyOrSuffix(m map[string]string, key string) string {
+	if len(m) == 0 || key == "" {
+		return ""
+	}
+	if val, ok := m[key]; ok {
+		return val
+	}
+	if strings.Contains(key, "/") {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		slash := strings.LastIndexByte(k, '/')
+		if slash >= 0 && k[slash+1:] == key {
+			return m[k]
+		}
+	}
+	return ""
+}
+
+func matchesExcludedRole(role string, excludeCSV string) bool {
+	if role == "" {
+		return false
+	}
+	if role == "suggestion" {
+		return true
+	}
+	if excludeCSV == "" {
+		return false
+	}
+	for _, part := range strings.Split(excludeCSV, ",") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" && role == trimmed {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldIncludeWorkloadProfile returns true if a custom resource represents a User-managed profile
+// or an authored host fragment while excluding roles listed in cfg.ExcludeRole.
+func ShouldIncludeWorkloadProfile(
+	obj *unstructured.Unstructured,
+	cfg WorkloadProfileWatcherConfig,
+) bool {
+	if obj == nil {
+		return false
+	}
+	labels := obj.GetLabels()
+	if lookupMetaByKeyOrSuffix(labels, "ignore") == "true" {
+		return false
+	}
+	annotations := obj.GetAnnotations()
+	if lookupMetaByKeyOrSuffix(annotations, "managed-by") == "User" {
+		return true
+	}
+
+	roleKey := cfg.RoleAnnotation
+	if roleKey == "" {
+		roleKey = "profile-role"
+	}
+	role := lookupMetaByKeyOrSuffix(labels, roleKey)
+	if role == "" {
+		role = lookupMetaByKeyOrSuffix(annotations, roleKey)
+	}
+	if matchesExcludedRole(role, cfg.ExcludeRole) {
+		return false
+	}
+
+	subject, _, _ := unstructured.NestedString(obj.Object, "subject")
+	isHost := subject == "host" || lookupMetaByKeyOrSuffix(labels, "subject-type") == "host"
+	hasHostMeta := lookupMetaByKeyOrSuffix(labels, "host-fragment") != "" ||
+		lookupMetaByKeyOrSuffix(labels, "fragment-class") != "" ||
+		lookupMetaByKeyOrSuffix(annotations, "status") == ""
+	if isHost && hasHostMeta {
+		return true
+	}
+
+	if cfg.BindingKey != "" {
+		hasBinding := lookupMetaByKeyOrSuffix(labels, cfg.BindingKey) != "" ||
+			lookupMetaByKeyOrSuffix(annotations, cfg.BindingKey) != ""
+		if hasBinding && lookupMetaByKeyOrSuffix(annotations, "status") == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *WorkloadProfileWatcher) leaderActive() bool {
+	return w.isLeader == nil || *w.isLeader
+}
+
+func (w *WorkloadProfileWatcher) handleSyncRequest(msg *nats.Msg) {
+	if !w.leaderActive() {
+		return
+	}
+	var req struct {
+		Type string `json:"type"`
+	}
+	pb := &types.StringValue{}
+	if err := proto.Unmarshal(msg.Data, pb); err != nil {
+		return
+	}
+	if err := json.Unmarshal([]byte(pb.Value), &req); err != nil || req.Type != "resync" {
+		return
+	}
+
+	w.mu.RLock()
+	ready := w.synced
+	w.mu.RUnlock()
+	if !ready {
+		return
+	}
+	w.broadcastSnapshot()
+}
+
+func (w *WorkloadProfileWatcher) run(ctx context.Context) {
+	defer w.wg.Done()
+
+	for !w.leaderActive() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(profileLeaderPollInterval):
+		}
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		retryDelay := w.listAndWatchCycle(ctx)
+		if retryDelay <= 0 {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(retryDelay):
+		}
+	}
+}
+
+func (w *WorkloadProfileWatcher) resourceForNamespace(ns string) dynamic.ResourceInterface {
+	gvr := w.cfg.GVR()
+	if ns == "" || ns == v1.NamespaceAll {
+		return w.dynClient.Resource(gvr)
+	}
+	return w.dynClient.Resource(gvr).Namespace(ns)
+}
+
+func (w *WorkloadProfileWatcher) fetchFullProfile(
+	ctx context.Context,
+	ns string,
+	name string,
+) (*unstructured.Unstructured, error) {
+	gvr := w.cfg.GVR()
+	if ns != "" {
+		return w.dynClient.Resource(gvr).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+	}
+	return w.dynClient.Resource(gvr).Get(ctx, name, metav1.GetOptions{})
+}
+
+func (w *WorkloadProfileWatcher) listAndWatchCycle(ctx context.Context) time.Duration {
+	seenKeys := make(map[string]bool)
+	var watchTargets []struct {
+		ns string
+		rv string
+	}
+
+	for _, ns := range w.namespaces {
+		listObj, err := w.resourceForNamespace(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+				log.WithError(err).Debug("Workload profile API not available; snapshot empty")
+				w.mu.Lock()
+				w.cache = make(map[string]cachedWorkloadProfile)
+				w.synced = true
+				w.mu.Unlock()
+				w.broadcastSnapshot()
+				return profileRetryMissingCRD
+			}
+			log.WithError(err).Warn("Failed to list workload profiles; will retry")
+			return profileRetryTransientErr
+		}
+
+		watchTargets = append(watchTargets, struct {
+			ns string
+			rv string
+		}{ns: ns, rv: listObj.GetResourceVersion()})
+
+		for i := range listObj.Items {
+			item := &listObj.Items[i]
+			if !ShouldIncludeWorkloadProfile(item, w.cfg) {
+				continue
+			}
+			itemNs := item.GetNamespace()
+			itemName := item.GetName()
+			if itemName == "" {
+				continue
+			}
+			key := itemNs + "/" + itemName
+			seenKeys[key] = true
+
+			w.mu.RLock()
+			existing, ok := w.cache[key]
+			w.mu.RUnlock()
+			if ok && existing.rv != "" && existing.rv == item.GetResourceVersion() {
+				continue
+			}
+
+			// Aggregated storage LIST omits .spec: always fetch the full object via individual GET.
+			fullObj, getErr := w.fetchFullProfile(ctx, itemNs, itemName)
+			if getErr != nil {
+				if apierrors.IsNotFound(getErr) {
+					delete(seenKeys, key)
+					continue
+				}
+				log.WithError(getErr).WithField("profile", key).Warn("Failed to GET workload profile")
+				continue
+			}
+			if !ShouldIncludeWorkloadProfile(fullObj, w.cfg) {
+				delete(seenKeys, key)
+				continue
+			}
+			rawBytes, marshalErr := fullObj.MarshalJSON()
+			if marshalErr != nil {
+				continue
+			}
+			w.mu.Lock()
+			w.cache[key] = cachedWorkloadProfile{
+				ns:      itemNs,
+				name:    itemName,
+				rv:      fullObj.GetResourceVersion(),
+				rawJSON: string(rawBytes),
+			}
+			w.mu.Unlock()
+		}
+	}
+
+	w.mu.Lock()
+	for k := range w.cache {
+		if !seenKeys[k] {
+			delete(w.cache, k)
+		}
+	}
+	w.synced = true
+	w.mu.Unlock()
+
+	w.broadcastSnapshot()
+
+	if len(watchTargets) == 0 {
+		return profileRetryTransientErr
+	}
+
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+
+	eventCh := make(chan watch.Event, 64)
+	var watchWg sync.WaitGroup
+	for _, target := range watchTargets {
+		watcher, err := w.resourceForNamespace(target.ns).Watch(watchCtx, metav1.ListOptions{
+			ResourceVersion:     target.rv,
+			AllowWatchBookmarks: true,
+		})
+		if err != nil {
+			cancelWatch()
+			watchWg.Wait()
+			return profileRetryTransientErr
+		}
+		watchWg.Add(1)
+		go func(wt watch.Interface) {
+			defer watchWg.Done()
+			defer wt.Stop()
+			for {
+				select {
+				case <-watchCtx.Done():
+					return
+				case ev, ok := <-wt.ResultChan():
+					if !ok {
+						cancelWatch()
+						return
+					}
+					select {
+					case eventCh <- ev:
+					case <-watchCtx.Done():
+						return
+					}
+				}
+			}
+		}(watcher)
+	}
+
+	doneCh := make(chan struct{})
+	go func() {
+		watchWg.Wait()
+		close(doneCh)
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			cancelWatch()
+			<-doneCh
+			return 0
+		case <-doneCh:
+			return time.Second
+		case ev := <-eventCh:
+			if ev.Type == watch.Error {
+				cancelWatch()
+				<-doneCh
+				return time.Second
+			}
+			w.handleWatchEvent(ctx, ev)
+		}
+	}
+}
+
+func (w *WorkloadProfileWatcher) handleWatchEvent(ctx context.Context, ev watch.Event) {
+	if ev.Type == watch.Bookmark {
+		return
+	}
+	uObj, ok := ev.Object.(*unstructured.Unstructured)
+	if !ok || uObj == nil {
+		return
+	}
+	ns := uObj.GetNamespace()
+	name := uObj.GetName()
+	if name == "" {
+		return
+	}
+	key := ns + "/" + name
+
+	if ev.Type == watch.Deleted {
+		w.mu.Lock()
+		_, existed := w.cache[key]
+		delete(w.cache, key)
+		w.mu.Unlock()
+		if existed {
+			w.publishEnvelope(workloadProfileSyncEnvelope{
+				Type:       "delete",
+				Ns:         ns,
+				Name:       name,
+				ChunkCount: 1,
+			})
+		}
+		return
+	}
+
+	if ev.Type != watch.Added && ev.Type != watch.Modified {
+		return
+	}
+
+	if !ShouldIncludeWorkloadProfile(uObj, w.cfg) {
+		w.mu.Lock()
+		_, existed := w.cache[key]
+		delete(w.cache, key)
+		w.mu.Unlock()
+		if existed {
+			w.publishEnvelope(workloadProfileSyncEnvelope{
+				Type:       "delete",
+				Ns:         ns,
+				Name:       name,
+				ChunkCount: 1,
+			})
+		}
+		return
+	}
+
+	w.mu.RLock()
+	prev, exists := w.cache[key]
+	w.mu.RUnlock()
+	if exists && prev.rv != "" && prev.rv == uObj.GetResourceVersion() {
+		return
+	}
+
+	// Always issue an individual GET by namespace/name when resourceVersion changes.
+	fullObj, err := w.fetchFullProfile(ctx, ns, name)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			w.mu.Lock()
+			_, existed := w.cache[key]
+			delete(w.cache, key)
+			w.mu.Unlock()
+			if existed {
+				w.publishEnvelope(workloadProfileSyncEnvelope{
+					Type:       "delete",
+					Ns:         ns,
+					Name:       name,
+					ChunkCount: 1,
+				})
+			}
+		}
+		return
+	}
+	if !ShouldIncludeWorkloadProfile(fullObj, w.cfg) {
+		w.mu.Lock()
+		_, existed := w.cache[key]
+		delete(w.cache, key)
+		w.mu.Unlock()
+		if existed {
+			w.publishEnvelope(workloadProfileSyncEnvelope{
+				Type:       "delete",
+				Ns:         ns,
+				Name:       name,
+				ChunkCount: 1,
+			})
+		}
+		return
+	}
+
+	rawBytes, err := fullObj.MarshalJSON()
+	if err != nil {
+		return
+	}
+	entry := cachedWorkloadProfile{
+		ns:      ns,
+		name:    name,
+		rv:      fullObj.GetResourceVersion(),
+		rawJSON: string(rawBytes),
+	}
+	w.mu.Lock()
+	w.cache[key] = entry
+	w.mu.Unlock()
+	w.publishProfileUpsert("", entry)
+}
+
+func (w *WorkloadProfileWatcher) broadcastSnapshot() {
+	if !w.leaderActive() || w.nc == nil {
+		return
+	}
+	epoch := fmt.Sprintf("epoch-%d", w.epochSeq.Add(1))
+
+	w.mu.RLock()
+	keys := make([]string, 0, len(w.cache))
+	for k := range w.cache {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	entries := make([]cachedWorkloadProfile, 0, len(keys))
+	for _, k := range keys {
+		entries = append(entries, w.cache[k])
+	}
+	w.mu.RUnlock()
+
+	w.publishEnvelope(workloadProfileSyncEnvelope{
+		Type:       "snapshot_begin",
+		Epoch:      epoch,
+		ChunkCount: 1,
+	})
+	for _, entry := range entries {
+		w.publishProfileUpsert(epoch, entry)
+	}
+	w.publishEnvelope(workloadProfileSyncEnvelope{
+		Type:       "snapshot_end",
+		Epoch:      epoch,
+		ChunkCount: 1,
+	})
+}
+
+func (w *WorkloadProfileWatcher) publishProfileUpsert(epoch string, entry cachedWorkloadProfile) {
+	raw := entry.rawJSON
+	if len(raw) == 0 {
+		return
+	}
+	chunkSize := w.cfg.ChunkSize
+	if chunkSize <= 0 {
+		chunkSize = WorkloadProfileMaxChunkBytes
+	}
+	totalChunks := (len(raw) + chunkSize - 1) / chunkSize
+	if totalChunks < 1 {
+		totalChunks = 1
+	}
+	for idx := 0; idx < totalChunks; idx++ {
+		start := idx * chunkSize
+		end := start + chunkSize
+		if end > len(raw) {
+			end = len(raw)
+		}
+		w.publishEnvelope(workloadProfileSyncEnvelope{
+			Type:       "upsert",
+			Epoch:      epoch,
+			Ns:         entry.ns,
+			Name:       entry.name,
+			RV:         entry.rv,
+			ChunkIdx:   idx,
+			ChunkCount: totalChunks,
+			Data:       raw[start:end],
+		})
+	}
+}
+
+func (w *WorkloadProfileWatcher) publishEnvelope(env workloadProfileSyncEnvelope) {
+	if w.nc == nil || !w.leaderActive() {
+		return
+	}
+	rawEnv, err := json.Marshal(env)
+	if err != nil {
+		return
+	}
+	pbBytes, err := proto.Marshal(&types.StringValue{Value: string(rawEnv)})
+	if err != nil {
+		return
+	}
+	if pubErr := w.nc.Publish(WorkloadProfileUpdatesTopic, pbBytes); pubErr != nil {
+		log.WithError(pubErr).Warn("Failed to publish workload profile update over NATS")
+	}
+}

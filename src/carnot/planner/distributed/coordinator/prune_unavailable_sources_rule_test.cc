@@ -421,6 +421,47 @@ TEST_F(PruneUnavailableSourcesRuleTest, UDTFOnAllAgentsFilterOutNonMatchingAgent
   EXPECT_TRUE(graph->HasNode(union_node_id));
 }
 
+TEST_F(PruneUnavailableSourcesRuleTest, SingletonKelvinMemorySourceKeptOnlyOnKelvin) {
+  Relation profile_rel({types::TIME64NS, types::STRING}, {"time_", "profile_name"});
+  auto prof_src = MakeMemSource("workload_profiles", profile_rel);
+  auto prof_sink = MakeGRPCSink(prof_src, 101);
+  auto prof_src_id = prof_src->id();
+  auto prof_sink_id = prof_sink->id();
+
+  auto custom_src = MakeMemSource("custom_env_profiles", profile_rel);
+  auto custom_sink = MakeGRPCSink(custom_src, 102);
+  auto custom_src_id = custom_src->id();
+  auto custom_sink_id = custom_sink->id();
+
+  auto pem_mem_src = MakeMemSource("http_events");
+  auto pem_sink = MakeGRPCSink(pem_mem_src, 202);
+  auto pem_src_id = pem_mem_src->id();
+  auto pem_sink_id = pem_sink->id();
+
+  auto kelvin_info = logical_state_.distributed_state().carnot_info()[2];
+  ASSERT_FALSE(IsPEM(kelvin_info));
+  ASSERT_OK_AND_ASSIGN(sole::uuid kelvin_uuid, ParseUUID(kelvin_info.agent_id()));
+  int64_t kelvin_id = uuid_to_id_map_[kelvin_uuid];
+
+  ASSERT_OK_AND_ASSIGN(auto schema_map,
+                       LoadSchemaMap(logical_state_.distributed_state(), uuid_to_id_map_));
+  schema_map["workload_profiles"] = {kelvin_id};
+  schema_map["custom_env_profiles"] = {kelvin_id};
+
+  PruneUnavailableSourcesRule rule(kelvin_id, kelvin_info, schema_map);
+  auto rule_or_s = rule.Execute(graph.get());
+  ASSERT_OK(rule_or_s);
+  ASSERT_TRUE(rule_or_s.ConsumeValueOrDie());
+
+  // Singleton Kelvin tables (default and custom env-configured) are preserved; PEM table is pruned.
+  EXPECT_TRUE(graph->HasNode(prof_src_id));
+  EXPECT_TRUE(graph->HasNode(prof_sink_id));
+  EXPECT_TRUE(graph->HasNode(custom_src_id));
+  EXPECT_TRUE(graph->HasNode(custom_sink_id));
+  EXPECT_FALSE(graph->HasNode(pem_src_id));
+  EXPECT_FALSE(graph->HasNode(pem_sink_id));
+}
+
 }  // namespace distributed
 }  // namespace planner
 }  // namespace carnot

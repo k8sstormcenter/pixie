@@ -28,8 +28,10 @@
 #include <string>
 #include <string_view>
 
+#include <absl/strings/numbers.h>
 #include <absl/strings/str_join.h>
 #include <absl/strings/substitute.h>
+#include <sole.hpp>
 
 #include "src/carnot/plan/clickhouse_dsn.h"
 #include "src/carnot/planpb/plan.pb.h"
@@ -277,27 +279,59 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
     // For now, implement conversion for common types
     // This is where column type inference happens
 
-    // Special case: String in ClickHouse that should be UINT128 in Pixie
-    if (type_name == "String" && expected_type == types::DataType::UINT128) {
-      auto typed_col = ch_column->As<clickhouse::ColumnString>();
+    // Special case: String / LowCardinality(String) in ClickHouse that maps to UINT128 in Pixie
+    // (accepts both "high:low" and canonical UUID strings such as "00000004-0000-330e-0000-...").
+    if ((type_name == "String" || type_name == "LowCardinality(String)" ||
+         type_name == "FixedString" || type_name.find("FixedString(") == 0) &&
+        expected_type == types::DataType::UINT128) {
       auto builder =
           types::MakeArrowBuilder(types::DataType::UINT128, arrow::default_memory_pool());
       PX_RETURN_IF_ERROR(builder->Reserve(num_rows));
 
-      for (size_t i = 0; i < num_rows; ++i) {
-        std::string value(typed_col->At(i));
-
-        // Parse "high:low" format
-        size_t colon_pos = value.find(':');
-        if (colon_pos == std::string::npos) {
-          return error::InvalidArgument("Invalid UINT128 string format: $0 (expected high:low)",
-                                        value);
+      auto parse_uint128 = [](std::string_view raw) -> StatusOr<absl::uint128> {
+        // Trim trailing NULs from FixedString columns.
+        while (!raw.empty() && raw.back() == '\0') {
+          raw.remove_suffix(1);
         }
+        if (raw.empty() || raw == "00000000-0000-0000-0000-000000000000") {
+          return absl::MakeUint128(0, 0);
+        }
+        size_t colon_pos = raw.find(':');
+        if (colon_pos != std::string_view::npos) {
+          uint64_t high = 0;
+          uint64_t low = 0;
+          if (!absl::SimpleAtoi(raw.substr(0, colon_pos), &high) ||
+              !absl::SimpleAtoi(raw.substr(colon_pos + 1), &low)) {
+            return error::InvalidArgument(
+                "Invalid UINT128 string format: $0 (expected high:low or UUID)", raw);
+          }
+          return absl::MakeUint128(high, low);
+        }
+        if (raw.size() == 36 && raw[8] == '-' && raw[13] == '-' && raw[18] == '-' &&
+            raw[23] == '-') {
+          sole::uuid u = sole::rebuild(std::string(raw));
+          if (u.ab != 0 || u.cd != 0) {
+            return absl::MakeUint128(u.ab, u.cd);
+          }
+        }
+        return error::InvalidArgument(
+            "Invalid UINT128 string format: $0 (expected high:low or UUID)", raw);
+      };
 
-        uint64_t high = std::stoull(value.substr(0, colon_pos));
-        uint64_t low = std::stoull(value.substr(colon_pos + 1));
-        absl::uint128 uint128_val = absl::MakeUint128(high, low);
-
+      for (size_t i = 0; i < num_rows; ++i) {
+        std::string_view raw;
+        if (type_name == "String") {
+          raw = ch_column->As<clickhouse::ColumnString>()->At(i);
+        } else if (type_name == "LowCardinality(String)") {
+          auto lc_col = ch_column->As<clickhouse::ColumnLowCardinality>();
+          if (lc_col == nullptr) {
+            return error::InvalidArgument("Expected ColumnLowCardinality for type: $0", type_name);
+          }
+          raw = lc_col->GetItem(i).get<std::string_view>();
+        } else {
+          raw = ch_column->As<clickhouse::ColumnFixedString>()->At(i);
+        }
+        PX_ASSIGN_OR_RETURN(absl::uint128 uint128_val, parse_uint128(raw));
         PX_RETURN_IF_ERROR(
             table_store::schema::CopyValue<types::DataType::UINT128>(builder.get(), uint128_val));
       }

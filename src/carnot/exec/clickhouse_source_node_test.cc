@@ -628,6 +628,70 @@ TEST_F(ClickHouseSourceNodeTest, PartitionIsTheHostnameWithoutNodeName) {
   EXPECT_EQ(1, tester.node()->RowsProcessed());
 }
 
+TEST_F(ClickHouseSourceNodeTest, UUIDAndHighLowStringToUInt128) {
+  client_->Execute("DROP TABLE IF EXISTS upid_test_table");
+  client_->Execute(R"(
+    CREATE TABLE upid_test_table (
+      upid String,
+      timestamp DateTime
+    ) ENGINE = MergeTree()
+    ORDER BY timestamp
+  )");
+
+  const uint64_t high = 0x000000040000330eULL;
+  const uint64_t low = 0x0000000000009a74ULL;
+  const std::string uuid_str = sole::rebuild(high, low).str();
+  const std::string high_low_str = absl::Substitute("$0:$1", high, low);
+
+  auto upid_col = std::make_shared<clickhouse::ColumnString>();
+  auto ts_col = std::make_shared<clickhouse::ColumnDateTime>();
+  const time_t now_ts = std::time(nullptr);
+  upid_col->Append(uuid_str);
+  ts_col->Append(now_ts);
+  upid_col->Append(high_low_str);
+  ts_col->Append(now_ts + 1);
+  upid_col->Append("00000000-0000-0000-0000-000000000000");
+  ts_col->Append(now_ts + 2);
+  upid_col->Append("");
+  ts_col->Append(now_ts + 3);
+
+  clickhouse::Block block;
+  block.AppendColumn("upid", upid_col);
+  block.AppendColumn("timestamp", ts_col);
+  client_->Insert("upid_test_table", block);
+
+  planpb::Operator op;
+  op.set_op_type(planpb::OperatorType::CLICKHOUSE_SOURCE_OPERATOR);
+  auto* ch_op = op.mutable_clickhouse_source_op();
+  ch_op->set_host("localhost");
+  ch_op->set_port(kClickHousePort);
+  ch_op->set_username("default");
+  ch_op->set_password("test_password");
+  ch_op->set_database("default");
+  ch_op->set_insecure(true);
+  ch_op->set_query("SELECT upid FROM upid_test_table ORDER BY timestamp");
+  ch_op->set_batch_size(1024);
+  ch_op->set_streaming(false);
+  ch_op->add_column_names("upid");
+  ch_op->add_column_types(types::DataType::UINT128);
+  ch_op->set_timestamp_column("timestamp");
+  ch_op->set_start_time(1000000000000000000LL);
+  ch_op->set_end_time(9223372036854775807LL);
+
+  std::unique_ptr<plan::Operator> plan_node = plan::ClickHouseSourceOperator::FromProto(op, 1);
+  RowDescriptor output_rd({types::DataType::UINT128});
+
+  auto tester = exec::ExecNodeTester<ClickHouseSourceNode, plan::ClickHouseSourceOperator>(
+      *plan_node, output_rd, std::vector<RowDescriptor>({}), exec_state_.get());
+
+  const absl::uint128 expected = absl::MakeUint128(high, low);
+  tester.GenerateNextResult().ExpectRowBatch(
+      RowBatchBuilder(output_rd, 4, /*eow*/ true, /*eos*/ true)
+          .AddColumn<types::UInt128Value>({expected, expected, absl::uint128(0), absl::uint128(0)})
+          .get());
+  tester.Close();
+}
+
 }  // namespace exec
 }  // namespace carnot
 }  // namespace px

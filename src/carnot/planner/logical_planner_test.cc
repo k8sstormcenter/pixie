@@ -932,6 +932,31 @@ TEST_F(LogicalPlannerTest, default_compiler_state_has_nullptr) {
   EXPECT_EQ(compiler_state->endpoint_config(), nullptr);
 }
 
+TEST_F(LogicalPlannerTest, create_compiler_state_sensitive_columns) {
+  using ::testing::UnorderedElementsAre;
+  auto state = testutils::CreateTwoPEMsOneKelvinPlannerState(kCheckoutProbeTableSchema);
+  planner::RegistryInfo registry_info;
+  ASSERT_OK(registry_info.Init(info_));
+  ASSERT_OK_AND_ASSIGN(auto compiler_state, CreateCompilerState(state, &registry_info,
+                                                                /* max_output_rows_per_table*/ 0));
+  const auto* sensitive = compiler_state->table_names_to_sensitive_columns();
+  EXPECT_THAT(sensitive->at("amqp_events"), UnorderedElementsAre("req_msg", "resp_msg"));
+  EXPECT_THAT(sensitive->at("cql_events"), UnorderedElementsAre("req_body", "resp_body"));
+  EXPECT_THAT(sensitive->at("dns_events"),
+              UnorderedElementsAre("req_header", "req_body", "resp_header", "resp_body"));
+  EXPECT_THAT(sensitive->at("http2_messages.beta"), UnorderedElementsAre("headers", "body"));
+  EXPECT_THAT(sensitive->at("http_events"),
+              UnorderedElementsAre("req_headers", "req_body", "resp_headers", "resp_body"));
+  EXPECT_THAT(sensitive->at("kafka_events.beta"), UnorderedElementsAre("req_body", "resp"));
+  EXPECT_THAT(sensitive->at("mongodb_events"), UnorderedElementsAre("req_body", "resp_body"));
+  EXPECT_THAT(sensitive->at("mysql_events"), UnorderedElementsAre("req_body", "resp_body"));
+  EXPECT_THAT(sensitive->at("nats_events.beta"), UnorderedElementsAre("body", "resp"));
+  EXPECT_THAT(sensitive->at("pgsql_events"), UnorderedElementsAre("req", "resp"));
+  EXPECT_THAT(sensitive->at("redis_events"), UnorderedElementsAre("req_args", "resp"));
+  EXPECT_THAT(sensitive->at("tls_events"), UnorderedElementsAre("req_body", "resp_body"));
+  EXPECT_EQ(sensitive->size(), 12u);
+}
+
 const char kOTelDebugInfo[] = R"pxl(
 import px
 
@@ -1175,7 +1200,8 @@ TEST_F(LogicalPlannerTest, ClickHouseExportWithExplicitEndpoint) {
   auto* endpoint_config = state.mutable_otel_endpoint_config();
   endpoint_config->set_url("default_user:default_pass@default-host:9000/default_db");
 
-  auto plan_or_s = planner->Plan(MakeQueryRequest(state, kClickHouseExportWithExplicitEndpointQuery));
+  auto plan_or_s =
+      planner->Plan(MakeQueryRequest(state, kClickHouseExportWithExplicitEndpointQuery));
   EXPECT_OK(plan_or_s);
   auto plan = plan_or_s.ConsumeValueOrDie();
   EXPECT_OK(plan->ToProto());

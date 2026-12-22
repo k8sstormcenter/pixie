@@ -178,6 +178,7 @@ jobs:
       env:
         DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        UPSTREAM_SYNC_APPROVERS: ${{ vars.UPSTREAM_SYNC_APPROVERS }}
       shell: bash
       run: |
         set -euo pipefail
@@ -202,6 +203,7 @@ jobs:
         CASCADE_CHANNELS: ${{ inputs.cascade_channels && 'true' || 'false' }}
         HAS_DRYRUN_BUNDLE: ${{ needs.mirror-upstream.outputs.has_dryrun_bundle }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        UPSTREAM_SYNC_APPROVERS: ${{ vars.UPSTREAM_SYNC_APPROVERS }}
       shell: bash
       run: |
         set -euo pipefail

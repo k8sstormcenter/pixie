@@ -18,6 +18,9 @@
 
 #include "src/carnot/exec/clickhouse_source_node.h"
 
+#include <arrow/array.h>
+#include <arrow/builder.h>
+#include <clickhouse/columns/lowcardinality.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -230,10 +233,8 @@ StatusOr<types::DataType> ClickHouseSourceNode::ClickHouseTypeToPixieType(
   }
 
   // String types
-  if (type_name == "String" || type_name == "FixedString" ||
-      type_name.find("FixedString(") == 0 ||
-      type_name == "LowCardinality(String)" ||
-      type_name.find("LowCardinality(FixedString") == 0) {
+  if (type_name == "String" || type_name == "FixedString" || type_name.find("FixedString(") == 0 ||
+      type_name == "LowCardinality(String)" || type_name.find("LowCardinality(FixedString") == 0) {
     return types::DataType::STRING;
   }
 

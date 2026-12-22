@@ -300,7 +300,8 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    default_repo_root = Path(__file__).resolve().parents[3]
+    resolved = Path(__file__).resolve()
+    default_repo_root = resolved.parents[3] if len(resolved.parents) > 3 else resolved.parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", default=str(default_repo_root), help="Repository root")
     sub = parser.add_subparsers(dest="command", required=True)

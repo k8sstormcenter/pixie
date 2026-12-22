@@ -164,12 +164,16 @@ def resolve_bazel_test_targets(
     cap = max(max_targets, len(MIN_STIRLING_GATE_TARGETS))
     merged = list(MIN_STIRLING_GATE_TARGETS)
     seen = set(merged)
-    for target in derived:
-        if len(merged) >= cap:
-            break
-        if target not in seen:
-            merged.append(target)
-            seen.add(target)
+    extra = [t for t in derived if t not in seen]
+    allowed_extra = cap - len(merged)
+    dropped = max(0, len(extra) - allowed_extra)
+    for target in extra[:allowed_extra]:
+        merged.append(target)
+        seen.add(target)
+    if dropped > 0:
+        cap_msg = f"- **Bazel rdeps cap**: selected `{len(merged)}` test targets (`{dropped}` additional capped)"
+        print(cap_msg, file=sys.stderr)
+        append_summary(cap_msg)
     return merged
 
 
@@ -293,7 +297,21 @@ def select_ci_workflows(
     pr_number: Optional[str],
     changed_files: List[str],
 ) -> List[Tuple[str, List[str]]]:
-    del changed_files  # Unconditional build + test + BPF gate runs on every gated PR.
+    touches_stirling = any(p.startswith("src/stirling/") for p in changed_files)
+    pem_suite = "uprobe-stress" if touches_stirling else "smoke"
+    pem_args = [
+        "workflow",
+        "run",
+        "pem_kpi.yaml",
+        "--ref",
+        head_branch,
+        "-f",
+        f"ref={head_sha}",
+        "-f",
+        f"suite={pem_suite}",
+    ]
+    if touches_stirling:
+        pem_args.extend(["-f", "kernels=6.8.12"])
     workflows: List[Tuple[str, List[str]]] = [
         (
             "filename_linter.yaml",
@@ -338,17 +356,7 @@ def select_ci_workflows(
         ),
         (
             "pem_kpi.yaml",
-            [
-                "workflow",
-                "run",
-                "pem_kpi.yaml",
-                "--ref",
-                head_branch,
-                "-f",
-                f"ref={head_sha}",
-                "-f",
-                "suite=smoke",
-            ],
+            pem_args,
         ),
     ])
     return workflows

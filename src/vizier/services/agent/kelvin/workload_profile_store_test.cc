@@ -334,10 +334,10 @@ TEST(WorkloadProfileStoreTest, DeltaBeforeSnapshotDoesNotCompleteInitialSync) {
 
   // A watch delta arriving before any full snapshot must NOT mark initial_sync_complete,
   // so Kelvin continues requesting a full snapshot resync from metadata.
-  std::string delta_env = absl::Substitute(
-      R"({"type":"upsert","ns":"kube-system","name":"node-worker-kernel",)"
-      R"("rv":"3","chunk_idx":0,"chunk_count":1,"data":"$0"})",
-      escape_json(kSyntheticHostFragmentJSON));
+  std::string delta_env =
+      absl::Substitute(R"({"type":"upsert","ns":"kube-system","name":"node-worker-kernel",)"
+                       R"("rv":"3","chunk_idx":0,"chunk_count":1,"data":"$0"})",
+                       escape_json(kSyntheticHostFragmentJSON));
   ASSERT_OK(store.HandleSyncEnvelope(delta_env));
   EXPECT_FALSE(store.initial_sync_complete());
 

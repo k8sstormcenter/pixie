@@ -126,7 +126,13 @@ def _authored_profiles(workload: str, container: str):
     df.workload_container = df.subject
     df.kind = 'user'
     df.frag_class = _infer_frag_class(df.rule_frag_class, df.profile_name)
-    df.scope = px.select(df.frag_class == 'host', 'host', 'container')
+    df.scope = px.select(
+        df.frag_class == 'host', 'host',
+        px.select(
+            px.regex_match('^k3s-', df.profile_name), 'host',
+            px.select(df.profile_ns == '', 'host', 'container'),
+        ),
+    )
     df.signed = 0
     df.signer_identity = ''
     df.total = df.exec_n + df.open_n + df.egress_n + df.ingress_n + df.syscall_n + df.cap_n

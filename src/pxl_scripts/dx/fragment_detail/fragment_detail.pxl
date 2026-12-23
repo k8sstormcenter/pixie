@@ -89,7 +89,13 @@ def _meta(fragment_name: str, frag_class: str):
         suffixes=['', '_fc'],
     )
     df.frag_class = _infer_frag_class(df.rule_frag_class, df.profile_name)
-    df.scope = px.select(df.frag_class == 'host', 'host', 'container')
+    df.scope = px.select(
+        df.frag_class == 'host', 'host',
+        px.select(
+            px.regex_match('^k3s-', df.profile_name), 'host',
+            px.select(df.profile_ns == '', 'host', 'container'),
+        ),
+    )
     df = df[px.select(frag_class == '', True, df.frag_class == frag_class)]
     return df
 

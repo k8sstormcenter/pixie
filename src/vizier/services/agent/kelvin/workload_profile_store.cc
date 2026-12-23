@@ -304,42 +304,114 @@ bool ShouldIncludeProfileMetadata(std::string_view subject,
     return false;
   }
   bool is_host = (subject == "host" || LookupByKeyOrSuffix(labels, "subject-type") == "host");
+  const bool status_empty = LookupByKeyOrSuffix(annotations, "status").empty();
   if (is_host && (!LookupByKeyOrSuffix(labels, "host-fragment").empty() ||
-                  !LookupByKeyOrSuffix(labels, "fragment-class").empty() ||
-                  LookupByKeyOrSuffix(annotations, "status").empty())) {
+                  !LookupByKeyOrSuffix(labels, "fragment-type").empty() ||
+                  !LookupByKeyOrSuffix(labels, "fragment-class").empty() || status_empty)) {
+    return true;
+  }
+  if (status_empty && (!LookupByKeyOrSuffix(labels, "fragment-type").empty() ||
+                       !LookupByKeyOrSuffix(labels, "fragment-class").empty() ||
+                       !LookupByKeyOrSuffix(labels, "bundle").empty())) {
     return true;
   }
   if (!config.binding_key.empty() &&
       (!LookupByKeyOrSuffix(labels, config.binding_key).empty() ||
        !LookupByKeyOrSuffix(annotations, config.binding_key).empty()) &&
-      LookupByKeyOrSuffix(annotations, "status").empty()) {
+      status_empty) {
     return true;
   }
   return false;
 }
 
+std::string ResolveFragmentType(std::string_view raw_type, std::string_view raw_class,
+                                std::string_view host_frag, std::string_view subject,
+                                std::string_view container_name, std::string_view profile_name) {
+  if (raw_type == "kernel" || raw_type == "runtime" || raw_type == "container" ||
+      raw_type == "other") {
+    return std::string(raw_type);
+  }
+  if (host_frag == "kernel" || container_name == "host-kernel" || profile_name == "host-kernel" ||
+      absl::StartsWith(profile_name, "host-kernel-")) {
+    return "kernel";
+  }
+  if (host_frag == "runtime" || raw_class == "runtime" || container_name == "host-runtime" ||
+      absl::EndsWith(container_name, ".runtime") || profile_name == "runtime" ||
+      profile_name == "runtime-exec" || absl::EndsWith(profile_name, "-runtime") ||
+      absl::EndsWith(profile_name, "-runtime-exec")) {
+    return "runtime";
+  }
+  if (host_frag == "packages" || host_frag == "custom" || container_name == "host-packages" ||
+      container_name == "host-custom" || subject == "host") {
+    return "other";
+  }
+  if (subject == "container") {
+    return "container";
+  }
+  return "other";
+}
+
+std::string ResolveFragmentClass(std::string_view raw_class, std::string_view profile_name) {
+  if (raw_class == "base" || raw_class == "admission" || raw_class == "overlay") {
+    return std::string(raw_class);
+  }
+  if (raw_class == "runtime") {
+    return "base";
+  }
+  if (absl::EndsWith(profile_name, "-admission")) {
+    return "admission";
+  }
+  if (profile_name == "runtime-exec" || absl::EndsWith(profile_name, "-runtime-exec") ||
+      absl::EndsWith(profile_name, "-overlay")) {
+    return "overlay";
+  }
+  return "base";
+}
+
+std::string ResolveBundle(std::string_view raw_bundle, std::string_view subject,
+                          std::string_view fragment_type, std::string_view workload_name,
+                          std::string_view binding_val, std::string_view container_name) {
+  if (!raw_bundle.empty()) {
+    return std::string(raw_bundle);
+  }
+  if (subject == "host") {
+    if (!workload_name.empty()) {
+      return absl::StrCat(fragment_type, "-", workload_name);
+    }
+    return std::string(fragment_type);
+  }
+  if (!binding_val.empty() && !container_name.empty()) {
+    return absl::StrCat(binding_val, "-", container_name);
+  }
+  if (!binding_val.empty()) {
+    return std::string(binding_val);
+  }
+  return std::string(workload_name);
+}
+
 size_t EstimateProfileRowBytes(const WorkloadProfileRow& p) {
-  // Fixed widths: time_ (8) + suspicious_subtracted (8) + byte_size (8) + Arrow offsets (~64).
-  size_t total = 88;
+  // Fixed widths: time_ (8) + suspicious_subtracted (8) + byte_size (8) + Arrow offsets (~80).
+  size_t total = 104;
   total += p.profile_ns.size() + p.profile_name.size() + p.workload_kind.size() +
            p.workload_name.size() + p.subject.size() + p.managed_by.size() + p.version.size() +
            p.inferred_app_type.size() + p.ecosystems.size() + p.labels.size() +
-           p.annotations.size() + p.subtract_summary.size();
+           p.annotations.size() + p.subtract_summary.size() + p.container_name.size() +
+           p.fragment_type.size() + p.fragment_class.size() + p.bundle.size();
   return total;
 }
 
 size_t EstimateRuleRowBytes(const WorkloadProfileRuleRow& r) {
-  // Fixed widths: time_ (8) + is_subtract (1) + Arrow string offsets (~48).
-  size_t total = 57;
-  total += r.profile_ns.size() + r.profile_name.size() + r.surface.size() + r.match_mode.size() +
-           r.path.size() + r.args_expr.size() + r.fragment_class.size() + r.bundle.size() +
-           r.version.size();
+  // Fixed widths: time_ (8) + is_subtract (1) + Arrow string offsets (~56).
+  size_t total = 65;
+  total += r.profile_ns.size() + r.profile_name.size() + r.container_name.size() +
+           r.surface.size() + r.match_mode.size() + r.path.size() + r.args_expr.size() +
+           r.fragment_type.size() + r.fragment_class.size() + r.bundle.size() + r.version.size();
   return total;
 }
 
 void ExtractSectionRules(const rapidjson::Value& section, bool is_subtract,
-                         const WorkloadProfileRow& meta, std::string_view fragment_class,
-                         std::string_view bundle, std::vector<WorkloadProfileRuleRow>* out) {
+                         const WorkloadProfileRow& meta, std::string_view rule_container_name,
+                         std::vector<WorkloadProfileRuleRow>* out) {
   if (!section.IsObject()) {
     return;
   }
@@ -353,13 +425,15 @@ void ExtractSectionRules(const rapidjson::Value& section, bool is_subtract,
     row.time_ns = meta.time_ns;
     row.profile_ns = meta.profile_ns;
     row.profile_name = meta.profile_name;
+    row.container_name = std::string(rule_container_name);
     row.surface = std::move(surface);
     row.match_mode = std::move(match_mode);
     row.path = std::move(path);
     row.args_expr = std::move(args_expr);
     row.is_subtract = is_subtract;
-    row.fragment_class = std::string(fragment_class);
-    row.bundle = std::string(bundle);
+    row.fragment_type = meta.fragment_type;
+    row.fragment_class = meta.fragment_class;
+    row.bundle = meta.bundle;
     row.version = meta.version;
     out->push_back(std::move(row));
   };
@@ -603,6 +677,10 @@ table_store::schema::Relation WorkloadProfileStore::ProfilesRelation() {
           types::DataType::INT64,
           types::DataType::STRING,
           types::DataType::INT64,
+          types::DataType::STRING,
+          types::DataType::STRING,
+          types::DataType::STRING,
+          types::DataType::STRING,
       },
       {
           "time_",
@@ -620,6 +698,10 @@ table_store::schema::Relation WorkloadProfileStore::ProfilesRelation() {
           "suspicious_subtracted",
           "subtract_summary",
           "byte_size",
+          "container_name",
+          "fragment_type",
+          "fragment_class",
+          "bundle",
       },
       {
           "Timestamp of the workload profile update or snapshot.",
@@ -637,6 +719,10 @@ table_store::schema::Relation WorkloadProfileStore::ProfilesRelation() {
           "Count of subtracted suspicious entries.",
           "Summary of subtracted suspicious findings.",
           "Raw JSON byte size of the workload profile document.",
+          "Target workload container name.",
+          "Canonical fragment type (kernel, runtime, container, other).",
+          "Canonical fragment class (base, admission, overlay).",
+          "Fragment bundle identifier.",
       });
 }
 
@@ -650,7 +736,9 @@ table_store::schema::Relation WorkloadProfileStore::RulesRelation() {
           types::DataType::STRING,
           types::DataType::STRING,
           types::DataType::STRING,
+          types::DataType::STRING,
           types::DataType::BOOLEAN,
+          types::DataType::STRING,
           types::DataType::STRING,
           types::DataType::STRING,
           types::DataType::STRING,
@@ -659,11 +747,13 @@ table_store::schema::Relation WorkloadProfileStore::RulesRelation() {
           "time_",
           "profile_ns",
           "profile_name",
+          "container_name",
           "surface",
           "match_mode",
           "path",
           "args_expr",
           "is_subtract",
+          "fragment_type",
           "fragment_class",
           "bundle",
           "version",
@@ -672,12 +762,14 @@ table_store::schema::Relation WorkloadProfileStore::RulesRelation() {
           "Timestamp of the parent workload profile.",
           "Namespace of the workload profile.",
           "Name of the workload profile.",
+          "Target workload container name.",
           "Rule surface (exec, open, dns, egress, ingress, endpoint, capability, syscall).",
           "Rule match mode (exact, regex, glob-regex).",
           "Target path, DNS pattern, IP/CIDR, endpoint, capability, or syscall.",
           "Argument expression, open flags, HTTP methods, or ports.",
           "True if the rule belongs to a subtract section.",
-          "Fragment class (base, admission, overlay, runtime) or host fragment class.",
+          "Canonical fragment type (kernel, runtime, container, other).",
+          "Canonical fragment class (base, admission, overlay).",
           "Bundle identifier.",
           "Profile or fragment version.",
       });
@@ -846,18 +938,47 @@ StatusOr<ParsedWorkloadProfile> WorkloadProfileStore::ParseRuntimeProfileJSON(
     subtract_summary = suspicious_raw;
   }
 
-  std::string fragment_class = LookupByKeyOrSuffix(labels_map, "fragment-class");
-  if (fragment_class.empty()) {
-    fragment_class = LookupByKeyOrSuffix(labels_map, "host-fragment");
+  std::string cname = LookupByKeyOrSuffix(labels_map, "workload-container-name");
+  if (cname.empty()) {
+    cname = LookupByKeyOrSuffix(labels_map, "container-name");
   }
-  std::string bundle = LookupByKeyOrSuffix(labels_map, "bundle");
-  std::string binding_val;
-  if (!config.binding_key.empty()) {
-    binding_val = LookupByKeyOrSuffix(labels_map, config.binding_key);
-    if (binding_val.empty()) {
-      binding_val = LookupByKeyOrSuffix(annotations_map, config.binding_key);
+  if (cname.empty()) {
+    cname = LookupByKeyOrSuffix(annotations_map, "workload-container-name");
+  }
+  auto spec_it = doc.FindMember("spec");
+  if (subject == "container" && cname.empty() && spec_it != doc.MemberEnd() &&
+      spec_it->value.IsObject()) {
+    auto c_it = spec_it->value.FindMember("containers");
+    if (c_it != spec_it->value.MemberEnd() && c_it->value.IsArray() &&
+        c_it->value.Size() == 1 && c_it->value[0].IsObject()) {
+      cname = GetStringMember(c_it->value[0], "name");
     }
   }
+
+  std::string raw_type = LookupByKeyOrSuffix(labels_map, "fragment-type");
+  if (raw_type.empty()) {
+    raw_type = LookupByKeyOrSuffix(annotations_map, "fragment-type");
+  }
+  std::string raw_class = LookupByKeyOrSuffix(labels_map, "fragment-class");
+  if (raw_class.empty()) {
+    raw_class = LookupByKeyOrSuffix(annotations_map, "fragment-class");
+  }
+  std::string host_frag = LookupByKeyOrSuffix(labels_map, "host-fragment");
+  std::string raw_bundle = LookupByKeyOrSuffix(labels_map, "bundle");
+  if (raw_bundle.empty()) {
+    raw_bundle = LookupByKeyOrSuffix(annotations_map, "bundle");
+  }
+  std::string bind_val;
+  if (!config.binding_key.empty()) {
+    bind_val = LookupByKeyOrSuffix(labels_map, config.binding_key);
+    if (bind_val.empty()) {
+      bind_val = LookupByKeyOrSuffix(annotations_map, config.binding_key);
+    }
+  }
+
+  std::string ftype = ResolveFragmentType(raw_type, raw_class, host_frag, subject, cname, name);
+  std::string fclass = ResolveFragmentClass(raw_class, name);
+  std::string bundle = ResolveBundle(raw_bundle, subject, ftype, workload_name, bind_val, cname);
 
   ParsedWorkloadProfile parsed;
   parsed.profile.time_ns = time_ns;
@@ -875,16 +996,19 @@ StatusOr<ParsedWorkloadProfile> WorkloadProfileStore::ParseRuntimeProfileJSON(
   parsed.profile.suspicious_subtracted = suspicious_count;
   parsed.profile.subtract_summary = std::move(subtract_summary);
   parsed.profile.byte_size = static_cast<int64_t>(raw_json.size());
+  parsed.profile.container_name = std::move(cname);
+  parsed.profile.fragment_type = std::move(ftype);
+  parsed.profile.fragment_class = std::move(fclass);
+  parsed.profile.bundle = std::move(bundle);
 
-  auto spec_it = doc.FindMember("spec");
   if (spec_it != doc.MemberEnd() && spec_it->value.IsObject()) {
     const auto& spec_obj = spec_it->value;
-    ExtractSectionRules(spec_obj, /*is_subtract*/ false, parsed.profile, fragment_class, bundle,
-                        &parsed.rules);
+    ExtractSectionRules(spec_obj, /*is_subtract*/ false, parsed.profile,
+                        parsed.profile.container_name, &parsed.rules);
     auto sub_it = spec_obj.FindMember("subtract");
     if (sub_it != spec_obj.MemberEnd() && sub_it->value.IsObject()) {
-      ExtractSectionRules(sub_it->value, /*is_subtract*/ true, parsed.profile, fragment_class,
-                          bundle, &parsed.rules);
+      ExtractSectionRules(sub_it->value, /*is_subtract*/ true, parsed.profile,
+                          parsed.profile.container_name, &parsed.rules);
     }
 
     for (const char* c_list_name : {"containers", "initContainers", "ephemeralContainers"}) {
@@ -896,12 +1020,13 @@ StatusOr<ParsedWorkloadProfile> WorkloadProfileStore::ParseRuntimeProfileJSON(
         if (!c_obj.IsObject()) {
           continue;
         }
-        ExtractSectionRules(c_obj, /*is_subtract*/ false, parsed.profile, fragment_class, bundle,
-                            &parsed.rules);
+        std::string c_name = GetStringMember(c_obj, "name");
+        const std::string& eff_cname = !c_name.empty() ? c_name : parsed.profile.container_name;
+        ExtractSectionRules(c_obj, /*is_subtract*/ false, parsed.profile, eff_cname, &parsed.rules);
         auto c_sub_it = c_obj.FindMember("subtract");
         if (c_sub_it != c_obj.MemberEnd() && c_sub_it->value.IsObject()) {
-          ExtractSectionRules(c_sub_it->value, /*is_subtract*/ true, parsed.profile, fragment_class,
-                              bundle, &parsed.rules);
+          ExtractSectionRules(c_sub_it->value, /*is_subtract*/ true, parsed.profile, eff_cname,
+                              &parsed.rules);
         }
       }
     }
@@ -913,7 +1038,7 @@ StatusOr<ParsedWorkloadProfile> WorkloadProfileStore::ParseRuntimeProfileJSON(
   }
   parsed.estimated_arrow_bytes = est_bytes;
   parsed.is_bound = (!parsed.profile.workload_name.empty() || parsed.profile.subject == "host" ||
-                     !bundle.empty() || !binding_val.empty());
+                     !parsed.profile.bundle.empty() || !bind_val.empty());
   return parsed;
 }
 
@@ -1209,6 +1334,10 @@ Status WorkloadProfileStore::RebuildTables() {
       auto c_susp = std::make_shared<types::Int64ValueColumnWrapper>(count);
       auto c_subsum = std::make_shared<types::StringValueColumnWrapper>(count);
       auto c_bsize = std::make_shared<types::Int64ValueColumnWrapper>(count);
+      auto c_cname = std::make_shared<types::StringValueColumnWrapper>(count);
+      auto c_ftype = std::make_shared<types::StringValueColumnWrapper>(count);
+      auto c_fcls = std::make_shared<types::StringValueColumnWrapper>(count);
+      auto c_bndl = std::make_shared<types::StringValueColumnWrapper>(count);
       c_time->Clear();
       c_ns->Clear();
       c_name->Clear();
@@ -1224,6 +1353,10 @@ Status WorkloadProfileStore::RebuildTables() {
       c_susp->Clear();
       c_subsum->Clear();
       c_bsize->Clear();
+      c_cname->Clear();
+      c_ftype->Clear();
+      c_fcls->Clear();
+      c_bndl->Clear();
 
       for (size_t i = 0; i < count; ++i) {
         const auto& p = time_sorted[offset + i]->profile;
@@ -1242,6 +1375,10 @@ Status WorkloadProfileStore::RebuildTables() {
         c_susp->Append(types::Int64Value(p.suspicious_subtracted));
         c_subsum->Append(std::string(p.subtract_summary));
         c_bsize->Append(types::Int64Value(p.byte_size));
+        c_cname->Append(std::string(p.container_name));
+        c_ftype->Append(std::string(p.fragment_type));
+        c_fcls->Append(std::string(p.fragment_class));
+        c_bndl->Append(std::string(p.bundle));
       }
 
       batch->push_back(c_time);
@@ -1259,6 +1396,10 @@ Status WorkloadProfileStore::RebuildTables() {
       batch->push_back(c_susp);
       batch->push_back(c_subsum);
       batch->push_back(c_bsize);
+      batch->push_back(c_cname);
+      batch->push_back(c_ftype);
+      batch->push_back(c_fcls);
+      batch->push_back(c_bndl);
       PX_RETURN_IF_ERROR(prof_table->TransferRecordBatch(std::move(batch)));
     }
 
@@ -1276,22 +1417,26 @@ Status WorkloadProfileStore::RebuildTables() {
       auto c_time = std::make_shared<types::Time64NSValueColumnWrapper>(count);
       auto c_ns = std::make_shared<types::StringValueColumnWrapper>(count);
       auto c_name = std::make_shared<types::StringValueColumnWrapper>(count);
+      auto c_cname = std::make_shared<types::StringValueColumnWrapper>(count);
       auto c_surf = std::make_shared<types::StringValueColumnWrapper>(count);
       auto c_mode = std::make_shared<types::StringValueColumnWrapper>(count);
       auto c_path = std::make_shared<types::StringValueColumnWrapper>(count);
       auto c_args = std::make_shared<types::StringValueColumnWrapper>(count);
       auto c_sub = std::make_shared<types::BoolValueColumnWrapper>(count);
+      auto c_ftype = std::make_shared<types::StringValueColumnWrapper>(count);
       auto c_fcls = std::make_shared<types::StringValueColumnWrapper>(count);
       auto c_bndl = std::make_shared<types::StringValueColumnWrapper>(count);
       auto c_ver = std::make_shared<types::StringValueColumnWrapper>(count);
       c_time->Clear();
       c_ns->Clear();
       c_name->Clear();
+      c_cname->Clear();
       c_surf->Clear();
       c_mode->Clear();
       c_path->Clear();
       c_args->Clear();
       c_sub->Clear();
+      c_ftype->Clear();
       c_fcls->Clear();
       c_bndl->Clear();
       c_ver->Clear();
@@ -1301,11 +1446,13 @@ Status WorkloadProfileStore::RebuildTables() {
         c_time->Append(types::Time64NSValue(r.time_ns));
         c_ns->Append(std::string(r.profile_ns));
         c_name->Append(std::string(r.profile_name));
+        c_cname->Append(std::string(r.container_name));
         c_surf->Append(std::string(r.surface));
         c_mode->Append(std::string(r.match_mode));
         c_path->Append(std::string(r.path));
         c_args->Append(std::string(r.args_expr));
         c_sub->Append(types::BoolValue(r.is_subtract));
+        c_ftype->Append(std::string(r.fragment_type));
         c_fcls->Append(std::string(r.fragment_class));
         c_bndl->Append(std::string(r.bundle));
         c_ver->Append(std::string(r.version));
@@ -1314,11 +1461,13 @@ Status WorkloadProfileStore::RebuildTables() {
       batch->push_back(c_time);
       batch->push_back(c_ns);
       batch->push_back(c_name);
+      batch->push_back(c_cname);
       batch->push_back(c_surf);
       batch->push_back(c_mode);
       batch->push_back(c_path);
       batch->push_back(c_args);
       batch->push_back(c_sub);
+      batch->push_back(c_ftype);
       batch->push_back(c_fcls);
       batch->push_back(c_bndl);
       batch->push_back(c_ver);

@@ -79,17 +79,23 @@ struct WorkloadProfileRow {
   int64_t suspicious_subtracted = 0;
   std::string subtract_summary;
   int64_t byte_size = 0;
+  std::string container_name;
+  std::string fragment_type;
+  std::string fragment_class;
+  std::string bundle;
 };
 
 struct WorkloadProfileRuleRow {
   int64_t time_ns = 0;
   std::string profile_ns;
   std::string profile_name;
+  std::string container_name;
   std::string surface;
   std::string match_mode;
   std::string path;
   std::string args_expr;
   bool is_subtract = false;
+  std::string fragment_type;
   std::string fragment_class;
   std::string bundle;
   std::string version;

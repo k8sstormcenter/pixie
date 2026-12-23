@@ -911,3 +911,43 @@ func TestWorkloadProfileWatcher_PersistentGetFailureDoesNotBlockHealthyProfilesO
 	assert.Equal(t, 1, getCounts["apps/healthy-prof"], "healthy profile still fetched only once")
 	getMu.Unlock()
 }
+
+func TestShouldIncludeWorkloadProfile_AdmitsFragmentTaxonomyLabelsWhenStatusEmpty(t *testing.T) {
+	cfg := k8smeta.WorkloadProfileWatcherConfig{
+		Group:          "profiles.example.io",
+		Version:        "v1beta1",
+		Resource:       "runtimeprofiles",
+		RoleAnnotation: "profile-role",
+		BindingKey:     "runtime-profile",
+	}
+
+	authoredFrag := makeWorkloadProfile(
+		"apps",
+		"runtime-exec",
+		"1",
+		"container",
+		map[string]string{
+			"profiles.example.io/fragment-type":  "runtime",
+			"profiles.example.io/fragment-class": "overlay",
+			"profiles.example.io/bundle":         "web-frontend-server",
+		},
+		nil,
+		"/usr/lib/ld-linux.so.2",
+	)
+	assert.True(t, k8smeta.ShouldIncludeWorkloadProfile(authoredFrag, cfg))
+
+	learnedWithStatus := makeWorkloadProfile(
+		"apps",
+		"learned-status",
+		"1",
+		"container",
+		map[string]string{
+			"profiles.example.io/fragment-type": "container",
+		},
+		map[string]string{
+			"profiles.example.io/status": "completed",
+		},
+		"/bin/sh",
+	)
+	assert.False(t, k8smeta.ShouldIncludeWorkloadProfile(learnedWithStatus, cfg))
+}

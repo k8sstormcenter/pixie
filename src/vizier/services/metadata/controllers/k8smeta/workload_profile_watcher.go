@@ -322,18 +322,26 @@ func ShouldIncludeWorkloadProfile(
 	}
 
 	subject, _, _ := unstructured.NestedString(obj.Object, "subject")
+	statusEmpty := lookupMetaByKeyOrSuffix(annotations, "status") == ""
 	isHost := subject == "host" || lookupMetaByKeyOrSuffix(labels, "subject-type") == "host"
 	hasHostMeta := lookupMetaByKeyOrSuffix(labels, "host-fragment") != "" ||
+		lookupMetaByKeyOrSuffix(labels, "fragment-type") != "" ||
 		lookupMetaByKeyOrSuffix(labels, "fragment-class") != "" ||
-		lookupMetaByKeyOrSuffix(annotations, "status") == ""
+		statusEmpty
 	if isHost && hasHostMeta {
+		return true
+	}
+
+	if statusEmpty && (lookupMetaByKeyOrSuffix(labels, "fragment-type") != "" ||
+		lookupMetaByKeyOrSuffix(labels, "fragment-class") != "" ||
+		lookupMetaByKeyOrSuffix(labels, "bundle") != "") {
 		return true
 	}
 
 	if cfg.BindingKey != "" {
 		hasBinding := lookupMetaByKeyOrSuffix(labels, cfg.BindingKey) != "" ||
 			lookupMetaByKeyOrSuffix(annotations, cfg.BindingKey) != ""
-		if hasBinding && lookupMetaByKeyOrSuffix(annotations, "status") == "" {
+		if hasBinding && statusEmpty {
 			return true
 		}
 	}

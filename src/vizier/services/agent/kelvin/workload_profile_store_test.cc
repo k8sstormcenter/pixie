@@ -217,6 +217,22 @@ TEST(WorkloadProfileStoreTest, ParsesUserAndHostProfilesAndSupportsCustomTableNa
   EXPECT_EQ(parsed.profile.ecosystems, "debian,c");
   EXPECT_EQ(parsed.profile.suspicious_subtracted, 2);
   EXPECT_EQ(parsed.profile.subtract_summary, "shell-spawn:exec:/*/sh;net-tool:exec:/*/curl");
+  EXPECT_EQ(parsed.profile.container_name, "server");
+  EXPECT_EQ(parsed.profile.fragment_type, "container");
+  EXPECT_EQ(parsed.profile.fragment_class, "base");
+  EXPECT_EQ(parsed.profile.bundle, "web-frontend");
+  ASSERT_FALSE(parsed.rules.empty());
+  EXPECT_EQ(parsed.rules[0].container_name, "server");
+  EXPECT_EQ(parsed.rules[0].fragment_type, "container");
+  EXPECT_EQ(parsed.rules[0].fragment_class, "base");
+  EXPECT_EQ(parsed.rules[0].bundle, "web-frontend");
+
+  ASSERT_OK_AND_ASSIGN(auto parsed_host, WorkloadProfileStore::ParseRuntimeProfileJSON(
+                                             kSyntheticHostFragmentJSON, 1, cfg));
+  EXPECT_EQ(parsed_host.profile.fragment_type, "kernel");
+  EXPECT_EQ(parsed_host.profile.fragment_class, "base");
+  EXPECT_EQ(parsed_host.profile.bundle, "kernel-worker-1");
+  EXPECT_EQ(parsed_host.profile.container_name, "");
 
   // Delete removes profile and atomically replaces snapshot without leaking old rows.
   ASSERT_OK(store.DeleteProfile("kube-system", "node-worker-kernel"));
@@ -357,6 +373,86 @@ TEST(WorkloadProfileStoreTest, DeltaBeforeSnapshotDoesNotCompleteInitialSync) {
 
   EXPECT_TRUE(store.initial_sync_complete());
   EXPECT_EQ(store.profiles_loaded(), 2U);
+}
+
+TEST(WorkloadProfileStoreTest, OrthogonalFragmentTaxonomyAndLegacyFallbacks) {
+  WorkloadProfileStoreConfig cfg;
+
+  // Explicit orthogonal runtime overlay fragment CR without managed-by=User is admitted.
+  constexpr char kRuntimeOverlayJSON[] = R"json({
+    "apiVersion": "profiles.example.io/v1beta1",
+    "kind": "RuntimeProfile",
+    "subject": "container",
+    "metadata": {
+      "name": "runtime-exec",
+      "namespace": "prod-apps",
+      "labels": {
+        "profiles.example.io/fragment-type": "runtime",
+        "profiles.example.io/fragment-class": "overlay",
+        "profiles.example.io/bundle": "web-frontend-server",
+        "profiles.example.io/workload-container-name": "server",
+        "profiles.example.io/workload-name": "web-frontend"
+      }
+    },
+    "spec": {
+      "execs": [{"path": "/usr/lib/ld-linux.so.2"}]
+    }
+  })json";
+  ASSERT_OK_AND_ASSIGN(auto rt_ov,
+                       WorkloadProfileStore::ParseRuntimeProfileJSON(kRuntimeOverlayJSON, 1, cfg));
+  EXPECT_EQ(rt_ov.profile.fragment_type, "runtime");
+  EXPECT_EQ(rt_ov.profile.fragment_class, "overlay");
+  EXPECT_EQ(rt_ov.profile.bundle, "web-frontend-server");
+  EXPECT_EQ(rt_ov.profile.container_name, "server");
+  ASSERT_EQ(rt_ov.rules.size(), 1U);
+  EXPECT_EQ(rt_ov.rules[0].fragment_type, "runtime");
+  EXPECT_EQ(rt_ov.rules[0].fragment_class, "overlay");
+
+  // Legacy fragment-class=runtime maps to fragment_type=runtime and fragment_class=base.
+  constexpr char kLegacyRuntimeJSON[] = R"json({
+    "apiVersion": "profiles.example.io/v1beta1",
+    "kind": "RuntimeProfile",
+    "subject": "container",
+    "metadata": {
+      "name": "app-runtime",
+      "namespace": "prod-apps",
+      "labels": {
+        "profiles.example.io/fragment-class": "runtime",
+        "profiles.example.io/runtime-profile": "app",
+        "profiles.example.io/workload-container-name": "worker.runtime"
+      }
+    },
+    "spec": {
+      "opens": [{"path": "/usr/lib/libc.so.6"}]
+    }
+  })json";
+  ASSERT_OK_AND_ASSIGN(auto leg_rt,
+                       WorkloadProfileStore::ParseRuntimeProfileJSON(kLegacyRuntimeJSON, 1, cfg));
+  EXPECT_EQ(leg_rt.profile.fragment_type, "runtime");
+  EXPECT_EQ(leg_rt.profile.fragment_class, "base");
+  EXPECT_EQ(leg_rt.profile.bundle, "app-worker.runtime");
+
+  // Host packages fragment maps to fragment_type=other, fragment_class=base.
+  constexpr char kHostPackagesJSON[] = R"json({
+    "apiVersion": "profiles.example.io/v1beta1",
+    "kind": "RuntimeProfile",
+    "subject": "host",
+    "metadata": {
+      "name": "host-packages",
+      "labels": {
+        "profiles.example.io/host-fragment": "packages",
+        "profiles.example.io/subject-type": "host"
+      }
+    },
+    "spec": {
+      "opens": [{"path": "/usr/share/zoneinfo/UTC"}]
+    }
+  })json";
+  ASSERT_OK_AND_ASSIGN(auto host_pkg,
+                       WorkloadProfileStore::ParseRuntimeProfileJSON(kHostPackagesJSON, 1, cfg));
+  EXPECT_EQ(host_pkg.profile.fragment_type, "other");
+  EXPECT_EQ(host_pkg.profile.fragment_class, "base");
+  EXPECT_EQ(host_pkg.profile.bundle, "other");
 }
 
 }  // namespace agent

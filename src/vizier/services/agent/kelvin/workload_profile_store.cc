@@ -1011,7 +1011,7 @@ Status WorkloadProfileStore::HandleChunkedUpsert(const std::string& epoch, const
     return error::InvalidArgument("Invalid workload profile chunk parameters.");
   }
   if (data.size() > kMaxPendingChunkBytes) {
-    return error::ResourceExhausted("Workload profile chunk exceeds pending buffer limit.");
+    return error::InvalidArgument("Workload profile chunk exceeds pending buffer limit.");
   }
 
   auto now = std::chrono::steady_clock::now();

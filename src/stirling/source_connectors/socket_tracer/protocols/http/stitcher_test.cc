@@ -95,6 +95,78 @@ TEST(PreProcessReqRecordTest, FormUrlEncodedDataIsDecoded) {
   EXPECT_THAT(message.headers, Contains(Pair(kContentType, "application/x-www-form-urlencoded")));
 }
 
+TEST(PreProcessReqRecordTest, FormUrlEncodedWithCharsetIsDecoded) {
+  Message message;
+  message.type = message_type_t::kRequest;
+  message.body = "key=hello+world%21";
+  message.headers.insert({kContentType, "application/x-www-form-urlencoded; charset=UTF-8"});
+  PreProcessReqMessage(&message);
+  EXPECT_EQ("key=hello world!", message.body);
+}
+
+TEST(PreProcessReqRecordTest, UntypedBinaryPutRetainsForensicHeaderHashAndHexPreview) {
+  Message message;
+  message.type = message_type_t::kRequest;
+  message.req_method = "PUT";
+  message.req_path = "/upload/batch-1/note.bin";
+  message.body = std::string("@7}BL\x0f\x04#6!@\x1e(tv\x03", 16);
+  message.body_size = 400000;
+  PreProcessReqMessage(&message);
+  EXPECT_EQ(400000, message.body_size);
+  EXPECT_THAT(message.body,
+              ::testing::StartsWith("<binary: magic=octet-stream captured=16B sha256="));
+  EXPECT_THAT(message.body, ::testing::HasSubstr(" hex=40377d424c0f04233621401e28747603>"));
+}
+
+TEST(PreProcessReqRecordTest, UploadedElfWithOctetStreamContentTypeIsNotStripped) {
+  Message message;
+  message.type = message_type_t::kRequest;
+  message.headers.insert({kContentType, "application/octet-stream"});
+  message.body = std::string(
+      "\x7f"
+      "ELF\x02\x01\x01\x00",
+      8);
+  message.body_size = 65536;
+  PreProcessReqMessage(&message);
+  EXPECT_THAT(message.body, ::testing::StartsWith("<binary: magic=elf captured=8B sha256="));
+  EXPECT_THAT(message.body, ::testing::HasSubstr(" hex=7f454c4602010100>"));
+}
+
+TEST(PreProcessReqRecordTest, GzipRequestInflatesTextAndPreservesTruncatedStreamBytes) {
+  const uint8_t compressed_bytes[] = {0x1f, 0x8b, 0x08, 0x00, 0x37, 0xf0, 0xbf, 0x5c, 0x00,
+                                      0x03, 0x0b, 0xc9, 0xc8, 0x2c, 0x56, 0x00, 0xa2, 0x44,
+                                      0x85, 0x92, 0xd4, 0xe2, 0x12, 0x2e, 0x00, 0x8c, 0x2d,
+                                      0xc0, 0xfa, 0x0f, 0x00, 0x00, 0x00};
+  {
+    Message ok_msg;
+    ok_msg.type = message_type_t::kRequest;
+    ok_msg.headers.insert({kContentEncoding, "gzip"});
+    ok_msg.headers.insert({kContentType, "application/json"});
+    ok_msg.body.assign(reinterpret_cast<const char*>(compressed_bytes), sizeof(compressed_bytes));
+    PreProcessReqMessage(&ok_msg);
+    EXPECT_EQ("This is a test\n", ok_msg.body);
+  }
+  {
+    // Truncated gzip capture: must NOT become "<Failed to gunzip body>"; raw gzip bytes stay.
+    Message trunc_msg;
+    trunc_msg.type = message_type_t::kRequest;
+    trunc_msg.headers.insert({kContentEncoding, "gzip"});
+    trunc_msg.body.assign(reinterpret_cast<const char*>(compressed_bytes), 12);
+    PreProcessReqMessage(&trunc_msg);
+    EXPECT_THAT(trunc_msg.body, ::testing::StartsWith("<binary: magic=gzip captured=12B sha256="));
+    EXPECT_THAT(trunc_msg.body, ::testing::HasSubstr(" hex=1f8b080037f0bf5c00030bc9>"));
+  }
+}
+
+TEST(PreProcessReqRecordTest, SendfileNulFillerPreserved) {
+  Message message;
+  message.type = message_type_t::kRequest;
+  message.body = std::string(128, '\0');
+  message.body_size = 128;
+  PreProcessReqMessage(&message);
+  EXPECT_EQ(std::string(128, '\0'), message.body);
+}
+
 // Tests that when body-size is 0, the message body won't be rewritten.
 TEST(PreProcessRespRecordTest, ZeroSizedBodyNotRewritten) {
   Message message;

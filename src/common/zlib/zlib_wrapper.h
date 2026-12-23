@@ -18,12 +18,16 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string>
+#include <string_view>
 
 #include "src/common/base/statusor.h"
 
 namespace px {
 namespace zlib {
+
+inline constexpr size_t kDefaultMaxInflatedBytes = 16 * 1024 * 1024;
 
 /**
  * @brief Inflates (gunzip) a source buffer and returns the decompressed content as a string.
@@ -31,9 +35,12 @@ namespace zlib {
  * @param in A view into the source buffer.
  * @param output_block_size How many bytes to decompress into the output buffer at a time.
  *        For small strings, best to keep this only slightly larger than the expected output size.
+ * @param max_output_bytes Hard upper bound on decompressed output size to guard against
+ *        decompression bombs (0 disables the cap).
  * @return Status or the decompressed content as a string.
  */
-StatusOr<std::string> Inflate(std::string_view in, size_t output_block_size = 16384);
+StatusOr<std::string> Inflate(std::string_view in, size_t output_block_size = 16384,
+                              size_t max_output_bytes = kDefaultMaxInflatedBytes);
 
 }  // namespace zlib
 }  // namespace px

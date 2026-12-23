@@ -18,6 +18,9 @@
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/stitcher.h"
 
+#include <absl/strings/ascii.h>
+#include <absl/strings/match.h>
+
 #include <deque>
 #include <limits>
 #include <string>
@@ -37,6 +40,12 @@ DEFINE_string(http_response_header_filters, "Content-Type:json,Content-Type:text
               "therefore the headers can be duplicate. For example, "
               "'Content-Type:json,Content-Type:text' will select a HTTP response "
               "with a Content-Type header whose value contains 'json' *or* 'text'.");
+
+DEFINE_uint64(http_max_inflated_body_bytes, 1024 * 1024,
+              "Maximum decompressed HTTP body size in bytes to guard against gzip bombs.");
+
+DEFINE_uint64(http_binary_preview_bytes, 256,
+              "Number of leading bytes to hex-encode when formatting binary HTTP request bodies.");
 
 namespace px {
 namespace stirling {
@@ -71,20 +80,33 @@ void PreProcessRespMessage(Message* message) {
   auto content_encoding_iter = message->headers.find(kContentEncoding);
   // Replace body with decompressed version, if required.
   if (content_encoding_iter != message->headers.end() && content_encoding_iter->second == "gzip") {
-    message->body = px::zlib::Inflate(message->body).ConsumeValueOr("<Failed to gunzip body>");
+    message->body = px::zlib::Inflate(message->body, 16384, FLAGS_http_max_inflated_body_bytes)
+                        .ConsumeValueOr("<Failed to gunzip body>");
   }
 }
 
 void PreProcessReqMessage(Message* message) {
-  // Unlike responses, leave the body intact for messages that don't specify a Content-Type
-  auto content_type_iter = message->headers.find(http::kContentType);
-  if (content_type_iter == message->headers.end()) {
-    return;
+  auto content_encoding_iter = message->headers.find(kContentEncoding);
+  if (content_encoding_iter != message->headers.end() &&
+      absl::EqualsIgnoreCase(absl::StripAsciiWhitespace(content_encoding_iter->second), "gzip") &&
+      !message->body.empty()) {
+    // Only replace the body when inflation succeeds within the safety cap; if a gzip upload was
+    // truncated at the capture limit or exceeds the cap, preserve the raw captured bytes so the
+    // forensic binary formatter retains its header, SHA-256, and leading hex bytes.
+    auto inflated = px::zlib::Inflate(message->body, 16384, FLAGS_http_max_inflated_body_bytes);
+    if (inflated.ok()) {
+      message->body = inflated.ConsumeValueOrDie();
+    }
   }
 
-  if (message->type == message_type_t::kRequest &&
-      content_type_iter->second == "application/x-www-form-urlencoded") {
+  auto content_type_iter = message->headers.find(http::kContentType);
+  if (message->type == message_type_t::kRequest && content_type_iter != message->headers.end() &&
+      absl::StartsWithIgnoreCase(content_type_iter->second, "application/x-www-form-urlencoded")) {
     message->body = HTTPUrlDecode(message->body);
+  }
+
+  if (IsBinaryPayload(message->body)) {
+    message->body = FormatBinaryPayload(message->body, FLAGS_http_binary_preview_bytes);
   }
 }
 

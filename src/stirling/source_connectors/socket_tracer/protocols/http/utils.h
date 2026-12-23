@@ -18,9 +18,11 @@
 
 #pragma once
 
+#include <cstddef>
 #include <deque>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/types.h"
@@ -65,6 +67,24 @@ std::string HTTPUrlDecode(std::string_view input);
  * Detects the content-type of an HTTP message. Currently only checks for JSON.
  */
 bool IsJSONContent(const Message& message);
+
+/**
+ * @brief Returns true when an HTTP body contains non-UTF-8 bytes or ASCII control bytes
+ * (other than \t, \n, \r). Preserves empty bodies and all-NUL sendfile filler strings.
+ */
+bool IsBinaryPayload(std::string_view body);
+
+/**
+ * @brief Classifies common binary file/archive/exploit magic signatures for forensic triage.
+ */
+std::string_view DetectBinaryMagic(std::string_view body);
+
+/**
+ * @brief Formats a binary HTTP payload as a single-line ASCII forensic summary preserving
+ * magic classification, captured byte count, full SHA-256 digest of captured bytes, and
+ * hex encoding of the leading bytes (up to max_preview_bytes).
+ */
+std::string FormatBinaryPayload(std::string_view body, size_t max_preview_bytes = 256);
 
 }  // namespace http
 }  // namespace protocols

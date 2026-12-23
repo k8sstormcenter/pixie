@@ -132,14 +132,19 @@ def _kelvin_profiles():
     return au
 
 
-def _learned(clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = px.DataFrame(
+def _profiles_latest_raw(clickhouse_dsn: str):
+    return px.DataFrame(
         'dx_profiles__latest',
-        select=['kind', 'namespace', 'workload_name', 'workload_kind', 'workload_container', 'row_time', 'name',
+        select=['kind', 'namespace', 'name', 'workload_name', 'workload_kind', 'workload_container',
+                'row_time', 'fragment_type', 'fragment_class', 'bundle', 'signed',
                 'execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,
     )
+
+
+def _learned(clickhouse_dsn: str, namespace: str, workload: str, container: str):
+    df = _profiles_latest_raw(clickhouse_dsn)
     df = df[df.kind == 'learned']
     df = df[px.contains(df.namespace, namespace)]
     df = df[px.contains(df.workload_name, workload)]
@@ -173,14 +178,7 @@ def _learned(clickhouse_dsn: str, namespace: str, workload: str, container: str)
 def _user_sbobs(clickhouse_dsn: str):
     # Base from ClickHouse dx_profiles__latest (real signed + surface counts aligned
     # with dx_profiles__compare) enriched with Kelvin Arrow governance keys & subtract_n.
-    ch = px.DataFrame(
-        'dx_profiles__latest',
-        select=['kind', 'namespace', 'name', 'workload_name', 'workload_container',
-                'fragment_type', 'fragment_class', 'bundle', 'signed',
-                'execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
-        clickhouse_dsn=clickhouse_dsn,
-        start_time=_PROFILE_WINDOW,
-    )
+    ch = _profiles_latest_raw(clickhouse_dsn)
     ch = ch[ch.kind == 'user']
     ch.u_exec_n = _count_delim(ch.execs, '\n')
     ch.u_open_n = _count_delim(ch.opens, '\n')
@@ -249,14 +247,7 @@ def _fragments(clickhouse_dsn: str, namespace: str, workload: str, container: st
     # Combine ClickHouse dx_profiles__latest (for non-user fragments AND real signed
     # on kind == 'user') with Kelvin Arrow workload_profiles + workload_profile_rules
     # (for authored rule counts, subtract_n, inferred_app_type, ecosystems, version).
-    ch = px.DataFrame(
-        'dx_profiles__latest',
-        select=['kind', 'namespace', 'workload_name', 'name', 'workload_container',
-                'fragment_type', 'fragment_class', 'bundle', 'signed',
-                'execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
-        clickhouse_dsn=clickhouse_dsn,
-        start_time=_PROFILE_WINDOW,
-    )
+    ch = _profiles_latest_raw(clickhouse_dsn)
     ch = ch[ch.kind != 'learned']
     ch = ch[px.contains(ch.namespace, namespace)]
     ch = ch[px.contains(ch.workload_name, workload) or px.contains(ch.name, workload)]
@@ -547,12 +538,7 @@ def coverage_bars(start_time: str, clickhouse_dsn: str, namespace: str, workload
 def alerts_by_surface(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
     df = _alerts(start_time, clickhouse_dsn, namespace, workload, container)
     agg = df.groupby(['surface', 'RuleID']).agg(alerts=('RuleID', px.count))
-    seed = px.DataFrame(
-        'dx_profiles__meta',
-        select=['name'],
-        clickhouse_dsn=clickhouse_dsn,
-        start_time=_PROFILE_WINDOW,
-    ).head(1)
+    seed = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW).head(1)
     seed.surface = 'egress'
     seed.RuleID = 'R0011'
     seed.alerts = 0

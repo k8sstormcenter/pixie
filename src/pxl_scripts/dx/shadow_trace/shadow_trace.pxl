@@ -178,7 +178,7 @@ def forest(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str)
 
 def _rows(start_time: str, clickhouse_dsn: str, view: str, shadow_id: str):
     df = px.DataFrame(view, clickhouse_dsn=clickhouse_dsn, start_time=start_time)
-    df = df[df.shadow_id == shadow_id]
+    df = df[(df.shadow_id != '') and (df.shadow_id == shadow_id)]
     # A busy trace holds thousands of rows of one surface in half an hour; the table shows the
     # first thousand of the window. Narrow the window to see the rest.
     df = df.head(1000)

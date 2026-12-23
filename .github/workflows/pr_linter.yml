@@ -13,7 +13,7 @@ jobs:
     with:
       image-base-name: "linter_image"
   run-container-lint:
-    runs-on: oracle-vm-16cpu-64gb-x86-64
+    runs-on: oracle-8cpu-32gb-x86-64
     needs: get-linter-image
     container:
       image: ${{ needs.get-linter-image.outputs.image-with-tag }}
@@ -21,7 +21,7 @@ jobs:
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
-        fetch-depth: 100
+        fetch-depth: 0
     - name: yarn cache
       uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
       with:
@@ -31,12 +31,17 @@ jobs:
           yarn-cache-
     - name: Add pwd to git safe dir
       run: git config --global --add safe.directory `pwd`
-    - name: Fetch main
-      run: git fetch origin main:main
-    - name: Check merge base
-      run: git merge-base origin/main HEAD  # This is what arc uses to determine what changes to lint.
-    - name: Run arc lint
-      run: arc lint --apply-patches --trace
+    - name: Fetch base branch
+      env:
+        BASE_REF: ${{ github.event.pull_request.base.ref || 'main' }}
+      run: git fetch origin "${BASE_REF}:${BASE_REF}" main:main
+    - name: Check merge base and run arc lint
+      env:
+        BASE_REF: ${{ github.event.pull_request.base.ref || 'main' }}
+      run: |
+        MERGE_BASE="$(git merge-base "origin/${BASE_REF}" HEAD)"
+        echo "Linting changes since ${MERGE_BASE} (origin/${BASE_REF})"
+        arc lint --rev "${MERGE_BASE}" --apply-patches --trace
     - name: Fail if any files changed
       shell: bash
       run: |

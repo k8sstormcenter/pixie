@@ -62,6 +62,26 @@ def _fragment_class(kind, workload_container):
     )
 
 
+def _infer_frag_class(raw_class, profile_name):
+    inferred = px.select(
+        px.regex_match('-base$', profile_name), 'base',
+        px.select(
+            px.regex_match('-admission$', profile_name), 'admission',
+            px.select(
+                px.regex_match('-overlay$', profile_name), 'overlay',
+                px.select(
+                    px.regex_match('-runtime$', profile_name), 'runtime',
+                    px.select(
+                        px.regex_match('^k3s-', profile_name), 'host',
+                        'bound_sbob'
+                    )
+                )
+            )
+        )
+    )
+    return px.select(raw_class != '', raw_class, inferred)
+
+
 def _authored_rule_counts():
     rules = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
     rules = _latest_by_profile(rules)
@@ -73,6 +93,7 @@ def _authored_rule_counts():
     rules.is_cp = px.select(rules.is_subtract == False and rules.surface == 'capability', 1, 0)
     rules.is_sub = px.select(rules.is_subtract == True, 1, 0)
     return rules.groupby(['profile_ns', 'profile_name']).agg(
+        rule_frag_class=('fragment_class', px.any),
         exec_n=('is_ex', px.sum),
         open_n=('is_op', px.sum),
         egress_n=('is_eg', px.sum),
@@ -104,8 +125,8 @@ def _authored_profiles(workload: str, container: str):
     df.name = df.profile_name
     df.workload_container = df.subject
     df.kind = 'user'
-    df.frag_class = 'bound_sbob'
-    df.scope = 'container'
+    df.frag_class = _infer_frag_class(df.rule_frag_class, df.profile_name)
+    df.scope = px.select(df.frag_class == 'host', 'host', 'container')
     df.signed = 0
     df.signer_identity = ''
     df.total = df.exec_n + df.open_n + df.egress_n + df.ingress_n + df.syscall_n + df.cap_n

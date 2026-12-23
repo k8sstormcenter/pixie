@@ -270,7 +270,7 @@ def _rule_counts(namespace: str):
     return counts[['profile_ns', 'profile_name', 'egress_count', 'ingress_count']]
 
 
-def _declared(namespace: str):
+def _declared_raw(namespace: str):
     df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
     df = df[px.select(namespace == '', True, df.profile_ns == namespace)]
     df = _latest_by_profile(df)
@@ -291,8 +291,10 @@ def _declared(namespace: str):
     df.src_sbob = df.profile_name
     df.src_workload_kind = df.workload_kind
     df.src_signed = 0
-    df.src_egress = px.select(df.egress_count > 0, px.itoa(df.egress_count), '0')
-    df.src_ingress = px.select(df.ingress_count > 0, px.itoa(df.ingress_count), '0')
+    # Leave src_egress/src_ingress empty on topology rows so the Topology UI
+    # does not parse bare numeric counts as external peer hostnames/CIDRs.
+    df.src_egress = ''
+    df.src_ingress = ''
     df.dst_entity = ''
     df.dst_kind = ''
     df.dst_ns = ''
@@ -311,7 +313,11 @@ def _declared(namespace: str):
     df.tls_cipher = ''
     df.tls_group = ''
     df.pq_ready = -1
-    return df[_COLS]
+    return df
+
+
+def _declared(namespace: str):
+    return _declared_raw(namespace)[_COLS]
 
 
 def topology(start_time: str, clickhouse_dsn: str, namespace: str):
@@ -362,7 +368,7 @@ def edge_table(start_time: str, clickhouse_dsn: str, namespace: str):
 
 
 def bound_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
-    df = _declared(namespace)
+    df = _declared_raw(namespace)
     df.sbob = px.script_reference(df.src_sbob, 'dx/fragment_detail', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
@@ -380,6 +386,6 @@ def bound_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
     })
     df.container = df.src_container
     df.signed = df.src_signed
-    df.egress = df.src_egress
-    df.ingress = df.src_ingress
+    df.egress = px.select(df.egress_count > 0, px.itoa(df.egress_count) + ' rules', '0 rules')
+    df.ingress = px.select(df.ingress_count > 0, px.itoa(df.ingress_count) + ' rules', '0 rules')
     return df[['sbob', 'ns', 'container', 'signed', 'egress', 'ingress']]

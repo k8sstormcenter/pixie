@@ -4,7 +4,7 @@
       "name": "start_time",
       "type": "PX_STRING",
       "description": "Time window for alert events, rogue lifecycle, and shadow sessions.",
-      "defaultValue": "-1h"
+      "defaultValue": "-15m"
     },
     {
       "name": "clickhouse_dsn",
@@ -117,65 +117,9 @@
       }
     },
     {
-      "outputName": "kpi_alerts",
-      "func": {
-        "name": "kpi_alerts",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "namespace",
-            "variable": "namespace"
-          },
-          {
-            "name": "workload",
-            "variable": "workload"
-          },
-          {
-            "name": "container",
-            "variable": "container"
-          }
-        ]
-      }
-    },
-    {
       "outputName": "coverage_bars",
       "func": {
         "name": "coverage_bars",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "namespace",
-            "variable": "namespace"
-          },
-          {
-            "name": "workload",
-            "variable": "workload"
-          },
-          {
-            "name": "container",
-            "variable": "container"
-          }
-        ]
-      }
-    },
-    {
-      "outputName": "alerts_by_surface",
-      "func": {
-        "name": "alerts_by_surface",
         "args": [
           {
             "name": "start_time",
@@ -375,7 +319,7 @@
       "position": {
         "x": 0,
         "y": 0,
-        "w": 3,
+        "w": 4,
         "h": 1
       },
       "displaySpec": {
@@ -390,9 +334,9 @@
     {
       "name": "Bound SBoB Covered",
       "position": {
-        "x": 3,
+        "x": 4,
         "y": 0,
-        "w": 3,
+        "w": 4,
         "h": 1
       },
       "displaySpec": {
@@ -407,9 +351,9 @@
     {
       "name": "Uncovered Residual",
       "position": {
-        "x": 6,
+        "x": 8,
         "y": 0,
-        "w": 3,
+        "w": 4,
         "h": 1
       },
       "displaySpec": {
@@ -422,28 +366,11 @@
       "globalFuncOutputName": "kpi_residual"
     },
     {
-      "name": "Alert Events",
-      "position": {
-        "x": 9,
-        "y": 0,
-        "w": 3,
-        "h": 1
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.StatChart",
-        "title": "Alert Events in Window",
-        "stat": {
-          "value": "total"
-        }
-      },
-      "globalFuncOutputName": "kpi_alerts"
-    },
-    {
       "name": "Surface Coverage: Bound SBoB vs Residual",
       "position": {
         "x": 0,
         "y": 1,
-        "w": 6,
+        "w": 12,
         "h": 3
       },
       "displaySpec": {
@@ -462,31 +389,6 @@
         }
       },
       "globalFuncOutputName": "coverage_bars"
-    },
-    {
-      "name": "Alerts by Surface and Rule",
-      "position": {
-        "x": 6,
-        "y": 1,
-        "w": 6,
-        "h": 3
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.BarChart",
-        "bar": {
-          "value": "alerts",
-          "label": "surface",
-          "stackBy": "RuleID",
-          "horizontal": true
-        },
-        "xAxis": {
-          "label": "Alert events"
-        },
-        "yAxis": {
-          "label": "Surface"
-        }
-      },
-      "globalFuncOutputName": "alerts_by_surface"
     },
     {
       "name": "Shadow to Fragment and Alert Map",

@@ -18,13 +18,49 @@ import px
 
 # Every profile, however it was created: a learned profile beside the authored
 # profile that governs the same workload. dx_profiles__compare pins one row per
-# profile and does the set difference in ClickHouse; nothing here re-aggregates
-# the text columns.
+# profile and does the set difference in ClickHouse; authored SBoB metadata and
+# rule/subtract counts are enriched directly from Kelvin Arrow workload_profiles
+# and workload_profile_rules.
 #
 # The window is deliberately wide. This is state, not a stream: event_time is
 # the read instant, so a narrow picker would not select recent profiles, it
 # would select nothing.
 _WINDOW = '-720h'
+
+
+def _latest_by_profile(df):
+    last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
+    return df.merge(
+        last,
+        how='inner',
+        left_on=['profile_ns', 'profile_name', 'time_'],
+        right_on=['profile_ns', 'profile_name', 'time_'],
+        suffixes=['', '_l'],
+    )
+
+
+def _kelvin_sbobs():
+    profiles = px.DataFrame(table='workload_profiles', start_time=_WINDOW)
+    profiles = _latest_by_profile(profiles)
+    rules = px.DataFrame(table='workload_profile_rules', start_time=_WINDOW)
+    rules = _latest_by_profile(rules)
+    rules.is_active = px.select(rules.is_subtract == False, 1, 0)
+    rules.is_sub = px.select(rules.is_subtract == True, 1, 0)
+    counts = rules.groupby(['profile_ns', 'profile_name']).agg(
+        rule_count=('is_active', px.sum),
+        subtract_count=('is_sub', px.sum),
+    )
+    df = profiles.merge(
+        counts,
+        how='left',
+        left_on=['profile_ns', 'profile_name'],
+        right_on=['profile_ns', 'profile_name'],
+        suffixes=['', '_r'],
+    )
+    df.sbob_version = df.version
+    return df[['profile_ns', 'profile_name', 'inferred_app_type', 'ecosystems',
+               'rule_count', 'subtract_count', 'suspicious_subtracted',
+               'subtract_summary', 'sbob_version', 'byte_size']]
 
 
 def _all(clickhouse_dsn: str):
@@ -75,10 +111,20 @@ def profiles(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):
     df = _all(clickhouse_dsn)
     df = df[px.contains(df.pairing, pairing)]
     df = df[px.contains(df.workload, workload)]
+    sb = _kelvin_sbobs()
+    df = df.merge(
+        sb,
+        how='left',
+        left_on=['namespace', 'sbob_name'],
+        right_on=['profile_ns', 'profile_name'],
+        suffixes=['', '_k'],
+    )
     return df[['namespace', 'workload', 'workload_kind', 'workload_container',
                'pairing', 'baseline', 'only_in_shadow_total', 'only_in_sbob_total',
                'signed', 'completion', 'status', 'learned_name', 'sbob_name',
-               'mirror_version', 'hostname']]
+               'mirror_version', 'hostname',
+               'inferred_app_type', 'ecosystems', 'rule_count', 'subtract_count',
+               'suspicious_subtracted', 'subtract_summary', 'sbob_version', 'byte_size']]
 
 
 def divergence(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):
@@ -107,13 +153,23 @@ def divergence(start_time: str, clickhouse_dsn: str, pairing: str, workload: str
     df = _all(clickhouse_dsn)
     df = df[px.contains(df.pairing, pairing)]
     df = df[px.contains(df.workload, workload)]
+    sb = _kelvin_sbobs()
+    df = df.merge(
+        sb,
+        how='left',
+        left_on=['namespace', 'sbob_name'],
+        right_on=['profile_ns', 'profile_name'],
+        suffixes=['', '_k'],
+    )
     return df[['namespace', 'workload', 'workload_container', 'pairing', 'baseline',
                'only_in_shadow_execs', 'only_in_sbob_execs',
                'only_in_shadow_opens', 'only_in_sbob_opens',
                'only_in_shadow_egress', 'only_in_sbob_egress',
                'only_in_shadow_ingress', 'only_in_sbob_ingress',
                'only_in_shadow_syscalls', 'only_in_sbob_syscalls',
-               'only_in_shadow_capabilities', 'only_in_sbob_capabilities']]
+               'only_in_shadow_capabilities', 'only_in_sbob_capabilities',
+               'rule_count', 'subtract_count', 'suspicious_subtracted',
+               'subtract_summary']]
 
 
 def freshness(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):

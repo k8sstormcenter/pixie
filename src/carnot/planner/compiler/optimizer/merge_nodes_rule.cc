@@ -291,24 +291,31 @@ StatusOr<OperatorIR*> MergeNodesRule::MergeOps(IR* graph,
     auto base_src = static_cast<MemorySourceIR*>(base_op);
     PX_ASSIGN_OR_RETURN(auto new_src, graph->CopyNode(base_src));
     DCHECK(base_src->column_index_map_set());
-    auto columns = new_src->column_names();
-    auto column_idx_map = new_src->column_index_map();
+    bool any_select_all = std::any_of(
+        operators_to_merge.begin(), operators_to_merge.end(),
+        [](OperatorIR* op) { return static_cast<MemorySourceIR*>(op)->select_all(); });
+    if (any_select_all) {
+      new_src->SetColumnNames({});
+    } else {
+      auto columns = new_src->column_names();
+      auto column_idx_map = new_src->column_index_map();
 
-    absl::flat_hash_set<std::string> column_names(columns.begin(), columns.end());
-    for (OperatorIR* other_op : operators_to_merge) {
-      MemorySourceIR* other_src = static_cast<MemorySourceIR*>(other_op);
-      for (const auto& [idx, col] : Enumerate(other_src->column_names())) {
-        if (column_names.contains(col)) {
-          continue;
+      absl::flat_hash_set<std::string> column_names(columns.begin(), columns.end());
+      for (OperatorIR* other_op : operators_to_merge) {
+        MemorySourceIR* other_src = static_cast<MemorySourceIR*>(other_op);
+        for (const auto& [idx, col] : Enumerate(other_src->column_names())) {
+          if (column_names.contains(col)) {
+            continue;
+          }
+          DCHECK(other_src->column_index_map_set());
+          column_names.insert(col);
+          columns.push_back(col);
+          column_idx_map.push_back(other_src->column_index_map()[idx]);
         }
-        DCHECK(other_src->column_index_map_set());
-        column_names.insert(col);
-        columns.push_back(col);
-        column_idx_map.push_back(other_src->column_index_map()[idx]);
       }
+      new_src->SetColumnNames(columns);
+      new_src->SetColumnIndexMap(column_idx_map);
     }
-    new_src->SetColumnNames(columns);
-    new_src->SetColumnIndexMap(column_idx_map);
     // Memory sources are only merged if their start and end times are identical.
     // So the start and end times from the copied base src are already correct.
     merged_op = new_src;

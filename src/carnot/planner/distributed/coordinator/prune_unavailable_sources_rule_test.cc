@@ -23,6 +23,7 @@
 
 #include "src/carnot/planner/compiler/test_utils.h"
 #include "src/carnot/planner/distributed/coordinator/prune_unavailable_sources_rule.h"
+#include "src/carnot/planner/ir/clickhouse_source_ir.h"
 #include "src/carnot/planner/rules/rule_mock.h"
 #include "src/carnot/planner/test_utils.h"
 
@@ -102,6 +103,38 @@ TEST_F(PruneUnavailableSourcesRuleTest, UDTFOnKelvinFiltersOutPEMPlan) {
   // Sub-plan 2 is not deleted.
   EXPECT_TRUE(graph->HasNode(mem_src_id));
   EXPECT_TRUE(graph->HasNode(grpc_sink2_id));
+}
+
+TEST_F(PruneUnavailableSourcesRuleTest, ClickHouseSourcePrunedOnKelvinAndKeptOnPEM) {
+  auto ch_src = graph->CreateNode<ClickHouseSourceIR>(ast, "events", std::vector<std::string>{})
+                    .ConsumeValueOrDie();
+  auto grpc_sink = MakeGRPCSink(ch_src, 321);
+  auto ch_src_id = ch_src->id();
+  auto grpc_sink_id = grpc_sink->id();
+
+  // PEM keeps ClickHouseSource.
+  auto pem_info = logical_state_.distributed_state().carnot_info()[0];
+  ASSERT_TRUE(IsPEM(pem_info));
+  ASSERT_OK_AND_ASSIGN(sole::uuid pem_uuid, ParseUUID(pem_info.agent_id()));
+  ASSERT_OK_AND_ASSIGN(auto schema_map,
+                       LoadSchemaMap(logical_state_.distributed_state(), uuid_to_id_map_));
+  PruneUnavailableSourcesRule pem_rule(uuid_to_id_map_[pem_uuid], pem_info, schema_map);
+  auto pem_or_s = pem_rule.Execute(graph.get());
+  ASSERT_OK(pem_or_s);
+  EXPECT_FALSE(pem_or_s.ConsumeValueOrDie());
+  EXPECT_TRUE(graph->HasNode(ch_src_id));
+  EXPECT_TRUE(graph->HasNode(grpc_sink_id));
+
+  // Kelvin prunes ClickHouseSource and its downstream sink so node-scoped queries do not run twice.
+  auto kelvin_info = logical_state_.distributed_state().carnot_info()[2];
+  ASSERT_FALSE(IsPEM(kelvin_info));
+  ASSERT_OK_AND_ASSIGN(sole::uuid kelvin_uuid, ParseUUID(kelvin_info.agent_id()));
+  PruneUnavailableSourcesRule kelvin_rule(uuid_to_id_map_[kelvin_uuid], kelvin_info, schema_map);
+  auto kelvin_or_s = kelvin_rule.Execute(graph.get());
+  ASSERT_OK(kelvin_or_s);
+  EXPECT_TRUE(kelvin_or_s.ConsumeValueOrDie());
+  EXPECT_FALSE(graph->HasNode(ch_src_id));
+  EXPECT_FALSE(graph->HasNode(grpc_sink_id));
 }
 
 // TODO(philkuz) (PL-1468) Handle Join removal in a good way and test with other types of joins.

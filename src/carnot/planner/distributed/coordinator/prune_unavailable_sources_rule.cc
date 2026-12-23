@@ -49,6 +49,12 @@ StatusOr<bool> PruneUnavailableSourcesRule::RemoveSourceIfNotNecessary(OperatorI
     return MaybePruneMemorySource(static_cast<MemorySourceIR*>(source_op));
   } else if (Match(source_op, UDTFSource())) {
     return MaybePruneUDTFSource(static_cast<UDTFSourceIR*>(source_op));
+  } else if (Match(source_op, ClickHouseSource())) {
+    if (!IsPEM(carnot_info_)) {
+      PX_RETURN_IF_ERROR(DeleteSourceAndChildren(source_op));
+      return true;
+    }
+    return false;
   }
   return false;
 }

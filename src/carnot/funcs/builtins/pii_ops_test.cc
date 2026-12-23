@@ -126,6 +126,7 @@ PIITypeGen IBANGen() {
       "EE38 2200 2210 2014 5685",
       "FO62 6460 0001 6316 34",
       "FI21 1234 5600 0007 85",
+      "gb29nwbk60161331926819",
   };
   return std::make_pair("<REDACTED_IBAN>", vals);
 }
@@ -157,6 +158,10 @@ PIITypeGen NegativeExampleGen() {
       "999-12-1234",  // area number can't be [900-999]
       "999-00-9999",  // group number can't be 00
       "999-12-0000",  // serial number can't be 0000
+      // Lowercase identifiers starting with valid 2-letter country codes + 2 digits must not
+      // underflow nums.length() - step when few digits are present.
+      "ch93-metrics-collector-pod-0",
+      "pl12-worker-node-abcdefxyzpqrstuv",
   };
   return std::make_pair("UNREDACTED", vals);
 }

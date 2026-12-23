@@ -153,6 +153,34 @@ TEST_F(MergeNodesTest, merge_memory_sources_different_columns) {
   EXPECT_THAT(mem_src->column_names(), UnorderedElementsAre("upid", "cpu0", "agent_id"));
 }
 
+TEST_F(MergeNodesTest, merge_memory_sources_select_subset_and_select_all) {
+  std::vector<OperatorIR*> srcs;
+  {
+    auto mem_src = MakeMemSource("cpu", {"upid", "cpu0"});
+    MakeMemSink(mem_src, "subset_out");
+    srcs.push_back(mem_src);
+  }
+  {
+    auto mem_src = MakeMemSource("cpu");
+    MakeMemSink(mem_src, "full_out");
+    srcs.push_back(mem_src);
+  }
+
+  EXPECT_OK(Analyze(graph));
+
+  MergeNodesRule rule(compiler_state_.get());
+  auto merged_op_or_s = rule.MergeOps(graph.get(), srcs);
+  ASSERT_OK(merged_op_or_s);
+
+  auto merged_op = merged_op_or_s.ConsumeValueOrDie();
+  ASSERT_MATCH(merged_op, MemorySource());
+  MemorySourceIR* mem_src = static_cast<MemorySourceIR*>(merged_op);
+  EXPECT_EQ(mem_src->table_name(), "cpu");
+  EXPECT_TRUE(mem_src->select_all());
+  EXPECT_EQ(mem_src->resolved_table_type()->ColumnNames().size(),
+            compiler_state_->relation_map()->at("cpu").NumColumns());
+}
+
 TEST_F(MergeNodesTest, memory_sources_with_different_ranges_fails) {
   // TODO(philkuz) (PP-1812) remove this test as it will be incorrect.
   // Make sure that memory sources don't match if they have different time ranges.

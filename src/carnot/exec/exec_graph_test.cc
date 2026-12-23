@@ -43,10 +43,6 @@
 #include "src/shared/types/types.h"
 #include "src/table_store/table_store.h"
 
-DECLARE_string(clickhouse_dsn);
-DECLARE_string(clickhouse_everyday_dsn);
-DECLARE_bool(allow_unrestricted_clickhouse_dsn);
-
 namespace px {
 namespace carnot {
 namespace exec {
@@ -135,66 +131,101 @@ TEST_F(ExecGraphTest, basic) {
 }
 
 TEST_F(ExecGraphTest, propagates_operator_init_error) {
-  gflags::FlagSaver saver;
-  FLAGS_clickhouse_dsn = "";
-  FLAGS_clickhouse_everyday_dsn = "";
-  FLAGS_allow_unrestricted_clickhouse_dsn = false;
-
-  constexpr char kUnconfiguredClickHouseFragment[] = R"(
+  constexpr char kInvalidMultiParentSinkFragment[] = R"(
     id: 1
     dag {
       nodes {
         id: 1
         sorted_children: 2
+        sorted_children: 3
       }
       nodes {
         id: 2
         sorted_parents: 1
+        sorted_children: 4
+      }
+      nodes {
+        id: 3
+        sorted_parents: 1
+        sorted_children: 4
+      }
+      nodes {
+        id: 4
+        sorted_parents: 2
+        sorted_parents: 3
       }
     }
     nodes {
       id: 1
       op {
-        op_type: CLICKHOUSE_SOURCE_OPERATOR
-        clickhouse_source_op {
-          host: "clickhouse.internal"
-          port: 9440
-          username: "forensic_analyst"
-          database: "forensic_db"
-          query: "SELECT value FROM events"
-          column_names: "value"
+        op_type: MEMORY_SOURCE_OPERATOR
+        mem_source_op {
+          name: "mem_source"
           column_types: INT64
-          batch_size: 1024
+          column_names: "test"
         }
       }
     }
     nodes {
       id: 2
       op {
+        op_type: MAP_OPERATOR
+        map_op {
+          expressions {
+            constant {
+              data_type: INT64
+              int64_value: 1
+            }
+          }
+          column_names: "a"
+        }
+      }
+    }
+    nodes {
+      id: 3
+      op {
+        op_type: MAP_OPERATOR
+        map_op {
+          expressions {
+            constant {
+              data_type: INT64
+              int64_value: 2
+            }
+          }
+          column_names: "b"
+        }
+      }
+    }
+    nodes {
+      id: 4
+      op {
         op_type: MEMORY_SINK_OPERATOR
         mem_sink_op {
           name: "out"
           column_types: INT64
-          column_names: "value"
+          column_names: "out"
         }
       }
     }
   )";
 
   planpb::PlanFragment pf_pb;
-  ASSERT_TRUE(TextFormat::MergeFromString(kUnconfiguredClickHouseFragment, &pf_pb));
+  ASSERT_TRUE(TextFormat::MergeFromString(kInvalidMultiParentSinkFragment, &pf_pb));
   auto pf = std::make_shared<plan::PlanFragment>(1);
   ASSERT_OK(pf->Init(pf_pb));
 
   ExecutionGraph e;
   auto plan_state = std::make_unique<plan::PlanState>(func_registry_.get());
   auto schema = std::make_shared<table_store::schema::Schema>();
+  table_store::schema::Relation relation(std::vector<types::DataType>({types::DataType::INT64}),
+                                         std::vector<std::string>({"test"}));
+  schema->AddRelation(1, relation);
 
   Status s = e.Init(schema.get(), plan_state.get(), exec_state_.get(), pf.get(),
                     /* collect_exec_node_stats */ false);
   ASSERT_NOT_OK(s);
-  EXPECT_EQ(s.code(), statuspb::Code::PERMISSION_DENIED);
-  EXPECT_NE(s.msg().find("PL_CLICKHOUSE_DSN"), std::string::npos);
+  EXPECT_EQ(s.code(), statuspb::Code::INVALID_ARGUMENT);
+  EXPECT_NE(s.msg().find("MemorySink operator expects a single input relation"), std::string::npos);
 }
 
 class ExecGraphExecuteTest : public ExecGraphTest,

@@ -21,10 +21,12 @@ package k8smeta_test
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/gogo/protobuf/types"
@@ -339,4 +341,126 @@ func TestWorkloadProfileWatcher_ListOmitsSpecRequiresIndividualGetAndStreamsUpda
 		}
 		return false
 	}, 5*time.Second, 25*time.Millisecond)
+}
+
+func TestWorkloadProfileWatcher_MultibyteUTF8ChunkBoundary(t *testing.T) {
+	cfg := k8smeta.WorkloadProfileWatcherConfig{
+		Group:          "profiles.example.io",
+		Version:        "v1beta1",
+		Resource:       "runtimeprofiles",
+		RoleAnnotation: "profile-role",
+		BindingKey:     "runtime-profile",
+		ChunkSize:      k8smeta.WorkloadProfileMaxChunkBytes,
+	}
+	gvr := cfg.GVR()
+
+	// Build a profile whose JSON exceeds 384 KiB with 3-byte UTF-8 runes (U+22EF '⋯')
+	// spanning across the exact WorkloadProfileMaxChunkBytes boundary.
+	const ellipsis = "\u22ef"
+	prof := makeWorkloadProfile(
+		"apps",
+		"utf8-boundary-prof",
+		"1",
+		"container",
+		map[string]string{
+			"profiles.example.io/workload-kind": "Deployment",
+			"profiles.example.io/workload-name": "utf8-app",
+			"profiles.example.io/subject-type":  "container",
+		},
+		map[string]string{
+			"profiles.example.io/managed-by": "User",
+		},
+		"/usr/bin/"+strings.Repeat(ellipsis, 160*1024),
+	)
+	origJSON, err := prof.MarshalJSON()
+	require.NoError(t, err)
+	require.Greater(t, len(origJSON), k8smeta.WorkloadProfileMaxChunkBytes)
+
+	// Shift by 1-2 ASCII bytes if needed so byte WorkloadProfileMaxChunkBytes lands mid-rune.
+	for pad := 0; pad < 3 && utf8.RuneStart(origJSON[k8smeta.WorkloadProfileMaxChunkBytes]); pad++ {
+		prof.Object["spec"] = map[string]interface{}{
+			"execs": []interface{}{
+				map[string]interface{}{
+					"path": "/usr/bin/" + strings.Repeat("a", pad) + strings.Repeat(ellipsis, 160*1024),
+				},
+			},
+		}
+		origJSON, err = prof.MarshalJSON()
+		require.NoError(t, err)
+	}
+	require.False(t, utf8.RuneStart(origJSON[k8smeta.WorkloadProfileMaxChunkBytes]),
+		"expected test payload to place a multibyte UTF-8 rune across the 384 KiB chunk boundary")
+
+	scheme := runtime.NewScheme()
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		gvr: "RuntimeProfileList",
+	}
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		gvrToListKind,
+		prof,
+	)
+
+	nc, natsCleanup := testingutils.MustStartTestNATS(t)
+	defer natsCleanup()
+
+	var envMu sync.Mutex
+	var envelopes []testProfileEnvelope
+	sub, err := nc.Subscribe(k8smeta.WorkloadProfileUpdatesTopic, func(msg *nats.Msg) {
+		pb := &types.StringValue{}
+		if unmarshalErr := proto.Unmarshal(msg.Data, pb); unmarshalErr != nil {
+			return
+		}
+		var env testProfileEnvelope
+		if jsonErr := json.Unmarshal([]byte(pb.Value), &env); jsonErr != nil {
+			return
+		}
+		envMu.Lock()
+		envelopes = append(envelopes, env)
+		envMu.Unlock()
+	})
+	require.NoError(t, err)
+	defer func() { _ = sub.Unsubscribe() }()
+
+	var isLeader atomic.Bool
+	isLeader.Store(true)
+	watcher, err := k8smeta.NewWorkloadProfileWatcherWithConfig(
+		[]string{v1.NamespaceAll},
+		dynClient,
+		nc,
+		&isLeader,
+		cfg,
+	)
+	require.NoError(t, err)
+	defer watcher.Stop()
+
+	require.Eventually(t, func() bool {
+		envMu.Lock()
+		defer envMu.Unlock()
+		for _, e := range envelopes {
+			if e.Type == "snapshot_end" {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 25*time.Millisecond)
+
+	envMu.Lock()
+	var chunks []testProfileEnvelope
+	for _, e := range envelopes {
+		if e.Type == "upsert" && e.Ns == "apps" && e.Name == "utf8-boundary-prof" {
+			chunks = append(chunks, e)
+		}
+	}
+	envMu.Unlock()
+
+	require.Greater(t, len(chunks), 1)
+	var b strings.Builder
+	for i, ch := range chunks {
+		assert.Equal(t, i, ch.ChunkIdx)
+		assert.Equal(t, len(chunks), ch.ChunkCount)
+		assert.True(t, utf8.ValidString(ch.Data), "chunk %d contains invalid UTF-8", i)
+		b.WriteString(ch.Data)
+	}
+	assert.Equal(t, string(origJSON), b.String())
 }

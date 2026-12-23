@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/gogo/protobuf/types"
@@ -367,15 +368,14 @@ func (w *WorkloadProfileWatcher) handleSyncRequest(msg *nats.Msg) {
 func (w *WorkloadProfileWatcher) run(ctx context.Context) {
 	defer w.wg.Done()
 
-	for !w.leaderActive() {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(profileLeaderPollInterval):
-		}
-	}
-
 	for {
+		for !w.leaderActive() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(profileLeaderPollInterval):
+			}
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -419,6 +419,9 @@ func (w *WorkloadProfileWatcher) listAndWatchCycle(ctx context.Context) time.Dur
 	}
 
 	for _, ns := range w.namespaces {
+		if !w.leaderActive() {
+			return profileLeaderPollInterval
+		}
 		listObj, err := w.resourceForNamespace(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
@@ -440,6 +443,9 @@ func (w *WorkloadProfileWatcher) listAndWatchCycle(ctx context.Context) time.Dur
 		}{ns: ns, rv: listObj.GetResourceVersion()})
 
 		for i := range listObj.Items {
+			if !w.leaderActive() {
+				return profileLeaderPollInterval
+			}
 			item := &listObj.Items[i]
 			if !ShouldIncludeWorkloadProfile(item, w.cfg) {
 				continue
@@ -547,6 +553,9 @@ func (w *WorkloadProfileWatcher) listAndWatchCycle(ctx context.Context) time.Dur
 		close(doneCh)
 	}()
 
+	leaderTicker := time.NewTicker(profileLeaderPollInterval)
+	defer leaderTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -555,7 +564,18 @@ func (w *WorkloadProfileWatcher) listAndWatchCycle(ctx context.Context) time.Dur
 			return 0
 		case <-doneCh:
 			return time.Second
+		case <-leaderTicker.C:
+			if !w.leaderActive() {
+				cancelWatch()
+				<-doneCh
+				return profileLeaderPollInterval
+			}
 		case ev := <-eventCh:
+			if !w.leaderActive() {
+				cancelWatch()
+				<-doneCh
+				return profileLeaderPollInterval
+			}
 			if ev.Type == watch.Error {
 				cancelWatch()
 				<-doneCh
@@ -717,16 +737,25 @@ func (w *WorkloadProfileWatcher) publishProfileUpsert(epoch string, entry cached
 	if chunkSize <= 0 {
 		chunkSize = WorkloadProfileMaxChunkBytes
 	}
-	totalChunks := (len(raw) + chunkSize - 1) / chunkSize
-	if totalChunks < 1 {
-		totalChunks = 1
-	}
-	for idx := 0; idx < totalChunks; idx++ {
-		start := idx * chunkSize
+	var chunks []string
+	for start := 0; start < len(raw); {
 		end := start + chunkSize
 		if end > len(raw) {
 			end = len(raw)
+		} else if end < len(raw) {
+			origEnd := end
+			for end > start && !utf8.RuneStart(raw[end]) {
+				end--
+			}
+			if end == start {
+				end = origEnd
+			}
 		}
+		chunks = append(chunks, raw[start:end])
+		start = end
+	}
+	totalChunks := len(chunks)
+	for idx, chunk := range chunks {
 		w.publishEnvelope(workloadProfileSyncEnvelope{
 			Type:       "upsert",
 			Epoch:      epoch,
@@ -735,7 +764,7 @@ func (w *WorkloadProfileWatcher) publishProfileUpsert(epoch string, entry cached
 			RV:         entry.rv,
 			ChunkIdx:   idx,
 			ChunkCount: totalChunks,
-			Data:       raw[start:end],
+			Data:       chunk,
 		})
 	}
 }

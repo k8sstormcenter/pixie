@@ -22,6 +22,7 @@
 #include <prometheus/gauge.h>
 #include <prometheus/registry.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -146,9 +147,12 @@ class WorkloadProfileStore {
     std::string rv;
     size_t chunk_count = 0;
     size_t received = 0;
+    size_t total_bytes = 0;
+    std::chrono::steady_clock::time_point last_updated{};
     std::vector<std::string> chunks;
   };
 
+  void PruneChunkBuffers(std::chrono::steady_clock::time_point now);
   Status RebuildTables();
   Status HandleChunkedUpsert(const std::string& epoch, const std::string& ns,
                              const std::string& name, const std::string& rv, size_t chunk_idx,
@@ -167,6 +171,7 @@ class WorkloadProfileStore {
   std::string pending_epoch_;
   std::map<std::string, ParsedWorkloadProfile> staging_profiles_;
   absl::flat_hash_map<std::string, ChunkBuffer> chunk_buffers_;
+  size_t pending_chunk_bytes_ = 0;
 
   bool initial_sync_complete_ = false;
   size_t current_arrow_bytes_ = 0;

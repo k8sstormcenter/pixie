@@ -43,6 +43,10 @@
 #include "src/shared/types/types.h"
 #include "src/table_store/table_store.h"
 
+DECLARE_string(clickhouse_dsn);
+DECLARE_string(clickhouse_everyday_dsn);
+DECLARE_bool(allow_unrestricted_clickhouse_dsn);
+
 namespace px {
 namespace carnot {
 namespace exec {
@@ -109,6 +113,7 @@ TEST_F(ExecGraphTest, basic) {
 
   auto s = e.Init(schema.get(), plan_state.get(), exec_state_.get(), plan_fragment_.get(),
                   /* collect_exec_node_stats */ false);
+  ASSERT_OK(s);
 
   // Check that the structure of the exec graph is correct.
   auto sources = e.sources();
@@ -121,9 +126,75 @@ TEST_F(ExecGraphTest, basic) {
   EXPECT_TRUE(root_children[1]->IsProcessing());
   EXPECT_EQ(1, root_children[0]->children().size());
   EXPECT_EQ(1, root_children[1]->children().size());
-  EXPECT_TRUE(root_children[0]->children()[0]->IsSink());
-  EXPECT_EQ(root_children[1]->children()[0], root_children[0]->children()[0]);
-  EXPECT_EQ(0, root_children[1]->children()[0]->children().size());
+  auto union_node = root_children[0]->children()[0];
+  EXPECT_EQ(root_children[1]->children()[0], union_node);
+  EXPECT_TRUE(union_node->IsProcessing());
+  ASSERT_EQ(1, union_node->children().size());
+  EXPECT_TRUE(union_node->children()[0]->IsSink());
+  EXPECT_EQ(0, union_node->children()[0]->children().size());
+}
+
+TEST_F(ExecGraphTest, propagates_operator_init_error) {
+  gflags::FlagSaver saver;
+  FLAGS_clickhouse_dsn = "";
+  FLAGS_clickhouse_everyday_dsn = "";
+  FLAGS_allow_unrestricted_clickhouse_dsn = false;
+
+  constexpr char kUnconfiguredClickHouseFragment[] = R"(
+    id: 1
+    dag {
+      nodes {
+        id: 1
+        sorted_children: 2
+      }
+      nodes {
+        id: 2
+        sorted_parents: 1
+      }
+    }
+    nodes {
+      id: 1
+      op {
+        op_type: CLICKHOUSE_SOURCE_OPERATOR
+        clickhouse_source_op {
+          host: "clickhouse.internal"
+          port: 9440
+          username: "forensic_analyst"
+          database: "forensic_db"
+          query: "SELECT value FROM events"
+          column_names: "value"
+          column_types: INT64
+          batch_size: 1024
+        }
+      }
+    }
+    nodes {
+      id: 2
+      op {
+        op_type: MEMORY_SINK_OPERATOR
+        mem_sink_op {
+          name: "out"
+          column_types: INT64
+          column_names: "value"
+        }
+      }
+    }
+  )";
+
+  planpb::PlanFragment pf_pb;
+  ASSERT_TRUE(TextFormat::MergeFromString(kUnconfiguredClickHouseFragment, &pf_pb));
+  auto pf = std::make_shared<plan::PlanFragment>(1);
+  ASSERT_OK(pf->Init(pf_pb));
+
+  ExecutionGraph e;
+  auto plan_state = std::make_unique<plan::PlanState>(func_registry_.get());
+  auto schema = std::make_shared<table_store::schema::Schema>();
+
+  Status s = e.Init(schema.get(), plan_state.get(), exec_state_.get(), pf.get(),
+                    /* collect_exec_node_stats */ false);
+  ASSERT_NOT_OK(s);
+  EXPECT_EQ(s.code(), statuspb::Code::PERMISSION_DENIED);
+  EXPECT_NE(s.msg().find("PL_CLICKHOUSE_DSN"), std::string::npos);
 }
 
 class ExecGraphExecuteTest : public ExecGraphTest,

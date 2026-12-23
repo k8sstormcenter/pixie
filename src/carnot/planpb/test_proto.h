@@ -679,17 +679,22 @@ constexpr char kPlanFragmentWithFourNodes[] = R"(
     nodes {
       id: 2
       sorted_parents: 1
-      sorted_children: 5
+      sorted_children: 4
     }
     nodes {
       id: 3
       sorted_parents: 1
+      sorted_children: 4
+    }
+    nodes {
+      id: 4
+      sorted_parents: 2
+      sorted_parents: 3
       sorted_children: 5
     }
     nodes {
       id: 5
-      sorted_parents: 2
-      sorted_parents: 3
+      sorted_parents: 4
     }
   }
   nodes {
@@ -730,6 +735,21 @@ constexpr char kPlanFragmentWithFourNodes[] = R"(
           }
         }
         column_names: "test2"
+      }
+    }
+  }
+  nodes {
+    id: 4
+    op {
+      op_type: UNION_OPERATOR
+      union_op {
+        column_names: "test3"
+        column_mappings {
+          column_indexes: 0
+        }
+        column_mappings {
+          column_indexes: 0
+        }
       }
     }
   }

@@ -285,17 +285,19 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     )
     ch = px.DataFrame(
         'dx_profiles__meta',
-        select=['kind', 'namespace', 'name', 'signed', 'egress', 'ingress'],
+        select=['kind', 'namespace', 'name', 'workload_container', 'workload_kind', 'signed', 'egress', 'ingress'],
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,
     )
     ch = ch[ch.kind == 'user']
     ch.ch_ns = ch.namespace
     ch.ch_name = ch.name
+    ch.ch_container = ch.workload_container
+    ch.ch_workload_kind = ch.workload_kind
     ch.ch_signed = ch.signed
     ch.ch_egress = ch.egress
     ch.ch_ingress = ch.ingress
-    ch = ch[['ch_ns', 'ch_name', 'ch_signed', 'ch_egress', 'ch_ingress']]
+    ch = ch[['ch_ns', 'ch_name', 'ch_container', 'ch_workload_kind', 'ch_signed', 'ch_egress', 'ch_ingress']]
     df = df.merge(
         ch,
         how='left',
@@ -332,7 +334,52 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     df.tls_cipher = ''
     df.tls_group = ''
     df.pq_ready = -1
-    return df
+
+    k_keys = df.groupby(['profile_ns', 'profile_name']).agg(k_present=('profile_name', px.count))
+    ch_only = ch[px.select(namespace == '', True, ch.ch_ns == namespace)]
+    ch_only = ch_only.merge(
+        k_keys,
+        how='left',
+        left_on=['ch_ns', 'ch_name'],
+        right_on=['profile_ns', 'profile_name'],
+        suffixes=['', '_k'],
+    )
+    ch_only.in_k = px.select(ch_only.k_present > 0, 1, 0)
+    ch_only = ch_only[ch_only.in_k == 0]
+    ch_only.row_kind = 'declared'
+    ch_only.src_entity = ch_only.ch_name
+    ch_only.src_kind = 'sbob'
+    ch_only.src_ns = ch_only.ch_ns
+    ch_only.src_container = ch_only.ch_container
+    ch_only.src_fragment = ch_only.ch_name
+    ch_only.src_sbob = ch_only.ch_name
+    ch_only.src_workload_kind = ch_only.ch_workload_kind
+    ch_only.src_signed = px.select(ch_only.ch_signed == 1, 1, 0)
+    ch_only.src_egress = ch_only.ch_egress
+    ch_only.src_ingress = ch_only.ch_ingress
+    ch_only.dst_entity = ''
+    ch_only.dst_kind = ''
+    ch_only.dst_ns = ''
+    ch_only.dst_container = ''
+    ch_only.dst_fragment = ''
+    ch_only.dst_sbob = ''
+    ch_only.dst_workload_kind = ''
+    ch_only.protocol = ''
+    ch_only.port = 0
+    ch_only.ssl = 0
+    ch_only.conn_open = 0
+    ch_only.bytes_sent = 0
+    ch_only.bytes_recv = 0
+    ch_only.direction = 'declared'
+    ch_only.tls_version = ''
+    ch_only.tls_cipher = ''
+    ch_only.tls_group = ''
+    ch_only.pq_ready = -1
+    ch_only.egress_count = 0
+    ch_only.ingress_count = 0
+
+    raw_cols = _COLS + ['egress_count', 'ingress_count']
+    return df[raw_cols].append(ch_only[raw_cols])
 
 
 def _declared(clickhouse_dsn: str, namespace: str):

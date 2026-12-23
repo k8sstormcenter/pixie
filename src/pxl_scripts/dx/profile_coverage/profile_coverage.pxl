@@ -55,9 +55,27 @@ def governed(start_time: str, clickhouse_dsn: str):
     df.name = df.profile_name
     df.verified = px.select(df.signed == 1, 1, 0)
     df.unsigned = px.select(df.signed == 1, 0, 1)
-    agg = df.groupby(['namespace']).agg(governed=('name', px.count),
-                                        verified=('verified', px.sum),
-                                        unsigned=('unsigned', px.sum))
+
+    k_keys = df.groupby(['profile_ns', 'profile_name']).agg(k_present=('profile_name', px.count))
+    ch_only = ch.merge(
+        k_keys,
+        how='left',
+        left_on=['ch_ns', 'ch_name'],
+        right_on=['profile_ns', 'profile_name'],
+        suffixes=['', '_k'],
+    )
+    ch_only.in_k = px.select(ch_only.k_present > 0, 1, 0)
+    ch_only = ch_only[ch_only.in_k == 0]
+    ch_only.namespace = ch_only.ch_ns
+    ch_only.name = ch_only.ch_name
+    ch_only.verified = px.select(ch_only.signed == 1, 1, 0)
+    ch_only.unsigned = px.select(ch_only.signed == 1, 0, 1)
+
+    cols = ['namespace', 'name', 'verified', 'unsigned']
+    out = df[cols].append(ch_only[cols])
+    agg = out.groupby(['namespace']).agg(governed=('name', px.count),
+                                         verified=('verified', px.sum),
+                                         unsigned=('unsigned', px.sum))
     return agg[['namespace', 'governed', 'verified', 'unsigned']]
 
 

@@ -107,6 +107,7 @@ def _authored_rule_counts():
 def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
     df = _latest_by_profile(df)
+    k_keys = df.groupby(['profile_ns', 'profile_name']).agg(k_present=('profile_name', px.count))
     df = df[px.contains(df.workload_name, workload) or px.contains(df.profile_name, workload)]
     df = df[px.select(
         container == '',
@@ -123,18 +124,21 @@ def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     )
     ch = px.DataFrame(
         'dx_profiles__latest',
-        select=['kind', 'namespace', 'name', 'signed', 'signer_identity'],
+        select=['kind', 'namespace', 'name', 'workload_name', 'workload_container',
+                'signed', 'signer_identity', 'execs', 'opens', 'egress', 'ingress',
+                'syscalls', 'capabilities'],
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,
     )
     ch = ch[ch.kind == 'user']
-    ch.ch_ns = ch.namespace
-    ch.ch_name = ch.name
-    ch.ch_signed = ch.signed
-    ch.ch_signer = ch.signer_identity
-    ch = ch[['ch_ns', 'ch_name', 'ch_signed', 'ch_signer']]
+    ch_meta = ch[['namespace', 'name', 'signed', 'signer_identity']]
+    ch_meta.ch_ns = ch_meta.namespace
+    ch_meta.ch_name = ch_meta.name
+    ch_meta.ch_signed = ch_meta.signed
+    ch_meta.ch_signer = ch_meta.signer_identity
+    ch_meta = ch_meta[['ch_ns', 'ch_name', 'ch_signed', 'ch_signer']]
     df = df.merge(
-        ch,
+        ch_meta,
         how='left',
         left_on=['profile_ns', 'profile_name'],
         right_on=['ch_ns', 'ch_name'],
@@ -155,7 +159,54 @@ def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     df.signed = px.select(df.ch_signed == 1, 1, 0)
     df.signer_identity = df.ch_signer
     df.total = df.exec_n + df.open_n + df.egress_n + df.ingress_n + df.syscall_n + df.cap_n
-    return df
+
+    # Preserve ClickHouse-only kind == 'user' profiles not present in workload_profiles.
+    ch_only = ch.merge(
+        k_keys,
+        how='left',
+        left_on=['namespace', 'name'],
+        right_on=['profile_ns', 'profile_name'],
+        suffixes=['', '_k'],
+    )
+    ch_only.in_k = px.select(ch_only.k_present > 0, 1, 0)
+    ch_only = ch_only[ch_only.in_k == 0]
+    ch_only = ch_only[px.contains(ch_only.workload_name, workload) or px.contains(ch_only.name, workload)]
+    ch_only = ch_only[px.contains(ch_only.workload_container, container)]
+    ch_only.kind = 'user'
+    ch_only.signed = px.select(ch_only.signed == 1, 1, 0)
+    ch_only.frag_class = _infer_frag_class('', ch_only.name)
+    ch_only.scope = px.select(
+        ch_only.frag_class == 'host', 'host',
+        px.select(
+            px.regex_match('k3s-.*', ch_only.name), 'host',
+            px.select(ch_only.namespace == '', 'host', 'container'),
+        ),
+    )
+    ch_only.exec_n = _count_delim(ch_only.execs, '\n')
+    ch_only.open_n = _count_delim(ch_only.opens, '\n')
+    ch_only.egress_n = _count_delim(ch_only.egress, '\n')
+    ch_only.ingress_n = _count_delim(ch_only.ingress, '\n')
+    ch_only.syscall_n = _count_delim(ch_only.syscalls, ',')
+    ch_only.cap_n = _count_delim(ch_only.capabilities, ',')
+    ch_only.subtract_n = 0
+    ch_only.total = (ch_only.exec_n + ch_only.open_n + ch_only.egress_n +
+                     ch_only.ingress_n + ch_only.syscall_n + ch_only.cap_n)
+    ch_only.inferred_app_type = ''
+    ch_only.ecosystems = ''
+    ch_only.suspicious_subtracted = 0
+    ch_only.subtract_summary = ''
+    ch_only.version = ''
+    ch_only.byte_size = 0
+    ch_only.subject = ch_only.workload_container
+    ch_only.managed_by = ''
+
+    cols = ['kind', 'namespace', 'name', 'workload_name', 'workload_container',
+            'signed', 'signer_identity', 'frag_class', 'scope',
+            'exec_n', 'open_n', 'egress_n', 'ingress_n', 'syscall_n',
+            'cap_n', 'subtract_n', 'total',
+            'inferred_app_type', 'ecosystems', 'suspicious_subtracted',
+            'subtract_summary', 'version', 'byte_size', 'subject', 'managed_by']
+    return df[cols].append(ch_only[cols])
 
 
 def _profiles_ch(clickhouse_dsn: str, workload: str, container: str):

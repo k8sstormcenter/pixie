@@ -119,6 +119,31 @@ def _kelvin_meta(fragment_name: str):
     return df
 
 
+def _kelvin_meta_keys(fragment_name: str):
+    k = _kelvin_meta(fragment_name)
+    return k.groupby('k_name').agg(
+        rule_frag_class=('rule_frag_class', px.any),
+        k_present=('k_name', px.count),
+    )
+
+
+def _kelvin_bound_rules(fragment_name: str, frag_class: str, surface: str):
+    r = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
+    r = _latest_by_profile(r)
+    r = r[r.is_subtract == False]
+    r = r[px.contains(r.profile_name, fragment_name)]
+    r.name = r.profile_name
+    r.frag_class = _infer_frag_class(r.fragment_class, r.profile_name)
+    r = r[px.select(frag_class == '', True, r.frag_class == frag_class)]
+    r.surface = _normalize_surface(r.surface)
+    r = r[px.select(surface == '', True, r.surface == surface)]
+    r.sbob_name = r.profile_name
+    r.entry = px.select(r.args_expr == '', r.path, r.path + ' ' + r.args_expr)
+    r.matched_rule = r.match_mode
+    r.status = 'bound'
+    return r
+
+
 def _kelvin_subtracts(fragment_name: str, frag_class: str, surface: str, status: str):
     # Authored subtract rules (is_subtract == True) from Kelvin Arrow, kept separate
     # from real residual entries computed by ClickHouse dx_profiles__entry_summary.
@@ -140,27 +165,98 @@ def _kelvin_subtracts(fragment_name: str, frag_class: str, surface: str, status:
 
 
 def _summary(clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str, status: str):
-    df = px.DataFrame(
+    ch = px.DataFrame(
         'dx_profiles__entry_summary',
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,
     )
-    df = df[px.contains(df.name, fragment_name)]
+    ch = ch[px.contains(ch.name, fragment_name)]
+    ch_keys = ch.groupby('name').agg(ch_present=('name', px.count))
+    ch_keys.ch_name = ch_keys.name
+    ch_keys = ch_keys[['ch_name', 'ch_present']]
+
+    k_keys = _kelvin_meta_keys(fragment_name)
+    df = ch.merge(
+        k_keys,
+        how='left',
+        left_on=['name'],
+        right_on=['k_name'],
+        suffixes=['', '_k'],
+    )
+    df.frag_class = px.select(
+        df.k_present > 0,
+        _infer_frag_class(df.rule_frag_class, df.name),
+        df.frag_class,
+    )
     df = df[px.select(frag_class == '', True, df.frag_class == frag_class)]
     df = df[px.select(surface == '', True, df.surface == surface)]
     df.bound_n = px.select((status == 'residual') or (status == 'subtract'), 0, df.bound_n)
     df.residual_n = px.select((status == 'bound') or (status == 'subtract'), 0, df.residual_n)
     df.total_n = px.select(status == '', df.total_n, df.bound_n + df.residual_n)
-    return df
+
+    cols = ['name', 'frag_class', 'surface', 'sbob_name', 'bound_n', 'residual_n', 'total_n']
+
+    # Include Kelvin-only authored profile bound rules not yet mirrored to ClickHouse.
+    k = _kelvin_bound_rules(fragment_name, frag_class, surface)
+    k = k.merge(
+        ch_keys,
+        how='left',
+        left_on=['name'],
+        right_on=['ch_name'],
+        suffixes=['', '_ck'],
+    )
+    k.is_ch = px.select(k.ch_present > 0, 1, 0)
+    k = k[k.is_ch == 0]
+    k.one_n = 1
+    k_agg = k.groupby(['name', 'frag_class', 'surface']).agg(
+        sbob_name=('sbob_name', px.any),
+        bound_n=('one_n', px.sum),
+    )
+    k_agg.bound_n = px.select((status == 'residual') or (status == 'subtract'), 0, k_agg.bound_n)
+    k_agg.residual_n = 0
+    k_agg.total_n = k_agg.bound_n
+    return df[cols].append(k_agg[cols])
 
 
 def _entries(clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str, status: str):
-    df = px.DataFrame('dx_profiles__entries', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
-    df = df[px.contains(df.name, fragment_name)]
+    ch = px.DataFrame('dx_profiles__entries', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
+    ch = ch[px.contains(ch.name, fragment_name)]
+    ch_keys = ch.groupby('name').agg(ch_present=('name', px.count))
+    ch_keys.ch_name = ch_keys.name
+    ch_keys = ch_keys[['ch_name', 'ch_present']]
+
+    k_keys = _kelvin_meta_keys(fragment_name)
+    df = ch.merge(
+        k_keys,
+        how='left',
+        left_on=['name'],
+        right_on=['k_name'],
+        suffixes=['', '_k'],
+    )
+    df.frag_class = px.select(
+        df.k_present > 0,
+        _infer_frag_class(df.rule_frag_class, df.name),
+        df.frag_class,
+    )
     df = df[px.select(frag_class == '', True, df.frag_class == frag_class)]
     df = df[px.select(surface == '', True, df.surface == surface)]
     df = df[px.select(status == '', True, df.status == status)]
-    return df
+
+    cols = ['name', 'frag_class', 'status', 'surface', 'entry', 'matched_rule', 'sbob_name']
+
+    # Include Kelvin-only authored profile bound rules not yet mirrored to ClickHouse.
+    k = _kelvin_bound_rules(fragment_name, frag_class, surface)
+    k = k.merge(
+        ch_keys,
+        how='left',
+        left_on=['name'],
+        right_on=['ch_name'],
+        suffixes=['', '_ck'],
+    )
+    k.is_ch = px.select(k.ch_present > 0, 1, 0)
+    k = k[k.is_ch == 0]
+    k = k[px.select(status == '', True, k.status == status)]
+    return df[cols].append(k[cols])
 
 
 def _meta(clickhouse_dsn: str, fragment_name: str, frag_class: str):

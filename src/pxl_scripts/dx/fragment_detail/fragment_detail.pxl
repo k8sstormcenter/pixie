@@ -74,8 +74,9 @@ def kpi_bound(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_cla
 def kpi_residual(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
                  surface: str, status: str):
     df = _rules(fragment_name, frag_class, surface, status)
+    df.residual_n = 0
     df.one = 'all'
-    return df.groupby('one').agg(total=('subtract_n', px.sum))[['total']]
+    return df.groupby('one').agg(total=('residual_n', px.sum))[['total']]
 
 
 def kpi_signed(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str):
@@ -94,7 +95,7 @@ def split_bars(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_cl
     b.bucket = 'bound'
     b.count = b.bound
     r = agg[['surface', 'subtract']]
-    r.bucket = 'subtract'
+    r.bucket = 'residual'
     r.count = r.subtract
     return b[['surface', 'bucket', 'count']].append(r[['surface', 'bucket', 'count']])
 
@@ -170,7 +171,7 @@ def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_clas
 
 def fragment_lines(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
                    surface: str, status: str):
-    df = _rules(fragment_name, frag_class, surface, status)
+    df = _rules(fragment_name, frag_class, surface, status).head(500)
     df.entry = px.select(df.args_expr == '', df.path, df.path + ' ' + df.args_expr)
     df.matched_rule = df.match_mode
     df.sbob = df.profile_name

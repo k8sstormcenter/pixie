@@ -87,12 +87,12 @@ def _fragment_class(kind, workload_container):
 def _authored_rule_counts():
     rules = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
     rules = _latest_by_profile(rules)
-    rules.is_ex = px.select(rules.is_subtract == False and rules.surface == 'execs', 1, 0)
-    rules.is_op = px.select(rules.is_subtract == False and rules.surface == 'opens', 1, 0)
+    rules.is_ex = px.select(rules.is_subtract == False and rules.surface == 'exec', 1, 0)
+    rules.is_op = px.select(rules.is_subtract == False and rules.surface == 'open', 1, 0)
     rules.is_eg = px.select(rules.is_subtract == False and rules.surface == 'egress', 1, 0)
     rules.is_ig = px.select(rules.is_subtract == False and rules.surface == 'ingress', 1, 0)
-    rules.is_sy = px.select(rules.is_subtract == False and rules.surface == 'syscalls', 1, 0)
-    rules.is_cp = px.select(rules.is_subtract == False and rules.surface == 'capabilities', 1, 0)
+    rules.is_sy = px.select(rules.is_subtract == False and rules.surface == 'syscall', 1, 0)
+    rules.is_cp = px.select(rules.is_subtract == False and rules.surface == 'capability', 1, 0)
     rules.is_sub = px.select(rules.is_subtract == True, 1, 0)
     return rules.groupby(['profile_ns', 'profile_name']).agg(
         exec_n=('is_ex', px.sum),

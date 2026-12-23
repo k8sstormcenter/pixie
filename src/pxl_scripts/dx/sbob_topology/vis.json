@@ -4,7 +4,7 @@
       "name": "start_time",
       "type": "PX_STRING",
       "description": "Relative start time for observed multi-protocol flows.",
-      "defaultValue": "-1h"
+      "defaultValue": "-15m"
     },
     {
       "name": "clickhouse_dsn",

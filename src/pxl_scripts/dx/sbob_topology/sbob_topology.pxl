@@ -82,13 +82,22 @@ def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
     )
-    df.raw_proto = df.protocol
     df = df[px.select(namespace == '', True, df.namespace == namespace)]
     df = df[df.remote_addr != '127.0.0.1']
     df = df[df.remote_addr != '0.0.0.0']
     df = df[df.remote_addr != '::1']
     df = df[df.remote_addr != '']
-    df = df[px.select(df.raw_proto == 'PGSQL', True, df.remote_addr != '-')]
+    df = df[px.select(df.protocol == 'PGSQL', True, df.remote_addr != '-')]
+    # Group and cap before _resolve_peer so IP-to-pod/service lookups run on at most 300 rows.
+    df = df.groupby([
+        'hostname', 'namespace', 'pod',
+        'remote_addr', 'remote_port', 'trace_role',
+        'protocol', 'tls_version_id', 'tls_cipher_id', 'tls_group_id',
+    ]).agg(
+        conn_open=('conn_open', px.sum),
+        bytes_sent=('bytes_sent', px.sum),
+    ).head(300)
+    df.raw_proto = df.protocol
     df.remote_addr = px.select(
         (df.raw_proto == 'PGSQL') and (df.remote_addr == '-'),
         'psql-clients',

@@ -34,6 +34,14 @@ def governed(start_time: str, clickhouse_dsn: str):
         right_on=['profile_ns', 'profile_name', 'time_'],
         suffixes=['', '_l'],
     )
+    df = df.groupby(['profile_ns', 'profile_name']).agg(
+        time_=('time_', px.max),
+        container_name=('container_name', px.any),
+        subject=('subject', px.any),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
+    )
     ch = px.DataFrame(
         'dx_profiles__latest',
         select=['kind', 'namespace', 'name', 'workload_container',

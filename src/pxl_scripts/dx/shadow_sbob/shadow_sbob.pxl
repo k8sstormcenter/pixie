@@ -23,14 +23,46 @@ def _count_delim(col, delim: str):
     return px.select(col == '', 0, px.length(col) - px.length(px.replace(delim, col, '')) + 1)
 
 
-def _latest_by_profile(df):
+def _latest_profiles(df):
     last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
-    return df.merge(
+    df = df.merge(
         last,
         how='inner',
         left_on=['profile_ns', 'profile_name', 'time_'],
         right_on=['profile_ns', 'profile_name', 'time_'],
         suffixes=['', '_l'],
+    )
+    return df.groupby(['profile_ns', 'profile_name']).agg(
+        time_=('time_', px.max),
+        workload_name=('workload_name', px.any),
+        container_name=('container_name', px.any),
+        subject=('subject', px.any),
+        bundle=('bundle', px.any),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        inferred_app_type=('inferred_app_type', px.any),
+        ecosystems=('ecosystems', px.any),
+        version=('version', px.any),
+    )
+
+
+def _latest_rules(df):
+    last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
+    df = df.merge(
+        last,
+        how='inner',
+        left_on=['profile_ns', 'profile_name', 'time_'],
+        right_on=['profile_ns', 'profile_name', 'time_'],
+        suffixes=['', '_l'],
+    )
+    return df.groupby([
+        'profile_ns', 'profile_name', 'container_name', 'surface',
+        'match_mode', 'path', 'args_expr', 'is_subtract',
+    ]).agg(
+        time_=('time_', px.max),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
     )
 
 
@@ -58,7 +90,7 @@ def _rule_surface(rule_id):
 
 def _authored_rule_counts():
     rules = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
-    rules = _latest_by_profile(rules)
+    rules = _latest_rules(rules)
     rules.is_ex = px.select(rules.is_subtract == False and rules.surface == 'exec', 1, 0)
     rules.is_op = px.select(rules.is_subtract == False and rules.surface == 'open', 1, 0)
     rules.is_eg = px.select(rules.is_subtract == False and rules.surface == 'egress', 1, 0)
@@ -82,7 +114,7 @@ def _authored_rule_counts():
 
 def _kelvin_profiles():
     au = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
-    au = _latest_by_profile(au)
+    au = _latest_profiles(au)
     counts = _authored_rule_counts()
     au = au.merge(
         counts,

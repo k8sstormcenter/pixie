@@ -28,22 +28,51 @@ import px
 _WINDOW = '-720h'
 
 
-def _latest_by_profile(df):
+def _latest_profiles(df):
     last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
-    return df.merge(
+    df = df.merge(
         last,
         how='inner',
         left_on=['profile_ns', 'profile_name', 'time_'],
         right_on=['profile_ns', 'profile_name', 'time_'],
         suffixes=['', '_l'],
     )
+    return df.groupby(['profile_ns', 'profile_name']).agg(
+        time_=('time_', px.max),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
+        inferred_app_type=('inferred_app_type', px.any),
+        ecosystems=('ecosystems', px.any),
+        suspicious_subtracted=('suspicious_subtracted', px.max),
+        subtract_summary=('subtract_summary', px.any),
+        version=('version', px.any),
+        byte_size=('byte_size', px.max),
+    )
+
+
+def _latest_rules(df):
+    last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
+    df = df.merge(
+        last,
+        how='inner',
+        left_on=['profile_ns', 'profile_name', 'time_'],
+        right_on=['profile_ns', 'profile_name', 'time_'],
+        suffixes=['', '_l'],
+    )
+    return df.groupby([
+        'profile_ns', 'profile_name', 'container_name', 'surface',
+        'match_mode', 'path', 'args_expr', 'is_subtract',
+    ]).agg(
+        time_=('time_', px.max),
+    )
 
 
 def _kelvin_sbobs():
     profiles = px.DataFrame(table='workload_profiles', start_time=_WINDOW)
-    profiles = _latest_by_profile(profiles)
+    profiles = _latest_profiles(profiles)
     rules = px.DataFrame(table='workload_profile_rules', start_time=_WINDOW)
-    rules = _latest_by_profile(rules)
+    rules = _latest_rules(rules)
     rules.is_active = px.select(rules.is_subtract == False, 1, 0)
     rules.is_sub = px.select(rules.is_subtract == True, 1, 0)
     counts = rules.groupby(['profile_ns', 'profile_name']).agg(
@@ -127,7 +156,7 @@ def profiles(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):
         suffixes=['', '_k'],
     )
     df.fragment_type = px.select(df.k_ft != '', df.k_ft, df.fragment_type)
-    df.fragment_class = px.select(df.k_fc != '', df.k_fc, df.fragment_class)
+    df.fragment_class = px.select(df.k_fc != '', df.k_fc, '')
     df.bundle = px.select(df.k_bundle != '', df.k_bundle, df.bundle)
     return df[['namespace', 'workload', 'workload_kind', 'workload_container',
                'fragment_type', 'fragment_class', 'bundle',
@@ -178,7 +207,7 @@ def divergence(start_time: str, clickhouse_dsn: str, pairing: str, workload: str
         suffixes=['', '_k'],
     )
     df.fragment_type = px.select(df.k_ft != '', df.k_ft, df.fragment_type)
-    df.fragment_class = px.select(df.k_fc != '', df.k_fc, df.fragment_class)
+    df.fragment_class = px.select(df.k_fc != '', df.k_fc, '')
     df.bundle = px.select(df.k_bundle != '', df.k_bundle, df.bundle)
     return df[['namespace', 'workload', 'workload_container',
                'fragment_type', 'fragment_class', 'bundle',

@@ -23,14 +23,51 @@ def _count_delim(col, delim: str):
     return px.select(col == '', 0, px.length(col) - px.length(px.replace(delim, col, '')) + 1)
 
 
-def _latest_by_profile(df):
+def _latest_profiles(df):
     last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
-    return df.merge(
+    df = df.merge(
         last,
         how='inner',
         left_on=['profile_ns', 'profile_name', 'time_'],
         right_on=['profile_ns', 'profile_name', 'time_'],
         suffixes=['', '_l'],
+    )
+    return df.groupby(['profile_ns', 'profile_name']).agg(
+        time_=('time_', px.max),
+        workload_name=('workload_name', px.any),
+        workload_kind=('workload_kind', px.any),
+        container_name=('container_name', px.any),
+        subject=('subject', px.any),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
+        inferred_app_type=('inferred_app_type', px.any),
+        ecosystems=('ecosystems', px.any),
+        suspicious_subtracted=('suspicious_subtracted', px.max),
+        subtract_summary=('subtract_summary', px.any),
+        version=('version', px.any),
+        byte_size=('byte_size', px.max),
+        managed_by=('managed_by', px.any),
+    )
+
+
+def _latest_rules(df):
+    last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
+    df = df.merge(
+        last,
+        how='inner',
+        left_on=['profile_ns', 'profile_name', 'time_'],
+        right_on=['profile_ns', 'profile_name', 'time_'],
+        suffixes=['', '_l'],
+    )
+    return df.groupby([
+        'profile_ns', 'profile_name', 'container_name', 'surface',
+        'match_mode', 'path', 'args_expr', 'is_subtract',
+    ]).agg(
+        time_=('time_', px.max),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
     )
 
 
@@ -50,7 +87,7 @@ def _frag_scope(fragment_type, subject, workload_kind, workload_container, profi
 
 def _authored_rule_counts():
     rules = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
-    rules = _latest_by_profile(rules)
+    rules = _latest_rules(rules)
     rules.is_ex = px.select(rules.is_subtract == False and rules.surface == 'exec', 1, 0)
     rules.is_op = px.select(rules.is_subtract == False and rules.surface == 'open', 1, 0)
     rules.is_eg = px.select(rules.is_subtract == False and rules.surface == 'egress', 1, 0)
@@ -74,7 +111,7 @@ def _authored_rule_counts():
 
 def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
-    df = _latest_by_profile(df)
+    df = _latest_profiles(df)
     k_keys = df.groupby(['profile_ns', 'profile_name']).agg(k_present=('profile_name', px.count))
     df = df[px.contains(df.workload_name, workload) or px.contains(df.profile_name, workload)]
     df = df[px.select(

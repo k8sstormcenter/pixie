@@ -19,14 +19,51 @@ import px
 _PROFILE_WINDOW = '-720h'
 
 
-def _latest_by_profile(df):
+def _latest_profiles(df):
     last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
-    return df.merge(
+    df = df.merge(
         last,
         how='inner',
         left_on=['profile_ns', 'profile_name', 'time_'],
         right_on=['profile_ns', 'profile_name', 'time_'],
         suffixes=['', '_l'],
+    )
+    return df.groupby(['profile_ns', 'profile_name']).agg(
+        time_=('time_', px.max),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
+        workload_name=('workload_name', px.any),
+        workload_kind=('workload_kind', px.any),
+        container_name=('container_name', px.any),
+        subject=('subject', px.any),
+        managed_by=('managed_by', px.any),
+        version=('version', px.any),
+        inferred_app_type=('inferred_app_type', px.any),
+        ecosystems=('ecosystems', px.any),
+        suspicious_subtracted=('suspicious_subtracted', px.max),
+        subtract_summary=('subtract_summary', px.any),
+        byte_size=('byte_size', px.max),
+    )
+
+
+def _latest_rules(df):
+    last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
+    df = df.merge(
+        last,
+        how='inner',
+        left_on=['profile_ns', 'profile_name', 'time_'],
+        right_on=['profile_ns', 'profile_name', 'time_'],
+        suffixes=['', '_l'],
+    )
+    return df.groupby([
+        'profile_ns', 'profile_name', 'container_name', 'surface',
+        'match_mode', 'path', 'args_expr', 'is_subtract',
+    ]).agg(
+        time_=('time_', px.max),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
     )
 
 
@@ -62,7 +99,7 @@ def _normalize_surface(surface):
 
 def _meta_classes():
     r = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
-    r = _latest_by_profile(r)
+    r = _latest_rules(r)
     return r.groupby(['profile_ns', 'profile_name']).agg(
         rule_frag_type=('fragment_type', px.any),
         rule_frag_class=('fragment_class', px.any),
@@ -72,7 +109,7 @@ def _meta_classes():
 
 def _kelvin_meta(fragment_name: str):
     df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
-    df = _latest_by_profile(df)
+    df = _latest_profiles(df)
     df = df[px.contains(df.profile_name, fragment_name)]
     classes = _meta_classes()
     df = df.merge(
@@ -102,7 +139,7 @@ def _kelvin_meta_keys(fragment_name: str):
 
 def _kelvin_bound_rules(fragment_name: str, frag_class: str, surface: str):
     r = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
-    r = _latest_by_profile(r)
+    r = _latest_rules(r)
     r = r[r.is_subtract == False]
     r = r[px.contains(r.profile_name, fragment_name)]
     r.namespace = r.profile_ns
@@ -121,7 +158,7 @@ def _kelvin_subtracts(fragment_name: str, frag_class: str, surface: str, status:
     # Authored subtract rules (is_subtract == True) from Kelvin Arrow, kept separate
     # from real residual entries computed by ClickHouse dx_profiles__entry_summary.
     df = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
-    df = _latest_by_profile(df)
+    df = _latest_rules(df)
     df = df[df.is_subtract == True]
     df = df[px.contains(df.profile_name, fragment_name)]
     df = df[px.select(frag_class == '', True, df.fragment_class == frag_class)]

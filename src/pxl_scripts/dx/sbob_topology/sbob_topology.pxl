@@ -289,14 +289,43 @@ def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
     return df[_COLS]
 
 
-def _latest_by_profile(df):
+def _latest_profiles(df):
     last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
-    return df.merge(
+    df = df.merge(
         last,
         how='inner',
         left_on=['profile_ns', 'profile_name', 'time_'],
         right_on=['profile_ns', 'profile_name', 'time_'],
         suffixes=['', '_l'],
+    )
+    return df.groupby(['profile_ns', 'profile_name']).agg(
+        time_=('time_', px.max),
+        container_name=('container_name', px.any),
+        workload_name=('workload_name', px.any),
+        workload_kind=('workload_kind', px.any),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
+    )
+
+
+def _latest_rules(df):
+    last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
+    df = df.merge(
+        last,
+        how='inner',
+        left_on=['profile_ns', 'profile_name', 'time_'],
+        right_on=['profile_ns', 'profile_name', 'time_'],
+        suffixes=['', '_l'],
+    )
+    return df.groupby([
+        'profile_ns', 'profile_name', 'container_name', 'surface',
+        'match_mode', 'path', 'args_expr', 'is_subtract',
+    ]).agg(
+        time_=('time_', px.max),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
     )
 
 
@@ -304,7 +333,7 @@ def _rule_counts(namespace: str):
     rules = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
     rules = rules[px.select(namespace == '', True, rules.profile_ns == namespace)]
     rules = rules[rules.is_subtract == False]
-    rules = _latest_by_profile(rules)
+    rules = _latest_rules(rules)
     rules.is_egress = px.select(rules.surface == 'egress', 1, 0)
     rules.is_ingress = px.select(rules.surface == 'ingress', 1, 0)
     counts = rules.groupby(['profile_ns', 'profile_name']).agg(
@@ -321,7 +350,7 @@ def _rule_counts(namespace: str):
 def _declared_raw(clickhouse_dsn: str, namespace: str):
     df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
     df = df[px.select(namespace == '', True, df.profile_ns == namespace)]
-    df = _latest_by_profile(df)
+    df = _latest_profiles(df)
     counts = _rule_counts(namespace)
     df = df.merge(
         counts,

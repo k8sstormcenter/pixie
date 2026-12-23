@@ -333,6 +333,65 @@ func TestGuardRemoteScrubber_FailClosedOnError(t *testing.T) {
 	assert.Equal(t, `{"email":"<REDACTED_EMAIL>","iban":"<REDACTED_IBAN>","password":"<REDACTED_SECRET>"}`, string(vrb.Cols[2].GetStringData().Data[0]))
 }
 
+func TestGuard_PreservesNetworkStructuralColumns(t *testing.T) {
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var req scrubRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		assert.NotContains(t, req.StringCols, "0")
+		assert.NotContains(t, req.StringCols, "1")
+		assert.NotContains(t, req.StringCols, "2")
+		assert.NotContains(t, req.StringCols, "3")
+		assert.NotContains(t, req.StringCols, "4")
+
+		outCols := make(map[string][]string, len(req.StringCols))
+		for k, vals := range req.StringCols {
+			scrubbed := make([]string, len(vals))
+			for i, v := range vals {
+				scrubbed[i] = strings.ReplaceAll(v, "alice@example.com", "<REDACTED_EMAIL>")
+			}
+			outCols[k] = scrubbed
+		}
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(scrubResponse{
+			Scrubbed:      true,
+			Reason:        "remote_scrubbed",
+			RedactedSpans: 1,
+			StringCols:    outCols,
+		}))
+	}))
+	defer srv.Close()
+
+	g := NewGuard(
+		testSigningKey,
+		WithClock(func() time.Time { return fixedNow }),
+		WithScrubberURL(srv.URL),
+	)
+
+	vrb := &vizierpb.RowBatchData{
+		NumRows: 1,
+		Cols: []*vizierpb.Column{
+			{ColData: &vizierpb.Column_StringData{StringData: &vizierpb.StringColumn{Data: [][]byte{[]byte("10.244.1.15")}}}},
+			{ColData: &vizierpb.Column_StringData{StringData: &vizierpb.StringColumn{Data: [][]byte{[]byte("10.244.2.30")}}}},
+			{ColData: &vizierpb.Column_StringData{StringData: &vizierpb.StringColumn{Data: [][]byte{[]byte("10.0.0.1")}}}},
+			{ColData: &vizierpb.Column_StringData{StringData: &vizierpb.StringColumn{Data: [][]byte{[]byte("10.0.0.2")}}}},
+			{ColData: &vizierpb.Column_StringData{StringData: &vizierpb.StringColumn{Data: [][]byte{[]byte("curl")}}}},
+			{ColData: &vizierpb.Column_StringData{StringData: &vizierpb.StringColumn{Data: [][]byte{[]byte("alice@example.com")}}}},
+		},
+	}
+	colNames := []string{"remote_addr", "local_addr", "src", "dst", "comm", "req_body"}
+	d := g.FilterVizierRowBatch("", "http_events", colNames, vrb)
+	assert.True(t, d.Scrubbed)
+	assert.Equal(t, int64(1), calls.Load())
+	assert.Equal(t, "10.244.1.15", string(vrb.Cols[0].GetStringData().Data[0]))
+	assert.Equal(t, "10.244.2.30", string(vrb.Cols[1].GetStringData().Data[0]))
+	assert.Equal(t, "10.0.0.1", string(vrb.Cols[2].GetStringData().Data[0]))
+	assert.Equal(t, "10.0.0.2", string(vrb.Cols[3].GetStringData().Data[0]))
+	assert.Equal(t, "curl", string(vrb.Cols[4].GetStringData().Data[0]))
+	assert.Equal(t, "<REDACTED_EMAIL>", string(vrb.Cols[5].GetStringData().Data[0]))
+}
+
 func TestGuardAuthorizeTracepointDeployment(t *testing.T) {
 	g := NewGuard(
 		testSigningKey,

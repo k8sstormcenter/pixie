@@ -39,7 +39,7 @@ PIITypeGen IPv4Gen() {
       "0.0.0.0",
       "10.0.0.1",
   };
-  return std::make_pair("<REDACTED_IPV4>", vals);
+  return std::make_pair("UNREDACTED", vals);
 }
 
 PIITypeGen IPv6Gen() {
@@ -59,7 +59,7 @@ PIITypeGen IPv6Gen() {
       "1234:0:1234:a:b::beef",
       "1:2:abcd:a:b:c::",
   };
-  return std::make_pair("<REDACTED_IPV6>", vals);
+  return std::make_pair("UNREDACTED", vals);
 }
 
 PIITypeGen EmailGen() {
@@ -269,8 +269,8 @@ TEST_P(RedactionTest, basic) {
 
 INSTANTIATE_TEST_SUITE_P(TemplatedRedactionTest, RedactionTest,
                          ::testing::ValuesIn(TestCaseGen({IBANGen(), IPv4Gen(), IPv6Gen(),
-                                                          EmailGen(), CCGen(), IMEIGen(), SSNGen(),
-                                                          NegativeExampleGen()})));
+                                                          EmailGen(), MACGen(), CCGen(), IMEIGen(),
+                                                          SSNGen(), NegativeExampleGen()})));
 
 }  // namespace builtins
 }  // namespace carnot

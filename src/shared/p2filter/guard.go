@@ -101,6 +101,11 @@ var structuralColumns = map[string]struct{}{
 	"protocol":       {},
 	"k8s_cluster":    {},
 	"cluster_id":     {},
+	"remote_addr":    {},
+	"local_addr":     {},
+	"src":            {},
+	"dst":            {},
+	"comm":           {},
 }
 
 // Decision describes the outcome of a Guard evaluation for audit logging and

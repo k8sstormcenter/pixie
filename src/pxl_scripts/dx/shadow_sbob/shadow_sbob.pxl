@@ -387,42 +387,6 @@ def _paired_surface(clickhouse_dsn: str, namespace: str, workload: str, containe
         right_on=['namespace', 'u_workload_name', 'u_base_container'],
         suffixes=['', '_u'],
     )
-    # Cluster-wide shared host base (workload_name == '') fallback for Node shadows
-    # when no per-node overlay (workload_name == '<node>') matched above.
-    hb = u_all[u_all.u_workload_name == ''].groupby(
-        ['namespace', 'u_base_container']
-    ).agg(
-        hb_name=('u_name', px.any),
-        hb_bundle=('u_bundle', px.any),
-        hb_frag_type=('u_frag_type', px.any),
-        hb_frag_class=('u_frag_class', px.any),
-        hb_exec_n=('u_exec_n', px.max),
-        hb_open_n=('u_open_n', px.max),
-        hb_egress_n=('u_egress_n', px.max),
-        hb_ingress_n=('u_ingress_n', px.max),
-        hb_syscall_n=('u_syscall_n', px.max),
-        hb_cap_n=('u_cap_n', px.max),
-        hb_subtract_n=('u_subtract_n', px.sum),
-    )
-    df = df.merge(
-        hb,
-        how='left',
-        left_on=['namespace', 'base_container'],
-        right_on=['namespace', 'u_base_container'],
-        suffixes=['', '_hb'],
-    )
-    df.use_hb = px.select((df.workload_kind == 'Node') and (df.u_name == ''), 1, 0)
-    df.u_name = px.select(df.use_hb == 1, df.hb_name, df.u_name)
-    df.u_bundle = px.select(df.use_hb == 1, df.hb_bundle, df.u_bundle)
-    df.u_frag_type = px.select(df.use_hb == 1, df.hb_frag_type, df.u_frag_type)
-    df.u_frag_class = px.select(df.use_hb == 1, df.hb_frag_class, df.u_frag_class)
-    df.u_exec_n = px.select(df.use_hb == 1, df.hb_exec_n, df.u_exec_n)
-    df.u_open_n = px.select(df.use_hb == 1, df.hb_open_n, df.u_open_n)
-    df.u_egress_n = px.select(df.use_hb == 1, df.hb_egress_n, df.u_egress_n)
-    df.u_ingress_n = px.select(df.use_hb == 1, df.hb_ingress_n, df.u_ingress_n)
-    df.u_syscall_n = px.select(df.use_hb == 1, df.hb_syscall_n, df.u_syscall_n)
-    df.u_cap_n = px.select(df.use_hb == 1, df.hb_cap_n, df.u_cap_n)
-    df.u_subtract_n = px.select(df.use_hb == 1, df.hb_subtract_n, df.u_subtract_n)
     df.has_bound = px.select(df.pairing == 'paired', 1, px.select(df.u_name != '', 1, 0))
     df.eff_pairing = px.select(df.pairing == 'paired', 'paired', px.select(df.u_name != '', 'bound', df.pairing))
     df.eff_sbob = px.select(df.sbob_name != '', df.sbob_name, df.u_name)

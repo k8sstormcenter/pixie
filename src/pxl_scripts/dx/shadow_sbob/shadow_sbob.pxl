@@ -354,7 +354,6 @@ def _paired_surface(clickhouse_dsn: str, namespace: str, workload: str, containe
            'res_syscall', 'res_cap', 'res_total']]
     l = l[['namespace', 'workload_name', 'workload_kind', 'workload_container', 'name',
            'exec_n', 'open_n', 'egress_n', 'ingress_n', 'syscall_n', 'cap_n', 'observed_total']]
-    l.base_container = px.replace('.runtime', l.workload_container, '')
     df = l.merge(
         c,
         how='left',
@@ -362,10 +361,8 @@ def _paired_surface(clickhouse_dsn: str, namespace: str, workload: str, containe
         right_on=['namespace', 'workload', 'workload_container'],
         suffixes=['', '_c'],
     )
-    u_all = _user_sbobs(clickhouse_dsn)
-    u_all.u_base_container = px.replace('.runtime', u_all.u_container_name, '')
-    u = u_all.groupby(
-        ['namespace', 'u_workload_name', 'u_base_container']
+    u = _user_sbobs(clickhouse_dsn).groupby(
+        ['namespace', 'u_workload_name', 'u_container_name']
     ).agg(
         u_name=('u_name', px.any),
         u_bundle=('u_bundle', px.any),
@@ -383,8 +380,8 @@ def _paired_surface(clickhouse_dsn: str, namespace: str, workload: str, containe
     df = df.merge(
         u,
         how='left',
-        left_on=['namespace', 'workload_name', 'base_container'],
-        right_on=['namespace', 'u_workload_name', 'u_base_container'],
+        left_on=['namespace', 'workload_name', 'workload_container'],
+        right_on=['namespace', 'u_workload_name', 'u_container_name'],
         suffixes=['', '_u'],
     )
     df.has_bound = px.select(df.pairing == 'paired', 1, px.select(df.u_name != '', 1, 0))

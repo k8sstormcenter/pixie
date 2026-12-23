@@ -56,46 +56,6 @@ def _rule_surface(rule_id):
     )
 
 
-def _resolve_frag_type(raw_type, workload_kind, subject, workload_container, profile_name):
-    inferred = px.select(
-        px.contains(workload_container, 'host-kernel') or px.regex_match('.*-kernel$', profile_name),
-        'kernel',
-        px.select(
-            px.contains(workload_container, 'host-runtime')
-            or px.contains(workload_container, '.runtime')
-            or px.regex_match('.*-runtime$', profile_name),
-            'runtime',
-            px.select(
-                px.contains(workload_container, 'host-custom')
-                or px.contains(workload_container, 'host-packages')
-                or (subject == 'host')
-                or (workload_kind == 'Node')
-                or px.regex_match('k3s-.*', profile_name),
-                'other',
-                'container',
-            )
-        )
-    )
-    return px.select(raw_type != '', raw_type, inferred)
-
-
-def _resolve_frag_class(raw_class, kind, profile_name):
-    inferred = px.select(
-        (kind == 'admission') or px.regex_match('.*-admission$', profile_name),
-        'admission',
-        px.select(
-            (kind == 'overlay') or px.regex_match('.*-overlay$', profile_name),
-            'overlay',
-            px.select(
-                (kind == 'base') or px.regex_match('.*-base$', profile_name),
-                'base',
-                px.select(kind == 'learned', 'learned', 'base'),
-            )
-        )
-    )
-    return px.select(raw_class != '', raw_class, inferred)
-
-
 def _authored_rule_counts():
     rules = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
     rules = _latest_by_profile(rules)
@@ -135,12 +95,8 @@ def _kelvin_profiles():
     au.k_name = au.profile_name
     au.k_container = px.select(au.container_name != '', au.container_name, au.subject)
     au.k_bundle = px.select(au.bundle != '', au.bundle, au.rule_bundle)
-    au.raw_ft = px.select(au.fragment_type != '', au.fragment_type, au.rule_frag_type)
-    au.raw_fc = px.select(au.fragment_class != '', au.fragment_class, au.rule_frag_class)
-    au.k_frag_type = _resolve_frag_type(
-        au.raw_ft, au.workload_kind, au.subject, au.k_container, au.profile_name,
-    )
-    au.k_frag_class = _resolve_frag_class(au.raw_fc, 'user', au.profile_name)
+    au.k_frag_type = px.select(au.fragment_type != '', au.fragment_type, au.rule_frag_type)
+    au.k_frag_class = px.select(au.fragment_class != '', au.fragment_class, au.rule_frag_class)
     return au
 
 
@@ -220,16 +176,8 @@ def _user_sbobs(clickhouse_dsn: str):
     df.u_workload_name = px.select(df.kw_name != '', df.kw_name, df.workload_name)
     df.u_container_name = px.select(df.k_container != '', df.k_container, df.workload_container)
     df.u_bundle = px.select(df.k_bundle != '', df.k_bundle, df.bundle)
-    df.u_frag_type = px.select(
-        df.k_frag_type != '',
-        df.k_frag_type,
-        _resolve_frag_type(df.fragment_type, '', '', df.u_container_name, df.name),
-    )
-    df.u_frag_class = px.select(
-        df.k_frag_class != '',
-        df.k_frag_class,
-        _resolve_frag_class(df.fragment_class, df.kind, df.name),
-    )
+    df.u_frag_type = px.select(df.k_frag_type != '', df.k_frag_type, df.fragment_type)
+    df.u_frag_class = px.select(df.k_frag_class != '', df.k_frag_class, df.fragment_class)
     df.u_subtract_n = px.select(df.k_subtract_n > 0, df.k_subtract_n, 0)
     cols = ['namespace', 'u_workload_name', 'u_container_name', 'u_bundle',
             'u_frag_type', 'u_frag_class', 'u_name', 'u_signed',
@@ -287,10 +235,8 @@ def _fragments(clickhouse_dsn: str, namespace: str, workload: str, container: st
     ch.ingress_n = _count_delim(ch.ingress, '\n')
     ch.syscall_n = _count_delim(ch.syscalls, ',')
     ch.cap_n = _count_delim(ch.capabilities, ',')
-    ch.ch_frag_type = _resolve_frag_type(
-        ch.fragment_type, '', '', ch.workload_container, ch.name,
-    )
-    ch.ch_frag_class = _resolve_frag_class(ch.fragment_class, ch.kind, ch.name)
+    ch.ch_frag_type = ch.fragment_type
+    ch.ch_frag_class = ch.fragment_class
 
     k = _kelvin_profiles()[['k_ns', 'k_name', 'workload_name', 'k_container', 'k_bundle',
                             'k_frag_type', 'k_frag_class',

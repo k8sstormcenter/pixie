@@ -34,51 +34,10 @@ def _latest_by_profile(df):
     )
 
 
-def _resolve_frag_type(raw_type, workload_kind, subject, workload_container, profile_name):
-    inferred = px.select(
-        px.contains(workload_container, 'host-kernel') or px.regex_match('.*-kernel$', profile_name),
-        'kernel',
-        px.select(
-            px.contains(workload_container, 'host-runtime')
-            or px.contains(workload_container, '.runtime')
-            or px.regex_match('.*-runtime$', profile_name),
-            'runtime',
-            px.select(
-                px.contains(workload_container, 'host-custom')
-                or px.contains(workload_container, 'host-packages')
-                or (subject == 'host')
-                or (workload_kind == 'Node')
-                or px.regex_match('k3s-.*', profile_name),
-                'other',
-                'container',
-            )
-        )
-    )
-    return px.select(raw_type != '', raw_type, inferred)
-
-
-def _resolve_frag_class(raw_class, kind, profile_name):
-    inferred = px.select(
-        (kind == 'admission') or px.regex_match('.*-admission$', profile_name),
-        'admission',
-        px.select(
-            (kind == 'overlay') or px.regex_match('.*-overlay$', profile_name),
-            'overlay',
-            px.select(
-                (kind == 'base') or px.regex_match('.*-base$', profile_name),
-                'base',
-                px.select(kind == 'learned', 'learned', 'base'),
-            )
-        )
-    )
-    return px.select(raw_class != '', raw_class, inferred)
-
-
 def _frag_scope(fragment_type, subject, workload_kind, workload_container, profile_name):
     return px.select(
-        (subject == 'host')
-        or (workload_kind == 'Node')
-        or (fragment_type == 'kernel')
+        (((subject == 'host') or (workload_kind == 'Node'))
+         or (fragment_type == 'kernel'))
         or (fragment_type == 'other'),
         'host',
         px.select(
@@ -121,8 +80,7 @@ def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     df = df[px.select(
         container == '',
         True,
-        px.contains(df.container_name, container)
-        or px.contains(df.subject, container)
+        (px.contains(df.container_name, container) or px.contains(df.subject, container))
         or px.contains(df.workload_name, container),
     )]
     counts = _authored_rule_counts()
@@ -160,12 +118,8 @@ def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     df.name = df.profile_name
     df.workload_container = px.select(df.container_name != '', df.container_name, df.subject)
     df.kind = 'user'
-    df.raw_ft = px.select(df.fragment_type != '', df.fragment_type, df.rule_frag_type)
-    df.raw_fc = px.select(df.fragment_class != '', df.fragment_class, df.rule_frag_class)
-    df.fragment_type = _resolve_frag_type(
-        df.raw_ft, df.workload_kind, df.subject, df.workload_container, df.profile_name,
-    )
-    df.fragment_class = _resolve_frag_class(df.raw_fc, df.kind, df.profile_name)
+    df.fragment_type = px.select(df.fragment_type != '', df.fragment_type, df.rule_frag_type)
+    df.fragment_class = px.select(df.fragment_class != '', df.fragment_class, df.rule_frag_class)
     df.bundle = px.select(df.bundle != '', df.bundle, df.rule_bundle)
     df.scope = _frag_scope(
         df.fragment_type, df.subject, df.workload_kind, df.workload_container, df.profile_name,
@@ -188,10 +142,6 @@ def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     ch_only = ch_only[px.contains(ch_only.workload_container, container)]
     ch_only.kind = 'user'
     ch_only.signed = px.select(ch_only.signed == 1, 1, 0)
-    ch_only.fragment_type = _resolve_frag_type(
-        ch_only.fragment_type, '', ch_only.workload_container, ch_only.workload_container, ch_only.name,
-    )
-    ch_only.fragment_class = _resolve_frag_class(ch_only.fragment_class, ch_only.kind, ch_only.name)
     ch_only.scope = _frag_scope(
         ch_only.fragment_type, ch_only.workload_container, '', ch_only.workload_container, ch_only.name,
     )
@@ -235,10 +185,6 @@ def _profiles_ch(clickhouse_dsn: str, workload: str, container: str):
     df.cap_n = _count_delim(df.capabilities, ',')
     df.subtract_n = 0
     df.total = df.exec_n + df.open_n + df.egress_n + df.ingress_n + df.syscall_n + df.cap_n
-    df.fragment_type = _resolve_frag_type(
-        df.fragment_type, '', '', df.workload_container, df.name,
-    )
-    df.fragment_class = _resolve_frag_class(df.fragment_class, df.kind, df.name)
     df.scope = _frag_scope(df.fragment_type, '', '', df.workload_container, df.name)
     return df
 

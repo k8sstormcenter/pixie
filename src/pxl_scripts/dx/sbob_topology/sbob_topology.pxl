@@ -75,46 +75,6 @@ _RAW_COLS = [
 ]
 
 
-def _resolve_frag_type(raw_type, workload_kind, subject, workload_container, profile_name):
-    inferred = px.select(
-        px.contains(workload_container, 'host-kernel') or px.regex_match('.*-kernel$', profile_name),
-        'kernel',
-        px.select(
-            px.contains(workload_container, 'host-runtime')
-            or px.contains(workload_container, '.runtime')
-            or px.regex_match('.*-runtime$', profile_name),
-            'runtime',
-            px.select(
-                px.contains(workload_container, 'host-custom')
-                or px.contains(workload_container, 'host-packages')
-                or (subject == 'host')
-                or (workload_kind == 'Node')
-                or px.regex_match('k3s-.*', profile_name),
-                'other',
-                'container',
-            )
-        )
-    )
-    return px.select(raw_type != '', raw_type, inferred)
-
-
-def _resolve_frag_class(raw_class, kind, profile_name):
-    inferred = px.select(
-        (kind == 'admission') or px.regex_match('.*-admission$', profile_name),
-        'admission',
-        px.select(
-            (kind == 'overlay') or px.regex_match('.*-overlay$', profile_name),
-            'overlay',
-            px.select(
-                (kind == 'base') or px.regex_match('.*-base$', profile_name),
-                'base',
-                px.select(kind == 'learned', 'learned', 'base'),
-            )
-        )
-    )
-    return px.select(raw_class != '', raw_class, inferred)
-
-
 def _resolve_peer(df):
     df.r_pod = px.pod_id_to_pod_name(px.ip_to_pod_id(df.remote_addr))
     df.r_svc = px.select(df.r_pod != '', '', px.service_id_to_service_name(px.ip_to_service_id(df.remote_addr)))
@@ -404,12 +364,8 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     df.src_ns = df.profile_ns
     df.src_container = px.select(df.container_name != '', df.container_name, df.workload_name)
     df.src_fragment = df.profile_name
-    df.raw_ft = px.select(df.fragment_type != '', df.fragment_type, df.rule_frag_type)
-    df.raw_fc = px.select(df.fragment_class != '', df.fragment_class, df.rule_frag_class)
-    df.src_fragment_type = _resolve_frag_type(
-        df.raw_ft, df.workload_kind, df.subject, df.src_container, df.profile_name,
-    )
-    df.src_fragment_class = _resolve_frag_class(df.raw_fc, 'user', df.profile_name)
+    df.src_fragment_type = px.select(df.fragment_type != '', df.fragment_type, df.rule_frag_type)
+    df.src_fragment_class = px.select(df.fragment_class != '', df.fragment_class, df.rule_frag_class)
     df.src_bundle = px.select(df.bundle != '', df.bundle, df.rule_bundle)
     df.src_sbob = df.profile_name
     df.src_workload_kind = df.workload_kind
@@ -452,11 +408,8 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     ch_only.src_ns = ch_only.ch_ns
     ch_only.src_container = ch_only.ch_container
     ch_only.src_fragment = ch_only.ch_name
-    ch_only.src_fragment_type = _resolve_frag_type(
-        ch_only.ch_frag_type, ch_only.ch_workload_kind, ch_only.ch_container,
-        ch_only.ch_container, ch_only.ch_name,
-    )
-    ch_only.src_fragment_class = _resolve_frag_class(ch_only.ch_frag_class, 'user', ch_only.ch_name)
+    ch_only.src_fragment_type = ch_only.ch_frag_type
+    ch_only.src_fragment_class = ch_only.ch_frag_class
     ch_only.src_bundle = ch_only.ch_bundle
     ch_only.src_sbob = ch_only.ch_name
     ch_only.src_workload_kind = ch_only.ch_workload_kind

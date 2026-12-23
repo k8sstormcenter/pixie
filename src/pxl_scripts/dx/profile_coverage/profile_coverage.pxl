@@ -19,46 +19,6 @@ import px
 _PROFILE_WINDOW = '-720h'
 
 
-def _resolve_frag_type(raw_type, workload_kind, subject, workload_container, profile_name):
-    inferred = px.select(
-        px.contains(workload_container, 'host-kernel') or px.regex_match('.*-kernel$', profile_name),
-        'kernel',
-        px.select(
-            px.contains(workload_container, 'host-runtime')
-            or px.contains(workload_container, '.runtime')
-            or px.regex_match('.*-runtime$', profile_name),
-            'runtime',
-            px.select(
-                px.contains(workload_container, 'host-custom')
-                or px.contains(workload_container, 'host-packages')
-                or (subject == 'host')
-                or (workload_kind == 'Node')
-                or px.regex_match('k3s-.*', profile_name),
-                'other',
-                'container',
-            )
-        )
-    )
-    return px.select(raw_type != '', raw_type, inferred)
-
-
-def _resolve_frag_class(raw_class, kind, profile_name):
-    inferred = px.select(
-        (kind == 'admission') or px.regex_match('.*-admission$', profile_name),
-        'admission',
-        px.select(
-            (kind == 'overlay') or px.regex_match('.*-overlay$', profile_name),
-            'overlay',
-            px.select(
-                (kind == 'base') or px.regex_match('.*-base$', profile_name),
-                'base',
-                px.select(kind == 'learned', 'learned', 'base'),
-            )
-        )
-    )
-    return px.select(raw_class != '', raw_class, inferred)
-
-
 def governed(start_time: str, clickhouse_dsn: str):
     # Governed means an authored profile governs the container. It does NOT mean
     # signed: signature verification is off on these clusters, so an unsigned
@@ -99,10 +59,8 @@ def governed(start_time: str, clickhouse_dsn: str):
     df.namespace = df.profile_ns
     df.name = df.profile_name
     df.eff_container = px.select(df.container_name != '', df.container_name, df.subject)
-    df.fragment_type = _resolve_frag_type(
-        df.fragment_type, df.workload_kind, df.subject, df.eff_container, df.profile_name,
-    )
-    df.fragment_class = _resolve_frag_class(df.fragment_class, 'user', df.profile_name)
+    df.fragment_type = px.select(df.fragment_type != '', df.fragment_type, df.ch_ft)
+    df.fragment_class = px.select(df.fragment_class != '', df.fragment_class, df.ch_fc)
     df.bundle = px.select(df.bundle != '', df.bundle, df.ch_bundle)
     df.verified = px.select(df.signed == 1, 1, 0)
     df.unsigned = px.select(df.signed == 1, 0, 1)
@@ -119,10 +77,8 @@ def governed(start_time: str, clickhouse_dsn: str):
     ch_only = ch_only[ch_only.in_k == 0]
     ch_only.namespace = ch_only.ch_ns
     ch_only.name = ch_only.ch_name
-    ch_only.fragment_type = _resolve_frag_type(
-        ch_only.ch_ft, '', ch_only.ch_container, ch_only.ch_container, ch_only.ch_name,
-    )
-    ch_only.fragment_class = _resolve_frag_class(ch_only.ch_fc, 'user', ch_only.ch_name)
+    ch_only.fragment_type = ch_only.ch_ft
+    ch_only.fragment_class = ch_only.ch_fc
     ch_only.bundle = ch_only.ch_bundle
     ch_only.verified = px.select(ch_only.signed == 1, 1, 0)
     ch_only.unsigned = px.select(ch_only.signed == 1, 0, 1)

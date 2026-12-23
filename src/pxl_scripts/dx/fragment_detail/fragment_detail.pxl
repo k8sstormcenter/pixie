@@ -30,51 +30,10 @@ def _latest_by_profile(df):
     )
 
 
-def _resolve_frag_type(raw_type, workload_kind, subject, workload_container, profile_name):
-    inferred = px.select(
-        px.contains(workload_container, 'host-kernel') or px.regex_match('.*-kernel$', profile_name),
-        'kernel',
-        px.select(
-            px.contains(workload_container, 'host-runtime')
-            or px.contains(workload_container, '.runtime')
-            or px.regex_match('.*-runtime$', profile_name),
-            'runtime',
-            px.select(
-                px.contains(workload_container, 'host-custom')
-                or px.contains(workload_container, 'host-packages')
-                or (subject == 'host')
-                or (workload_kind == 'Node')
-                or px.regex_match('k3s-.*', profile_name),
-                'other',
-                'container',
-            )
-        )
-    )
-    return px.select(raw_type != '', raw_type, inferred)
-
-
-def _resolve_frag_class(raw_class, kind, profile_name):
-    inferred = px.select(
-        (kind == 'admission') or px.regex_match('.*-admission$', profile_name),
-        'admission',
-        px.select(
-            (kind == 'overlay') or px.regex_match('.*-overlay$', profile_name),
-            'overlay',
-            px.select(
-                (kind == 'base') or px.regex_match('.*-base$', profile_name),
-                'base',
-                px.select(kind == 'learned', 'learned', 'base'),
-            )
-        )
-    )
-    return px.select(raw_class != '', raw_class, inferred)
-
-
 def _frag_scope(fragment_type, subject, workload_kind, workload_container, profile_name):
     return px.select(
-        (subject == 'host')
-        or (workload_kind == 'Node')
-        or (fragment_type == 'kernel')
+        (((subject == 'host') or (workload_kind == 'Node'))
+         or (fragment_type == 'kernel'))
         or (fragment_type == 'other'),
         'host',
         px.select(
@@ -125,13 +84,9 @@ def _kelvin_meta(fragment_name: str):
     )
     df.k_ns = df.profile_ns
     df.k_name = df.profile_name
-    df.raw_ft = px.select(df.fragment_type != '', df.fragment_type, df.rule_frag_type)
-    df.raw_fc = px.select(df.fragment_class != '', df.fragment_class, df.rule_frag_class)
+    df.k_frag_type = px.select(df.fragment_type != '', df.fragment_type, df.rule_frag_type)
+    df.k_frag_class = px.select(df.fragment_class != '', df.fragment_class, df.rule_frag_class)
     df.k_bundle = px.select(df.bundle != '', df.bundle, df.rule_bundle)
-    df.k_frag_type = _resolve_frag_type(
-        df.raw_ft, df.workload_kind, df.subject, df.container_name, df.profile_name,
-    )
-    df.k_frag_class = _resolve_frag_class(df.raw_fc, 'user', df.profile_name)
     return df
 
 
@@ -152,8 +107,6 @@ def _kelvin_bound_rules(fragment_name: str, frag_class: str, surface: str):
     r = r[px.contains(r.profile_name, fragment_name)]
     r.namespace = r.profile_ns
     r.name = r.profile_name
-    r.fragment_type = _resolve_frag_type(r.fragment_type, '', '', r.container_name, r.profile_name)
-    r.fragment_class = _resolve_frag_class(r.fragment_class, 'user', r.profile_name)
     r = r[px.select(frag_class == '', True, r.fragment_class == frag_class)]
     r.surface = _normalize_surface(r.surface)
     r = r[px.select(surface == '', True, r.surface == surface)]
@@ -171,8 +124,6 @@ def _kelvin_subtracts(fragment_name: str, frag_class: str, surface: str, status:
     df = _latest_by_profile(df)
     df = df[df.is_subtract == True]
     df = df[px.contains(df.profile_name, fragment_name)]
-    df.fragment_type = _resolve_frag_type(df.fragment_type, '', '', df.container_name, df.profile_name)
-    df.fragment_class = _resolve_frag_class(df.fragment_class, 'user', df.profile_name)
     df = df[px.select(frag_class == '', True, df.fragment_class == frag_class)]
     df.surface = _normalize_surface(df.surface)
     df = df[px.select(surface == '', True, df.surface == surface)]
@@ -205,16 +156,8 @@ def _summary(clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: 
         right_on=['k_ns', 'k_name'],
         suffixes=['', '_k'],
     )
-    df.fragment_type = px.select(
-        df.k_present > 0,
-        df.k_frag_type,
-        _resolve_frag_type(df.fragment_type, '', '', '', df.name),
-    )
-    df.fragment_class = px.select(
-        df.k_present > 0,
-        df.k_frag_class,
-        _resolve_frag_class(df.fragment_class, '', df.name),
-    )
+    df.fragment_type = px.select(df.k_present > 0, df.k_frag_type, df.fragment_type)
+    df.fragment_class = px.select(df.k_present > 0, df.k_frag_class, df.fragment_class)
     df.bundle = px.select(df.k_present > 0, df.k_bundle, df.bundle)
     df = df[px.select(frag_class == '', True, df.fragment_class == frag_class)]
     df = df[px.select(surface == '', True, df.surface == surface)]
@@ -263,16 +206,8 @@ def _entries(clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: 
         right_on=['k_ns', 'k_name'],
         suffixes=['', '_k'],
     )
-    df.fragment_type = px.select(
-        df.k_present > 0,
-        df.k_frag_type,
-        _resolve_frag_type(df.fragment_type, '', '', '', df.name),
-    )
-    df.fragment_class = px.select(
-        df.k_present > 0,
-        df.k_frag_class,
-        _resolve_frag_class(df.fragment_class, '', df.name),
-    )
+    df.fragment_type = px.select(df.k_present > 0, df.k_frag_type, df.fragment_type)
+    df.fragment_class = px.select(df.k_present > 0, df.k_frag_class, df.fragment_class)
     df.bundle = px.select(df.k_present > 0, df.k_bundle, df.bundle)
     df = df[px.select(frag_class == '', True, df.fragment_class == frag_class)]
     df = df[px.select(surface == '', True, df.surface == surface)]
@@ -301,10 +236,6 @@ def _meta(clickhouse_dsn: str, fragment_name: str, frag_class: str):
     # Enrich with Kelvin Arrow workload_profiles metadata and union any Kelvin-only profiles.
     ch = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
     ch = ch[px.contains(ch.name, fragment_name)]
-    ch.fragment_type = _resolve_frag_type(
-        ch.fragment_type, '', '', ch.workload_container, ch.name,
-    )
-    ch.fragment_class = _resolve_frag_class(ch.fragment_class, ch.kind, ch.name)
     ch.scope = _frag_scope(ch.fragment_type, '', '', ch.workload_container, ch.name)
     ch.base_container = px.replace('.runtime', ch.workload_container, '')
 

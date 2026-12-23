@@ -458,5 +458,64 @@ TEST(FindSelfCGroupProcs, ReturnsNotFoundWhenAllPathsRestricted) {
   chmod(restricted_dir.c_str(), 0755);
 }
 
+TEST(FindSelfCGroupProcs, FindsSelfWhenMultiplePIDsShareCGroup) {
+  px::testing::TempDir tmp_dir;
+  auto base_path = tmp_dir.path();
+  auto pod_dir =
+      base_path / "kubepods.slice" / "kubepods-burstable.slice" /
+      "kubepods-burstable-pod8dbc5577_d0e2_4706_8787_57d52c03ddf2.slice" /
+      "cri-containerd-8618d3540ce713dd59ed0549719643a71dd482c40c21685773e7ac1291b004f5.scope";
+  std::filesystem::create_directories(pod_dir);
+  {
+    std::ofstream ofs((pod_dir / "cgroup.procs").string());
+    // Simulate vizier-pem + forked pem_k8s_sync helper sharing cgroup.procs.
+    ofs << getpid() << "\n" << (getpid() + 1000) << "\n";
+  }
+
+  ASSERT_OK_AND_ASSIGN(auto found_path, FindSelfCGroupProcs(base_path.string()));
+  EXPECT_EQ(found_path, (pod_dir / "cgroup.procs").string());
+}
+
+TEST(LegacyCGroupPathResolver, SkipsStandaloneContainerdSliceWithoutKubepods) {
+  FLAGS_test_only_force_cgroup2_mode = true;
+  px::testing::TempDir tmp_dir;
+  auto sysfs = tmp_dir.path();
+
+  // Standalone host containerd.service slice (no kubepods* entries inside) alongside k3s
+  // kubepods.slice.
+  auto standalone_containerd = sysfs / "cgroup" / "system.slice" / "containerd.service";
+  auto kubepods_slice = sysfs / "cgroup" / "kubepods.slice" / "kubepods-burstable.slice";
+  std::filesystem::create_directories(standalone_containerd);
+  std::filesystem::create_directories(kubepods_slice);
+  {
+    std::ofstream ofs((standalone_containerd / "cgroup.procs").string());
+    ofs << "1042\n";
+  }
+
+  ASSERT_OK_AND_ASSIGN(auto resolver, LegacyCGroupPathResolver::Create(sysfs.string()));
+  EXPECT_EQ(
+      resolver->PodPath(PodQOSClass::kBurstable, kPodID, kContainerID, ContainerType::kContainerd),
+      (sysfs / "cgroup" / "kubepods.slice" / "kubepods-burstable.slice" /
+       "kubepods-burstable-pod01234567_cccc_dddd_eeee_ffff000011112222.slice" /
+       ("cri-containerd-" + std::string(kContainerID) + ".scope") / "cgroup.procs")
+          .string());
+
+  // When system.slice/containerd.service genuinely contains kubepods* entries, scheme #3 still
+  // wins.
+  std::filesystem::create_directories(
+      standalone_containerd /
+      "kubepods-besteffort-pod1544eb37_e4f7_49eb_8cc4_3d01c41be77b.slice:cri-containerd:deadbeef");
+  ASSERT_OK_AND_ASSIGN(auto resolver_scheme3, LegacyCGroupPathResolver::Create(sysfs.string()));
+  EXPECT_EQ(
+      resolver_scheme3->PodPath(PodQOSClass::kBurstable, kPodID, kContainerID,
+                                ContainerType::kContainerd),
+      (standalone_containerd /
+       ("kubepods-burstable-pod01234567_cccc_dddd_eeee_ffff000011112222.slice:cri-containerd:" +
+        std::string(kContainerID)) /
+       "cgroup.procs")
+          .string());
+  FLAGS_test_only_force_cgroup2_mode = false;
+}
+
 }  // namespace md
 }  // namespace px

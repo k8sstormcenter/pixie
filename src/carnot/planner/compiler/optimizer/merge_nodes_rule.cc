@@ -291,9 +291,9 @@ StatusOr<OperatorIR*> MergeNodesRule::MergeOps(IR* graph,
     auto base_src = static_cast<MemorySourceIR*>(base_op);
     PX_ASSIGN_OR_RETURN(auto new_src, graph->CopyNode(base_src));
     DCHECK(base_src->column_index_map_set());
-    bool any_select_all = std::any_of(
-        operators_to_merge.begin(), operators_to_merge.end(),
-        [](OperatorIR* op) { return static_cast<MemorySourceIR*>(op)->select_all(); });
+    bool any_select_all =
+        std::any_of(operators_to_merge.begin(), operators_to_merge.end(),
+                    [](OperatorIR* op) { return static_cast<MemorySourceIR*>(op)->select_all(); });
     if (any_select_all) {
       new_src->SetColumnNames({});
     } else {

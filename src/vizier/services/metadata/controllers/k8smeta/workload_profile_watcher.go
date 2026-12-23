@@ -291,8 +291,15 @@ func matchesExcludedRole(role string, excludeCSV string) bool {
 	return false
 }
 
+func lookupMeta(labels, annotations map[string]string, key string) string {
+	if v := lookupMetaByKeyOrSuffix(labels, key); v != "" {
+		return v
+	}
+	return lookupMetaByKeyOrSuffix(annotations, key)
+}
+
 // ShouldIncludeWorkloadProfile returns true if a custom resource represents a User-managed profile
-// or an authored host fragment while excluding roles listed in cfg.ExcludeRole.
+// or an authored fragment while excluding roles listed in cfg.ExcludeRole.
 func ShouldIncludeWorkloadProfile(
 	obj *unstructured.Unstructured,
 	cfg WorkloadProfileWatcherConfig,
@@ -301,11 +308,11 @@ func ShouldIncludeWorkloadProfile(
 		return false
 	}
 	labels := obj.GetLabels()
-	if lookupMetaByKeyOrSuffix(labels, "ignore") == "true" {
+	annotations := obj.GetAnnotations()
+	if lookupMeta(labels, annotations, "ignore") == "true" {
 		return false
 	}
-	annotations := obj.GetAnnotations()
-	if lookupMetaByKeyOrSuffix(annotations, "managed-by") == "User" {
+	if strings.EqualFold(lookupMeta(labels, annotations, "managed-by"), "User") {
 		return true
 	}
 
@@ -313,27 +320,39 @@ func ShouldIncludeWorkloadProfile(
 	if roleKey == "" {
 		roleKey = "profile-role"
 	}
-	role := lookupMetaByKeyOrSuffix(labels, roleKey)
-	if role == "" {
-		role = lookupMetaByKeyOrSuffix(annotations, roleKey)
-	}
+	role := lookupMeta(labels, annotations, roleKey)
 	if matchesExcludedRole(role, cfg.ExcludeRole) {
 		return false
 	}
 
 	subject, _, _ := unstructured.NestedString(obj.Object, "subject")
-	isHost := subject == "host" || lookupMetaByKeyOrSuffix(labels, "subject-type") == "host"
-	hasHostMeta := lookupMetaByKeyOrSuffix(labels, "host-fragment") != "" ||
-		lookupMetaByKeyOrSuffix(labels, "fragment-class") != "" ||
-		lookupMetaByKeyOrSuffix(annotations, "status") == ""
+	statusEmpty := lookupMeta(labels, annotations, "status") == ""
+	cname := lookupMeta(labels, annotations, "workload-container-name")
+	if cname == "" {
+		cname = lookupMeta(labels, annotations, "container-name")
+	}
+	isHost := subject == "host" ||
+		lookupMeta(labels, annotations, "subject") == "host" ||
+		lookupMeta(labels, annotations, "subject-type") == "host" ||
+		lookupMeta(labels, annotations, "workload-kind") == "Node" ||
+		lookupMeta(labels, annotations, "host-fragment") != "" ||
+		strings.HasPrefix(cname, "host-")
+	hasHostMeta := lookupMeta(labels, annotations, "host-fragment") != "" ||
+		lookupMeta(labels, annotations, "fragment-type") != "" ||
+		lookupMeta(labels, annotations, "fragment-class") != "" ||
+		statusEmpty
 	if isHost && hasHostMeta {
 		return true
 	}
 
+	if statusEmpty && (lookupMeta(labels, annotations, "fragment-type") != "" ||
+		lookupMeta(labels, annotations, "fragment-class") != "" ||
+		lookupMeta(labels, annotations, "bundle") != "") {
+		return true
+	}
+
 	if cfg.BindingKey != "" {
-		hasBinding := lookupMetaByKeyOrSuffix(labels, cfg.BindingKey) != "" ||
-			lookupMetaByKeyOrSuffix(annotations, cfg.BindingKey) != ""
-		if hasBinding && lookupMetaByKeyOrSuffix(annotations, "status") == "" {
+		if lookupMeta(labels, annotations, cfg.BindingKey) != "" && statusEmpty {
 			return true
 		}
 	}

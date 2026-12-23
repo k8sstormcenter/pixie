@@ -23,9 +23,12 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <absl/strings/str_cat.h>
+#include <absl/strings/str_join.h>
+#include <absl/strings/str_split.h>
 #include <absl/strings/substitute.h>
 
 #include "src/common/testing/testing.h"
@@ -217,6 +220,22 @@ TEST(WorkloadProfileStoreTest, ParsesUserAndHostProfilesAndSupportsCustomTableNa
   EXPECT_EQ(parsed.profile.ecosystems, "debian,c");
   EXPECT_EQ(parsed.profile.suspicious_subtracted, 2);
   EXPECT_EQ(parsed.profile.subtract_summary, "shell-spawn:exec:/*/sh;net-tool:exec:/*/curl");
+  EXPECT_EQ(parsed.profile.container_name, "server");
+  EXPECT_EQ(parsed.profile.fragment_type, "container");
+  EXPECT_EQ(parsed.profile.fragment_class, "base");
+  EXPECT_EQ(parsed.profile.bundle, "web-frontend");
+  ASSERT_FALSE(parsed.rules.empty());
+  EXPECT_EQ(parsed.rules[0].container_name, "server");
+  EXPECT_EQ(parsed.rules[0].fragment_type, "container");
+  EXPECT_EQ(parsed.rules[0].fragment_class, "base");
+  EXPECT_EQ(parsed.rules[0].bundle, "web-frontend");
+
+  ASSERT_OK_AND_ASSIGN(auto parsed_host, WorkloadProfileStore::ParseRuntimeProfileJSON(
+                                             kSyntheticHostFragmentJSON, 1, cfg));
+  EXPECT_EQ(parsed_host.profile.fragment_type, "kernel");
+  EXPECT_EQ(parsed_host.profile.fragment_class, "base");
+  EXPECT_EQ(parsed_host.profile.bundle, "kernel-worker-1");
+  EXPECT_EQ(parsed_host.profile.container_name, "");
 
   // Delete removes profile and atomically replaces snapshot without leaking old rows.
   ASSERT_OK(store.DeleteProfile("kube-system", "node-worker-kernel"));
@@ -357,6 +376,65 @@ TEST(WorkloadProfileStoreTest, DeltaBeforeSnapshotDoesNotCompleteInitialSync) {
 
   EXPECT_TRUE(store.initial_sync_complete());
   EXPECT_EQ(store.profiles_loaded(), 2U);
+}
+
+TEST(WorkloadProfileStoreTest, OrthogonalFragmentTaxonomyCanonical12Cases) {
+  WorkloadProfileStoreConfig cfg;
+  auto csv_to_json = [](std::string_view csv) {
+    std::vector<std::string> parts;
+    for (std::string_view entry : absl::StrSplit(csv, ',', absl::SkipEmpty())) {
+      std::vector<std::string_view> kv = absl::StrSplit(entry, absl::MaxSplits('=', 1));
+      if (kv.size() == 2) {
+        parts.push_back(absl::Substitute(R"("p.io/$0":"$1")", kv[0], kv[1]));
+      }
+    }
+    return absl::StrCat("{", absl::StrJoin(parts, ","), "}");
+  };
+  auto check_case = [&](std::string_view name, std::string_view lb_csv, std::string_view ann_csv,
+                        std::string_view want_type, std::string_view want_class,
+                        std::string_view want_bundle) {
+    SCOPED_TRACE(name);
+    std::string json = absl::Substitute(
+        R"({"metadata":{"name":"$0","namespace":"apps","labels":$1,"annotations":$2},"spec":{}})",
+        name, csv_to_json(lb_csv), csv_to_json(ann_csv));
+    ASSERT_OK_AND_ASSIGN(auto p, WorkloadProfileStore::ParseRuntimeProfileJSON(json, 1, cfg));
+    EXPECT_EQ(p.profile.fragment_type, want_type);
+    EXPECT_EQ(p.profile.fragment_class, want_class);
+    EXPECT_EQ(p.profile.bundle, want_bundle);
+  };
+
+  check_case("host-kernel-base",
+             "fragment-type=container,fragment-class=overlay,bundle=custom-bundle", "", "container",
+             "overlay", "custom-bundle");
+  check_case("app-foo", "", "fragment-type=runtime,fragment-class=admission,bundle=web-nginx",
+             "runtime", "admission", "web-nginx");
+  check_case("web-admission",
+             "fragment-type=bogus,fragment-class=bound_profile,workload-name=web,"
+             "workload-container-name=nginx,managed-by=User",
+             "", "container", "admission", "web-nginx");
+  check_case("mystery-profile", "managed-by=User", "", "container", "base", "mystery-profile");
+  check_case("checkout-base", "managed-by=User", "", "container", "base", "checkout");
+  check_case("web-overlay",
+             "workload-name=web-deploy,runtime-profile=web-prof,workload-container-name=app,"
+             "managed-by=User",
+             "", "container", "overlay", "web-deploy-app");
+  check_case("app-runtime",
+             "runtime-profile=app,workload-container-name=worker.runtime,fragment-class=runtime,"
+             "managed-by=User",
+             "", "runtime", "base", "app-worker");
+  check_case("runtime-exec", "workload-name=web,workload-container-name=server,managed-by=User", "",
+             "runtime", "overlay", "web-server");
+  check_case("host-kernel_v1",
+             "workload-kind=Node,workload-name=node-1,workload-container-name=host-kernel_ebpf,"
+             "managed-by=User",
+             "", "kernel", "base", "kernel-node-1");
+  check_case("host-runtime-v2", "subject-type=host,host-fragment=runtime,managed-by=User", "",
+             "runtime", "base", "runtime");
+  check_case("host-packages_2026", "workload-kind=Node,workload-name=worker-2,managed-by=User", "",
+             "other", "base", "other-worker-2");
+  check_case("node-extra-overlay",
+             "workload-kind=Node,workload-container-name=host-custom_audit,managed-by=User", "",
+             "other", "overlay", "other");
 }
 
 }  // namespace agent

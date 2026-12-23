@@ -191,7 +191,8 @@ class ExecutionGraph {
 
     // Create ExecNode.
     auto execNode = pool_.Add(new TNode());
-    auto s = execNode->Init(node, output_descriptor, input_descriptors, collect_exec_node_stats_);
+    PX_RETURN_IF_ERROR(
+        execNode->Init(node, output_descriptor, input_descriptors, collect_exec_node_stats_));
 
     AddNode(node.id(), execNode);
 

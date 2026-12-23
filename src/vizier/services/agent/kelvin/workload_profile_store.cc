@@ -398,10 +398,9 @@ std::string_view TrimKnownProfileSuffix(std::string_view name) {
   return name;
 }
 
-std::string ResolveBundle(std::string_view raw_bundle, bool is_host,
-                          std::string_view fragment_type, std::string_view workload_name,
-                          std::string_view binding_val, std::string_view container_name,
-                          std::string_view profile_name) {
+std::string ResolveBundle(std::string_view raw_bundle, bool is_host, std::string_view fragment_type,
+                          std::string_view workload_name, std::string_view binding_val,
+                          std::string_view container_name, std::string_view profile_name) {
   if (!raw_bundle.empty()) {
     return std::string(raw_bundle);
   }
@@ -698,24 +697,12 @@ WorkloadProfileStoreConfig WorkloadProfileStoreConfig::FromEnv() {
 table_store::schema::Relation WorkloadProfileStore::ProfilesRelation() {
   return table_store::schema::Relation(
       {
-          types::DataType::TIME64NS,
-          types::DataType::STRING,
-          types::DataType::STRING,
-          types::DataType::STRING,
-          types::DataType::STRING,
-          types::DataType::STRING,
-          types::DataType::STRING,
-          types::DataType::STRING,
-          types::DataType::STRING,
-          types::DataType::STRING,
-          types::DataType::STRING,
-          types::DataType::STRING,
-          types::DataType::INT64,
-          types::DataType::STRING,
-          types::DataType::INT64,
-          types::DataType::STRING,
-          types::DataType::STRING,
-          types::DataType::STRING,
+          types::DataType::TIME64NS, types::DataType::STRING, types::DataType::STRING,
+          types::DataType::STRING,   types::DataType::STRING, types::DataType::STRING,
+          types::DataType::STRING,   types::DataType::STRING, types::DataType::STRING,
+          types::DataType::STRING,   types::DataType::STRING, types::DataType::STRING,
+          types::DataType::INT64,    types::DataType::STRING, types::DataType::INT64,
+          types::DataType::STRING,   types::DataType::STRING, types::DataType::STRING,
           types::DataType::STRING,
       },
       {
@@ -986,8 +973,8 @@ StatusOr<ParsedWorkloadProfile> WorkloadProfileStore::ParseRuntimeProfileJSON(
   if (subject == "container" && cname.empty() && spec_it != doc.MemberEnd() &&
       spec_it->value.IsObject()) {
     auto c_it = spec_it->value.FindMember("containers");
-    if (c_it != spec_it->value.MemberEnd() && c_it->value.IsArray() &&
-        c_it->value.Size() == 1 && c_it->value[0].IsObject()) {
+    if (c_it != spec_it->value.MemberEnd() && c_it->value.IsArray() && c_it->value.Size() == 1 &&
+        c_it->value[0].IsObject()) {
       cname = GetStringMember(c_it->value[0], "name");
     }
   }

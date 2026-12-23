@@ -50,6 +50,9 @@ namespace agent {
 namespace {
 
 constexpr size_t kBatchChunkRows = 4096;
+constexpr auto kChunkBufferTTL = std::chrono::seconds(60);
+constexpr size_t kMaxPendingChunkKeys = 64;
+constexpr size_t kMaxPendingChunkBytes = 16ULL * 1024ULL * 1024ULL;
 // U+22EF MIDLINE HORIZONTAL ELLIPSIS in UTF-8 (single-segment / single-arg wildcard token).
 constexpr std::string_view kDynamicToken = "\xe2\x8b\xaf";
 constexpr std::string_view kExecArgsWildcard = "\xe2\x8b\xaf\xe2\x8b\xaf";
@@ -933,7 +936,11 @@ Status WorkloadProfileStore::UpsertProfileJSON(std::string_view raw_json) {
 Status WorkloadProfileStore::DeleteProfile(std::string_view ns, std::string_view name) {
   std::string key = absl::StrCat(ns, "/", name);
   auto erased = active_profiles_.erase(key);
-  chunk_buffers_.erase(key);
+  auto cb_it = chunk_buffers_.find(key);
+  if (cb_it != chunk_buffers_.end()) {
+    pending_chunk_bytes_ -= std::min(pending_chunk_bytes_, cb_it->second.total_bytes);
+    chunk_buffers_.erase(cb_it);
+  }
   if (erased == 0) {
     return Status::OK();
   }
@@ -966,6 +973,32 @@ Status WorkloadProfileStore::ApplyCompleteUpsert(const std::string& epoch, const
   return RebuildTables();
 }
 
+void WorkloadProfileStore::PruneChunkBuffers(std::chrono::steady_clock::time_point now) {
+  for (auto it = chunk_buffers_.begin(); it != chunk_buffers_.end();) {
+    if (now - it->second.last_updated > kChunkBufferTTL) {
+      pending_chunk_bytes_ -= std::min(pending_chunk_bytes_, it->second.total_bytes);
+      chunk_buffers_.erase(it++);
+    } else {
+      ++it;
+    }
+  }
+  while (chunk_buffers_.size() > kMaxPendingChunkKeys ||
+         pending_chunk_bytes_ > kMaxPendingChunkBytes) {
+    auto oldest = chunk_buffers_.begin();
+    for (auto it = chunk_buffers_.begin(); it != chunk_buffers_.end(); ++it) {
+      if (it->second.last_updated < oldest->second.last_updated) {
+        oldest = it;
+      }
+    }
+    if (oldest == chunk_buffers_.end()) {
+      pending_chunk_bytes_ = 0;
+      break;
+    }
+    pending_chunk_bytes_ -= std::min(pending_chunk_bytes_, oldest->second.total_bytes);
+    chunk_buffers_.erase(oldest);
+  }
+}
+
 Status WorkloadProfileStore::HandleChunkedUpsert(const std::string& epoch, const std::string& ns,
                                                  const std::string& name, const std::string& rv,
                                                  size_t chunk_idx, size_t chunk_count,
@@ -977,24 +1010,58 @@ Status WorkloadProfileStore::HandleChunkedUpsert(const std::string& epoch, const
   if (chunk_idx >= chunk_count || chunk_count > 512) {
     return error::InvalidArgument("Invalid workload profile chunk parameters.");
   }
+  if (data.size() > kMaxPendingChunkBytes) {
+    return error::ResourceExhausted("Workload profile chunk exceeds pending buffer limit.");
+  }
+
+  auto now = std::chrono::steady_clock::now();
+  PruneChunkBuffers(now);
+
+  // If inserting a new key would exceed kMaxPendingChunkKeys, evict oldest first.
+  auto existing_it = chunk_buffers_.find(key);
+  if (existing_it == chunk_buffers_.end() && chunk_buffers_.size() >= kMaxPendingChunkKeys) {
+    auto oldest = chunk_buffers_.begin();
+    for (auto it = chunk_buffers_.begin(); it != chunk_buffers_.end(); ++it) {
+      if (it->second.last_updated < oldest->second.last_updated) {
+        oldest = it;
+      }
+    }
+    if (oldest != chunk_buffers_.end()) {
+      pending_chunk_bytes_ -= std::min(pending_chunk_bytes_, oldest->second.total_bytes);
+      chunk_buffers_.erase(oldest);
+    }
+  }
 
   auto& buf = chunk_buffers_[key];
   if (buf.chunk_count != chunk_count || buf.rv != rv || buf.epoch != epoch) {
+    pending_chunk_bytes_ -= std::min(pending_chunk_bytes_, buf.total_bytes);
     buf.epoch = epoch;
     buf.rv = rv;
     buf.chunk_count = chunk_count;
     buf.received = 0;
+    buf.total_bytes = 0;
     buf.chunks.assign(chunk_count, "");
   }
   if (buf.chunks[chunk_idx].empty()) {
     ++buf.received;
+  } else {
+    size_t old_sz = buf.chunks[chunk_idx].size();
+    buf.total_bytes -= std::min(buf.total_bytes, old_sz);
+    pending_chunk_bytes_ -= std::min(pending_chunk_bytes_, old_sz);
   }
   buf.chunks[chunk_idx].assign(data.data(), data.size());
+  buf.total_bytes += data.size();
+  pending_chunk_bytes_ += data.size();
+  buf.last_updated = now;
 
   if (buf.received == chunk_count) {
     std::string combined = absl::StrJoin(buf.chunks, "");
+    pending_chunk_bytes_ -= std::min(pending_chunk_bytes_, buf.total_bytes);
     chunk_buffers_.erase(key);
     return ApplyCompleteUpsert(epoch, key, combined);
+  }
+  if (pending_chunk_bytes_ > kMaxPendingChunkBytes) {
+    PruneChunkBuffers(now);
   }
   return Status::OK();
 }
@@ -1010,9 +1077,12 @@ Status WorkloadProfileStore::HandleSyncEnvelope(std::string_view envelope_json) 
     pending_epoch_ = GetStringMember(doc, "epoch");
     staging_profiles_.clear();
     chunk_buffers_.clear();
+    pending_chunk_bytes_ = 0;
     return Status::OK();
   }
   if (type == "snapshot_end") {
+    chunk_buffers_.clear();
+    pending_chunk_bytes_ = 0;
     std::string epoch = GetStringMember(doc, "epoch");
     if (!pending_epoch_.empty() && epoch == pending_epoch_) {
       active_profiles_ = std::move(staging_profiles_);
@@ -1254,11 +1324,17 @@ Status WorkloadProfileStore::RebuildTables() {
   PX_RETURN_IF_ERROR(build_tables(admitted, &prof_table, &rules_table, &rule_count));
 
   // Enforce strict actual Arrow byte cap in case Arrow buffer alignment exceeded the estimate.
+  // Evict enough trailing profiles in a single pass before rebuilding the Arrow tables.
   size_t actual_bytes =
       static_cast<size_t>(prof_table->GetTableStats().bytes + rules_table->GetTableStats().bytes);
   while (actual_bytes > config_.max_arrow_bytes && !admitted.empty()) {
-    admitted.pop_back();
-    ++rejected_now;
+    size_t excess = actual_bytes - config_.max_arrow_bytes;
+    size_t evicted_est = 0;
+    while (!admitted.empty() && evicted_est < excess) {
+      evicted_est += admitted.back()->estimated_arrow_bytes;
+      admitted.pop_back();
+      ++rejected_now;
+    }
     PX_RETURN_IF_ERROR(build_tables(admitted, &prof_table, &rules_table, &rule_count));
     actual_bytes =
         static_cast<size_t>(prof_table->GetTableStats().bytes + rules_table->GetTableStats().bytes);

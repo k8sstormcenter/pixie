@@ -26,6 +26,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <list>
 #include <memory>
 #include <string>
@@ -55,20 +56,43 @@ constexpr std::string_view kDynamicToken = "\xe2\x8b\xaf";
 constexpr std::string_view kExecArgsWildcard = "\xe2\x8b\xaf\xe2\x8b\xaf";
 
 struct CompiledRegexEntry {
-  std::shared_ptr<const re2::RE2> re;
+  std::unique_ptr<const re2::RE2> re;
   bool valid = false;
+};
+
+struct RegexCacheKey {
+  char mode = 0;
+  std::string pattern;
+};
+
+struct RegexCacheKeyView {
+  char mode = 0;
+  std::string_view pattern;
+
+  bool operator==(const RegexCacheKeyView& other) const {
+    return mode == other.mode && pattern == other.pattern;
+  }
+};
+
+struct RegexCacheKeyViewHash {
+  size_t operator()(const RegexCacheKeyView& k) const {
+    size_t h = std::hash<std::string_view>{}(k.pattern);
+    h ^= static_cast<size_t>(static_cast<unsigned char>(k.mode)) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    return h;
+  }
 };
 
 class ThreadLocalRegexLRU {
  public:
   explicit ThreadLocalRegexLRU(size_t capacity) : capacity_(capacity) {}
 
-  CompiledRegexEntry GetOrCompile(const std::string& cache_key, std::string_view raw_unanchored,
-                                  const std::string& anchored_pattern) {
-    auto it = map_.find(cache_key);
+  template <typename BuildPatternsFn>
+  const re2::RE2* GetOrCompile(char mode, std::string_view pattern, BuildPatternsFn&& build_fn) {
+    RegexCacheKeyView key_view{mode, pattern};
+    auto it = map_.find(key_view);
     if (it != map_.end()) {
       lru_.splice(lru_.begin(), lru_, it->second);
-      return it->second->second;
+      return it->second->second.valid ? it->second->second.re.get() : nullptr;
     }
 
     ++compile_count_;
@@ -77,45 +101,51 @@ class ThreadLocalRegexLRU {
     opts.set_dot_nl(false);
     opts.set_max_mem(8 << 20);
 
+    std::string raw_unanchored;
+    std::string anchored_pattern;
+    build_fn(&raw_unanchored, &anchored_pattern);
+
     CompiledRegexEntry entry;
     if (!raw_unanchored.empty()) {
       // Compile unanchored expression first so unbalanced parens such as "a)|(b"
       // cannot break out of the outer \A(?:...)\z anchor wrapper.
       re2::RE2 raw_check(re2::StringPiece(raw_unanchored.data(), raw_unanchored.size()), opts);
       if (!raw_check.ok()) {
-        Insert(cache_key, entry);
-        return entry;
+        return Insert(mode, pattern, std::move(entry));
       }
     }
 
-    auto compiled = std::make_shared<re2::RE2>(
+    auto compiled = std::make_unique<re2::RE2>(
         re2::StringPiece(anchored_pattern.data(), anchored_pattern.size()), opts);
     if (compiled->ok()) {
       entry.re = std::move(compiled);
       entry.valid = true;
     }
-    Insert(cache_key, entry);
-    return entry;
+    return Insert(mode, pattern, std::move(entry));
   }
 
   size_t compile_count() const { return compile_count_; }
 
  private:
-  using ListItem = std::pair<std::string, CompiledRegexEntry>;
+  using ListItem = std::pair<RegexCacheKey, CompiledRegexEntry>;
 
-  void Insert(const std::string& key, const CompiledRegexEntry& entry) {
+  const re2::RE2* Insert(char mode, std::string_view pattern, CompiledRegexEntry entry) {
     if (lru_.size() >= capacity_) {
-      map_.erase(lru_.back().first);
+      const auto& back_key = lru_.back().first;
+      map_.erase(RegexCacheKeyView{back_key.mode, back_key.pattern});
       lru_.pop_back();
     }
-    lru_.emplace_front(key, entry);
-    map_[lru_.front().first] = lru_.begin();
+    RegexCacheKey owned_key{mode, std::string(pattern)};
+    lru_.emplace_front(std::move(owned_key), std::move(entry));
+    const auto& front_key = lru_.front().first;
+    map_.emplace(RegexCacheKeyView{front_key.mode, front_key.pattern}, lru_.begin());
+    return lru_.front().second.valid ? lru_.front().second.re.get() : nullptr;
   }
 
   size_t capacity_;
   size_t compile_count_ = 0;
   std::list<ListItem> lru_;
-  absl::flat_hash_map<std::string, std::list<ListItem>::iterator> map_;
+  absl::flat_hash_map<RegexCacheKeyView, std::list<ListItem>::iterator, RegexCacheKeyViewHash> map_;
 };
 
 ThreadLocalRegexLRU& GetRegexCache() {
@@ -260,13 +290,15 @@ bool MatchProfilePath(std::string_view pattern, std::string_view live_path, bool
   if (exact_only || !ContainsWildcardTokens(pattern)) {
     return TrimTrailingSlashesKeepRoot(pattern) == norm_live;
   }
-  std::string cache_key = absl::StrCat("P:", pattern);
-  std::string anchored = BuildPathAnchoredRegex(pattern);
-  auto entry = GetRegexCache().GetOrCompile(cache_key, "", anchored);
-  if (!entry.valid) {
+  const re2::RE2* re = GetRegexCache().GetOrCompile(
+      'P', pattern, [pattern](std::string* raw_unanchored, std::string* anchored) {
+        raw_unanchored->clear();
+        *anchored = BuildPathAnchoredRegex(pattern);
+      });
+  if (re == nullptr) {
     return false;
   }
-  return re2::RE2::FullMatch(re2::StringPiece(norm_live.data(), norm_live.size()), *entry.re);
+  return re2::RE2::FullMatch(re2::StringPiece(norm_live.data(), norm_live.size()), *re);
 }
 
 // Maps unescaped literal spaces in an args expression to \x00 argument boundaries,
@@ -400,32 +432,34 @@ bool MatchExecArgsRegex(std::string_view args_expr, std::string_view live_args) 
   if (args_expr.size() > kMaxPatternBytes) {
     return false;
   }
-  std::string boundary_expr = MapBoundarySpacesToNullEscape(args_expr);
-  std::string anchored = absl::StrCat(R"(\A(?:)", boundary_expr, R"()\z)");
-  std::string cache_key = absl::StrCat("A:", args_expr);
-  auto entry = GetRegexCache().GetOrCompile(cache_key, boundary_expr, anchored);
-  if (!entry.valid) {
+  const re2::RE2* re = GetRegexCache().GetOrCompile(
+      'A', args_expr, [args_expr](std::string* raw_unanchored, std::string* anchored) {
+        *raw_unanchored = MapBoundarySpacesToNullEscape(args_expr);
+        *anchored = absl::StrCat(R"(\A(?:)", *raw_unanchored, R"()\z)");
+      });
+  if (re == nullptr) {
     return false;
   }
 
   NormalizedLiveArgs norm = NormalizeLiveArgs(live_args);
   if (re2::RE2::FullMatch(re2::StringPiece(norm.null_delimited.data(), norm.null_delimited.size()),
-                          *entry.re)) {
+                          *re)) {
     return true;
   }
 
   // When live_args has no explicit NUL/JSON boundaries (e.g. single arg with space or flattened
   // /proc/pid/cmdline) and the pattern explicitly uses \x20, check raw and space-flattened forms.
   if (!norm.explicit_boundaries && args_expr.find(R"(\x20)") != std::string_view::npos) {
-    if (re2::RE2::FullMatch(re2::StringPiece(live_args.data(), live_args.size()), *entry.re)) {
+    if (re2::RE2::FullMatch(re2::StringPiece(live_args.data(), live_args.size()), *re)) {
       return true;
     }
-    std::string flat_expr = MapBoundaryAndHex20ToSpace(args_expr);
-    std::string flat_anchored = absl::StrCat(R"(\A(?:)", flat_expr, R"()\z)");
-    std::string flat_key = absl::StrCat("AF:", args_expr);
-    auto flat_entry = GetRegexCache().GetOrCompile(flat_key, flat_expr, flat_anchored);
-    if (flat_entry.valid &&
-        re2::RE2::FullMatch(re2::StringPiece(live_args.data(), live_args.size()), *flat_entry.re)) {
+    const re2::RE2* flat_re = GetRegexCache().GetOrCompile(
+        'F', args_expr, [args_expr](std::string* raw_unanchored, std::string* anchored) {
+          *raw_unanchored = MapBoundaryAndHex20ToSpace(args_expr);
+          *anchored = absl::StrCat(R"(\A(?:)", *raw_unanchored, R"()\z)");
+        });
+    if (flat_re != nullptr &&
+        re2::RE2::FullMatch(re2::StringPiece(live_args.data(), live_args.size()), *flat_re)) {
       return true;
     }
   }
@@ -580,13 +614,15 @@ bool MatchAnchoredGenericRegex(std::string_view pattern, std::string_view input)
   if (pattern.size() > kMaxPatternBytes) {
     return false;
   }
-  std::string anchored = absl::StrCat(R"(\A(?:)", pattern, R"()\z)");
-  std::string cache_key = absl::StrCat("G:", pattern);
-  auto entry = GetRegexCache().GetOrCompile(cache_key, pattern, anchored);
-  if (!entry.valid) {
+  const re2::RE2* re = GetRegexCache().GetOrCompile(
+      'G', pattern, [pattern](std::string* raw_unanchored, std::string* anchored) {
+        raw_unanchored->assign(pattern.data(), pattern.size());
+        *anchored = absl::StrCat(R"(\A(?:)", pattern, R"()\z)");
+      });
+  if (re == nullptr) {
     return false;
   }
-  return re2::RE2::FullMatch(re2::StringPiece(input.data(), input.size()), *entry.re);
+  return re2::RE2::FullMatch(re2::StringPiece(input.data(), input.size()), *re);
 }
 
 bool IsValidMatchMode(std::string_view mode) {

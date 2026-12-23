@@ -59,13 +59,14 @@ const (
 
 // WorkloadProfileWatcherConfig configures the optional Kubernetes custom resource watched for workload profiles.
 type WorkloadProfileWatcherConfig struct {
-	Group          string
-	Version        string
-	Resource       string
-	RoleAnnotation string
-	ExcludeRole    string
-	BindingKey     string
-	ChunkSize      int
+	Group             string
+	Version           string
+	Resource          string
+	RoleAnnotation    string
+	ExcludeRole       string
+	BindingKey        string
+	ChunkSize         int
+	RetryTransientErr time.Duration
 }
 
 // WorkloadProfileConfigFromEnv builds a WorkloadProfileWatcherConfig from PL_WORKLOAD_PROFILE_* environment variables.
@@ -134,6 +135,7 @@ type WorkloadProfileWatcher struct {
 	cfg        WorkloadProfileWatcherConfig
 
 	mu       sync.RWMutex
+	pubMu    sync.Mutex
 	cache    map[string]cachedWorkloadProfile
 	synced   bool
 	epochSeq atomic.Uint64
@@ -191,6 +193,9 @@ func NewWorkloadProfileWatcherWithConfig(
 	}
 	if cfg.ChunkSize <= 0 {
 		cfg.ChunkSize = WorkloadProfileMaxChunkBytes
+	}
+	if cfg.RetryTransientErr <= 0 {
+		cfg.RetryTransientErr = profileRetryTransientErr
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -411,8 +416,15 @@ func (w *WorkloadProfileWatcher) fetchFullProfile(
 	return w.dynClient.Resource(gvr).Get(ctx, name, metav1.GetOptions{})
 }
 
+func (w *WorkloadProfileWatcher) retryTransientDelay() time.Duration {
+	if w.cfg.RetryTransientErr > 0 {
+		return w.cfg.RetryTransientErr
+	}
+	return profileRetryTransientErr
+}
+
 func (w *WorkloadProfileWatcher) listAndWatchCycle(ctx context.Context) time.Duration {
-	seenKeys := make(map[string]bool)
+	nextCache := make(map[string]cachedWorkloadProfile)
 	var watchTargets []struct {
 		ns string
 		rv string
@@ -424,17 +436,30 @@ func (w *WorkloadProfileWatcher) listAndWatchCycle(ctx context.Context) time.Dur
 		}
 		listObj, err := w.resourceForNamespace(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-				log.WithError(err).Debug("Workload profile API not available; snapshot empty")
+			if apierrors.IsForbidden(err) {
+				log.WithError(err).Warn("Workload profile API forbidden (check metadata RBAC); snapshot empty")
+				w.pubMu.Lock()
 				w.mu.Lock()
 				w.cache = make(map[string]cachedWorkloadProfile)
 				w.synced = true
 				w.mu.Unlock()
-				w.broadcastSnapshot()
+				w.broadcastSnapshotLocked()
+				w.pubMu.Unlock()
+				return profileRetryMissingCRD
+			}
+			if apierrors.IsNotFound(err) {
+				log.WithError(err).Debug("Workload profile API not available; snapshot empty")
+				w.pubMu.Lock()
+				w.mu.Lock()
+				w.cache = make(map[string]cachedWorkloadProfile)
+				w.synced = true
+				w.mu.Unlock()
+				w.broadcastSnapshotLocked()
+				w.pubMu.Unlock()
 				return profileRetryMissingCRD
 			}
 			log.WithError(err).Warn("Failed to list workload profiles; will retry")
-			return profileRetryTransientErr
+			return w.retryTransientDelay()
 		}
 
 		watchTargets = append(watchTargets, struct {
@@ -456,12 +481,12 @@ func (w *WorkloadProfileWatcher) listAndWatchCycle(ctx context.Context) time.Dur
 				continue
 			}
 			key := itemNs + "/" + itemName
-			seenKeys[key] = true
 
 			w.mu.RLock()
 			existing, ok := w.cache[key]
 			w.mu.RUnlock()
 			if ok && existing.rv != "" && existing.rv == item.GetResourceVersion() {
+				nextCache[key] = existing
 				continue
 			}
 
@@ -469,44 +494,37 @@ func (w *WorkloadProfileWatcher) listAndWatchCycle(ctx context.Context) time.Dur
 			fullObj, getErr := w.fetchFullProfile(ctx, itemNs, itemName)
 			if getErr != nil {
 				if apierrors.IsNotFound(getErr) {
-					delete(seenKeys, key)
 					continue
 				}
-				log.WithError(getErr).WithField("profile", key).Warn("Failed to GET workload profile")
-				continue
+				log.WithError(getErr).WithField("profile", key).Warn("Failed to GET workload profile during list; will retry")
+				return w.retryTransientDelay()
 			}
 			if !ShouldIncludeWorkloadProfile(fullObj, w.cfg) {
-				delete(seenKeys, key)
 				continue
 			}
 			rawBytes, marshalErr := fullObj.MarshalJSON()
 			if marshalErr != nil {
 				continue
 			}
-			w.mu.Lock()
-			w.cache[key] = cachedWorkloadProfile{
+			nextCache[key] = cachedWorkloadProfile{
 				ns:      itemNs,
 				name:    itemName,
 				rv:      fullObj.GetResourceVersion(),
 				rawJSON: string(rawBytes),
 			}
-			w.mu.Unlock()
 		}
 	}
 
+	w.pubMu.Lock()
 	w.mu.Lock()
-	for k := range w.cache {
-		if !seenKeys[k] {
-			delete(w.cache, k)
-		}
-	}
+	w.cache = nextCache
 	w.synced = true
 	w.mu.Unlock()
-
-	w.broadcastSnapshot()
+	w.broadcastSnapshotLocked()
+	w.pubMu.Unlock()
 
 	if len(watchTargets) == 0 {
-		return profileRetryTransientErr
+		return w.retryTransientDelay()
 	}
 
 	watchCtx, cancelWatch := context.WithCancel(ctx)
@@ -522,7 +540,7 @@ func (w *WorkloadProfileWatcher) listAndWatchCycle(ctx context.Context) time.Dur
 		if err != nil {
 			cancelWatch()
 			watchWg.Wait()
-			return profileRetryTransientErr
+			return w.retryTransientDelay()
 		}
 		watchWg.Add(1)
 		go func(wt watch.Interface) {
@@ -581,107 +599,92 @@ func (w *WorkloadProfileWatcher) listAndWatchCycle(ctx context.Context) time.Dur
 				<-doneCh
 				return time.Second
 			}
-			w.handleWatchEvent(ctx, ev)
+			if !w.handleWatchEvent(ctx, ev) {
+				cancelWatch()
+				<-doneCh
+				return w.retryTransientDelay()
+			}
 		}
 	}
 }
 
-func (w *WorkloadProfileWatcher) handleWatchEvent(ctx context.Context, ev watch.Event) {
+func (w *WorkloadProfileWatcher) deleteAndPublishLocked(key string, ns string, name string) {
+	w.mu.Lock()
+	_, existed := w.cache[key]
+	delete(w.cache, key)
+	w.mu.Unlock()
+	if existed {
+		w.publishEnvelope(workloadProfileSyncEnvelope{
+			Type:       "delete",
+			Ns:         ns,
+			Name:       name,
+			ChunkCount: 1,
+		})
+	}
+}
+
+func (w *WorkloadProfileWatcher) handleWatchEvent(ctx context.Context, ev watch.Event) bool {
 	if ev.Type == watch.Bookmark {
-		return
+		return true
 	}
 	uObj, ok := ev.Object.(*unstructured.Unstructured)
 	if !ok || uObj == nil {
-		return
+		return true
 	}
 	ns := uObj.GetNamespace()
 	name := uObj.GetName()
 	if name == "" {
-		return
+		return true
 	}
 	key := ns + "/" + name
 
 	if ev.Type == watch.Deleted {
-		w.mu.Lock()
-		_, existed := w.cache[key]
-		delete(w.cache, key)
-		w.mu.Unlock()
-		if existed {
-			w.publishEnvelope(workloadProfileSyncEnvelope{
-				Type:       "delete",
-				Ns:         ns,
-				Name:       name,
-				ChunkCount: 1,
-			})
-		}
-		return
+		w.pubMu.Lock()
+		w.deleteAndPublishLocked(key, ns, name)
+		w.pubMu.Unlock()
+		return true
 	}
 
 	if ev.Type != watch.Added && ev.Type != watch.Modified {
-		return
+		return true
 	}
 
 	if !ShouldIncludeWorkloadProfile(uObj, w.cfg) {
-		w.mu.Lock()
-		_, existed := w.cache[key]
-		delete(w.cache, key)
-		w.mu.Unlock()
-		if existed {
-			w.publishEnvelope(workloadProfileSyncEnvelope{
-				Type:       "delete",
-				Ns:         ns,
-				Name:       name,
-				ChunkCount: 1,
-			})
-		}
-		return
+		w.pubMu.Lock()
+		w.deleteAndPublishLocked(key, ns, name)
+		w.pubMu.Unlock()
+		return true
 	}
 
 	w.mu.RLock()
 	prev, exists := w.cache[key]
 	w.mu.RUnlock()
 	if exists && prev.rv != "" && prev.rv == uObj.GetResourceVersion() {
-		return
+		return true
 	}
 
 	// Always issue an individual GET by namespace/name when resourceVersion changes.
 	fullObj, err := w.fetchFullProfile(ctx, ns, name)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			w.mu.Lock()
-			_, existed := w.cache[key]
-			delete(w.cache, key)
-			w.mu.Unlock()
-			if existed {
-				w.publishEnvelope(workloadProfileSyncEnvelope{
-					Type:       "delete",
-					Ns:         ns,
-					Name:       name,
-					ChunkCount: 1,
-				})
-			}
+			w.pubMu.Lock()
+			w.deleteAndPublishLocked(key, ns, name)
+			w.pubMu.Unlock()
+			return true
 		}
-		return
+		log.WithError(err).WithField("profile", key).Warn("Failed to GET workload profile on watch event; restarting watch cycle")
+		return false
 	}
 	if !ShouldIncludeWorkloadProfile(fullObj, w.cfg) {
-		w.mu.Lock()
-		_, existed := w.cache[key]
-		delete(w.cache, key)
-		w.mu.Unlock()
-		if existed {
-			w.publishEnvelope(workloadProfileSyncEnvelope{
-				Type:       "delete",
-				Ns:         ns,
-				Name:       name,
-				ChunkCount: 1,
-			})
-		}
-		return
+		w.pubMu.Lock()
+		w.deleteAndPublishLocked(key, ns, name)
+		w.pubMu.Unlock()
+		return true
 	}
 
 	rawBytes, err := fullObj.MarshalJSON()
 	if err != nil {
-		return
+		return true
 	}
 	entry := cachedWorkloadProfile{
 		ns:      ns,
@@ -689,13 +692,25 @@ func (w *WorkloadProfileWatcher) handleWatchEvent(ctx context.Context, ev watch.
 		rv:      fullObj.GetResourceVersion(),
 		rawJSON: string(rawBytes),
 	}
+	w.pubMu.Lock()
 	w.mu.Lock()
 	w.cache[key] = entry
 	w.mu.Unlock()
 	w.publishProfileUpsert("", entry)
+	w.pubMu.Unlock()
+	return true
 }
 
 func (w *WorkloadProfileWatcher) broadcastSnapshot() {
+	if !w.leaderActive() || w.nc == nil {
+		return
+	}
+	w.pubMu.Lock()
+	defer w.pubMu.Unlock()
+	w.broadcastSnapshotLocked()
+}
+
+func (w *WorkloadProfileWatcher) broadcastSnapshotLocked() {
 	if !w.leaderActive() || w.nc == nil {
 		return
 	}

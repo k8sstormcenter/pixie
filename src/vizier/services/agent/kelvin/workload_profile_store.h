@@ -32,6 +32,7 @@
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
+#include <absl/container/flat_hash_set.h>
 
 #include "src/common/base/base.h"
 #include "src/table_store/schema/relation.h"
@@ -171,6 +172,7 @@ class WorkloadProfileStore {
   std::string pending_epoch_;
   std::map<std::string, ParsedWorkloadProfile> staging_profiles_;
   absl::flat_hash_map<std::string, ChunkBuffer> chunk_buffers_;
+  absl::flat_hash_set<std::string> cap_rejected_keys_;
   size_t pending_chunk_bytes_ = 0;
 
   bool initial_sync_complete_ = false;

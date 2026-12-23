@@ -291,6 +291,72 @@ TEST(WorkloadProfileStoreTest, ChunkedSnapshotSyncAndHardMemoryCap) {
   EXPECT_EQ(store.profiles_loaded(), 1U);
   EXPECT_EQ(store.profiles_rejected(), 1U);
   EXPECT_LE(store.current_arrow_bytes(), cfg.max_arrow_bytes);
+
+  // Subsequent rebuild for another small profile preserves the cap-rejected count until deleted.
+  std::string second_host = absl::Substitute(
+      R"({"apiVersion":"profiles.example.io/v1beta1","kind":"RuntimeProfile",)"
+      R"("subject":"host","metadata":{"name":"node-worker-net","namespace":"kube-system",)"
+      R"("resourceVersion":"1","labels":{"profiles.example.io/host-fragment":"net",)"
+      R"("profiles.example.io/subject-type":"host"}},"spec":{"syscalls":["socket"]}})");
+  ASSERT_OK(store.UpsertProfileJSON(second_host));
+  EXPECT_EQ(store.profiles_loaded(), 2U);
+  EXPECT_EQ(store.profiles_rejected(), 1U);
+
+  // Deleting the cap-rejected profile clears its rejected entry.
+  ASSERT_OK(store.DeleteProfile("default", "unbound-big"));
+  EXPECT_EQ(store.profiles_rejected(), 0U);
+}
+
+TEST(WorkloadProfileStoreTest, DeltaBeforeSnapshotDoesNotCompleteInitialSync) {
+  table_store::TableStore ts;
+  RelationInfoManager rel_mgr;
+  prometheus::Registry registry;
+
+  WorkloadProfileStore store(&ts, &rel_mgr, &registry);
+  ASSERT_OK(store.Init());
+  EXPECT_FALSE(store.initial_sync_complete());
+
+  auto escape_json = [](std::string_view s) {
+    std::string out;
+    for (char c : s) {
+      if (c == '"') {
+        out.append(R"(\")");
+      } else if (c == '\\') {
+        out.append(R"(\\)");
+      } else if (c == '\n') {
+        out.append(R"(\n)");
+      } else {
+        out.push_back(c);
+      }
+    }
+    return out;
+  };
+
+  // A watch delta arriving before any full snapshot must NOT mark initial_sync_complete,
+  // so Kelvin continues requesting a full snapshot resync from metadata.
+  std::string delta_env = absl::Substitute(
+      R"({"type":"upsert","ns":"kube-system","name":"node-worker-kernel",)"
+      R"("rv":"3","chunk_idx":0,"chunk_count":1,"data":"$0"})",
+      escape_json(kSyntheticHostFragmentJSON));
+  ASSERT_OK(store.HandleSyncEnvelope(delta_env));
+  EXPECT_FALSE(store.initial_sync_complete());
+
+  // Full snapshot_begin .. snapshot_end marks initial_sync_complete = true and populates all rows.
+  ASSERT_OK(store.HandleSyncEnvelope(R"({"type":"snapshot_begin","epoch":"ep-full"})"));
+  std::string snap_u1 = absl::Substitute(
+      R"({"type":"upsert","epoch":"ep-full","ns":"prod-apps","name":"web-frontend-base",)"
+      R"("rv":"7","chunk_idx":0,"chunk_count":1,"data":"$0"})",
+      escape_json(kSyntheticUserProfileJSON));
+  std::string snap_u2 = absl::Substitute(
+      R"({"type":"upsert","epoch":"ep-full","ns":"kube-system","name":"node-worker-kernel",)"
+      R"("rv":"3","chunk_idx":0,"chunk_count":1,"data":"$0"})",
+      escape_json(kSyntheticHostFragmentJSON));
+  ASSERT_OK(store.HandleSyncEnvelope(snap_u1));
+  ASSERT_OK(store.HandleSyncEnvelope(snap_u2));
+  ASSERT_OK(store.HandleSyncEnvelope(R"({"type":"snapshot_end","epoch":"ep-full"})"));
+
+  EXPECT_TRUE(store.initial_sync_complete());
+  EXPECT_EQ(store.profiles_loaded(), 2U);
 }
 
 }  // namespace agent

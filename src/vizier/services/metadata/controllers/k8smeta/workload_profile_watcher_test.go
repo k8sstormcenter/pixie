@@ -21,6 +21,7 @@ package k8smeta_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -463,4 +465,312 @@ func TestWorkloadProfileWatcher_MultibyteUTF8ChunkBoundary(t *testing.T) {
 		b.WriteString(ch.Data)
 	}
 	assert.Equal(t, string(origJSON), b.String())
+}
+
+func TestWorkloadProfileWatcher_ConcurrentSnapshotsAndWatchDeltasSerialized(t *testing.T) {
+	cfg := k8smeta.WorkloadProfileWatcherConfig{
+		Group:          "profiles.example.io",
+		Version:        "v1beta1",
+		Resource:       "runtimeprofiles",
+		RoleAnnotation: "profile-role",
+		BindingKey:     "runtime-profile",
+		ChunkSize:      80,
+	}
+	gvr := cfg.GVR()
+
+	p1 := makeWorkloadProfile(
+		"apps",
+		"svc-a",
+		"1",
+		"container",
+		map[string]string{"profiles.example.io/subject-type": "container"},
+		map[string]string{"profiles.example.io/managed-by": "User"},
+		"/usr/bin/svc-a-v1",
+	)
+	p2 := makeWorkloadProfile(
+		"apps",
+		"svc-b",
+		"1",
+		"container",
+		map[string]string{"profiles.example.io/subject-type": "container"},
+		map[string]string{"profiles.example.io/managed-by": "User"},
+		"/usr/bin/svc-b-v1",
+	)
+
+	scheme := runtime.NewScheme()
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{gvr: "RuntimeProfileList"},
+		p1,
+		p2,
+	)
+
+	nc, natsCleanup := testingutils.MustStartTestNATS(t)
+	defer natsCleanup()
+
+	var envMu sync.Mutex
+	var envelopes []testProfileEnvelope
+	sub, err := nc.Subscribe(k8smeta.WorkloadProfileUpdatesTopic, func(msg *nats.Msg) {
+		pb := &types.StringValue{}
+		if unmarshalErr := proto.Unmarshal(msg.Data, pb); unmarshalErr != nil {
+			return
+		}
+		var env testProfileEnvelope
+		if jsonErr := json.Unmarshal([]byte(pb.Value), &env); jsonErr != nil {
+			return
+		}
+		envMu.Lock()
+		envelopes = append(envelopes, env)
+		envMu.Unlock()
+	})
+	require.NoError(t, err)
+	defer func() { _ = sub.Unsubscribe() }()
+
+	var isLeader atomic.Bool
+	isLeader.Store(true)
+	watcher, err := k8smeta.NewWorkloadProfileWatcherWithConfig(
+		[]string{v1.NamespaceAll},
+		dynClient,
+		nc,
+		&isLeader,
+		cfg,
+	)
+	require.NoError(t, err)
+	defer watcher.Stop()
+
+	require.Eventually(t, func() bool {
+		envMu.Lock()
+		defer envMu.Unlock()
+		for _, e := range envelopes {
+			if e.Type == "snapshot_end" {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 20*time.Millisecond)
+
+	resyncBytes, err := proto.Marshal(&types.StringValue{Value: `{"type":"resync"}`})
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 12; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 5; i++ {
+				_ = nc.Publish(k8smeta.WorkloadProfileSyncRequestTopic, resyncBytes)
+				time.Sleep(2 * time.Millisecond)
+			}
+		}()
+	}
+
+	p1v2 := makeWorkloadProfile(
+		"apps",
+		"svc-a",
+		"2",
+		"container",
+		map[string]string{"profiles.example.io/subject-type": "container"},
+		map[string]string{"profiles.example.io/managed-by": "User"},
+		"/usr/bin/svc-a-v2",
+	)
+	_, err = dynClient.Resource(gvr).Namespace("apps").Update(
+		context.Background(), p1v2, metav1.UpdateOptions{},
+	)
+	require.NoError(t, err)
+	err = dynClient.Resource(gvr).Namespace("apps").Delete(
+		context.Background(), "svc-b", metav1.DeleteOptions{},
+	)
+	require.NoError(t, err)
+
+	wg.Wait()
+	require.NoError(t, nc.Publish(k8smeta.WorkloadProfileSyncRequestTopic, resyncBytes))
+
+	// Wait until the stream reflects svc-a-v2 and deletion/absence of svc-b, while checking strict framing.
+	require.Eventually(t, func() bool {
+		envMu.Lock()
+		copied := append([]testProfileEnvelope(nil), envelopes...)
+		envMu.Unlock()
+
+		active := make(map[string]string)
+		staging := make(map[string]string)
+		chunks := make(map[string][]string)
+		activeEpoch := ""
+		for _, e := range copied {
+			switch e.Type {
+			case "snapshot_begin":
+				if activeEpoch != "" {
+					t.Errorf("overlapping snapshot_begin %s while %s active", e.Epoch, activeEpoch)
+					return false
+				}
+				activeEpoch = e.Epoch
+				staging = make(map[string]string)
+				chunks = make(map[string][]string)
+			case "snapshot_end":
+				if e.Epoch != activeEpoch {
+					t.Errorf("mismatched snapshot_end %s vs %s", e.Epoch, activeEpoch)
+					return false
+				}
+				active = staging
+				staging = nil
+				chunks = make(map[string][]string)
+				activeEpoch = ""
+			case "upsert":
+				if activeEpoch != "" && e.Epoch != activeEpoch {
+					t.Errorf("delta/other epoch %q interleaved inside snapshot %q", e.Epoch, activeEpoch)
+					return false
+				}
+				key := e.Ns + "/" + e.Name
+				buf := chunks[key]
+				if len(buf) != e.ChunkCount {
+					buf = make([]string, e.ChunkCount)
+				}
+				buf[e.ChunkIdx] = e.Data
+				chunks[key] = buf
+				complete := true
+				for _, part := range buf {
+					if part == "" {
+						complete = false
+						break
+					}
+				}
+				if complete {
+					joined := strings.Join(buf, "")
+					delete(chunks, key)
+					if activeEpoch != "" {
+						staging[key] = joined
+					} else {
+						active[key] = joined
+					}
+				}
+			case "delete":
+				if activeEpoch != "" {
+					t.Errorf("delete interleaved inside snapshot %q", activeEpoch)
+					return false
+				}
+				delete(active, e.Ns+"/"+e.Name)
+			}
+		}
+		if activeEpoch != "" {
+			return false
+		}
+		_, hasB := active["apps/svc-b"]
+		return strings.Contains(active["apps/svc-a"], "/usr/bin/svc-a-v2") && !hasB
+	}, 5*time.Second, 25*time.Millisecond)
+}
+
+func TestWorkloadProfileWatcher_RetriesFailedGetInListAndWatch(t *testing.T) {
+	cfg := k8smeta.WorkloadProfileWatcherConfig{
+		Group:             "profiles.example.io",
+		Version:           "v1beta1",
+		Resource:          "runtimeprofiles",
+		RoleAnnotation:    "profile-role",
+		BindingKey:        "runtime-profile",
+		ChunkSize:         256,
+		RetryTransientErr: 30 * time.Millisecond,
+	}
+	gvr := cfg.GVR()
+
+	prof := makeWorkloadProfile(
+		"apps",
+		"retry-prof",
+		"1",
+		"container",
+		map[string]string{"profiles.example.io/subject-type": "container"},
+		map[string]string{"profiles.example.io/managed-by": "User"},
+		"/usr/bin/initial-v1",
+	)
+
+	scheme := runtime.NewScheme()
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{gvr: "RuntimeProfileList"},
+		prof,
+	)
+
+	var failNextGet atomic.Bool
+	failNextGet.Store(true)
+	var failedGets atomic.Int32
+	dynClient.PrependReactor("get", "runtimeprofiles", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if failNextGet.CompareAndSwap(true, false) {
+			failedGets.Add(1)
+			return true, nil, apierrors.NewInternalError(fmt.Errorf("simulated transient apiserver error"))
+		}
+		return false, nil, nil
+	})
+
+	nc, natsCleanup := testingutils.MustStartTestNATS(t)
+	defer natsCleanup()
+
+	var envMu sync.Mutex
+	var envelopes []testProfileEnvelope
+	sub, err := nc.Subscribe(k8smeta.WorkloadProfileUpdatesTopic, func(msg *nats.Msg) {
+		pb := &types.StringValue{}
+		if unmarshalErr := proto.Unmarshal(msg.Data, pb); unmarshalErr != nil {
+			return
+		}
+		var env testProfileEnvelope
+		if jsonErr := json.Unmarshal([]byte(pb.Value), &env); jsonErr != nil {
+			return
+		}
+		envMu.Lock()
+		envelopes = append(envelopes, env)
+		envMu.Unlock()
+	})
+	require.NoError(t, err)
+	defer func() { _ = sub.Unsubscribe() }()
+
+	var isLeader atomic.Bool
+	isLeader.Store(true)
+	watcher, err := k8smeta.NewWorkloadProfileWatcherWithConfig(
+		[]string{v1.NamespaceAll},
+		dynClient,
+		nc,
+		&isLeader,
+		cfg,
+	)
+	require.NoError(t, err)
+	defer watcher.Stop()
+
+	// Initial GET fails once, watcher retries without publishing an empty snapshot, then publishes initial-v1.
+	require.Eventually(t, func() bool {
+		envMu.Lock()
+		defer envMu.Unlock()
+		var joined string
+		for _, e := range envelopes {
+			if e.Type == "upsert" && e.Name == "retry-prof" {
+				joined += e.Data
+			}
+		}
+		return strings.Contains(joined, "/usr/bin/initial-v1")
+	}, 5*time.Second, 20*time.Millisecond)
+	assert.Equal(t, int32(1), failedGets.Load())
+
+	// Inject a second transient GET error on a watch Modified event and verify retry delivers updated-v2.
+	failNextGet.Store(true)
+	profV2 := makeWorkloadProfile(
+		"apps",
+		"retry-prof",
+		"2",
+		"container",
+		map[string]string{"profiles.example.io/subject-type": "container"},
+		map[string]string{"profiles.example.io/managed-by": "User"},
+		"/usr/bin/updated-v2",
+	)
+	_, err = dynClient.Resource(gvr).Namespace("apps").Update(
+		context.Background(), profV2, metav1.UpdateOptions{},
+	)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		envMu.Lock()
+		defer envMu.Unlock()
+		var joined string
+		for _, e := range envelopes {
+			if e.Type == "upsert" && e.Name == "retry-prof" {
+				joined += e.Data
+			}
+		}
+		return strings.Contains(joined, "/usr/bin/updated-v2")
+	}, 5*time.Second, 20*time.Millisecond)
+	assert.Equal(t, int32(2), failedGets.Load())
 }

@@ -49,7 +49,7 @@ namespace builtins {
 namespace {
 
 constexpr size_t kMaxPatternBytes = 16 * 1024;
-constexpr size_t kRegexLRUCapacity = 4096;
+constexpr size_t kRegexLRUCapacity = 512;
 // U+22EF MIDLINE HORIZONTAL ELLIPSIS in UTF-8 (single-segment / single-arg wildcard token).
 constexpr std::string_view kDynamicToken = "\xe2\x8b\xaf";
 // Two U+22EF characters in UTF-8 (multi-arg wildcard token).
@@ -99,7 +99,7 @@ class ThreadLocalRegexLRU {
     re2::RE2::Options opts;
     opts.set_log_errors(false);
     opts.set_dot_nl(false);
-    opts.set_max_mem(8 << 20);
+    opts.set_max_mem(1 << 20);
 
     std::string raw_unanchored;
     std::string anchored_pattern;

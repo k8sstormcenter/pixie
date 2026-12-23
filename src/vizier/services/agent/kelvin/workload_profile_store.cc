@@ -928,20 +928,25 @@ Status WorkloadProfileStore::UpsertProfileJSON(std::string_view raw_json) {
   }
   ParsedWorkloadProfile parsed = parsed_or.ConsumeValueOrDie();
   std::string key = absl::StrCat(parsed.profile.profile_ns, "/", parsed.profile.profile_name);
+  cap_rejected_keys_.erase(key);
   active_profiles_[key] = std::move(parsed);
-  initial_sync_complete_ = true;
   return RebuildTables();
 }
 
 Status WorkloadProfileStore::DeleteProfile(std::string_view ns, std::string_view name) {
   std::string key = absl::StrCat(ns, "/", name);
   auto erased = active_profiles_.erase(key);
+  auto cap_erased = cap_rejected_keys_.erase(key);
   auto cb_it = chunk_buffers_.find(key);
   if (cb_it != chunk_buffers_.end()) {
     pending_chunk_bytes_ -= std::min(pending_chunk_bytes_, cb_it->second.total_bytes);
     chunk_buffers_.erase(cb_it);
   }
   if (erased == 0) {
+    if (cap_erased > 0) {
+      profiles_rejected_ = cap_rejected_keys_.size();
+      profiles_rejected_gauge_.Set(static_cast<double>(profiles_rejected_));
+    }
     return Status::OK();
   }
   return RebuildTables();
@@ -953,8 +958,16 @@ Status WorkloadProfileStore::ApplyCompleteUpsert(const std::string& epoch, const
   auto parsed_or = ParseRuntimeProfileJSON(raw_json, now_ns, config_);
   if (!parsed_or.ok()) {
     if (parsed_or.status().code() == statuspb::FAILED_PRECONDITION) {
-      if (epoch.empty() && active_profiles_.erase(key) > 0) {
-        return RebuildTables();
+      if (epoch.empty()) {
+        auto erased = active_profiles_.erase(key);
+        auto cap_erased = cap_rejected_keys_.erase(key);
+        if (erased > 0) {
+          return RebuildTables();
+        }
+        if (cap_erased > 0) {
+          profiles_rejected_ = cap_rejected_keys_.size();
+          profiles_rejected_gauge_.Set(static_cast<double>(profiles_rejected_));
+        }
       }
       return Status::OK();
     }
@@ -968,8 +981,8 @@ Status WorkloadProfileStore::ApplyCompleteUpsert(const std::string& epoch, const
     return Status::OK();
   }
 
+  cap_rejected_keys_.erase(key);
   active_profiles_[key] = std::move(parsed);
-  initial_sync_complete_ = true;
   return RebuildTables();
 }
 
@@ -1088,6 +1101,7 @@ Status WorkloadProfileStore::HandleSyncEnvelope(std::string_view envelope_json) 
       active_profiles_ = std::move(staging_profiles_);
       staging_profiles_.clear();
       pending_epoch_.clear();
+      cap_rejected_keys_.clear();
       initial_sync_complete_ = true;
       return RebuildTables();
     }
@@ -1340,24 +1354,25 @@ Status WorkloadProfileStore::RebuildTables() {
         static_cast<size_t>(prof_table->GetTableStats().bytes + rules_table->GetTableStats().bytes);
   }
 
-  if (rejected_now > profiles_rejected_) {
-    profiles_rejected_total_counter_.Increment(
-        static_cast<double>(rejected_now - profiles_rejected_));
-  }
-
-  // Evict rejected profiles from active_profiles_ so Kelvin heap never retains excess profiles.
   if (rejected_now > 0) {
     absl::flat_hash_set<std::string> keep_keys;
     keep_keys.reserve(admitted.size());
     for (const ParsedWorkloadProfile* kept : admitted) {
       keep_keys.insert(absl::StrCat(kept->profile.profile_ns, "/", kept->profile.profile_name));
     }
+    size_t newly_evicted = 0;
     for (auto it = active_profiles_.begin(); it != active_profiles_.end();) {
       if (!keep_keys.contains(it->first)) {
+        if (cap_rejected_keys_.insert(it->first).second) {
+          ++newly_evicted;
+        }
         it = active_profiles_.erase(it);
       } else {
         ++it;
       }
+    }
+    if (newly_evicted > 0) {
+      profiles_rejected_total_counter_.Increment(static_cast<double>(newly_evicted));
     }
   }
 
@@ -1368,7 +1383,7 @@ Status WorkloadProfileStore::RebuildTables() {
   current_arrow_bytes_ = actual_bytes;
   profiles_loaded_ = admitted.size();
   rules_loaded_ = rule_count;
-  profiles_rejected_ = rejected_now;
+  profiles_rejected_ = cap_rejected_keys_.size();
 
   arrow_bytes_gauge_.Set(static_cast<double>(current_arrow_bytes_));
   profiles_loaded_gauge_.Set(static_cast<double>(profiles_loaded_));

@@ -40,10 +40,10 @@ jobs:
           yarn-cache-
     - name: Add pwd to git safe dir
       run: git config --global --add safe.directory `pwd`
-    - name: Fetch main
+    - name: Fetch base branch as arc merge-base reference
       env:
-        BASE_REF: ${{ inputs.base_ref || 'main' }}
-      run: git fetch origin "${BASE_REF}:${BASE_REF}" main:main
+        BASE_REF: ${{ github.base_ref || inputs.base_ref || 'main' }}
+      run: git fetch --force origin "${BASE_REF}:refs/remotes/origin/main"
     - name: Check merge base
       run: git merge-base origin/main HEAD  # This is what arc uses to determine what changes to lint.
     - name: Run arc lint

@@ -43,6 +43,12 @@ StatusOr<bool> PruneUnavailableSourcesRule::Apply(IRNode* node) {
   return false;
 }
 
+Status DeleteSourceAndChildren(OperatorIR* source_op) {
+  DCHECK(source_op->IsSource());
+  // TODO(PL-1468) figure out how to delete the Join parents.
+  return source_op->graph()->DeleteOrphansInSubtree(source_op->id());
+}
+
 StatusOr<bool> PruneUnavailableSourcesRule::RemoveSourceIfNotNecessary(OperatorIR* source_op) {
   DCHECK(source_op->IsSource());
   if (Match(source_op, MemorySource())) {
@@ -57,12 +63,6 @@ StatusOr<bool> PruneUnavailableSourcesRule::RemoveSourceIfNotNecessary(OperatorI
     return false;
   }
   return false;
-}
-
-Status DeleteSourceAndChildren(OperatorIR* source_op) {
-  DCHECK(source_op->IsSource());
-  // TODO(PL-1468) figure out how to delete the Join parents.
-  return source_op->graph()->DeleteOrphansInSubtree(source_op->id());
 }
 
 StatusOr<bool> PruneUnavailableSourcesRule::MaybePruneMemorySource(MemorySourceIR* mem_src) {

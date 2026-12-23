@@ -54,12 +54,9 @@ def kube_api(start_time: str, apiserver_port: int, kubelet_port: int, path_filte
 
 def kube_api_summary(start_time: str, apiserver_port: int, kubelet_port: int, path_filter: str,
                      client_filter: str):
-    df = px.DataFrame(
-        table='http_events',
-        select=['time_', 'upid', 'local_addr', 'local_port', 'trace_role', 'remote_addr',
-                'req_headers', 'req_method', 'req_path', 'resp_status', 'resp_body_size'],
-        start_time=start_time,
-    )
+    df = px.DataFrame(table='http_events', start_time=start_time)
+    df = df[['time_', 'upid', 'local_port', 'trace_role', 'remote_addr', 'req_headers',
+             'req_method', 'req_path', 'resp_status', 'resp_body_size']]
     df = df[df.trace_role == 2]
     df = df[df.local_port == apiserver_port or df.local_port == kubelet_port]
     df.node = px._exec_hostname()

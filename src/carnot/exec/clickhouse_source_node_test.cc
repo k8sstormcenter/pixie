@@ -23,6 +23,7 @@
 #include <arrow/memory_pool.h>
 #include <chrono>
 #include <memory>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -56,7 +57,8 @@ using ::testing::_;
 class ClickHouseSourceNodeTest : public ::testing::Test {
  protected:
   static constexpr char kClickHouseImage[] =
-      "src/stirling/source_connectors/socket_tracer/testing/container_images/clickhouse/clickhouse.tar";
+      "src/stirling/source_connectors/socket_tracer/testing/container_images/clickhouse/"
+      "clickhouse.tar";
   static constexpr char kClickHouseReadyMessage[] = "Ready for connections";
   static constexpr int kClickHousePort = 9000;
 
@@ -335,6 +337,56 @@ TEST_F(ClickHouseSourceNodeTest, FilteredQuery) {
 
   EXPECT_EQ(2, tester.node()->RowsProcessed());
   EXPECT_GT(tester.node()->BytesProcessed(), 0);
+}
+
+namespace {
+
+class BuildQueryTestableNode : public ClickHouseSourceNode {
+ public:
+  using ClickHouseSourceNode::BuildQuery;
+};
+
+std::unique_ptr<plan::Operator> MakeQueryPlanNode(const std::string& query,
+                                                  const std::string& ts_col,
+                                                  const std::string& part_col, int64_t start_ns,
+                                                  int32_t batch_size = 65536) {
+  planpb::Operator op;
+  op.set_op_type(planpb::OperatorType::CLICKHOUSE_SOURCE_OPERATOR);
+  auto* ch_op = op.mutable_clickhouse_source_op();
+  ch_op->set_host("localhost");
+  ch_op->set_port(9000);
+  ch_op->set_username("default");
+  ch_op->set_database("default");
+  ch_op->set_query(query);
+  ch_op->set_batch_size(batch_size);
+  ch_op->add_column_names("id");
+  ch_op->add_column_types(types::DataType::INT64);
+  ch_op->set_timestamp_column(ts_col);
+  ch_op->set_partition_column(part_col);
+  if (start_ns > 0) {
+    ch_op->set_start_time(start_ns);
+  }
+  return plan::ClickHouseSourceOperator::FromProto(op, 1);
+}
+
+}  // namespace
+
+TEST(ClickHouseSourceNodeBuildQueryTest, PushedLimitSkipsDuplicatePaginationAndIgnoresQuotedSQL) {
+  auto plan_node = MakeQueryPlanNode(
+      "SELECT id FROM event_logs WHERE event_time >= 1798014000123456789 "
+      "AND (message = 'hit where and order by x limit 5') LIMIT 200",
+      /*ts_col*/ "", /*part_col*/ "hostname", /*start_ns*/ 1798014000123456789LL, 200);
+  RowDescriptor output_rd({types::DataType::INT64});
+  BuildQueryTestableNode node;
+  ASSERT_OK(node.Init(*plan_node, output_rd, {}));
+
+  const std::string built = node.BuildQuery();
+  // Partition condition must be inserted BEFORE top-level LIMIT 200 (never inside the string
+  // literal), and no second LIMIT/OFFSET or forced ORDER BY may be appended.
+  EXPECT_THAT(built, ::testing::HasSubstr(
+                         "AND (message = 'hit where and order by x limit 5') AND hostname = '"));
+  EXPECT_THAT(built, ::testing::EndsWith("' LIMIT 200"));
+  EXPECT_THAT(built, ::testing::Not(::testing::HasSubstr("OFFSET")));
 }
 
 }  // namespace exec

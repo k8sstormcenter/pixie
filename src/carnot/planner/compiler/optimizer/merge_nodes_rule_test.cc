@@ -24,6 +24,7 @@
 #include "src/carnot/planner/compiler/analyzer/analyzer.h"
 #include "src/carnot/planner/compiler/optimizer/merge_nodes_rule.h"
 #include "src/carnot/planner/compiler/test_utils.h"
+#include "src/carnot/planner/ir/clickhouse_source_ir.h"
 
 namespace px {
 namespace carnot {
@@ -275,6 +276,55 @@ TEST_F(MergeNodesTest, limit_merge_different_relations_shouldnt_merge) {
 
   MergeNodesRule rule(compiler_state_.get());
   EXPECT_FALSE(rule.CanMerge(limit1, limit2));
+}
+
+TEST_F(MergeNodesTest, merge_clickhouse_sources_and_downstream_ops) {
+  table_store::schema::Relation ch_rel(
+      {types::DataType::INT64, types::DataType::STRING, types::DataType::STRING},
+      {"event_time", "namespace", "rule_id"});
+  const std::string cache_key = "ch.local:9000/default/pixie/event_logs";
+  (*compiler_state_->clickhouse_schema_cache())[cache_key] = CachedClickHouseSchema{
+      ch_rel, {{"event_time", "UInt64"}, {"namespace", "String"}, {"rule_id", "String"}}};
+
+  auto src1 = graph
+                  ->CreateNode<ClickHouseSourceIR>(
+                      ast, "event_logs", std::vector<std::string>{}, "ch.local", 9000, "default",
+                      "", "pixie", "event_time")
+                  .ConsumeValueOrDie();
+  src1->SetTimeStartNS(1798014000123456789LL);
+  auto map1 = MakeMap(src1, {{"ns", MakeColumn("namespace", 0)}}, false);
+  MakeMemSink(map1, "sink1");
+
+  auto src2 = graph
+                  ->CreateNode<ClickHouseSourceIR>(
+                      ast, "event_logs", std::vector<std::string>{}, "ch.local", 9000, "default",
+                      "", "pixie", "event_time")
+                  .ConsumeValueOrDie();
+  src2->SetTimeStartNS(1798014000123456789LL);
+  auto map2 = MakeMap(src2, {{"ns", MakeColumn("namespace", 0)}}, false);
+  MakeMemSink(map2, "sink2");
+
+  auto src_other = graph
+                       ->CreateNode<ClickHouseSourceIR>(
+                           ast, "event_logs", std::vector<std::string>{}, "ch.local", 9000,
+                           "default", "", "pixie", "event_time")
+                       .ConsumeValueOrDie();
+  src_other->SetTimeStartNS(1798014999000000000LL);
+  MakeMemSink(src_other, "sink3");
+
+  ASSERT_OK(Analyze(graph));
+
+  MergeNodesRule rule(compiler_state_.get());
+  EXPECT_TRUE(rule.CanMerge(src1, src2));
+  EXPECT_FALSE(rule.CanMerge(src1, src_other));
+
+  auto exec_or = rule.Execute(graph.get());
+  ASSERT_OK(exec_or);
+  EXPECT_TRUE(exec_or.ConsumeValueOrDie());
+
+  // src1 and src2 merge into 1 ClickHouseSourceIR; src_other remains separate -> 2 total.
+  EXPECT_EQ(graph->FindNodesThatMatch(ClickHouseSource()).size(), 2U);
+  EXPECT_EQ(graph->FindNodesThatMatch(Map()).size(), 1U);
 }
 
 }  // namespace compiler

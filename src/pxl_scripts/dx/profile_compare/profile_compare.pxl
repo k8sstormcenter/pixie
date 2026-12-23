@@ -73,8 +73,8 @@ def _kelvin_sbobs():
     profiles = _latest_profiles(profiles)
     rules = px.DataFrame(table='workload_profile_rules', start_time=_WINDOW)
     rules = _latest_rules(rules)
-    rules.is_active = px.select(rules.is_subtract == False, 1, 0)
-    rules.is_sub = px.select(rules.is_subtract == True, 1, 0)
+    rules.is_active = px.select(not rules.is_subtract, 1, 0)
+    rules.is_sub = px.select(rules.is_subtract, 1, 0)
     counts = rules.groupby(['profile_ns', 'profile_name']).agg(
         rule_count=('is_active', px.sum),
         subtract_count=('is_sub', px.sum),

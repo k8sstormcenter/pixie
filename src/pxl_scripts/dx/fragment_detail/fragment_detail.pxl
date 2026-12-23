@@ -140,7 +140,7 @@ def _kelvin_meta_keys(fragment_name: str):
 def _kelvin_bound_rules(fragment_name: str, frag_class: str, surface: str):
     r = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
     r = _latest_rules(r)
-    r = r[r.is_subtract == False]
+    r = r[not r.is_subtract]
     r = r[px.contains(r.profile_name, fragment_name)]
     r.namespace = r.profile_ns
     r.name = r.profile_name
@@ -159,7 +159,7 @@ def _kelvin_subtracts(fragment_name: str, frag_class: str, surface: str, status:
     # from real residual entries computed by ClickHouse dx_profiles__entry_summary.
     df = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
     df = _latest_rules(df)
-    df = df[df.is_subtract == True]
+    df = df[df.is_subtract]
     df = df[px.contains(df.profile_name, fragment_name)]
     df = df[px.select(frag_class == '', True, df.fragment_class == frag_class)]
     df.surface = _normalize_surface(df.surface)

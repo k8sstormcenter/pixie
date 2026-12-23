@@ -91,13 +91,13 @@ def _rule_surface(rule_id):
 def _authored_rule_counts():
     rules = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
     rules = _latest_rules(rules)
-    rules.is_ex = px.select(rules.is_subtract == False and rules.surface == 'exec', 1, 0)
-    rules.is_op = px.select(rules.is_subtract == False and rules.surface == 'open', 1, 0)
-    rules.is_eg = px.select(rules.is_subtract == False and rules.surface == 'egress', 1, 0)
-    rules.is_ig = px.select(rules.is_subtract == False and rules.surface == 'ingress', 1, 0)
-    rules.is_sy = px.select(rules.is_subtract == False and rules.surface == 'syscall', 1, 0)
-    rules.is_cp = px.select(rules.is_subtract == False and rules.surface == 'capability', 1, 0)
-    rules.is_sub = px.select(rules.is_subtract == True, 1, 0)
+    rules.is_ex = px.select((not rules.is_subtract) and rules.surface == 'exec', 1, 0)
+    rules.is_op = px.select((not rules.is_subtract) and rules.surface == 'open', 1, 0)
+    rules.is_eg = px.select((not rules.is_subtract) and rules.surface == 'egress', 1, 0)
+    rules.is_ig = px.select((not rules.is_subtract) and rules.surface == 'ingress', 1, 0)
+    rules.is_sy = px.select((not rules.is_subtract) and rules.surface == 'syscall', 1, 0)
+    rules.is_cp = px.select((not rules.is_subtract) and rules.surface == 'capability', 1, 0)
+    rules.is_sub = px.select(rules.is_subtract, 1, 0)
     return rules.groupby(['profile_ns', 'profile_name']).agg(
         rule_frag_type=('fragment_type', px.any),
         rule_frag_class=('fragment_class', px.any),
@@ -330,8 +330,8 @@ def _fragments(clickhouse_dsn: str, namespace: str, workload: str, container: st
     k_only.syscall_n = k_only.k_syscall_n
     k_only.cap_n = k_only.k_cap_n
     k_only.subtract_n = px.select(k_only.k_subtract_n > 0, k_only.k_subtract_n, 0)
-    k_only.entry_total = (k_only.exec_n + k_only.open_n + k_only.egress_n +
-                          k_only.ingress_n + k_only.syscall_n + k_only.cap_n)
+    k_only.entry_total = (k_only.exec_n + k_only.open_n + k_only.egress_n
+                          + k_only.ingress_n + k_only.syscall_n + k_only.cap_n)
     k_only.fragment_type = k_only.k_frag_type
     k_only.fragment_class = k_only.k_frag_class
     k_only.bundle = k_only.k_bundle
@@ -379,14 +379,14 @@ def _compare(clickhouse_dsn: str, namespace: str, workload: str, container: str)
 
 
 def _paired_surface(clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    l = _learned(clickhouse_dsn, namespace, workload, container)
+    lrn = _learned(clickhouse_dsn, namespace, workload, container)
     c = _compare(clickhouse_dsn, namespace, workload, container)
     c = c[['namespace', 'workload', 'workload_container', 'pairing', 'sbob_name', 'completion',
            'status', 'signed', 'res_exec', 'res_open', 'res_egress', 'res_ingress',
            'res_syscall', 'res_cap', 'res_total']]
-    l = l[['namespace', 'workload_name', 'workload_kind', 'workload_container', 'name',
-           'exec_n', 'open_n', 'egress_n', 'ingress_n', 'syscall_n', 'cap_n', 'observed_total']]
-    df = l.merge(
+    lrn = lrn[['namespace', 'workload_name', 'workload_kind', 'workload_container', 'name',
+               'exec_n', 'open_n', 'egress_n', 'ingress_n', 'syscall_n', 'cap_n', 'observed_total']]
+    df = lrn.merge(
         c,
         how='left',
         left_on=['namespace', 'workload_name', 'workload_container'],

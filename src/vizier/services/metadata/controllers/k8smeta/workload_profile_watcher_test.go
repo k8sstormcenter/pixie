@@ -774,3 +774,140 @@ func TestWorkloadProfileWatcher_RetriesFailedGetInListAndWatch(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond)
 	assert.Equal(t, int32(2), failedGets.Load())
 }
+
+func TestWorkloadProfileWatcher_PersistentGetFailureDoesNotBlockHealthyProfilesOrRefetch(t *testing.T) {
+	cfg := k8smeta.WorkloadProfileWatcherConfig{
+		Group:             "profiles.example.io",
+		Version:           "v1beta1",
+		Resource:          "runtimeprofiles",
+		RoleAnnotation:    "profile-role",
+		BindingKey:        "runtime-profile",
+		ChunkSize:         256,
+		RetryTransientErr: 25 * time.Millisecond,
+	}
+	gvr := cfg.GVR()
+
+	healthyProf := makeWorkloadProfile(
+		"apps",
+		"healthy-prof",
+		"1",
+		"container",
+		map[string]string{"profiles.example.io/subject-type": "container"},
+		map[string]string{"profiles.example.io/managed-by": "User"},
+		"/usr/bin/healthy",
+	)
+	poisonProf := makeWorkloadProfile(
+		"apps",
+		"poison-prof",
+		"1",
+		"container",
+		map[string]string{"profiles.example.io/subject-type": "container"},
+		map[string]string{"profiles.example.io/managed-by": "User"},
+		"/usr/bin/poison-recovered",
+	)
+
+	scheme := runtime.NewScheme()
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{gvr: "RuntimeProfileList"},
+		healthyProf,
+		poisonProf,
+	)
+
+	var failPoison atomic.Bool
+	failPoison.Store(true)
+	var getMu sync.Mutex
+	getCounts := make(map[string]int)
+	dynClient.PrependReactor("get", "runtimeprofiles", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		getAction := action.(k8stesting.GetAction)
+		key := getAction.GetNamespace() + "/" + getAction.GetName()
+		getMu.Lock()
+		getCounts[key]++
+		getMu.Unlock()
+		if getAction.GetName() == "poison-prof" && failPoison.Load() {
+			return true, nil, apierrors.NewInternalError(fmt.Errorf("persistent 500 on poison-prof"))
+		}
+		return false, nil, nil
+	})
+
+	nc, natsCleanup := testingutils.MustStartTestNATS(t)
+	defer natsCleanup()
+
+	var envMu sync.Mutex
+	var envelopes []testProfileEnvelope
+	sub, err := nc.Subscribe(k8smeta.WorkloadProfileUpdatesTopic, func(msg *nats.Msg) {
+		pb := &types.StringValue{}
+		if unmarshalErr := proto.Unmarshal(msg.Data, pb); unmarshalErr != nil {
+			return
+		}
+		var env testProfileEnvelope
+		if jsonErr := json.Unmarshal([]byte(pb.Value), &env); jsonErr != nil {
+			return
+		}
+		envMu.Lock()
+		envelopes = append(envelopes, env)
+		envMu.Unlock()
+	})
+	require.NoError(t, err)
+	defer func() { _ = sub.Unsubscribe() }()
+
+	var isLeader atomic.Bool
+	isLeader.Store(true)
+	watcher, err := k8smeta.NewWorkloadProfileWatcherWithConfig(
+		[]string{v1.NamespaceAll},
+		dynClient,
+		nc,
+		&isLeader,
+		cfg,
+	)
+	require.NoError(t, err)
+	defer watcher.Stop()
+
+	// Healthy profile must reach Kelvin in a completed snapshot despite poison-prof always returning 500,
+	// and poison-prof must keep retrying without re-fetching healthy-prof.
+	require.Eventually(t, func() bool {
+		envMu.Lock()
+		hasSnapEnd := false
+		var healthyData string
+		for _, e := range envelopes {
+			if e.Type == "snapshot_end" {
+				hasSnapEnd = true
+			}
+			if e.Type == "upsert" && e.Name == "healthy-prof" {
+				healthyData += e.Data
+			}
+		}
+		envMu.Unlock()
+
+		getMu.Lock()
+		poisonTries := getCounts["apps/poison-prof"]
+		getMu.Unlock()
+
+		return hasSnapEnd && strings.Contains(healthyData, "/usr/bin/healthy") && poisonTries >= 6
+	}, 5*time.Second, 20*time.Millisecond)
+
+	getMu.Lock()
+	healthyGets := getCounts["apps/healthy-prof"]
+	poisonGets := getCounts["apps/poison-prof"]
+	getMu.Unlock()
+	assert.Equal(t, 1, healthyGets, "healthy profile GET count must not grow across poison-prof retries")
+	assert.GreaterOrEqual(t, poisonGets, 6)
+
+	// Once the 500 clears, per-key retry delivers poison-prof automatically without needing a watch event.
+	failPoison.Store(false)
+	require.Eventually(t, func() bool {
+		envMu.Lock()
+		defer envMu.Unlock()
+		var poisonData string
+		for _, e := range envelopes {
+			if e.Type == "upsert" && e.Name == "poison-prof" {
+				poisonData += e.Data
+			}
+		}
+		return strings.Contains(poisonData, "/usr/bin/poison-recovered")
+	}, 5*time.Second, 20*time.Millisecond)
+
+	getMu.Lock()
+	assert.Equal(t, 1, getCounts["apps/healthy-prof"], "healthy profile still fetched only once")
+	getMu.Unlock()
+}

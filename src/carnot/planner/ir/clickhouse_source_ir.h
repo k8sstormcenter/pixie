@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,23 @@ class ClickHouseSourceIR : public OperatorIR {
   bool IsTimeStartSet() const { return time_start_ns_.has_value(); }
   bool IsTimeStopSet() const { return time_stop_ns_.has_value(); }
 
+  void SetTimestampClickHouseType(const std::string& ch_type) { timestamp_ch_type_ = ch_type; }
+  const std::string& timestamp_ch_type() const { return timestamp_ch_type_; }
+
+  void AddNullableColumn(const std::string& col) { nullable_columns_.insert(col); }
+  bool IsNullableColumn(const std::string& col) const { return nullable_columns_.contains(col); }
+
+  void AddPushedWhereClause(const std::string& clause) { pushed_where_clauses_.push_back(clause); }
+  const std::vector<std::string>& pushed_where_clauses() const { return pushed_where_clauses_; }
+
+  void SetPushedLimit(int64_t limit) {
+    if (!pushed_limit_.has_value() || limit < pushed_limit_.value()) {
+      pushed_limit_ = limit;
+    }
+  }
+  bool HasPushedLimit() const { return pushed_limit_.has_value(); }
+  int64_t pushed_limit() const { return pushed_limit_.value(); }
+
   std::string DebugString() const override;
 
   int64_t time_start_ns() const { return time_start_ns_.value(); }
@@ -130,9 +148,14 @@ class ClickHouseSourceIR : public OperatorIR {
 
   // ClickHouse column configuration
   std::string timestamp_column_ = "event_time";
+  std::string timestamp_ch_type_;
+  absl::flat_hash_set<std::string> nullable_columns_;
 
   std::optional<int64_t> time_start_ns_;
   std::optional<int64_t> time_stop_ns_;
+
+  std::vector<std::string> pushed_where_clauses_;
+  std::optional<int64_t> pushed_limit_;
 
   // Hold of columns in the order that they are selected.
   std::vector<std::string> column_names_;

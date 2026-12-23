@@ -63,6 +63,9 @@ class ClickHouseSourceNode : public SourceNode {
   const std::string& database() const { return database_; }
   bool insecure() const { return insecure_; }
 
+  // Build the query with time filtering and pagination
+  std::string BuildQuery();
+
  private:
   // Validate and resolve connection parameters against server-configured DSN flags.
   Status ResolveAndValidateConnectionConfig(const plan::ClickHouseSourceOperator& plan_node);
@@ -76,9 +79,6 @@ class ClickHouseSourceNode : public SourceNode {
 
   // Execute a batch query
   Status ExecuteBatchQuery();
-
-  // Build the query with time filtering and pagination
-  std::string BuildQuery();
 
   // Connection information
   std::string host_;

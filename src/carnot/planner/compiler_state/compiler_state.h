@@ -105,8 +105,14 @@ struct DebugInfo {
   std::vector<OTelDebugAttribute> otel_debug_attrs;
 };
 
+struct CachedClickHouseSchema {
+  table_store::schema::Relation relation;
+  absl::flat_hash_map<std::string, std::string> column_ch_types;
+};
+
 using RelationMap = std::unordered_map<std::string, table_store::schema::Relation>;
 using SensitiveColumnMap = absl::flat_hash_map<std::string, absl::flat_hash_set<std::string>>;
+using ClickHouseSchemaCache = absl::flat_hash_map<std::string, CachedClickHouseSchema>;
 class CompilerState : public NotCopyable {
  public:
   /**
@@ -178,6 +184,7 @@ class CompilerState : public NotCopyable {
   PluginConfig* plugin_config() { return plugin_config_.get(); }
   const DebugInfo& debug_info() { return debug_info_; }
   planpb::ClickHouseConfig* clickhouse_config() { return clickhouse_config_.get(); }
+  ClickHouseSchemaCache* clickhouse_schema_cache() { return &clickhouse_schema_cache_; }
 
  private:
   std::unique_ptr<RelationMap> relation_map_;
@@ -195,6 +202,7 @@ class CompilerState : public NotCopyable {
   std::unique_ptr<PluginConfig> plugin_config_ = nullptr;
   DebugInfo debug_info_;
   std::unique_ptr<planpb::ClickHouseConfig> clickhouse_config_ = nullptr;
+  ClickHouseSchemaCache clickhouse_schema_cache_;
 };
 
 }  // namespace planner

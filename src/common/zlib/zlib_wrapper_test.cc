@@ -58,7 +58,7 @@ TEST_F(ZlibTest, inflate_exceeding_max_output_bytes_fails_closed) {
   auto expected = GetExpectedResult();
   auto result = px::zlib::Inflate(GetCompressedString(), 4, expected.size() - 1);
   ASSERT_NOT_OK(result);
-  EXPECT_EQ(result.status().code(), statuspb::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(result.status().code(), statuspb::RESOURCE_UNAVAILABLE);
 }
 
 TEST_F(ZlibTest, inflate_truncated_gzip_returns_error_safely) {

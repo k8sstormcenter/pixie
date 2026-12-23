@@ -51,16 +51,16 @@ StatusOr<std::string> Inflate(std::string_view in, size_t output_block_size,
   do {
     if (max_output_bytes > 0 && zs.total_out > max_output_bytes) {
       inflateEnd(&zs);
-      return error::ResourceExhausted("Inflated output exceeded max_output_bytes ($0)",
-                                      max_output_bytes);
+      return error::ResourceUnavailable("Inflated output exceeded max_output_bytes ($0)",
+                                        max_output_bytes);
     }
     size_t grow = output_block_size;
     if (max_output_bytes > 0) {
       size_t cap_plus_one = max_output_bytes + 1;
       if (zs.total_out >= cap_plus_one) {
         inflateEnd(&zs);
-        return error::ResourceExhausted("Inflated output exceeded max_output_bytes ($0)",
-                                        max_output_bytes);
+        return error::ResourceUnavailable("Inflated output exceeded max_output_bytes ($0)",
+                                          max_output_bytes);
       }
       grow = std::min(output_block_size, cap_plus_one - zs.total_out);
     }
@@ -73,8 +73,8 @@ StatusOr<std::string> Inflate(std::string_view in, size_t output_block_size,
 
   if (max_output_bytes > 0 && zs.total_out > max_output_bytes) {
     inflateEnd(&zs);
-    return error::ResourceExhausted("Inflated output exceeded max_output_bytes ($0)",
-                                    max_output_bytes);
+    return error::ResourceUnavailable("Inflated output exceeded max_output_bytes ($0)",
+                                      max_output_bytes);
   }
 
   out.resize(zs.total_out);

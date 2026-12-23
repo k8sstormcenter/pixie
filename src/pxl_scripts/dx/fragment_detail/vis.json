@@ -33,7 +33,7 @@
     {
       "name": "status",
       "type": "PX_STRING",
-      "description": "Optional line status filter: bound or residual. Empty shows both.",
+      "description": "Optional line status filter: bound, residual, sbob_entry, or subtract. Empty shows all.",
       "defaultValue": ""
     }
   ],
@@ -106,6 +106,70 @@
       "outputName": "kpi_residual",
       "func": {
         "name": "kpi_residual",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "fragment_name",
+            "variable": "fragment_name"
+          },
+          {
+            "name": "frag_class",
+            "variable": "frag_class"
+          },
+          {
+            "name": "surface",
+            "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_sbob_entry",
+      "func": {
+        "name": "kpi_sbob_entry",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "fragment_name",
+            "variable": "fragment_name"
+          },
+          {
+            "name": "frag_class",
+            "variable": "frag_class"
+          },
+          {
+            "name": "surface",
+            "variable": "surface"
+          },
+          {
+            "name": "status",
+            "variable": "status"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_subtract",
+      "func": {
+        "name": "kpi_subtract",
         "args": [
           {
             "name": "start_time",
@@ -317,7 +381,7 @@
       "position": {
         "x": 0,
         "y": 0,
-        "w": 3,
+        "w": 2,
         "h": 1
       },
       "displaySpec": {
@@ -332,14 +396,14 @@
     {
       "name": "Bound Lines",
       "position": {
-        "x": 3,
+        "x": 2,
         "y": 0,
-        "w": 3,
+        "w": 2,
         "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
-        "title": "Bound (Covered by SBoB)",
+        "title": "Bound (Covered)",
         "stat": {
           "value": "total"
         }
@@ -349,14 +413,14 @@
     {
       "name": "Residual Lines",
       "position": {
-        "x": 6,
+        "x": 4,
         "y": 0,
-        "w": 3,
+        "w": 2,
         "h": 1
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
-        "title": "Residual (Not Covered)",
+        "title": "Residual (Uncovered)",
         "stat": {
           "value": "total"
         }
@@ -364,11 +428,45 @@
       "globalFuncOutputName": "kpi_residual"
     },
     {
+      "name": "Declared SBoB Rules",
+      "position": {
+        "x": 6,
+        "y": 0,
+        "w": 2,
+        "h": 1
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Declared (SBoB Rules)",
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "kpi_sbob_entry"
+    },
+    {
+      "name": "Subtract Rules",
+      "position": {
+        "x": 8,
+        "y": 0,
+        "w": 2,
+        "h": 1
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Subtract Rules",
+        "stat": {
+          "value": "total"
+        }
+      },
+      "globalFuncOutputName": "kpi_subtract"
+    },
+    {
       "name": "Signed Fragments",
       "position": {
-        "x": 9,
+        "x": 10,
         "y": 0,
-        "w": 3,
+        "w": 2,
         "h": 1
       },
       "displaySpec": {
@@ -381,7 +479,7 @@
       "globalFuncOutputName": "kpi_signed"
     },
     {
-      "name": "Fragment Split: Bound vs Residual",
+      "name": "Fragment Split by Line Status",
       "position": {
         "x": 0,
         "y": 1,
@@ -393,7 +491,7 @@
         "bar": {
           "value": "count",
           "label": "surface",
-          "stackBy": "bucket",
+          "stackBy": "line_status",
           "horizontal": true
         },
         "xAxis": {

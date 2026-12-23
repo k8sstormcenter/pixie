@@ -286,38 +286,58 @@ bool MatchesExcludedRole(std::string_view role, std::string_view exclude_csv) {
   return false;
 }
 
+std::string LookupMeta(const std::map<std::string, std::string>& labels,
+                       const std::map<std::string, std::string>& annotations,
+                       std::string_view key) {
+  std::string val = LookupByKeyOrSuffix(labels, key);
+  if (!val.empty()) {
+    return val;
+  }
+  return LookupByKeyOrSuffix(annotations, key);
+}
+
+bool IsHostMetadata(std::string_view subject, const std::map<std::string, std::string>& labels,
+                    const std::map<std::string, std::string>& annotations) {
+  if (subject == "host" || LookupMeta(labels, annotations, "subject") == "host" ||
+      LookupMeta(labels, annotations, "subject-type") == "host" ||
+      LookupMeta(labels, annotations, "workload-kind") == "Node" ||
+      !LookupMeta(labels, annotations, "host-fragment").empty()) {
+    return true;
+  }
+  std::string cname = LookupMeta(labels, annotations, "workload-container-name");
+  if (cname.empty()) {
+    cname = LookupMeta(labels, annotations, "container-name");
+  }
+  return absl::StartsWith(cname, "host-");
+}
+
 bool ShouldIncludeProfileMetadata(std::string_view subject,
                                   const std::map<std::string, std::string>& labels,
                                   const std::map<std::string, std::string>& annotations,
                                   const WorkloadProfileStoreConfig& config) {
-  if (LookupByKeyOrSuffix(labels, "ignore") == "true") {
+  if (LookupMeta(labels, annotations, "ignore") == "true") {
     return false;
   }
-  if (LookupByKeyOrSuffix(annotations, "managed-by") == "User") {
+  if (absl::EqualsIgnoreCase(LookupMeta(labels, annotations, "managed-by"), "User")) {
     return true;
   }
-  std::string role = LookupByKeyOrSuffix(labels, config.role_annotation);
-  if (role.empty()) {
-    role = LookupByKeyOrSuffix(annotations, config.role_annotation);
-  }
+  std::string role = LookupMeta(labels, annotations, config.role_annotation);
   if (MatchesExcludedRole(role, config.exclude_role)) {
     return false;
   }
-  bool is_host = (subject == "host" || LookupByKeyOrSuffix(labels, "subject-type") == "host");
-  const bool status_empty = LookupByKeyOrSuffix(annotations, "status").empty();
-  if (is_host && (!LookupByKeyOrSuffix(labels, "host-fragment").empty() ||
-                  !LookupByKeyOrSuffix(labels, "fragment-type").empty() ||
-                  !LookupByKeyOrSuffix(labels, "fragment-class").empty() || status_empty)) {
+  const bool status_empty = LookupMeta(labels, annotations, "status").empty();
+  const bool is_host = IsHostMetadata(subject, labels, annotations);
+  if (is_host && (!LookupMeta(labels, annotations, "host-fragment").empty() ||
+                  !LookupMeta(labels, annotations, "fragment-type").empty() ||
+                  !LookupMeta(labels, annotations, "fragment-class").empty() || status_empty)) {
     return true;
   }
-  if (status_empty && (!LookupByKeyOrSuffix(labels, "fragment-type").empty() ||
-                       !LookupByKeyOrSuffix(labels, "fragment-class").empty() ||
-                       !LookupByKeyOrSuffix(labels, "bundle").empty())) {
+  if (status_empty && (!LookupMeta(labels, annotations, "fragment-type").empty() ||
+                       !LookupMeta(labels, annotations, "fragment-class").empty() ||
+                       !LookupMeta(labels, annotations, "bundle").empty())) {
     return true;
   }
-  if (!config.binding_key.empty() &&
-      (!LookupByKeyOrSuffix(labels, config.binding_key).empty() ||
-       !LookupByKeyOrSuffix(annotations, config.binding_key).empty()) &&
+  if (!config.binding_key.empty() && !LookupMeta(labels, annotations, config.binding_key).empty() &&
       status_empty) {
     return true;
   }
@@ -325,30 +345,31 @@ bool ShouldIncludeProfileMetadata(std::string_view subject,
 }
 
 std::string ResolveFragmentType(std::string_view raw_type, std::string_view raw_class,
-                                std::string_view host_frag, std::string_view subject,
+                                std::string_view host_frag, bool is_host,
                                 std::string_view container_name, std::string_view profile_name) {
   if (raw_type == "kernel" || raw_type == "runtime" || raw_type == "container" ||
       raw_type == "other") {
     return std::string(raw_type);
   }
-  if (host_frag == "kernel" || container_name == "host-kernel" || profile_name == "host-kernel" ||
-      absl::StartsWith(profile_name, "host-kernel-")) {
+  if (host_frag == "kernel" || absl::StartsWith(container_name, "host-kernel") ||
+      absl::StartsWith(profile_name, "host-kernel")) {
     return "kernel";
   }
-  if (host_frag == "runtime" || raw_class == "runtime" || container_name == "host-runtime" ||
+  if (host_frag == "runtime" || raw_class == "runtime" ||
+      absl::StartsWith(container_name, "host-runtime") ||
       absl::EndsWith(container_name, ".runtime") || profile_name == "runtime" ||
       profile_name == "runtime-exec" || absl::EndsWith(profile_name, "-runtime") ||
       absl::EndsWith(profile_name, "-runtime-exec")) {
     return "runtime";
   }
-  if (host_frag == "packages" || host_frag == "custom" || container_name == "host-packages" ||
-      container_name == "host-custom" || subject == "host") {
+  if (host_frag == "packages" || host_frag == "custom" ||
+      absl::StartsWith(container_name, "host-packages") ||
+      absl::StartsWith(container_name, "host-custom") ||
+      absl::StartsWith(profile_name, "host-packages") ||
+      absl::StartsWith(profile_name, "host-custom") || is_host) {
     return "other";
   }
-  if (subject == "container") {
-    return "container";
-  }
-  return "other";
+  return "container";
 }
 
 std::string ResolveFragmentClass(std::string_view raw_class, std::string_view profile_name) {
@@ -358,35 +379,50 @@ std::string ResolveFragmentClass(std::string_view raw_class, std::string_view pr
   if (raw_class == "runtime") {
     return "base";
   }
-  if (absl::EndsWith(profile_name, "-admission")) {
+  if (profile_name == "admission" || absl::EndsWith(profile_name, "-admission")) {
     return "admission";
   }
-  if (profile_name == "runtime-exec" || absl::EndsWith(profile_name, "-runtime-exec") ||
-      absl::EndsWith(profile_name, "-overlay")) {
+  if (profile_name == "overlay" || profile_name == "runtime-exec" ||
+      absl::EndsWith(profile_name, "-overlay") || absl::EndsWith(profile_name, "-runtime-exec")) {
     return "overlay";
   }
   return "base";
 }
 
-std::string ResolveBundle(std::string_view raw_bundle, std::string_view subject,
+std::string_view TrimKnownProfileSuffix(std::string_view name) {
+  for (std::string_view suf : {"-runtime-exec", "-admission", "-overlay", "-runtime", "-base"}) {
+    if (name.size() > suf.size() && absl::EndsWith(name, suf)) {
+      return name.substr(0, name.size() - suf.size());
+    }
+  }
+  return name;
+}
+
+std::string ResolveBundle(std::string_view raw_bundle, bool is_host,
                           std::string_view fragment_type, std::string_view workload_name,
-                          std::string_view binding_val, std::string_view container_name) {
+                          std::string_view binding_val, std::string_view container_name,
+                          std::string_view profile_name) {
   if (!raw_bundle.empty()) {
     return std::string(raw_bundle);
   }
-  if (subject == "host") {
+  if (is_host) {
     if (!workload_name.empty()) {
       return absl::StrCat(fragment_type, "-", workload_name);
     }
     return std::string(fragment_type);
   }
-  if (!binding_val.empty() && !container_name.empty()) {
-    return absl::StrCat(binding_val, "-", container_name);
+  std::string_view owner = !workload_name.empty() ? workload_name : binding_val;
+  std::string_view base_ctr = container_name;
+  if (absl::EndsWith(base_ctr, ".runtime")) {
+    base_ctr.remove_suffix(8);
   }
-  if (!binding_val.empty()) {
-    return std::string(binding_val);
+  if (!owner.empty() && !base_ctr.empty()) {
+    return absl::StrCat(owner, "-", base_ctr);
   }
-  return std::string(workload_name);
+  if (!owner.empty()) {
+    return std::string(owner);
+  }
+  return std::string(TrimKnownProfileSuffix(profile_name));
 }
 
 size_t EstimateProfileRowBytes(const WorkloadProfileRow& p) {
@@ -879,11 +915,15 @@ StatusOr<ParsedWorkloadProfile> WorkloadProfileStore::ParseRuntimeProfileJSON(
   }
 
   std::string subject = GetStringMember(doc, "subject");
+  const bool is_host = IsHostMetadata(subject, labels_map, annotations_map);
   if (subject.empty()) {
-    subject = LookupByKeyOrSuffix(labels_map, "subject-type");
+    subject = LookupMeta(labels_map, annotations_map, "subject");
   }
   if (subject.empty()) {
-    subject = "container";
+    subject = LookupMeta(labels_map, annotations_map, "subject-type");
+  }
+  if (subject.empty()) {
+    subject = is_host ? "host" : "container";
   }
 
   if (!ShouldIncludeProfileMetadata(subject, labels_map, annotations_map, config)) {
@@ -901,11 +941,11 @@ StatusOr<ParsedWorkloadProfile> WorkloadProfileStore::ParseRuntimeProfileJSON(
   if (ts_str.empty()) ts_str = GetStringMember(meta_obj, "creationTimestamp");
   int64_t time_ns = ParseRFC3339OrFallback(ts_str, fallback_time_ns);
 
-  std::string workload_kind = LookupByKeyOrSuffix(labels_map, "workload-kind");
+  std::string workload_kind = LookupMeta(labels_map, annotations_map, "workload-kind");
   if (workload_kind.empty() && subject == "host") {
     workload_kind = "Node";
   }
-  std::string workload_name = LookupByKeyOrSuffix(labels_map, "workload-name");
+  std::string workload_name = LookupMeta(labels_map, annotations_map, "workload-name");
   std::string managed_by = LookupByKeyOrSuffix(annotations_map, "managed-by");
   if (managed_by.empty()) {
     managed_by = LookupByKeyOrSuffix(labels_map, "managed-by");
@@ -938,12 +978,9 @@ StatusOr<ParsedWorkloadProfile> WorkloadProfileStore::ParseRuntimeProfileJSON(
     subtract_summary = suspicious_raw;
   }
 
-  std::string cname = LookupByKeyOrSuffix(labels_map, "workload-container-name");
+  std::string cname = LookupMeta(labels_map, annotations_map, "workload-container-name");
   if (cname.empty()) {
-    cname = LookupByKeyOrSuffix(labels_map, "container-name");
-  }
-  if (cname.empty()) {
-    cname = LookupByKeyOrSuffix(annotations_map, "workload-container-name");
+    cname = LookupMeta(labels_map, annotations_map, "container-name");
   }
   auto spec_it = doc.FindMember("spec");
   if (subject == "container" && cname.empty() && spec_it != doc.MemberEnd() &&
@@ -955,30 +992,19 @@ StatusOr<ParsedWorkloadProfile> WorkloadProfileStore::ParseRuntimeProfileJSON(
     }
   }
 
-  std::string raw_type = LookupByKeyOrSuffix(labels_map, "fragment-type");
-  if (raw_type.empty()) {
-    raw_type = LookupByKeyOrSuffix(annotations_map, "fragment-type");
-  }
-  std::string raw_class = LookupByKeyOrSuffix(labels_map, "fragment-class");
-  if (raw_class.empty()) {
-    raw_class = LookupByKeyOrSuffix(annotations_map, "fragment-class");
-  }
-  std::string host_frag = LookupByKeyOrSuffix(labels_map, "host-fragment");
-  std::string raw_bundle = LookupByKeyOrSuffix(labels_map, "bundle");
-  if (raw_bundle.empty()) {
-    raw_bundle = LookupByKeyOrSuffix(annotations_map, "bundle");
-  }
+  std::string raw_type = LookupMeta(labels_map, annotations_map, "fragment-type");
+  std::string raw_class = LookupMeta(labels_map, annotations_map, "fragment-class");
+  std::string host_frag = LookupMeta(labels_map, annotations_map, "host-fragment");
+  std::string raw_bundle = LookupMeta(labels_map, annotations_map, "bundle");
   std::string bind_val;
   if (!config.binding_key.empty()) {
-    bind_val = LookupByKeyOrSuffix(labels_map, config.binding_key);
-    if (bind_val.empty()) {
-      bind_val = LookupByKeyOrSuffix(annotations_map, config.binding_key);
-    }
+    bind_val = LookupMeta(labels_map, annotations_map, config.binding_key);
   }
 
-  std::string ftype = ResolveFragmentType(raw_type, raw_class, host_frag, subject, cname, name);
+  std::string ftype = ResolveFragmentType(raw_type, raw_class, host_frag, is_host, cname, name);
   std::string fclass = ResolveFragmentClass(raw_class, name);
-  std::string bundle = ResolveBundle(raw_bundle, subject, ftype, workload_name, bind_val, cname);
+  std::string bundle =
+      ResolveBundle(raw_bundle, is_host, ftype, workload_name, bind_val, cname, name);
 
   ParsedWorkloadProfile parsed;
   parsed.profile.time_ns = time_ns;

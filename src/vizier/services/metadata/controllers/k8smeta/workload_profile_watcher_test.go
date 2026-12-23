@@ -936,6 +936,21 @@ func TestShouldIncludeWorkloadProfile_AdmitsFragmentTaxonomyLabelsWhenStatusEmpt
 	)
 	assert.True(t, k8smeta.ShouldIncludeWorkloadProfile(authoredFrag, cfg))
 
+	authoredAnnotationOnly := makeWorkloadProfile(
+		"apps",
+		"app-foo",
+		"1",
+		"container",
+		nil,
+		map[string]string{
+			"profiles.example.io/fragment-type":  "runtime",
+			"profiles.example.io/fragment-class": "admission",
+			"profiles.example.io/bundle":         "web-nginx",
+		},
+		"/usr/lib/libc.so.6",
+	)
+	assert.True(t, k8smeta.ShouldIncludeWorkloadProfile(authoredAnnotationOnly, cfg))
+
 	learnedWithStatus := makeWorkloadProfile(
 		"apps",
 		"learned-status",

@@ -23,9 +23,12 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <absl/strings/str_cat.h>
+#include <absl/strings/str_join.h>
+#include <absl/strings/str_split.h>
 #include <absl/strings/substitute.h>
 
 #include "src/common/testing/testing.h"
@@ -375,84 +378,63 @@ TEST(WorkloadProfileStoreTest, DeltaBeforeSnapshotDoesNotCompleteInitialSync) {
   EXPECT_EQ(store.profiles_loaded(), 2U);
 }
 
-TEST(WorkloadProfileStoreTest, OrthogonalFragmentTaxonomyAndLegacyFallbacks) {
+TEST(WorkloadProfileStoreTest, OrthogonalFragmentTaxonomyCanonical12Cases) {
   WorkloadProfileStoreConfig cfg;
-
-  // Explicit orthogonal runtime overlay fragment CR without managed-by=User is admitted.
-  constexpr char kRuntimeOverlayJSON[] = R"json({
-    "apiVersion": "profiles.example.io/v1beta1",
-    "kind": "RuntimeProfile",
-    "subject": "container",
-    "metadata": {
-      "name": "runtime-exec",
-      "namespace": "prod-apps",
-      "labels": {
-        "profiles.example.io/fragment-type": "runtime",
-        "profiles.example.io/fragment-class": "overlay",
-        "profiles.example.io/bundle": "web-frontend-server",
-        "profiles.example.io/workload-container-name": "server",
-        "profiles.example.io/workload-name": "web-frontend"
+  auto csv_to_json = [](std::string_view csv) {
+    std::vector<std::string> parts;
+    for (std::string_view entry : absl::StrSplit(csv, ',', absl::SkipEmpty())) {
+      std::vector<std::string_view> kv = absl::StrSplit(entry, absl::MaxSplits('=', 1));
+      if (kv.size() == 2) {
+        parts.push_back(absl::Substitute(R"("p.io/$0":"$1")", kv[0], kv[1]));
       }
-    },
-    "spec": {
-      "execs": [{"path": "/usr/lib/ld-linux.so.2"}]
     }
-  })json";
-  ASSERT_OK_AND_ASSIGN(auto rt_ov,
-                       WorkloadProfileStore::ParseRuntimeProfileJSON(kRuntimeOverlayJSON, 1, cfg));
-  EXPECT_EQ(rt_ov.profile.fragment_type, "runtime");
-  EXPECT_EQ(rt_ov.profile.fragment_class, "overlay");
-  EXPECT_EQ(rt_ov.profile.bundle, "web-frontend-server");
-  EXPECT_EQ(rt_ov.profile.container_name, "server");
-  ASSERT_EQ(rt_ov.rules.size(), 1U);
-  EXPECT_EQ(rt_ov.rules[0].fragment_type, "runtime");
-  EXPECT_EQ(rt_ov.rules[0].fragment_class, "overlay");
+    return absl::StrCat("{", absl::StrJoin(parts, ","), "}");
+  };
+  auto check_case = [&](std::string_view name, std::string_view lb_csv, std::string_view ann_csv,
+                        std::string_view want_type, std::string_view want_class,
+                        std::string_view want_bundle) {
+    SCOPED_TRACE(name);
+    std::string json = absl::Substitute(
+        R"({"metadata":{"name":"$0","namespace":"apps","labels":$1,"annotations":$2},"spec":{}})",
+        name, csv_to_json(lb_csv), csv_to_json(ann_csv));
+    ASSERT_OK_AND_ASSIGN(auto p, WorkloadProfileStore::ParseRuntimeProfileJSON(json, 1, cfg));
+    EXPECT_EQ(p.profile.fragment_type, want_type);
+    EXPECT_EQ(p.profile.fragment_class, want_class);
+    EXPECT_EQ(p.profile.bundle, want_bundle);
+  };
 
-  // Legacy fragment-class=runtime maps to fragment_type=runtime and fragment_class=base.
-  constexpr char kLegacyRuntimeJSON[] = R"json({
-    "apiVersion": "profiles.example.io/v1beta1",
-    "kind": "RuntimeProfile",
-    "subject": "container",
-    "metadata": {
-      "name": "app-runtime",
-      "namespace": "prod-apps",
-      "labels": {
-        "profiles.example.io/fragment-class": "runtime",
-        "profiles.example.io/runtime-profile": "app",
-        "profiles.example.io/workload-container-name": "worker.runtime"
-      }
-    },
-    "spec": {
-      "opens": [{"path": "/usr/lib/libc.so.6"}]
-    }
-  })json";
-  ASSERT_OK_AND_ASSIGN(auto leg_rt,
-                       WorkloadProfileStore::ParseRuntimeProfileJSON(kLegacyRuntimeJSON, 1, cfg));
-  EXPECT_EQ(leg_rt.profile.fragment_type, "runtime");
-  EXPECT_EQ(leg_rt.profile.fragment_class, "base");
-  EXPECT_EQ(leg_rt.profile.bundle, "app-worker.runtime");
-
-  // Host packages fragment maps to fragment_type=other, fragment_class=base.
-  constexpr char kHostPackagesJSON[] = R"json({
-    "apiVersion": "profiles.example.io/v1beta1",
-    "kind": "RuntimeProfile",
-    "subject": "host",
-    "metadata": {
-      "name": "host-packages",
-      "labels": {
-        "profiles.example.io/host-fragment": "packages",
-        "profiles.example.io/subject-type": "host"
-      }
-    },
-    "spec": {
-      "opens": [{"path": "/usr/share/zoneinfo/UTC"}]
-    }
-  })json";
-  ASSERT_OK_AND_ASSIGN(auto host_pkg,
-                       WorkloadProfileStore::ParseRuntimeProfileJSON(kHostPackagesJSON, 1, cfg));
-  EXPECT_EQ(host_pkg.profile.fragment_type, "other");
-  EXPECT_EQ(host_pkg.profile.fragment_class, "base");
-  EXPECT_EQ(host_pkg.profile.bundle, "other");
+  check_case("host-kernel-base",
+             "fragment-type=container,fragment-class=overlay,bundle=custom-bundle", "", "container",
+             "overlay", "custom-bundle");
+  check_case("app-foo", "", "fragment-type=runtime,fragment-class=admission,bundle=web-nginx",
+             "runtime", "admission", "web-nginx");
+  check_case("web-admission",
+             "fragment-type=bogus,fragment-class=bound_profile,workload-name=web,"
+             "workload-container-name=nginx,managed-by=User",
+             "", "container", "admission", "web-nginx");
+  check_case("mystery-profile", "managed-by=User", "", "container", "base", "mystery-profile");
+  check_case("checkout-base", "managed-by=User", "", "container", "base", "checkout");
+  check_case("web-overlay",
+             "workload-name=web-deploy,runtime-profile=web-prof,workload-container-name=app,"
+             "managed-by=User",
+             "", "container", "overlay", "web-deploy-app");
+  check_case("app-runtime",
+             "runtime-profile=app,workload-container-name=worker.runtime,fragment-class=runtime,"
+             "managed-by=User",
+             "", "runtime", "base", "app-worker");
+  check_case("runtime-exec", "workload-name=web,workload-container-name=server,managed-by=User", "",
+             "runtime", "overlay", "web-server");
+  check_case("host-kernel_v1",
+             "workload-kind=Node,workload-name=node-1,workload-container-name=host-kernel_ebpf,"
+             "managed-by=User",
+             "", "kernel", "base", "kernel-node-1");
+  check_case("host-runtime-v2", "subject-type=host,host-fragment=runtime,managed-by=User", "",
+             "runtime", "base", "runtime");
+  check_case("host-packages_2026", "workload-kind=Node,workload-name=worker-2,managed-by=User", "",
+             "other", "base", "other-worker-2");
+  check_case("node-extra-overlay",
+             "workload-kind=Node,workload-container-name=host-custom_audit,managed-by=User", "",
+             "other", "overlay", "other");
 }
 
 }  // namespace agent

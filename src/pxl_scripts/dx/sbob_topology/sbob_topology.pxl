@@ -28,6 +28,7 @@ _COLS = [
     'src_fragment_type',
     'src_fragment_class',
     'src_bundle',
+    'src_workload',
     'src_sbob',
     'src_workload_kind',
     'src_signed',
@@ -63,6 +64,7 @@ _RAW_COLS = [
     'src_fragment_type',
     'src_fragment_class',
     'src_bundle',
+    'src_workload',
     'src_sbob',
     'src_workload_kind',
     'src_signed',
@@ -289,6 +291,7 @@ def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
     df.src_fragment_type = ''
     df.src_fragment_class = ''
     df.src_bundle = ''
+    df.src_workload = ''
     df.src_sbob = ''
     df.src_workload_kind = ''
     df.src_signed = 0
@@ -377,7 +380,7 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     )
     ch = px.DataFrame(
         'dx_profiles__meta',
-        select=['kind', 'namespace', 'name', 'workload_container', 'workload_kind',
+        select=['kind', 'namespace', 'name', 'workload_name', 'workload_container', 'workload_kind',
                 'fragment_type', 'fragment_class', 'bundle', 'signed', 'egress', 'ingress'],
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,
@@ -385,6 +388,7 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     ch = ch[ch.kind == 'user']
     ch.ch_ns = ch.namespace
     ch.ch_name = ch.name
+    ch.ch_workload = ch.workload_name
     ch.ch_container = ch.workload_container
     ch.ch_workload_kind = ch.workload_kind
     ch.ch_frag_type = ch.fragment_type
@@ -393,7 +397,7 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     ch.ch_signed = ch.signed
     ch.ch_egress = ch.egress
     ch.ch_ingress = ch.ingress
-    ch = ch[['ch_ns', 'ch_name', 'ch_container', 'ch_workload_kind',
+    ch = ch[['ch_ns', 'ch_name', 'ch_workload', 'ch_container', 'ch_workload_kind',
              'ch_frag_type', 'ch_frag_class', 'ch_bundle',
              'ch_signed', 'ch_egress', 'ch_ingress']]
     df = df.merge(
@@ -412,6 +416,7 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     df.src_fragment_type = px.select(df.fragment_type != '', df.fragment_type, df.rule_frag_type)
     df.src_fragment_class = px.select(df.fragment_class != '', df.fragment_class, df.rule_frag_class)
     df.src_bundle = px.select(df.bundle != '', df.bundle, df.rule_bundle)
+    df.src_workload = px.select(df.workload_name != '', df.workload_name, df.ch_workload)
     df.src_sbob = df.profile_name
     df.src_workload_kind = df.workload_kind
     df.src_signed = px.select(df.ch_signed == 1, 1, 0)
@@ -456,6 +461,7 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     ch_only.src_fragment_type = ch_only.ch_frag_type
     ch_only.src_fragment_class = ch_only.ch_frag_class
     ch_only.src_bundle = ch_only.ch_bundle
+    ch_only.src_workload = ch_only.ch_workload
     ch_only.src_sbob = ch_only.ch_name
     ch_only.src_workload_kind = ch_only.ch_workload_kind
     ch_only.src_signed = px.select(ch_only.ch_signed == 1, 1, 0)

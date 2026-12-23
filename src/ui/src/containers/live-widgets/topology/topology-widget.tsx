@@ -640,7 +640,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
           >
             All ({model.counts.total})
           </button>
-          {(['covered_exact', 'covered_partial', 'uncovered', 'declared_only'] as CoverageState[]).map((st) => (
+          {(['bound', 'uncovered', 'declared_only'] as CoverageState[]).map((st) => (
             <button
               key={st}
               type="button"
@@ -757,8 +757,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
             </span>
           ))}
           <span style={{ color: '#475569' }}>|</span>
-          <span style={{ color: '#22c55e' }}>— exact</span>
-          <span style={{ color: '#f97316' }}>— partial</span>
+          <span style={{ color: '#22c55e' }}>— bound</span>
           <span style={{ color: '#ef4444' }}>— uncovered</span>
           <span style={{ color: '#38bdf8' }}>-- declared</span>
         </div>
@@ -877,11 +876,6 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
                     </>
                   )}
                 </div>
-                {selEdge.unverifiedKeys.length > 0 && (
-                  <div className={classes.codeBox} style={{ borderColor: '#f59e0b', color: '#fbbf24' }}>
-                    Unverified label keys (pod labels not yet mirrored): {selEdge.unverifiedKeys.join(', ')}
-                  </div>
-                )}
                 {selEdge.matchedRule && (
                   <div className={classes.codeBox}>{selEdge.matchedRule}</div>
                 )}

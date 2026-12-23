@@ -16,6 +16,25 @@
 
 import px
 
+_PROFILE_WINDOW = '-720h'
+
+
+def user_profiles():
+    # Reads authored SBoB profiles directly from the Kelvin Arrow workload_profiles table.
+    df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
+    last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
+    df = df.merge(
+        last,
+        how='inner',
+        left_on=['profile_ns', 'profile_name', 'time_'],
+        right_on=['profile_ns', 'profile_name', 'time_'],
+        suffixes=['', '_l'],
+    )
+    return df[['profile_ns', 'profile_name', 'workload_kind', 'workload_name',
+               'subject', 'managed_by', 'version', 'inferred_app_type',
+               'ecosystems', 'suspicious_subtracted', 'subtract_summary',
+               'byte_size']]
+
 
 def learned(start_time: str, clickhouse_dsn: str):
     # Reads dx_profiles__latest, a view that resolves the newest generation per

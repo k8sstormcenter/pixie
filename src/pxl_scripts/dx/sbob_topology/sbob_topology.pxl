@@ -236,35 +236,54 @@ def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
     return df[_COLS].head(220)
 
 
-def _declared(clickhouse_dsn: str, namespace: str):
-    df = px.DataFrame(
-        'dx_profiles__meta',
-        select=[
-            'kind',
-            'namespace',
-            'name',
-            'workload_container',
-            'workload_kind',
-            'signed',
-            'egress',
-            'ingress',
-        ],
-        clickhouse_dsn=clickhouse_dsn,
-        start_time=_PROFILE_WINDOW,
+def _latest_by_profile(df):
+    last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
+    return df.merge(
+        last,
+        how='inner',
+        left_on=['profile_ns', 'profile_name', 'time_'],
+        right_on=['profile_ns', 'profile_name', 'time_'],
+        suffixes=['', '_l'],
     )
-    df = df[df.kind == 'user']
-    df = df[px.select(namespace == '', True, df.namespace == namespace)]
+
+
+def _rule_counts(namespace: str):
+    rules = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
+    rules = rules[px.select(namespace == '', True, rules.profile_ns == namespace)]
+    rules = rules[rules.is_subtract == False]
+    rules = _latest_by_profile(rules)
+    rules.is_egress = px.select(rules.surface == 'egress', 1, 0)
+    rules.is_ingress = px.select(rules.surface == 'ingress', 1, 0)
+    counts = rules.groupby(['profile_ns', 'profile_name']).agg(
+        egress_count=('is_egress', px.sum),
+        ingress_count=('is_ingress', px.sum),
+    )
+    return counts[['profile_ns', 'profile_name', 'egress_count', 'ingress_count']]
+
+
+def _declared(namespace: str):
+    df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
+    df = df[px.select(namespace == '', True, df.profile_ns == namespace)]
+    df = _latest_by_profile(df)
+    counts = _rule_counts(namespace)
+    df = df.merge(
+        counts,
+        how='left',
+        left_on=['profile_ns', 'profile_name'],
+        right_on=['profile_ns', 'profile_name'],
+        suffixes=['', '_r'],
+    )
     df.row_kind = 'declared'
-    df.src_entity = df.name
+    df.src_entity = df.profile_name
     df.src_kind = 'sbob'
-    df.src_ns = df.namespace
-    df.src_container = df.workload_container
-    df.src_fragment = df.name
-    df.src_sbob = df.name
+    df.src_ns = df.profile_ns
+    df.src_container = df.workload_name
+    df.src_fragment = df.profile_name
+    df.src_sbob = df.profile_name
     df.src_workload_kind = df.workload_kind
-    df.src_signed = df.signed
-    df.src_egress = df.egress
-    df.src_ingress = df.ingress
+    df.src_signed = 0
+    df.src_egress = px.select(df.egress_count > 0, px.itoa(df.egress_count), '0')
+    df.src_ingress = px.select(df.ingress_count > 0, px.itoa(df.ingress_count), '0')
     df.dst_entity = ''
     df.dst_kind = ''
     df.dst_ns = ''
@@ -288,7 +307,7 @@ def _declared(clickhouse_dsn: str, namespace: str):
 
 def topology(start_time: str, clickhouse_dsn: str, namespace: str):
     obs = _observed(start_time, clickhouse_dsn, namespace)
-    decl = _declared(clickhouse_dsn, namespace)
+    decl = _declared(namespace)
     return obs.append(decl)
 
 
@@ -313,7 +332,7 @@ def kpi_nodes(start_time: str, clickhouse_dsn: str, namespace: str):
 
 
 def kpi_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
-    df = _declared(clickhouse_dsn, namespace)
+    df = _declared(namespace)
     df.one = 'all'
     return df.groupby('one').agg(total=('src_sbob', px.count))[['total']]
 
@@ -334,7 +353,7 @@ def edge_table(start_time: str, clickhouse_dsn: str, namespace: str):
 
 
 def bound_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
-    df = _declared(clickhouse_dsn, namespace)
+    df = _declared(namespace)
     df.sbob = px.script_reference(df.src_sbob, 'dx/fragment_detail', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,

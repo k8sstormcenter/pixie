@@ -29,6 +29,13 @@
           }
         ]
       }
+    },
+    {
+      "outputName": "g_user",
+      "func": {
+        "name": "user_profiles",
+        "args": []
+      }
     }
   ],
   "widgets": [
@@ -41,6 +48,19 @@
         "h": 4
       },
       "globalFuncOutputName": "g_learned",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      }
+    },
+    {
+      "name": "User SBoB profiles (Kelvin Arrow)",
+      "position": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 4
+      },
+      "globalFuncOutputName": "g_user",
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
       }

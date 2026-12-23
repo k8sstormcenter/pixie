@@ -16,21 +16,29 @@
 
 import px
 
+_PROFILE_WINDOW = '-720h'
+
 
 def governed(start_time: str, clickhouse_dsn: str):
     # Governed means an authored profile governs the container. It does NOT mean
     # signed: signature verification is off on these clusters, so an unsigned
     # authored profile is adopted and governs exactly as a signed one would.
-    # This counted signed == 1 and so reported zero for containers that are
-    # governed today. signed stays a column beside kind, never the definition.
-    df = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
-    # Authored profiles are governed at adoption. Never key this on
-    # completion: completion is set when the container starts, and a learned
-    # profile is only projected once status is terminal. completion means
-    # nothing about whether anything governs.
-    df = df[df.kind == 'user']
-    df.verified = px.select(df.signed == 1, 1, 0)
-    df.unsigned = px.select(df.signed == 1, 0, 1)
+    # Reads authored profiles directly from the Kelvin Arrow workload_profiles
+    # table rather than ClickHouse dx_profiles__latest.
+    df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
+    last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
+    df = df.merge(
+        last,
+        how='inner',
+        left_on=['profile_ns', 'profile_name', 'time_'],
+        right_on=['profile_ns', 'profile_name', 'time_'],
+        suffixes=['', '_l'],
+    )
+    df.namespace = df.profile_ns
+    df.name = df.profile_name
+    # Signature verification metadata is not carried in workload_profiles.
+    df.verified = 0
+    df.unsigned = 1
     agg = df.groupby(['namespace']).agg(governed=('name', px.count),
                                         verified=('verified', px.sum),
                                         unsigned=('unsigned', px.sum))

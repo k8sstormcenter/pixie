@@ -49,13 +49,20 @@ def websocket_data(start_time: str, endpoint_filter: str, kind_filter: str, num_
 
 
 def websocket_summary(start_time: str, endpoint_filter: str, kind_filter: str):
-    df = px.DataFrame(table='websocket_events', start_time=start_time)
+    df = px.DataFrame(
+        table='websocket_events',
+        select=['time_', 'upid', 'local_port', 'trace_role', 'subprotocol', 'kind', 'encrypted',
+                'payload_size', 'output_size'],
+        start_time=start_time,
+    )
     df.node = px._exec_hostname()
     df.pod = df.ctx['pod']
     df.endpoint = px.select(df.pod != '', df.pod, df.node)
+    df.role = px.select(df.trace_role == 2, 'server', 'client')
+    df = df[['time_', 'endpoint', 'local_port', 'role', 'subprotocol', 'kind', 'encrypted',
+             'payload_size', 'output_size']]
     df = df[px.contains(df.endpoint, endpoint_filter)]
     df = df[px.contains(df.kind, kind_filter)]
-    df.role = px.select(df.trace_role == 2, 'server', 'client')
     df = df.groupby(['endpoint', 'local_port', 'role', 'subprotocol', 'kind', 'encrypted']).agg(
         frames=('time_', px.count),
         payload_bytes=('payload_size', px.sum),

@@ -32,8 +32,6 @@ def api_requests(start_time: str, apiserver_port: int, kubelet_port: int):
     df.served_by = px.select(df.pod != '', df.pod, df.node)
     df.ua_h1 = px.pluck(df.req_headers, 'User-Agent')
     df.user_agent = px.select(df.ua_h1 != '', df.ua_h1, px.pluck(df.req_headers, 'user-agent'))
-    df.audit_h1 = px.pluck(df.resp_headers, 'Audit-Id')
-    df.audit_id = px.select(df.audit_h1 != '', df.audit_h1, px.pluck(df.resp_headers, 'audit-id'))
     return df
 
 
@@ -44,6 +42,8 @@ def kube_api(start_time: str, apiserver_port: int, kubelet_port: int, path_filte
     df = df[px.contains(df.user_agent, client_filter) or px.contains(df.remote_addr, client_filter)]
     df = df.head(num_head)
 
+    df.audit_h1 = px.pluck(df.resp_headers, 'Audit-Id')
+    df.audit_id = px.select(df.audit_h1 != '', df.audit_h1, px.pluck(df.resp_headers, 'audit-id'))
     df.client_pod = px.pod_id_to_pod_name(px.ip_to_pod_id(df.remote_addr))
     df.client = px.select(df.client_pod != '', df.client_pod, df.remote_addr)
     df = df['time_', 'component', 'served_by', 'client', 'user_agent', 'req_method', 'req_path',
@@ -54,7 +54,22 @@ def kube_api(start_time: str, apiserver_port: int, kubelet_port: int, path_filte
 
 def kube_api_summary(start_time: str, apiserver_port: int, kubelet_port: int, path_filter: str,
                      client_filter: str):
-    df = api_requests(start_time, apiserver_port, kubelet_port)
+    df = px.DataFrame(
+        table='http_events',
+        select=['time_', 'upid', 'local_port', 'trace_role', 'remote_addr', 'req_headers',
+                'req_method', 'req_path', 'resp_status', 'resp_body_size'],
+        start_time=start_time,
+    )
+    df = df[df.trace_role == 2]
+    df = df[df.local_port == apiserver_port or df.local_port == kubelet_port]
+    df.node = px._exec_hostname()
+    df.pod = df.ctx['pod']
+    df.component = px.select(df.local_port == apiserver_port, 'apiserver', 'kubelet')
+    df.served_by = px.select(df.pod != '', df.pod, df.node)
+    df.ua_h1 = px.pluck(df.req_headers, 'User-Agent')
+    df.user_agent = px.select(df.ua_h1 != '', df.ua_h1, px.pluck(df.req_headers, 'user-agent'))
+    df = df[['time_', 'component', 'served_by', 'user_agent', 'remote_addr', 'req_path',
+             'req_method', 'resp_status', 'resp_body_size']]
     df = df[px.contains(df.req_path, path_filter)]
     df = df[px.contains(df.user_agent, client_filter) or px.contains(df.remote_addr, client_filter)]
     df = df.groupby(['component', 'served_by', 'user_agent', 'req_method', 'resp_status']).agg(

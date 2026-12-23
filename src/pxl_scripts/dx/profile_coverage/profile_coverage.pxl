@@ -34,11 +34,27 @@ def governed(start_time: str, clickhouse_dsn: str):
         right_on=['profile_ns', 'profile_name', 'time_'],
         suffixes=['', '_l'],
     )
+    ch = px.DataFrame(
+        'dx_profiles__latest',
+        select=['kind', 'namespace', 'name', 'signed'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
+    ch = ch[ch.kind == 'user']
+    ch.ch_ns = ch.namespace
+    ch.ch_name = ch.name
+    ch = ch[['ch_ns', 'ch_name', 'signed']]
+    df = df.merge(
+        ch,
+        how='left',
+        left_on=['profile_ns', 'profile_name'],
+        right_on=['ch_ns', 'ch_name'],
+        suffixes=['', '_ch'],
+    )
     df.namespace = df.profile_ns
     df.name = df.profile_name
-    # Signature verification metadata is not carried in workload_profiles.
-    df.verified = 0
-    df.unsigned = 1
+    df.verified = px.select(df.signed == 1, 1, 0)
+    df.unsigned = px.select(df.signed == 1, 0, 1)
     agg = df.groupby(['namespace']).agg(governed=('name', px.count),
                                         verified=('verified', px.sum),
                                         unsigned=('unsigned', px.sum))

@@ -64,15 +64,15 @@ def _fragment_class(kind, workload_container):
 
 def _infer_frag_class(raw_class, profile_name):
     inferred = px.select(
-        px.regex_match('-base$', profile_name), 'base',
+        px.regex_match('.*-base', profile_name), 'base',
         px.select(
-            px.regex_match('-admission$', profile_name), 'admission',
+            px.regex_match('.*-admission', profile_name), 'admission',
             px.select(
-                px.regex_match('-overlay$', profile_name), 'overlay',
+                px.regex_match('.*-overlay', profile_name), 'overlay',
                 px.select(
-                    px.regex_match('-runtime$', profile_name), 'runtime',
+                    px.regex_match('.*-runtime', profile_name), 'runtime',
                     px.select(
-                        px.regex_match('^k3s-', profile_name), 'host',
+                        px.regex_match('k3s-.*', profile_name), 'host',
                         'bound_sbob'
                     )
                 )
@@ -104,7 +104,7 @@ def _authored_rule_counts():
     )
 
 
-def _authored_profiles(workload: str, container: str):
+def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
     df = _latest_by_profile(df)
     df = df[px.contains(df.workload_name, workload) or px.contains(df.profile_name, workload)]
@@ -121,6 +121,25 @@ def _authored_profiles(workload: str, container: str):
         right_on=['profile_ns', 'profile_name'],
         suffixes=['', '_r'],
     )
+    ch = px.DataFrame(
+        'dx_profiles__latest',
+        select=['kind', 'namespace', 'name', 'signed', 'signer_identity'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
+    ch = ch[ch.kind == 'user']
+    ch.ch_ns = ch.namespace
+    ch.ch_name = ch.name
+    ch.ch_signed = ch.signed
+    ch.ch_signer = ch.signer_identity
+    ch = ch[['ch_ns', 'ch_name', 'ch_signed', 'ch_signer']]
+    df = df.merge(
+        ch,
+        how='left',
+        left_on=['profile_ns', 'profile_name'],
+        right_on=['ch_ns', 'ch_name'],
+        suffixes=['', '_ch'],
+    )
     df.namespace = df.profile_ns
     df.name = df.profile_name
     df.workload_container = df.subject
@@ -129,12 +148,12 @@ def _authored_profiles(workload: str, container: str):
     df.scope = px.select(
         df.frag_class == 'host', 'host',
         px.select(
-            px.regex_match('^k3s-', df.profile_name), 'host',
+            px.regex_match('k3s-.*', df.profile_name), 'host',
             px.select(df.profile_ns == '', 'host', 'container'),
         ),
     )
-    df.signed = 0
-    df.signer_identity = ''
+    df.signed = px.select(df.ch_signed == 1, 1, 0)
+    df.signer_identity = df.ch_signer
     df.total = df.exec_n + df.open_n + df.egress_n + df.ingress_n + df.syscall_n + df.cap_n
     return df
 
@@ -163,7 +182,7 @@ def _profiles(clickhouse_dsn: str, workload: str, container: str):
             'exec_n', 'open_n', 'egress_n', 'ingress_n', 'syscall_n',
             'cap_n', 'subtract_n', 'total']
     ch = _profiles_ch(clickhouse_dsn, workload, container)[cols]
-    au = _authored_profiles(workload, container)[cols]
+    au = _authored_profiles(clickhouse_dsn, workload, container)[cols]
     return ch.append(au)
 
 
@@ -175,7 +194,7 @@ def _surface_rows(agg, surface_name: str, col_name: str):
 
 
 def kpi_host(start_time: str, clickhouse_dsn: str, workload: str, container: str):
-    df = _profiles_ch(clickhouse_dsn, workload, container)
+    df = _profiles(clickhouse_dsn, workload, container)
     df.is_match = px.select(df.scope == 'host', 1, 0)
     df.one = 'all'
     agg = df.groupby('one').agg(total=('is_match', px.sum))
@@ -191,14 +210,14 @@ def kpi_container_frags(start_time: str, clickhouse_dsn: str, workload: str, con
 
 
 def kpi_bound(start_time: str, clickhouse_dsn: str, workload: str, container: str):
-    df = _authored_profiles(workload, container)
+    df = _authored_profiles(clickhouse_dsn, workload, container)
     df.one = 'all'
     agg = df.groupby('one').agg(total=('name', px.count))
     return agg[['total']]
 
 
 def kpi_signed(start_time: str, clickhouse_dsn: str, workload: str, container: str):
-    df = _profiles_ch(clickhouse_dsn, workload, container)
+    df = _profiles(clickhouse_dsn, workload, container)
     df.is_match = px.select(df.signed == 1, 1, 0)
     df.one = 'all'
     agg = df.groupby('one').agg(total=('is_match', px.sum))
@@ -235,7 +254,7 @@ def container_bars(start_time: str, clickhouse_dsn: str, workload: str, containe
 
 
 def host_table(start_time: str, clickhouse_dsn: str, workload: str, container: str):
-    df = _profiles_ch(clickhouse_dsn, workload, container)
+    df = _profiles(clickhouse_dsn, workload, container)
     df = df[df.scope == 'host']
     df.frag_link = px.script_reference(df.frag_class, 'dx/fragment_detail', {
         'start_time': start_time,
@@ -266,7 +285,7 @@ def host_table(start_time: str, clickhouse_dsn: str, workload: str, container: s
 
 
 def container_table(start_time: str, clickhouse_dsn: str, workload: str, container: str):
-    df = _authored_profiles(workload, container)
+    df = _authored_profiles(clickhouse_dsn, workload, container)
     df.frag_link = px.script_reference(df.frag_class, 'dx/fragment_detail', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
@@ -294,13 +313,14 @@ def container_table(start_time: str, clickhouse_dsn: str, workload: str, contain
     df.name = df.name_link
     df.workload = df.workload_name
     df.ns = df.namespace
+    df.signer = df.signer_identity
     df.execs = df.exec_n
     df.opens = df.open_n
     df.net = df.egress_n + df.ingress_n
     df.syscalls = df.syscall_n
     df.caps = df.cap_n
     df.subtracts = df.subtract_n
-    return df[['frag_class', 'container', 'workload', 'ns',
+    return df[['frag_class', 'container', 'workload', 'ns', 'signed', 'signer',
                'inferred_app_type', 'ecosystems', 'suspicious_subtracted',
                'subtract_summary', 'version', 'byte_size', 'subject', 'managed_by',
                'execs', 'opens', 'net', 'syscalls', 'caps', 'subtracts', 'total', 'name']]

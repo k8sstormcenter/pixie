@@ -86,15 +86,15 @@ def _fragment_class(kind, workload_container):
 
 def _infer_frag_class(raw_class, profile_name):
     inferred = px.select(
-        px.regex_match('-base$', profile_name), 'base',
+        px.regex_match('.*-base', profile_name), 'base',
         px.select(
-            px.regex_match('-admission$', profile_name), 'admission',
+            px.regex_match('.*-admission', profile_name), 'admission',
             px.select(
-                px.regex_match('-overlay$', profile_name), 'overlay',
+                px.regex_match('.*-overlay', profile_name), 'overlay',
                 px.select(
-                    px.regex_match('-runtime$', profile_name), 'runtime',
+                    px.regex_match('.*-runtime', profile_name), 'runtime',
                     px.select(
-                        px.regex_match('^k3s-', profile_name), 'host',
+                        px.regex_match('k3s-.*', profile_name), 'host',
                         'bound_sbob'
                     )
                 )
@@ -113,29 +113,33 @@ def _authored_rule_counts():
     rules.is_ig = px.select(rules.is_subtract == False and rules.surface == 'ingress', 1, 0)
     rules.is_sy = px.select(rules.is_subtract == False and rules.surface == 'syscall', 1, 0)
     rules.is_cp = px.select(rules.is_subtract == False and rules.surface == 'capability', 1, 0)
-    rules.is_sub_ex = px.select(rules.is_subtract == True and rules.surface == 'exec', 1, 0)
-    rules.is_sub_op = px.select(rules.is_subtract == True and rules.surface == 'open', 1, 0)
-    rules.is_sub_eg = px.select(rules.is_subtract == True and rules.surface == 'egress', 1, 0)
-    rules.is_sub_ig = px.select(rules.is_subtract == True and rules.surface == 'ingress', 1, 0)
-    rules.is_sub_sy = px.select(rules.is_subtract == True and rules.surface == 'syscall', 1, 0)
-    rules.is_sub_cp = px.select(rules.is_subtract == True and rules.surface == 'capability', 1, 0)
     rules.is_sub = px.select(rules.is_subtract == True, 1, 0)
     return rules.groupby(['profile_ns', 'profile_name']).agg(
         rule_frag_class=('fragment_class', px.any),
-        exec_n=('is_ex', px.sum),
-        open_n=('is_op', px.sum),
-        egress_n=('is_eg', px.sum),
-        ingress_n=('is_ig', px.sum),
-        syscall_n=('is_sy', px.sum),
-        cap_n=('is_cp', px.sum),
-        sub_exec_n=('is_sub_ex', px.sum),
-        sub_open_n=('is_sub_op', px.sum),
-        sub_egress_n=('is_sub_eg', px.sum),
-        sub_ingress_n=('is_sub_ig', px.sum),
-        sub_syscall_n=('is_sub_sy', px.sum),
-        sub_cap_n=('is_sub_cp', px.sum),
-        subtract_n=('is_sub', px.sum),
+        k_exec_n=('is_ex', px.sum),
+        k_open_n=('is_op', px.sum),
+        k_egress_n=('is_eg', px.sum),
+        k_ingress_n=('is_ig', px.sum),
+        k_syscall_n=('is_sy', px.sum),
+        k_cap_n=('is_cp', px.sum),
+        k_subtract_n=('is_sub', px.sum),
     )
+
+
+def _kelvin_profiles():
+    au = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
+    au = _latest_by_profile(au)
+    counts = _authored_rule_counts()
+    au = au.merge(
+        counts,
+        how='left',
+        left_on=['profile_ns', 'profile_name'],
+        right_on=['profile_ns', 'profile_name'],
+        suffixes=['', '_r'],
+    )
+    au.k_ns = au.profile_ns
+    au.k_name = au.profile_name
+    return au
 
 
 def _learned(clickhouse_dsn: str, namespace: str, workload: str, container: str):
@@ -176,65 +180,151 @@ def _learned(clickhouse_dsn: str, namespace: str, workload: str, container: str)
     return df
 
 
-def _user_sbobs():
-    # Reads authored SBoB profiles and rule surface counts directly from Kelvin Arrow.
-    df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
-    df = _latest_by_profile(df)
-    counts = _authored_rule_counts()
-    df = df.merge(
-        counts,
-        how='left',
-        left_on=['profile_ns', 'profile_name'],
-        right_on=['profile_ns', 'profile_name'],
-        suffixes=['', '_r'],
+def _user_sbobs(clickhouse_dsn: str):
+    # Base from ClickHouse dx_profiles__latest (real signed + surface counts aligned
+    # with dx_profiles__compare) enriched with Kelvin Arrow subtract_n.
+    ch = px.DataFrame(
+        'dx_profiles__latest',
+        select=['kind', 'namespace', 'name', 'signed',
+                'execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
     )
-    df.namespace = df.profile_ns
-    df.u_name = df.profile_name
-    df.u_signed = 0
-    df.u_exec_n = df.exec_n
-    df.u_open_n = df.open_n
-    df.u_egress_n = df.egress_n
-    df.u_ingress_n = df.ingress_n
-    df.u_syscall_n = df.syscall_n
-    df.u_cap_n = df.cap_n
-    df.u_subtract_n = df.subtract_n
-    return df[['namespace', 'u_name', 'u_signed', 'u_exec_n', 'u_open_n',
-               'u_egress_n', 'u_ingress_n', 'u_syscall_n', 'u_cap_n', 'u_subtract_n']]
+    ch = ch[ch.kind == 'user']
+    ch.u_exec_n = _count_delim(ch.execs, '\n')
+    ch.u_open_n = _count_delim(ch.opens, '\n')
+    ch.u_egress_n = _count_delim(ch.egress, '\n')
+    ch.u_ingress_n = _count_delim(ch.ingress, '\n')
+    ch.u_syscall_n = _count_delim(ch.syscalls, ',')
+    ch.u_cap_n = _count_delim(ch.capabilities, ',')
+    ch.u_name = ch.name
+    ch.u_signed = px.select(ch.signed == 1, 1, 0)
+
+    k = _kelvin_profiles()[['k_ns', 'k_name', 'k_exec_n', 'k_open_n', 'k_egress_n',
+                            'k_ingress_n', 'k_syscall_n', 'k_cap_n', 'k_subtract_n']]
+    df = ch.merge(
+        k,
+        how='left',
+        left_on=['namespace', 'name'],
+        right_on=['k_ns', 'k_name'],
+        suffixes=['', '_k'],
+    )
+    df.u_subtract_n = px.select(df.k_subtract_n > 0, df.k_subtract_n, 0)
+    cols = ['namespace', 'u_name', 'u_signed', 'u_exec_n', 'u_open_n',
+            'u_egress_n', 'u_ingress_n', 'u_syscall_n', 'u_cap_n', 'u_subtract_n']
+
+    # Also include Kelvin-only authored profiles not yet mirrored to ClickHouse.
+    ch_keys = ch[['namespace', 'name']]
+    ch_keys.ch_present = 1
+    k_only = k.merge(
+        ch_keys,
+        how='left',
+        left_on=['k_ns', 'k_name'],
+        right_on=['namespace', 'name'],
+        suffixes=['', '_ck'],
+    )
+    k_only = k_only[k_only.ch_present != 1]
+    k_only.namespace = k_only.k_ns
+    k_only.u_name = k_only.k_name
+    k_only.u_signed = 0
+    k_only.u_exec_n = k_only.k_exec_n
+    k_only.u_open_n = k_only.k_open_n
+    k_only.u_egress_n = k_only.k_egress_n
+    k_only.u_ingress_n = k_only.k_ingress_n
+    k_only.u_syscall_n = k_only.k_syscall_n
+    k_only.u_cap_n = k_only.k_cap_n
+    k_only.u_subtract_n = px.select(k_only.k_subtract_n > 0, k_only.k_subtract_n, 0)
+    return df[cols].append(k_only[cols])
 
 
-def _fragments(namespace: str, workload: str, container: str):
-    # Authored SBoBs and fragment classes are read directly from Kelvin Arrow
-    # workload_profiles + workload_profile_rules (0 ClickHouse scans).
-    au = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
-    au = _latest_by_profile(au)
-    au = au[px.contains(au.profile_ns, namespace)]
-    au = au[px.contains(au.workload_name, workload) or px.contains(au.profile_name, workload)]
-    au = au[px.select(
-        container == '',
-        True,
-        px.contains(au.subject, container) or px.contains(au.workload_name, container),
-    )]
-    counts = _authored_rule_counts()
-    au = au.merge(
-        counts,
-        how='left',
-        left_on=['profile_ns', 'profile_name'],
-        right_on=['profile_ns', 'profile_name'],
-        suffixes=['', '_r'],
+def _fragments(clickhouse_dsn: str, namespace: str, workload: str, container: str):
+    # Combine ClickHouse dx_profiles__latest (for non-user fragments AND real signed
+    # on kind == 'user') with Kelvin Arrow workload_profiles + workload_profile_rules
+    # (for authored rule counts, subtract_n, inferred_app_type, ecosystems, version).
+    ch = px.DataFrame(
+        'dx_profiles__latest',
+        select=['kind', 'namespace', 'workload_name', 'name', 'workload_container', 'signed',
+                'execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
     )
-    au.kind = 'user'
-    au.namespace = au.profile_ns
-    au.name = au.profile_name
-    au.workload_container = au.subject
-    au.signed = 0
-    au.entry_total = au.exec_n + au.open_n + au.egress_n + au.ingress_n + au.syscall_n + au.cap_n
-    au.frag_class = _infer_frag_class(au.rule_frag_class, au.profile_name)
+    ch = ch[ch.kind != 'learned']
+    ch = ch[px.contains(ch.namespace, namespace)]
+    ch = ch[px.contains(ch.workload_name, workload) or px.contains(ch.name, workload)]
+    ch = ch[px.contains(ch.workload_container, container)]
+    ch.exec_n = _count_delim(ch.execs, '\n')
+    ch.open_n = _count_delim(ch.opens, '\n')
+    ch.egress_n = _count_delim(ch.egress, '\n')
+    ch.ingress_n = _count_delim(ch.ingress, '\n')
+    ch.syscall_n = _count_delim(ch.syscalls, ',')
+    ch.cap_n = _count_delim(ch.capabilities, ',')
+    ch.ch_frag_class = _fragment_class(ch.kind, ch.workload_container)
+
+    k = _kelvin_profiles()[['k_ns', 'k_name', 'workload_name', 'subject', 'rule_frag_class',
+                            'k_exec_n', 'k_open_n', 'k_egress_n', 'k_ingress_n',
+                            'k_syscall_n', 'k_cap_n', 'k_subtract_n',
+                            'inferred_app_type', 'ecosystems', 'version']]
+    df = ch.merge(
+        k,
+        how='left',
+        left_on=['namespace', 'name'],
+        right_on=['k_ns', 'k_name'],
+        suffixes=['', '_k'],
+    )
+    df.exec_n = px.select(df.kind == 'user' and df.k_name != '', df.k_exec_n, df.exec_n)
+    df.open_n = px.select(df.kind == 'user' and df.k_name != '', df.k_open_n, df.open_n)
+    df.egress_n = px.select(df.kind == 'user' and df.k_name != '', df.k_egress_n, df.egress_n)
+    df.ingress_n = px.select(df.kind == 'user' and df.k_name != '', df.k_ingress_n, df.ingress_n)
+    df.syscall_n = px.select(df.kind == 'user' and df.k_name != '', df.k_syscall_n, df.syscall_n)
+    df.cap_n = px.select(df.kind == 'user' and df.k_name != '', df.k_cap_n, df.cap_n)
+    df.subtract_n = px.select(df.k_subtract_n > 0, df.k_subtract_n, 0)
+    df.entry_total = df.exec_n + df.open_n + df.egress_n + df.ingress_n + df.syscall_n + df.cap_n
+    df.frag_class = px.select(
+        df.kind == 'user',
+        _infer_frag_class(df.rule_frag_class, df.name),
+        df.ch_frag_class,
+    )
+    df.signed = px.select(df.signed == 1, 1, 0)
 
     cols = ['kind', 'namespace', 'workload_name', 'name', 'workload_container', 'signed',
             'exec_n', 'open_n', 'egress_n', 'ingress_n', 'syscall_n', 'cap_n',
-            'sub_exec_n', 'sub_open_n', 'sub_egress_n', 'sub_ingress_n',
-            'sub_syscall_n', 'sub_cap_n', 'subtract_n', 'entry_total', 'frag_class']
-    return au[cols]
+            'subtract_n', 'entry_total', 'frag_class',
+            'inferred_app_type', 'ecosystems', 'version']
+
+    # Also include Kelvin-only authored profiles not yet mirrored to ClickHouse.
+    ch_keys = ch[['namespace', 'name']]
+    ch_keys.ch_present = 1
+    k_only = k.merge(
+        ch_keys,
+        how='left',
+        left_on=['k_ns', 'k_name'],
+        right_on=['namespace', 'name'],
+        suffixes=['', '_ck'],
+    )
+    k_only = k_only[k_only.ch_present != 1]
+    k_only = k_only[px.contains(k_only.k_ns, namespace)]
+    k_only = k_only[px.contains(k_only.workload_name, workload) or px.contains(k_only.k_name, workload)]
+    k_only = k_only[px.select(
+        container == '',
+        True,
+        px.contains(k_only.subject, container) or px.contains(k_only.workload_name, container),
+    )]
+    k_only.kind = 'user'
+    k_only.namespace = k_only.k_ns
+    k_only.name = k_only.k_name
+    k_only.workload_container = k_only.subject
+    k_only.signed = 0
+    k_only.exec_n = k_only.k_exec_n
+    k_only.open_n = k_only.k_open_n
+    k_only.egress_n = k_only.k_egress_n
+    k_only.ingress_n = k_only.k_ingress_n
+    k_only.syscall_n = k_only.k_syscall_n
+    k_only.cap_n = k_only.k_cap_n
+    k_only.subtract_n = px.select(k_only.k_subtract_n > 0, k_only.k_subtract_n, 0)
+    k_only.entry_total = (k_only.exec_n + k_only.open_n + k_only.egress_n +
+                          k_only.ingress_n + k_only.syscall_n + k_only.cap_n)
+    k_only.frag_class = _infer_frag_class(k_only.rule_frag_class, k_only.k_name)
+    return df[cols].append(k_only[cols])
 
 
 def _compare(clickhouse_dsn: str, namespace: str, workload: str, container: str):
@@ -277,27 +367,73 @@ def _compare(clickhouse_dsn: str, namespace: str, workload: str, container: str)
     return df
 
 
-def _paired_surface(namespace: str, workload: str, container: str):
-    # Summary surface coverage computed directly from Kelvin Arrow
-    # workload_profiles + workload_profile_rules (0 ClickHouse scans).
-    df = _fragments(namespace, workload, container)
-    df.eff_pairing = 'bound'
-    df.eff_sbob = df.name
-    df.cov_exec = df.exec_n
-    df.cov_open = df.open_n
-    df.cov_egress = df.egress_n
-    df.cov_ingress = df.ingress_n
-    df.cov_syscall = df.syscall_n
-    df.cov_cap = df.cap_n
-    df.covered_total = df.entry_total
-    df.uncov_exec = df.sub_exec_n
-    df.uncov_open = df.sub_open_n
-    df.uncov_egress = df.sub_egress_n
-    df.uncov_ingress = df.sub_ingress_n
-    df.uncov_syscall = df.sub_syscall_n
-    df.uncov_cap = df.sub_cap_n
-    df.residual_total = df.subtract_n
-    df.observed_total = df.covered_total + df.residual_total
+def _paired_surface(clickhouse_dsn: str, namespace: str, workload: str, container: str):
+    l = _learned(clickhouse_dsn, namespace, workload, container)
+    c = _compare(clickhouse_dsn, namespace, workload, container)
+    c = c[['namespace', 'workload', 'workload_container', 'pairing', 'sbob_name', 'completion',
+           'status', 'signed', 'res_exec', 'res_open', 'res_egress', 'res_ingress',
+           'res_syscall', 'res_cap', 'res_total']]
+    l = l[['namespace', 'workload_name', 'workload_kind', 'workload_container', 'name',
+           'exec_n', 'open_n', 'egress_n', 'ingress_n', 'syscall_n', 'cap_n', 'observed_total']]
+    df = l.merge(
+        c,
+        how='left',
+        left_on=['namespace', 'workload_name', 'workload_container'],
+        right_on=['namespace', 'workload', 'workload_container'],
+        suffixes=['', '_c'],
+    )
+    df.bound_key = df.workload_name + '-' + df.workload_container
+    u = _user_sbobs(clickhouse_dsn)
+    df = df.merge(
+        u,
+        how='left',
+        left_on=['namespace', 'bound_key'],
+        right_on=['namespace', 'u_name'],
+        suffixes=['', '_u'],
+    )
+    df.has_bound = px.select(df.pairing == 'paired', 1, px.select(df.u_name != '', 1, 0))
+    df.eff_pairing = px.select(df.pairing == 'paired', 'paired', px.select(df.u_name != '', 'bound', df.pairing))
+    df.eff_sbob = px.select(df.sbob_name != '', df.sbob_name, df.u_name)
+
+    df.cov_exec = px.select(
+        df.pairing == 'paired',
+        px.select(df.exec_n > df.res_exec, df.exec_n - df.res_exec, 0),
+        px.select(df.u_name != '', px.select(df.exec_n < df.u_exec_n, df.exec_n, df.u_exec_n), 0),
+    )
+    df.cov_open = px.select(
+        df.pairing == 'paired',
+        px.select(df.open_n > df.res_open, df.open_n - df.res_open, 0),
+        px.select(df.u_name != '', px.select(df.open_n < df.u_open_n, df.open_n, df.u_open_n), 0),
+    )
+    df.cov_egress = px.select(
+        df.pairing == 'paired',
+        px.select(df.egress_n > df.res_egress, df.egress_n - df.res_egress, 0),
+        px.select(df.u_name != '', px.select(df.egress_n < df.u_egress_n, df.egress_n, df.u_egress_n), 0),
+    )
+    df.cov_ingress = px.select(
+        df.pairing == 'paired',
+        px.select(df.ingress_n > df.res_ingress, df.ingress_n - df.res_ingress, 0),
+        px.select(df.u_name != '', px.select(df.ingress_n < df.u_ingress_n, df.ingress_n, df.u_ingress_n), 0),
+    )
+    df.cov_syscall = px.select(
+        df.pairing == 'paired',
+        px.select(df.syscall_n > df.res_syscall, df.syscall_n - df.res_syscall, 0),
+        px.select(df.u_name != '', px.select(df.syscall_n < df.u_syscall_n, df.syscall_n, df.u_syscall_n), 0),
+    )
+    df.cov_cap = px.select(
+        df.pairing == 'paired',
+        px.select(df.cap_n > df.res_cap, df.cap_n - df.res_cap, 0),
+        px.select(df.u_name != '', px.select(df.cap_n < df.u_cap_n, df.cap_n, df.u_cap_n), 0),
+    )
+    df.covered_total = df.cov_exec + df.cov_open + df.cov_egress + df.cov_ingress + df.cov_syscall + df.cov_cap
+    df.uncov_exec = df.exec_n - df.cov_exec
+    df.uncov_open = df.open_n - df.cov_open
+    df.uncov_egress = df.egress_n - df.cov_egress
+    df.uncov_ingress = df.ingress_n - df.cov_ingress
+    df.uncov_syscall = df.syscall_n - df.cov_syscall
+    df.uncov_cap = df.cap_n - df.cov_cap
+    df.residual_total = df.observed_total - df.covered_total
+    df.subtract_n = px.select(df.u_subtract_n > 0, df.u_subtract_n, 0)
     return df
 
 
@@ -320,26 +456,25 @@ def _alerts(start_time: str, clickhouse_dsn: str, namespace: str, workload: str,
     df = df[px.contains(df.workload, workload)]
     df = df[px.contains(df.container, container)]
     df.surface = _rule_surface(df.RuleID)
-    # Cap at 200 rows so Carnot stops paginating ClickHouse after 1 page.
-    return df.head(200)
+    return df
 
 
 def kpi_observed(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = _paired_surface(namespace, workload, container)
+    df = _paired_surface(clickhouse_dsn, namespace, workload, container)
     df.one = 'all'
     agg = df.groupby('one').agg(total=('observed_total', px.sum))
     return agg[['total']]
 
 
 def kpi_covered(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = _paired_surface(namespace, workload, container)
+    df = _paired_surface(clickhouse_dsn, namespace, workload, container)
     df.one = 'all'
     agg = df.groupby('one').agg(total=('covered_total', px.sum))
     return agg[['total']]
 
 
 def kpi_residual(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = _paired_surface(namespace, workload, container)
+    df = _paired_surface(clickhouse_dsn, namespace, workload, container)
     df.one = 'all'
     agg = df.groupby('one').agg(total=('residual_total', px.sum))
     return agg[['total']]
@@ -365,7 +500,7 @@ def _surface_pair(agg, surface_name: str, cov_col: str, uncov_col: str):
 
 
 def coverage_bars(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = _paired_surface(namespace, workload, container)
+    df = _paired_surface(clickhouse_dsn, namespace, workload, container)
     df.one = 'all'
     agg = df.groupby('one').agg(
         ce=('cov_exec', px.sum), ue=('uncov_exec', px.sum),
@@ -401,7 +536,7 @@ def alerts_by_surface(start_time: str, clickhouse_dsn: str, namespace: str, work
 
 
 def coverage_graph(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = _paired_surface(namespace, workload, container)
+    df = _paired_surface(clickhouse_dsn, namespace, workload, container)
     df.node = df.workload_name + '/' + df.workload_container
 
     e_res = df[df.residual_total > 0]
@@ -416,13 +551,28 @@ def coverage_graph(start_time: str, clickhouse_dsn: str, namespace: str, workloa
     e_cov.weight = e_cov.covered_total
     e_cov.relation = 'bound_sbob'
 
+    frags = _fragments(clickhouse_dsn, namespace, workload, container)
+    frags = frags[frags.kind != 'user']
+    frags.from_entity = frags.workload_name + '/' + frags.workload_container
+    frags.to_entity = frags.frag_class + ':' + frags.name
+    frags.weight = frags.entry_total
+    frags.relation = frags.frag_class
+
+    alerts = _alerts(start_time, clickhouse_dsn, namespace, workload, container)
+    al = alerts.groupby(['workload', 'container', 'surface']).agg(weight=('RuleID', px.count))
+    al.from_entity = al.workload + '/' + al.container
+    al.to_entity = 'alert:' + al.surface
+    al.relation = 'alert'
+
     out = e_res[['from_entity', 'to_entity', 'weight', 'relation']]
     out = out.append(e_cov[['from_entity', 'to_entity', 'weight', 'relation']])
+    out = out.append(frags[['from_entity', 'to_entity', 'weight', 'relation']])
+    out = out.append(al[['from_entity', 'to_entity', 'weight', 'relation']])
     return out
 
 
 def fragments(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = _fragments(namespace, workload, container)
+    df = _fragments(clickhouse_dsn, namespace, workload, container)
     df.frag = px.script_reference(df.frag_class, 'dx/shadow_fragments', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
@@ -446,11 +596,60 @@ def fragments(start_time: str, clickhouse_dsn: str, namespace: str, workload: st
     df.subtracts = df.subtract_n
     df.total = df.entry_total
     return df[['frag', 'kind', 'container', 'signed', 'execs', 'opens', 'net',
-               'syscalls', 'caps', 'subtracts', 'total', 'name']]
+               'syscalls', 'caps', 'subtracts', 'total', 'name',
+               'inferred_app_type', 'ecosystems', 'version']]
 
 
 def containers(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = _paired_surface(namespace, workload, container)
+    ps = _paired_surface(clickhouse_dsn, namespace, workload, container)
+    al = _alerts(start_time, clickhouse_dsn, namespace, workload, container)
+    al_agg = al.groupby(['namespace', 'workload', 'container']).agg(alerts=('RuleID', px.count))
+    df = ps.merge(
+        al_agg,
+        how='left',
+        left_on=['namespace', 'workload_name', 'workload_container'],
+        right_on=['namespace', 'workload', 'container'],
+        suffixes=['', '_a'],
+    )
+    rogue_all = px.DataFrame(
+        'kubescape_rogue_lifecycle',
+        select=['namespace', 'container_name', 'row_time', 'phase'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+    )
+    rogue_last = rogue_all.groupby(['namespace', 'container_name']).agg(row_time=('row_time', px.max))
+    rogue = rogue_all.merge(
+        rogue_last,
+        how='inner',
+        left_on=['namespace', 'container_name', 'row_time'],
+        right_on=['namespace', 'container_name', 'row_time'],
+        suffixes=['', '_rl'],
+    )
+    rogue = rogue.groupby(['namespace', 'container_name']).agg(rogue=('phase', px.any))
+    df = df.merge(
+        rogue,
+        how='left',
+        left_on=['namespace', 'workload_container'],
+        right_on=['namespace', 'container_name'],
+        suffixes=['', '_rg'],
+    )
+    tr = px.DataFrame(
+        'dx_shadow__trace',
+        select=['namespace', 'workload_name', 'container', 'shadow_id', 'rogue_state'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+    )
+    tr = tr.groupby(['namespace', 'workload_name', 'container']).agg(
+        sessions=('shadow_id', px.count),
+        shadow_state=('rogue_state', px.any),
+    )
+    df = df.merge(
+        tr,
+        how='left',
+        left_on=['namespace', 'workload_name', 'workload_container'],
+        right_on=['namespace', 'workload_name', 'container'],
+        suffixes=['', '_tr'],
+    )
     df.container = px.script_reference(df.workload_container, 'dx/shadow_sbob', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
@@ -477,9 +676,9 @@ def containers(start_time: str, clickhouse_dsn: str, namespace: str, workload: s
     df.subtracts = df.subtract_n
     df.covered = df.covered_total
     df.residual = df.residual_total
-    return df[['container', 'workload', 'ns', 'pairing', 'sbob',
-               'execs', 'opens', 'net', 'syscalls', 'caps',
-               'subtracts', 'covered', 'residual']]
+    return df[['container', 'workload', 'ns', 'rogue', 'shadow_state', 'sessions',
+               'pairing', 'sbob', 'execs', 'opens', 'net', 'syscalls', 'caps',
+               'subtracts', 'covered', 'residual', 'alerts']]
 
 
 def residual_detail(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
@@ -512,6 +711,7 @@ def residual_detail(start_time: str, clickhouse_dsn: str, namespace: str, worklo
 
 def alert_detail(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
     df = _alerts(start_time, clickhouse_dsn, namespace, workload, container)
+    df = df.head(500)
     df.rule = px.script_reference(df.RuleID, 'dx/rule_detail', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
@@ -523,7 +723,7 @@ def alert_detail(start_time: str, clickhouse_dsn: str, namespace: str, workload:
 
 def trust_anchors(start_time: str, clickhouse_dsn: str, namespace: str, workload: str,
                   container: str):
-    sel = _fragments(namespace, workload, container)
+    sel = _fragments(clickhouse_dsn, namespace, workload, container)
     classes = sel.groupby('frag_class').agg(profiles=('name', px.count))
     df = px.DataFrame(
         'dx_trust__latest',

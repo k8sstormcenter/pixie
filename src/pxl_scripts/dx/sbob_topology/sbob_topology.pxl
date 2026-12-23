@@ -88,7 +88,8 @@ def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
     df = df[df.remote_addr != '::1']
     df = df[df.remote_addr != '']
     df = df[px.select(df.protocol == 'PGSQL', True, df.remote_addr != '-')]
-    # Group and cap before _resolve_peer so IP-to-pod/service lookups run on at most 300 rows.
+    # Group before _resolve_peer so IP-to-pod/service lookups run on distinct tuples
+    # without dropping rows from KPI and topology counts.
     df = df.groupby([
         'hostname', 'namespace', 'pod',
         'remote_addr', 'remote_port', 'trace_role',
@@ -96,7 +97,7 @@ def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
     ]).agg(
         conn_open=('conn_open', px.sum),
         bytes_sent=('bytes_sent', px.sum),
-    ).head(300)
+    )
     df.raw_proto = df.protocol
     df.remote_addr = px.select(
         (df.raw_proto == 'PGSQL') and (df.remote_addr == '-'),
@@ -242,7 +243,7 @@ def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
     df.port = df.port_clean
     df.ssl = df.is_ssl
     df.bytes_recv = 0
-    return df[_COLS].head(220)
+    return df[_COLS]
 
 
 def _latest_by_profile(df):
@@ -270,7 +271,7 @@ def _rule_counts(namespace: str):
     return counts[['profile_ns', 'profile_name', 'egress_count', 'ingress_count']]
 
 
-def _declared_raw(namespace: str):
+def _declared_raw(clickhouse_dsn: str, namespace: str):
     df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
     df = df[px.select(namespace == '', True, df.profile_ns == namespace)]
     df = _latest_by_profile(df)
@@ -282,6 +283,26 @@ def _declared_raw(namespace: str):
         right_on=['profile_ns', 'profile_name'],
         suffixes=['', '_r'],
     )
+    ch = px.DataFrame(
+        'dx_profiles__meta',
+        select=['kind', 'namespace', 'name', 'signed', 'egress', 'ingress'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
+    ch = ch[ch.kind == 'user']
+    ch.ch_ns = ch.namespace
+    ch.ch_name = ch.name
+    ch.ch_signed = ch.signed
+    ch.ch_egress = ch.egress
+    ch.ch_ingress = ch.ingress
+    ch = ch[['ch_ns', 'ch_name', 'ch_signed', 'ch_egress', 'ch_ingress']]
+    df = df.merge(
+        ch,
+        how='left',
+        left_on=['profile_ns', 'profile_name'],
+        right_on=['ch_ns', 'ch_name'],
+        suffixes=['', '_ch'],
+    )
     df.row_kind = 'declared'
     df.src_entity = df.profile_name
     df.src_kind = 'sbob'
@@ -290,11 +311,9 @@ def _declared_raw(namespace: str):
     df.src_fragment = df.profile_name
     df.src_sbob = df.profile_name
     df.src_workload_kind = df.workload_kind
-    df.src_signed = 0
-    # Leave src_egress/src_ingress empty on topology rows so the Topology UI
-    # does not parse bare numeric counts as external peer hostnames/CIDRs.
-    df.src_egress = ''
-    df.src_ingress = ''
+    df.src_signed = px.select(df.ch_signed == 1, 1, 0)
+    df.src_egress = df.ch_egress
+    df.src_ingress = df.ch_ingress
     df.dst_entity = ''
     df.dst_kind = ''
     df.dst_ns = ''
@@ -316,13 +335,13 @@ def _declared_raw(namespace: str):
     return df
 
 
-def _declared(namespace: str):
-    return _declared_raw(namespace)[_COLS]
+def _declared(clickhouse_dsn: str, namespace: str):
+    return _declared_raw(clickhouse_dsn, namespace)[_COLS]
 
 
 def topology(start_time: str, clickhouse_dsn: str, namespace: str):
     obs = _observed(start_time, clickhouse_dsn, namespace)
-    decl = _declared(namespace)
+    decl = _declared(clickhouse_dsn, namespace)
     return obs.append(decl)
 
 
@@ -347,13 +366,13 @@ def kpi_nodes(start_time: str, clickhouse_dsn: str, namespace: str):
 
 
 def kpi_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
-    df = _declared(namespace)
+    df = _declared(clickhouse_dsn, namespace)
     df.one = 'all'
     return df.groupby('one').agg(total=('src_sbob', px.count))[['total']]
 
 
 def edge_table(start_time: str, clickhouse_dsn: str, namespace: str):
-    df = _observed(start_time, clickhouse_dsn, namespace)
+    df = _observed(start_time, clickhouse_dsn, namespace).head(500)
     df.src = df.src_entity
     df.dst = df.dst_entity
     df.proto = df.protocol
@@ -368,7 +387,7 @@ def edge_table(start_time: str, clickhouse_dsn: str, namespace: str):
 
 
 def bound_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
-    df = _declared_raw(namespace)
+    df = _declared_raw(clickhouse_dsn, namespace)
     df.sbob = px.script_reference(df.src_sbob, 'dx/fragment_detail', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
@@ -386,6 +405,12 @@ def bound_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
     })
     df.container = df.src_container
     df.signed = df.src_signed
-    df.egress = px.select(df.egress_count > 0, px.itoa(df.egress_count) + ' rules', '0 rules')
-    df.ingress = px.select(df.ingress_count > 0, px.itoa(df.ingress_count) + ' rules', '0 rules')
+    df.egress = px.select(
+        df.src_egress != '', df.src_egress,
+        px.select(df.egress_count > 0, px.itoa(df.egress_count) + ' rules', '0 rules'),
+    )
+    df.ingress = px.select(
+        df.src_ingress != '', df.src_ingress,
+        px.select(df.ingress_count > 0, px.itoa(df.ingress_count) + ' rules', '0 rules'),
+    )
     return df[['sbob', 'ns', 'container', 'signed', 'egress', 'ingress']]

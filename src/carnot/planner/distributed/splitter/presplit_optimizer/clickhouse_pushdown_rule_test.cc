@@ -172,13 +172,10 @@ TEST_F(ClickHousePushdownTest, PartialConjunctPushKeepsResidualFilterInCarnot) {
                                          {{"event_time", "DateTime64(9)"}, {"pod", "String"}},
                                          1798014000000000000LL);
 
-  // pod == 'ns/app' is pushable; event_time >= 100 (TIME64NS) stays in Carnot.
+  // pod == 'ns/app' is pushable; event_time >= 10ns (TIME64NS) stays in Carnot.
   auto* pod_eq = MakeEqualsFunc(MakeColumn("pod", 0), MakeString("ns/app"));
-  auto* ts_ge =
-      graph
-          ->CreateNode<FuncIR>(ast, FuncIR::Op{FuncIR::Opcode::gteq, ">=", "greaterThanEqual"},
-                               std::vector<ExpressionIR*>{MakeColumn("event_time", 0), MakeInt(10)})
-          .ConsumeValueOrDie();
+  auto* ts_ge = MakeBinOp(FuncIR::Opcode::gteq, ">=", "greaterThanEqual",
+                          MakeColumn("event_time", 0), MakeTime(10));
   FilterIR* filter = MakeFilter(src, MakeAndFunc(pod_eq, ts_ge));
   LimitIR* limit = MakeLimit(filter, 50);
   MakeMemSink(limit, "out", {});

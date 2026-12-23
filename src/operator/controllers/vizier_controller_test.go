@@ -43,12 +43,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"px.dev/pixie/src/operator/apis/px.dev/v1alpha1"
+	version "px.dev/pixie/src/shared/goversion"
 )
 
 type fakeVizierClient struct {
 	client.Client
-	mu     sync.Mutex
-	vizier *v1alpha1.Vizier
+	mu             sync.Mutex
+	vizier         *v1alpha1.Vizier
+	conflictStatus int
 }
 
 type fakeVizierStatusWriter struct {
@@ -91,6 +93,10 @@ func (w *fakeVizierStatusWriter) Update(
 ) error {
 	w.parent.mu.Lock()
 	defer w.parent.mu.Unlock()
+	if w.parent.conflictStatus > 0 {
+		w.parent.conflictStatus--
+		return k8serrors.NewConflict(schema.GroupResource{Group: "px.dev", Resource: "viziers"}, "pixie", fmt.Errorf("object has been modified"))
+	}
 	vzIn := obj.(*v1alpha1.Vizier)
 	if w.parent.vizier != nil {
 		w.parent.vizier.Status = *vzIn.Status.DeepCopy()
@@ -687,4 +693,69 @@ func TestVizierReconciler_ConfigOnlyMissingDoesNotRollWorkloads(t *testing.T) {
 	gotDS, err := cs.AppsV1().DaemonSets("pl").Get(context.Background(), "vizier-pem", metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Empty(t, gotDS.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
+}
+
+func TestVizierReconciler_EnsureOperatorVersionRetriesOnConflict(t *testing.T) {
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl", UID: "uid-1"},
+		Status: v1alpha1.VizierStatus{
+			VizierPhase:         v1alpha1.VizierPhaseHealthy,
+			ReconciliationPhase: v1alpha1.ReconciliationPhaseReady,
+		},
+	}
+	fc := &fakeVizierClient{vizier: vz.DeepCopy(), conflictStatus: 1}
+	r := &VizierReconciler{Client: fc}
+
+	nn := k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}
+	localCopy := vz.DeepCopy()
+	// Simulate concurrent monitor status update before our retry re-fetches.
+	fc.mu.Lock()
+	fc.vizier.Status.Version = "0.14.23-beta.4"
+	fc.mu.Unlock()
+
+	require.NoError(t, r.ensureOperatorVersion(context.Background(), nn, localCopy))
+	assert.Equal(t, version.GetVersion().ToString(), fc.vizier.Status.OperatorVersion)
+	assert.Equal(t, "0.14.23-beta.4", fc.vizier.Status.Version)
+	assert.Equal(t, v1alpha1.VizierPhaseHealthy, fc.vizier.Status.VizierPhase)
+}
+
+func TestVizierReconciler_PreservesUpdateVizierErrorWhenOperatorVersionSucceeds(t *testing.T) {
+	clusterSec := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: clusterSecretsName, Namespace: "pl"},
+		Data:       map[string][]byte{clusterSecretJWTKey: []byte("keep-me")},
+	}
+	tlsSec := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: serviceTLSCertsSecret, Namespace: "pl"},
+	}
+	cs := testclient.NewSimpleClientset(clusterSec, tlsSec)
+
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl", UID: "uid-1"},
+		Spec:       v1alpha1.VizierSpec{Version: "0.14.23-beta.4"},
+	}
+	checksum, err := getSpecChecksum(vz)
+	require.NoError(t, err)
+	vz.Status.ReconciliationPhase = v1alpha1.ReconciliationPhaseReady
+	vz.Status.VizierPhase = v1alpha1.VizierPhaseHealthy
+	vz.Status.Checksum = checksum
+
+	fc := &fakeVizierClient{vizier: vz.DeepCopy()}
+	expectedErr := fmt.Errorf("transient core config repair failure")
+	r := &VizierReconciler{
+		Client:       fc,
+		k8sClientset: cs,
+		monitor: &VizierMonitor{
+			namespace:   "pl",
+			expectedUID: "uid-1",
+		},
+		repairCoreFn: func(ctx context.Context, ns string, vz *v1alpha1.Vizier, missingConfigs, missingCerts bool) error {
+			return expectedErr
+		},
+	}
+
+	_, recErr := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"},
+	})
+	require.ErrorIs(t, recErr, expectedErr)
+	assert.Equal(t, version.GetVersion().ToString(), fc.vizier.Status.OperatorVersion)
 }

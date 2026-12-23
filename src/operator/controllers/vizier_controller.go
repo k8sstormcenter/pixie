@@ -415,21 +415,45 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		r.monitorMu.Lock()
 		r.monitor = mon
 		r.monitorMu.Unlock()
+	}
 
-		// Update operator version
-		vizier.Status.OperatorVersion = version.GetVersion().ToString()
-		err = r.Status().Update(ctx, &vizier)
-		if err != nil {
-			if strings.Contains(err.Error(), "timeout") {
-				log.WithError(err).Info("Timed out trying to update vizier status. K8s API server may be overloaded")
-			} else {
-				log.WithError(err).Error("Failed to update vizier status")
-			}
-		}
+	if verErr := r.ensureOperatorVersion(ctx, req.NamespacedName, &vizier); err == nil {
+		err = verErr
 	}
 
 	// Vizier CRD has been updated, and we should update the running vizier accordingly.
 	return ctrl.Result{}, err
+}
+
+func (r *VizierReconciler) ensureOperatorVersion(ctx context.Context, nn k8stypes.NamespacedName, vizier *v1alpha1.Vizier) error {
+	wantOpVer := version.GetVersion().ToString()
+	if vizier.Status.OperatorVersion == wantOpVer {
+		return nil
+	}
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			if getErr := r.Get(ctx, nn, vizier); getErr != nil {
+				return getErr
+			}
+			if vizier.Status.OperatorVersion == wantOpVer {
+				return nil
+			}
+		}
+		vizier.Status.OperatorVersion = wantOpVer
+		err = r.Status().Update(ctx, vizier)
+		if err == nil || !k8serrors.IsConflict(err) {
+			break
+		}
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "timeout") {
+			log.WithError(err).Info("Timed out trying to update vizier status. K8s API server may be overloaded")
+		} else {
+			log.WithError(err).Error("Failed to update vizier status")
+		}
+	}
+	return err
 }
 
 // updateVizier updates the vizier instance according to the spec.

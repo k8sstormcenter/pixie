@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "src/carnot/planner/compiler/analyzer/analyzer.h"
@@ -286,29 +287,29 @@ TEST_F(MergeNodesTest, merge_clickhouse_sources_and_downstream_ops) {
   (*compiler_state_->clickhouse_schema_cache())[cache_key] = CachedClickHouseSchema{
       ch_rel, {{"event_time", "UInt64"}, {"namespace", "String"}, {"rule_id", "String"}}};
 
-  auto src1 = graph
-                  ->CreateNode<ClickHouseSourceIR>(
-                      ast, "event_logs", std::vector<std::string>{}, "ch.local", 9000, "default",
-                      "", "pixie", "event_time")
-                  .ConsumeValueOrDie();
+  auto src1 =
+      graph
+          ->CreateNode<ClickHouseSourceIR>(ast, "event_logs", std::vector<std::string>{},
+                                           "ch.local", 9000, "default", "", "pixie", "event_time")
+          .ConsumeValueOrDie();
   src1->SetTimeStartNS(1798014000123456789LL);
   auto map1 = MakeMap(src1, {{"ns", MakeColumn("namespace", 0)}}, false);
   MakeMemSink(map1, "sink1");
 
-  auto src2 = graph
-                  ->CreateNode<ClickHouseSourceIR>(
-                      ast, "event_logs", std::vector<std::string>{}, "ch.local", 9000, "default",
-                      "", "pixie", "event_time")
-                  .ConsumeValueOrDie();
+  auto src2 =
+      graph
+          ->CreateNode<ClickHouseSourceIR>(ast, "event_logs", std::vector<std::string>{},
+                                           "ch.local", 9000, "default", "", "pixie", "event_time")
+          .ConsumeValueOrDie();
   src2->SetTimeStartNS(1798014000123456789LL);
   auto map2 = MakeMap(src2, {{"ns", MakeColumn("namespace", 0)}}, false);
   MakeMemSink(map2, "sink2");
 
-  auto src_other = graph
-                       ->CreateNode<ClickHouseSourceIR>(
-                           ast, "event_logs", std::vector<std::string>{}, "ch.local", 9000,
-                           "default", "", "pixie", "event_time")
-                       .ConsumeValueOrDie();
+  auto src_other =
+      graph
+          ->CreateNode<ClickHouseSourceIR>(ast, "event_logs", std::vector<std::string>{},
+                                           "ch.local", 9000, "default", "", "pixie", "event_time")
+          .ConsumeValueOrDie();
   src_other->SetTimeStartNS(1798014999000000000LL);
   MakeMemSink(src_other, "sink3");
 

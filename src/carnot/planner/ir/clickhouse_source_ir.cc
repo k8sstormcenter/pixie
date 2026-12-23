@@ -103,6 +103,10 @@ Status ClickHouseSourceIR::ToProto(planpb::Operator* op) const {
     query += " WHERE " + absl::StrJoin(where_clauses, " AND ");
   }
 
+  if (embed_time_in_query && !timestamp_column_.empty()) {
+    query += absl::Substitute(" ORDER BY $0", timestamp_column_);
+  }
+
   constexpr int32_t kDefaultClickHouseBatchSize = 65536;
   if (HasPushedLimit()) {
     const int64_t lim = std::max<int64_t>(0, pushed_limit());
@@ -110,9 +114,6 @@ Status ClickHouseSourceIR::ToProto(planpb::Operator* op) const {
     pb->set_batch_size(
         static_cast<int32_t>(std::clamp<int64_t>(lim, 1, kDefaultClickHouseBatchSize)));
   } else {
-    if (embed_time_in_query && !timestamp_column_.empty()) {
-      query += absl::Substitute(" ORDER BY $0", timestamp_column_);
-    }
     pb->set_batch_size(kDefaultClickHouseBatchSize);
   }
 
@@ -135,9 +136,8 @@ Status ClickHouseSourceIR::ToProto(planpb::Operator* op) const {
 
 Status ClickHouseSourceIR::Init(const std::string& table_name,
                                 const std::vector<std::string>& select_columns,
-                                const std::string& host, int port,
-                                const std::string& username, const std::string& password,
-                                const std::string& database,
+                                const std::string& host, int port, const std::string& username,
+                                const std::string& password, const std::string& database,
                                 const std::string& timestamp_column) {
   table_name_ = table_name;
   column_names_ = select_columns;
@@ -189,6 +189,7 @@ Status ClickHouseSourceIR::CopyFromNodeImpl(const IRNode* node,
   host_ = source_ir->host_;
   timestamp_column_ = source_ir->timestamp_column_;
   timestamp_ch_type_ = source_ir->timestamp_ch_type_;
+  nullable_columns_ = source_ir->nullable_columns_;
   pushed_where_clauses_ = source_ir->pushed_where_clauses_;
   pushed_limit_ = source_ir->pushed_limit_;
 
@@ -242,6 +243,12 @@ StatusOr<table_store::schema::Relation> ClickHouseSourceIR::InferRelationFromCli
       auto ts_it = cache_it->second.column_ch_types.find(timestamp_column_);
       if (ts_it != cache_it->second.column_ch_types.end()) {
         timestamp_ch_type_ = ts_it->second;
+      }
+      nullable_columns_.clear();
+      for (const auto& [col_name, col_type] : cache_it->second.column_ch_types) {
+        if (col_type.find("Nullable(") != std::string::npos) {
+          nullable_columns_.insert(col_name);
+        }
       }
       return cache_it->second.relation;
     }
@@ -320,6 +327,12 @@ StatusOr<table_store::schema::Relation> ClickHouseSourceIR::InferRelationFromCli
   auto ts_it = column_ch_types.find(timestamp_column_);
   if (ts_it != column_ch_types.end()) {
     timestamp_ch_type_ = ts_it->second;
+  }
+  nullable_columns_.clear();
+  for (const auto& [col_name, col_type] : column_ch_types) {
+    if (col_type.find("Nullable(") != std::string::npos) {
+      nullable_columns_.insert(col_name);
+    }
   }
   if (compiler_state != nullptr) {
     (*compiler_state->clickhouse_schema_cache())[cache_key] =

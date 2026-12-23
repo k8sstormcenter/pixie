@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <absl/strings/str_cat.h>
+#include <absl/strings/str_format.h>
 #include <absl/strings/substitute.h>
 
 #include "src/carnot/planner/ir/bool_ir.h"
@@ -107,14 +108,14 @@ std::string EscapeSQLString(std::string_view raw) {
   return out;
 }
 
-bool ResolvePushableColumn(const TableType* table_type, ExpressionIR* expr, std::string* col_out,
-                           types::DataType* dt_out) {
+bool ResolvePushableColumn(const ClickHouseSourceIR* src, const TableType* table_type,
+                           ExpressionIR* expr, std::string* col_out, types::DataType* dt_out) {
   if (!Match(expr, ColumnNode())) {
     return false;
   }
   auto* col = static_cast<ColumnIR*>(expr);
   const std::string name = col->col_name();
-  if (!IsSafeSQLIdentifier(name) || !table_type->HasColumn(name)) {
+  if (!IsSafeSQLIdentifier(name) || src->IsNullableColumn(name) || !table_type->HasColumn(name)) {
     return false;
   }
   auto col_type_or = table_type->GetColumnType(name);
@@ -147,7 +148,7 @@ bool FormatLiteralForType(ExpressionIR* expr, types::DataType target_dt, std::st
     if (!std::isfinite(v)) {
       return false;
     }
-    *lit_out = absl::StrCat(v);
+    *lit_out = absl::StrFormat("%.17g", v);
     return true;
   }
   if (Match(expr, Bool()) && target_dt == types::DataType::BOOLEAN) {
@@ -211,11 +212,12 @@ Status RemoveFilterFromGraph(IR* graph, OperatorIR* parent, FilterIR* filter) {
 
 }  // namespace
 
-bool ClickHousePushdownRule::TranslateExpression(const TableType* table_type, ExpressionIR* expr,
+bool ClickHousePushdownRule::TranslateExpression(const ClickHouseSourceIR* src,
+                                                 const TableType* table_type, ExpressionIR* expr,
                                                  std::string* sql_out) {
   std::string col_name;
   types::DataType col_dt = types::DataType::DATA_TYPE_UNKNOWN;
-  if (ResolvePushableColumn(table_type, expr, &col_name, &col_dt)) {
+  if (ResolvePushableColumn(src, table_type, expr, &col_name, &col_dt)) {
     if (col_dt == types::DataType::BOOLEAN) {
       *sql_out = absl::Substitute("$0 != 0", col_name);
       return true;
@@ -236,7 +238,7 @@ bool ClickHousePushdownRule::TranslateExpression(const TableType* table_type, Ex
 
   if (fn->opcode() == FuncIR::Opcode::lognot && args.size() == 1) {
     std::string inner;
-    if (!TranslateExpression(table_type, args[0], &inner)) {
+    if (!TranslateExpression(src, table_type, args[0], &inner)) {
       return false;
     }
     *sql_out = absl::Substitute("NOT ($0)", inner);
@@ -247,8 +249,8 @@ bool ClickHousePushdownRule::TranslateExpression(const TableType* table_type, Ex
       args.size() == 2) {
     std::string lhs;
     std::string rhs;
-    if (!TranslateExpression(table_type, args[0], &lhs) ||
-        !TranslateExpression(table_type, args[1], &rhs)) {
+    if (!TranslateExpression(src, table_type, args[0], &lhs) ||
+        !TranslateExpression(src, table_type, args[1], &rhs)) {
       return false;
     }
     const char* kw = (fn->opcode() == FuncIR::Opcode::logand) ? "AND" : "OR";
@@ -257,7 +259,7 @@ bool ClickHousePushdownRule::TranslateExpression(const TableType* table_type, Ex
   }
 
   if (fn->func_name() == "contains" && args.size() == 2) {
-    if (ResolvePushableColumn(table_type, args[0], &col_name, &col_dt) &&
+    if (ResolvePushableColumn(src, table_type, args[0], &col_name, &col_dt) &&
         col_dt == types::DataType::STRING && Match(args[1], String())) {
       const std::string& needle = static_cast<StringIR*>(args[1])->str();
       if (needle.empty()) {
@@ -268,7 +270,7 @@ bool ClickHousePushdownRule::TranslateExpression(const TableType* table_type, Ex
       return true;
     }
     if (Match(args[0], String()) &&
-        ResolvePushableColumn(table_type, args[1], &col_name, &col_dt) &&
+        ResolvePushableColumn(src, table_type, args[1], &col_name, &col_dt) &&
         col_dt == types::DataType::STRING) {
       const std::string& haystack = static_cast<StringIR*>(args[0])->str();
       if (haystack.empty()) {
@@ -284,13 +286,13 @@ bool ClickHousePushdownRule::TranslateExpression(const TableType* table_type, Ex
   if (args.size() == 2) {
     std::string sql_op;
     std::string lit;
-    if (ResolvePushableColumn(table_type, args[0], &col_name, &col_dt) &&
+    if (ResolvePushableColumn(src, table_type, args[0], &col_name, &col_dt) &&
         MapComparisonOp(fn->opcode(), /*reversed*/ false, &sql_op) &&
         FormatLiteralForType(args[1], col_dt, &lit)) {
       *sql_out = absl::Substitute("$0 $1 $2", col_name, sql_op, lit);
       return true;
     }
-    if (ResolvePushableColumn(table_type, args[1], &col_name, &col_dt) &&
+    if (ResolvePushableColumn(src, table_type, args[1], &col_name, &col_dt) &&
         MapComparisonOp(fn->opcode(), /*reversed*/ true, &sql_op) &&
         FormatLiteralForType(args[0], col_dt, &lit)) {
       *sql_out = absl::Substitute("$0 $1 $2", col_name, sql_op, lit);
@@ -326,7 +328,7 @@ StatusOr<bool> ClickHousePushdownRule::Apply(IRNode* ir_node) {
     bool all_pushed = true;
     for (ExpressionIR* conj : conjuncts) {
       std::string sql_clause;
-      if (TranslateExpression(src_table_type, conj, &sql_clause)) {
+      if (TranslateExpression(src, src_table_type, conj, &sql_clause)) {
         src->AddPushedWhereClause(sql_clause);
         changed = true;
       } else {

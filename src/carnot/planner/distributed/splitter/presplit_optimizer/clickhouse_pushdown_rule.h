@@ -45,8 +45,8 @@ class ClickHousePushdownRule : public Rule {
   StatusOr<bool> Apply(IRNode* ir_node) override;
 
  private:
-  static bool TranslateExpression(const TableType* table_type, ExpressionIR* expr,
-                                  std::string* sql_out);
+  static bool TranslateExpression(const ClickHouseSourceIR* src, const TableType* table_type,
+                                  ExpressionIR* expr, std::string* sql_out);
 };
 
 }  // namespace distributed

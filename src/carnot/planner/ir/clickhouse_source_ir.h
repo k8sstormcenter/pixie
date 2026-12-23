@@ -78,6 +78,9 @@ class ClickHouseSourceIR : public OperatorIR {
   void SetTimestampClickHouseType(const std::string& ch_type) { timestamp_ch_type_ = ch_type; }
   const std::string& timestamp_ch_type() const { return timestamp_ch_type_; }
 
+  void AddNullableColumn(const std::string& col) { nullable_columns_.insert(col); }
+  bool IsNullableColumn(const std::string& col) const { return nullable_columns_.contains(col); }
+
   void AddPushedWhereClause(const std::string& clause) { pushed_where_clauses_.push_back(clause); }
   const std::vector<std::string>& pushed_where_clauses() const { return pushed_where_clauses_; }
 
@@ -143,6 +146,7 @@ class ClickHouseSourceIR : public OperatorIR {
   // ClickHouse column configuration
   std::string timestamp_column_ = "event_time";
   std::string timestamp_ch_type_;
+  absl::flat_hash_set<std::string> nullable_columns_;
 
   std::optional<int64_t> time_start_ns_;
   std::optional<int64_t> time_stop_ns_;

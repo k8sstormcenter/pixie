@@ -45,21 +45,26 @@ class ClickHousePushdownTest : public testutils::DistributedRulesTest {
       const absl::flat_hash_map<std::string, std::string>& ch_types, int64_t start_ns) {
     const std::string key = "ch.local:9000/default/pixie/" + table_name;
     (*compiler_state_->clickhouse_schema_cache())[key] = CachedClickHouseSchema{rel, ch_types};
-    auto* src = graph
-                    ->CreateNode<ClickHouseSourceIR>(ast, table_name, std::vector<std::string>{},
-                                                     "ch.local", 9000, "default", "", "pixie",
-                                                     "event_time")
-                    .ConsumeValueOrDie();
+    auto* src =
+        graph
+            ->CreateNode<ClickHouseSourceIR>(ast, table_name, std::vector<std::string>{},
+                                             "ch.local", 9000, "default", "", "pixie", "event_time")
+            .ConsumeValueOrDie();
     src->SetTimeStartNS(start_ns);
     return src;
+  }
+
+  FuncIR* MakeBinOp(FuncIR::Opcode code, const std::string& op, const std::string& name,
+                    ExpressionIR* lhs, ExpressionIR* rhs) {
+    std::vector<ExpressionIR*> args{lhs, rhs};
+    return graph->CreateNode<FuncIR>(ast, FuncIR::Op{code, op, name}, args).ConsumeValueOrDie();
   }
 };
 
 TEST_F(ClickHousePushdownTest, PushesPredicatesLimitAndUInt64NanoTimestamp) {
-  Relation rel(
-      {types::DataType::INT64, types::DataType::STRING, types::DataType::STRING,
-       types::DataType::INT64},
-      {"event_time", "rule_id", "message", "sev"});
+  Relation rel({types::DataType::INT64, types::DataType::STRING, types::DataType::STRING,
+                types::DataType::INT64},
+               {"event_time", "rule_id", "message", "sev"});
   auto* src = MakeCachedClickHouseSource(
       "event_logs", rel,
       {{"event_time", "UInt64"}, {"rule_id", "String"}, {"message", "String"}, {"sev", "Int64"}},
@@ -107,14 +112,15 @@ TEST_F(ClickHousePushdownTest, PushesPredicatesLimitAndUInt64NanoTimestamp) {
   EXPECT_EQ(ch_pb.query(),
             "SELECT event_time, rule_id, message, sev FROM event_logs "
             "WHERE event_time >= 1798014000123456789 AND (rule_id = 'R0001') "
-            "AND (sev >= 5) AND (position(message, 'o\\'reilly\\\\pod') > 0) LIMIT 200");
+            "AND (sev >= 5) AND (position(message, 'o\\'reilly\\\\pod') > 0) "
+            "ORDER BY event_time LIMIT 200");
 }
 
 TEST_F(ClickHousePushdownTest, FormatsDateTime64TimestampWithNanoHelperAnd64kBatch) {
   Relation rel({types::DataType::TIME64NS, types::DataType::STRING}, {"event_time", "trace_id"});
   auto* src = MakeCachedClickHouseSource(
-      "redis_events_view", rel,
-      {{"event_time", "DateTime64(9, 'UTC')"}, {"trace_id", "String"}}, 1798014000123456789LL);
+      "redis_events_view", rel, {{"event_time", "DateTime64(9, 'UTC')"}, {"trace_id", "String"}},
+      1798014000123456789LL);
 
   FilterIR* filter = MakeFilter(src, MakeEqualsFunc(MakeColumn("trace_id", 0), MakeString("")));
   MakeMemSink(filter, "out", {});
@@ -140,9 +146,9 @@ TEST_F(ClickHousePushdownTest, FormatsDateTime64TimestampWithNanoHelperAnd64kBat
 
 TEST_F(ClickHousePushdownTest, MultiConsumerSourceDoesNotOverFilterSiblingBranch) {
   Relation rel({types::DataType::INT64, types::DataType::STRING}, {"event_time", "phase"});
-  auto* src = MakeCachedClickHouseSource(
-      "workload_lifecycle", rel,
-      {{"event_time", "DateTime64(9)"}, {"phase", "String"}}, 1798014000000000000LL);
+  auto* src = MakeCachedClickHouseSource("workload_lifecycle", rel,
+                                         {{"event_time", "DateTime64(9)"}, {"phase", "String"}},
+                                         1798014000000000000LL);
 
   FilterIR* firing_only =
       MakeFilter(src, MakeEqualsFunc(MakeColumn("phase", 0), MakeString("Firing")));
@@ -162,9 +168,9 @@ TEST_F(ClickHousePushdownTest, MultiConsumerSourceDoesNotOverFilterSiblingBranch
 
 TEST_F(ClickHousePushdownTest, PartialConjunctPushKeepsResidualFilterInCarnot) {
   Relation rel({types::DataType::TIME64NS, types::DataType::STRING}, {"event_time", "pod"});
-  auto* src = MakeCachedClickHouseSource(
-      "orders_view", rel, {{"event_time", "DateTime64(9)"}, {"pod", "String"}},
-      1798014000000000000LL);
+  auto* src = MakeCachedClickHouseSource("orders_view", rel,
+                                         {{"event_time", "DateTime64(9)"}, {"pod", "String"}},
+                                         1798014000000000000LL);
 
   // pod == 'ns/app' is pushable; event_time >= 100 (TIME64NS) stays in Carnot.
   auto* pod_eq = MakeEqualsFunc(MakeColumn("pod", 0), MakeString("ns/app"));
@@ -190,6 +196,35 @@ TEST_F(ClickHousePushdownTest, PartialConjunctPushKeepsResidualFilterInCarnot) {
   EXPECT_FALSE(src->HasPushedLimit());
   ASSERT_EQ(src->pushed_where_clauses().size(), 1U);
   EXPECT_EQ(src->pushed_where_clauses()[0], "pod = 'ns/app'");
+}
+
+TEST_F(ClickHousePushdownTest, PreservesFullFloatPrecisionAndSkipsNullableColumns) {
+  Relation rel({types::DataType::INT64, types::DataType::FLOAT64, types::DataType::STRING},
+               {"event_time", "score", "optional_tag"});
+  auto* src = MakeCachedClickHouseSource(
+      "scored_events", rel,
+      {{"event_time", "UInt64"}, {"score", "Float64"}, {"optional_tag", "Nullable(String)"}},
+      1798014000000000000LL);
+
+  auto* score_gt = MakeBinOp(FuncIR::Opcode::gt, ">", "greaterThan", MakeColumn("score", 0),
+                             MakeFloat(1234567.89012345));
+  auto* tag_neq = MakeBinOp(FuncIR::Opcode::neq, "!=", "notEqual", MakeColumn("optional_tag", 0),
+                            MakeString("skip"));
+  FilterIR* filter = MakeFilter(src, MakeAndFunc(score_gt, tag_neq));
+  MakeMemSink(filter, "out", {});
+
+  ResolveTypesRule type_rule(compiler_state_.get());
+  ASSERT_OK(type_rule.Execute(graph.get()));
+
+  ClickHousePushdownRule rule(compiler_state_.get());
+  auto res = rule.Execute(graph.get());
+  ASSERT_OK(res);
+  EXPECT_TRUE(res.ConsumeValueOrDie());
+
+  // Nullable(String) predicate stays in Carnot; Float64 literal preserves all significant digits.
+  EXPECT_EQ(graph->FindNodesThatMatch(Filter()).size(), 1U);
+  ASSERT_EQ(src->pushed_where_clauses().size(), 1U);
+  EXPECT_EQ(src->pushed_where_clauses()[0], "score > 1234567.89012345");
 }
 
 }  // namespace distributed

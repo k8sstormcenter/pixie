@@ -21,7 +21,7 @@
     {
       "name": "frag_class",
       "type": "PX_STRING",
-      "description": "Exact match on fragment class. Empty shows all.",
+      "description": "Exact match on fragment class (base, admission, overlay). Empty shows all.",
       "defaultValue": ""
     },
     {

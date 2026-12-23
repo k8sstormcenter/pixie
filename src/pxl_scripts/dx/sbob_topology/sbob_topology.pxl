@@ -9,6 +9,9 @@ _COLS = [
     'src_ns',
     'src_container',
     'src_fragment',
+    'src_fragment_type',
+    'src_fragment_class',
+    'src_bundle',
     'src_sbob',
     'src_workload_kind',
     'src_signed',
@@ -33,6 +36,83 @@ _COLS = [
     'tls_group',
     'pq_ready',
 ]
+
+_RAW_COLS = [
+    'row_kind',
+    'src_entity',
+    'src_kind',
+    'src_ns',
+    'src_container',
+    'src_fragment',
+    'src_fragment_type',
+    'src_fragment_class',
+    'src_bundle',
+    'src_sbob',
+    'src_workload_kind',
+    'src_signed',
+    'src_egress',
+    'src_ingress',
+    'dst_entity',
+    'dst_kind',
+    'dst_ns',
+    'dst_container',
+    'dst_fragment',
+    'dst_sbob',
+    'dst_workload_kind',
+    'protocol',
+    'port',
+    'ssl',
+    'conn_open',
+    'bytes_sent',
+    'bytes_recv',
+    'direction',
+    'tls_version',
+    'tls_cipher',
+    'tls_group',
+    'pq_ready',
+    'egress_count',
+    'ingress_count',
+]
+
+
+def _resolve_frag_type(raw_type, workload_kind, subject, workload_container, profile_name):
+    inferred = px.select(
+        px.contains(workload_container, 'host-kernel') or px.regex_match('.*-kernel$', profile_name),
+        'kernel',
+        px.select(
+            px.contains(workload_container, 'host-runtime')
+            or px.contains(workload_container, '.runtime')
+            or px.regex_match('.*-runtime$', profile_name),
+            'runtime',
+            px.select(
+                px.contains(workload_container, 'host-custom')
+                or px.contains(workload_container, 'host-packages')
+                or (subject == 'host')
+                or (workload_kind == 'Node')
+                or px.regex_match('k3s-.*', profile_name),
+                'other',
+                'container',
+            )
+        )
+    )
+    return px.select(raw_type != '', raw_type, inferred)
+
+
+def _resolve_frag_class(raw_class, kind, profile_name):
+    inferred = px.select(
+        (kind == 'admission') or px.regex_match('.*-admission$', profile_name),
+        'admission',
+        px.select(
+            (kind == 'overlay') or px.regex_match('.*-overlay$', profile_name),
+            'overlay',
+            px.select(
+                (kind == 'base') or px.regex_match('.*-base$', profile_name),
+                'base',
+                px.select(kind == 'learned', 'learned', 'base'),
+            )
+        )
+    )
+    return px.select(raw_class != '', raw_class, inferred)
 
 
 def _resolve_peer(df):
@@ -230,6 +310,9 @@ def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
     df.row_kind = 'observed'
     df.src_container = ''
     df.src_fragment = ''
+    df.src_fragment_type = ''
+    df.src_fragment_class = ''
+    df.src_bundle = ''
     df.src_sbob = ''
     df.src_workload_kind = ''
     df.src_signed = 0
@@ -265,10 +348,14 @@ def _rule_counts(namespace: str):
     rules.is_egress = px.select(rules.surface == 'egress', 1, 0)
     rules.is_ingress = px.select(rules.surface == 'ingress', 1, 0)
     counts = rules.groupby(['profile_ns', 'profile_name']).agg(
+        rule_frag_type=('fragment_type', px.any),
+        rule_frag_class=('fragment_class', px.any),
+        rule_bundle=('bundle', px.any),
         egress_count=('is_egress', px.sum),
         ingress_count=('is_ingress', px.sum),
     )
-    return counts[['profile_ns', 'profile_name', 'egress_count', 'ingress_count']]
+    return counts[['profile_ns', 'profile_name', 'rule_frag_type', 'rule_frag_class',
+                   'rule_bundle', 'egress_count', 'ingress_count']]
 
 
 def _declared_raw(clickhouse_dsn: str, namespace: str):
@@ -285,7 +372,8 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     )
     ch = px.DataFrame(
         'dx_profiles__meta',
-        select=['kind', 'namespace', 'name', 'workload_container', 'workload_kind', 'signed', 'egress', 'ingress'],
+        select=['kind', 'namespace', 'name', 'workload_container', 'workload_kind',
+                'fragment_type', 'fragment_class', 'bundle', 'signed', 'egress', 'ingress'],
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,
     )
@@ -294,10 +382,15 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     ch.ch_name = ch.name
     ch.ch_container = ch.workload_container
     ch.ch_workload_kind = ch.workload_kind
+    ch.ch_frag_type = ch.fragment_type
+    ch.ch_frag_class = ch.fragment_class
+    ch.ch_bundle = ch.bundle
     ch.ch_signed = ch.signed
     ch.ch_egress = ch.egress
     ch.ch_ingress = ch.ingress
-    ch = ch[['ch_ns', 'ch_name', 'ch_container', 'ch_workload_kind', 'ch_signed', 'ch_egress', 'ch_ingress']]
+    ch = ch[['ch_ns', 'ch_name', 'ch_container', 'ch_workload_kind',
+             'ch_frag_type', 'ch_frag_class', 'ch_bundle',
+             'ch_signed', 'ch_egress', 'ch_ingress']]
     df = df.merge(
         ch,
         how='left',
@@ -309,8 +402,15 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     df.src_entity = df.profile_name
     df.src_kind = 'sbob'
     df.src_ns = df.profile_ns
-    df.src_container = df.workload_name
+    df.src_container = px.select(df.container_name != '', df.container_name, df.workload_name)
     df.src_fragment = df.profile_name
+    df.raw_ft = px.select(df.fragment_type != '', df.fragment_type, df.rule_frag_type)
+    df.raw_fc = px.select(df.fragment_class != '', df.fragment_class, df.rule_frag_class)
+    df.src_fragment_type = _resolve_frag_type(
+        df.raw_ft, df.workload_kind, df.subject, df.src_container, df.profile_name,
+    )
+    df.src_fragment_class = _resolve_frag_class(df.raw_fc, 'user', df.profile_name)
+    df.src_bundle = px.select(df.bundle != '', df.bundle, df.rule_bundle)
     df.src_sbob = df.profile_name
     df.src_workload_kind = df.workload_kind
     df.src_signed = px.select(df.ch_signed == 1, 1, 0)
@@ -352,6 +452,12 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     ch_only.src_ns = ch_only.ch_ns
     ch_only.src_container = ch_only.ch_container
     ch_only.src_fragment = ch_only.ch_name
+    ch_only.src_fragment_type = _resolve_frag_type(
+        ch_only.ch_frag_type, ch_only.ch_workload_kind, ch_only.ch_container,
+        ch_only.ch_container, ch_only.ch_name,
+    )
+    ch_only.src_fragment_class = _resolve_frag_class(ch_only.ch_frag_class, 'user', ch_only.ch_name)
+    ch_only.src_bundle = ch_only.ch_bundle
     ch_only.src_sbob = ch_only.ch_name
     ch_only.src_workload_kind = ch_only.ch_workload_kind
     ch_only.src_signed = px.select(ch_only.ch_signed == 1, 1, 0)
@@ -378,8 +484,7 @@ def _declared_raw(clickhouse_dsn: str, namespace: str):
     ch_only.egress_count = 0
     ch_only.ingress_count = 0
 
-    raw_cols = _COLS + ['egress_count', 'ingress_count']
-    return df[raw_cols].append(ch_only[raw_cols])
+    return df[_RAW_COLS].append(ch_only[_RAW_COLS])
 
 
 def _declared(clickhouse_dsn: str, namespace: str):
@@ -460,4 +565,8 @@ def bound_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
         df.src_ingress != '', df.src_ingress,
         px.select(df.ingress_count > 0, px.itoa(df.ingress_count) + ' rules', '0 rules'),
     )
-    return df[['sbob', 'ns', 'container', 'signed', 'egress', 'ingress']]
+    df.fragment_type = df.src_fragment_type
+    df.fragment_class = df.src_fragment_class
+    df.bundle = df.src_bundle
+    return df[['sbob', 'fragment_type', 'fragment_class', 'bundle',
+               'ns', 'container', 'signed', 'egress', 'ingress']]

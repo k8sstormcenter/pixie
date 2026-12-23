@@ -58,7 +58,8 @@ def _kelvin_sbobs():
         suffixes=['', '_r'],
     )
     df.sbob_version = df.version
-    return df[['profile_ns', 'profile_name', 'inferred_app_type', 'ecosystems',
+    return df[['profile_ns', 'profile_name', 'fragment_type', 'fragment_class', 'bundle',
+               'inferred_app_type', 'ecosystems',
                'rule_count', 'subtract_count', 'suspicious_subtracted',
                'subtract_summary', 'sbob_version', 'byte_size']]
 
@@ -112,6 +113,12 @@ def profiles(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):
     df = df[px.contains(df.pairing, pairing)]
     df = df[px.contains(df.workload, workload)]
     sb = _kelvin_sbobs()
+    sb.k_ft = sb.fragment_type
+    sb.k_fc = sb.fragment_class
+    sb.k_bundle = sb.bundle
+    sb = sb[['profile_ns', 'profile_name', 'k_ft', 'k_fc', 'k_bundle',
+             'inferred_app_type', 'ecosystems', 'rule_count', 'subtract_count',
+             'suspicious_subtracted', 'subtract_summary', 'sbob_version', 'byte_size']]
     df = df.merge(
         sb,
         how='left',
@@ -119,7 +126,11 @@ def profiles(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):
         right_on=['profile_ns', 'profile_name'],
         suffixes=['', '_k'],
     )
+    df.fragment_type = px.select(df.k_ft != '', df.k_ft, df.fragment_type)
+    df.fragment_class = px.select(df.k_fc != '', df.k_fc, df.fragment_class)
+    df.bundle = px.select(df.k_bundle != '', df.k_bundle, df.bundle)
     return df[['namespace', 'workload', 'workload_kind', 'workload_container',
+               'fragment_type', 'fragment_class', 'bundle',
                'pairing', 'baseline', 'only_in_shadow_total', 'only_in_sbob_total',
                'signed', 'completion', 'status', 'learned_name', 'sbob_name',
                'mirror_version', 'hostname',
@@ -154,6 +165,11 @@ def divergence(start_time: str, clickhouse_dsn: str, pairing: str, workload: str
     df = df[px.contains(df.pairing, pairing)]
     df = df[px.contains(df.workload, workload)]
     sb = _kelvin_sbobs()
+    sb.k_ft = sb.fragment_type
+    sb.k_fc = sb.fragment_class
+    sb.k_bundle = sb.bundle
+    sb = sb[['profile_ns', 'profile_name', 'k_ft', 'k_fc', 'k_bundle',
+             'rule_count', 'subtract_count', 'suspicious_subtracted', 'subtract_summary']]
     df = df.merge(
         sb,
         how='left',
@@ -161,7 +177,12 @@ def divergence(start_time: str, clickhouse_dsn: str, pairing: str, workload: str
         right_on=['profile_ns', 'profile_name'],
         suffixes=['', '_k'],
     )
-    return df[['namespace', 'workload', 'workload_container', 'pairing', 'baseline',
+    df.fragment_type = px.select(df.k_ft != '', df.k_ft, df.fragment_type)
+    df.fragment_class = px.select(df.k_fc != '', df.k_fc, df.fragment_class)
+    df.bundle = px.select(df.k_bundle != '', df.k_bundle, df.bundle)
+    return df[['namespace', 'workload', 'workload_container',
+               'fragment_type', 'fragment_class', 'bundle',
+               'pairing', 'baseline',
                'only_in_shadow_execs', 'only_in_sbob_execs',
                'only_in_shadow_opens', 'only_in_sbob_opens',
                'only_in_shadow_egress', 'only_in_sbob_egress',

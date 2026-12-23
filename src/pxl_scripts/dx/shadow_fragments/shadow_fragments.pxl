@@ -34,52 +34,59 @@ def _latest_by_profile(df):
     )
 
 
-def _fragment_class(kind, workload_container):
-    return px.select(
-        workload_container == 'host-kernel', 'kernel',
+def _resolve_frag_type(raw_type, workload_kind, subject, workload_container, profile_name):
+    inferred = px.select(
+        px.contains(workload_container, 'host-kernel') or px.regex_match('.*-kernel$', profile_name),
+        'kernel',
         px.select(
-            workload_container == 'host-runtime', 'runtime',
+            px.contains(workload_container, 'host-runtime')
+            or px.contains(workload_container, '.runtime')
+            or px.regex_match('.*-runtime$', profile_name),
+            'runtime',
             px.select(
-                workload_container == 'host-custom', 'custom',
-                px.select(
-                    workload_container == 'host-packages', 'packages',
-                    px.select(
-                        kind == 'runtime' or px.contains(workload_container, '.runtime'), 'runtime',
-                        px.select(
-                            kind == 'admission', 'admission',
-                            px.select(
-                                kind == 'overlay', 'overlay',
-                                px.select(
-                                    kind == 'base', 'base',
-                                    px.select(kind == 'user', 'bound_sbob', 'learned')
-                                )
-                            )
-                        )
-                    )
-                )
+                px.contains(workload_container, 'host-custom')
+                or px.contains(workload_container, 'host-packages')
+                or (subject == 'host')
+                or (workload_kind == 'Node')
+                or px.regex_match('k3s-.*', profile_name),
+                'other',
+                'container',
             )
         )
     )
+    return px.select(raw_type != '', raw_type, inferred)
 
 
-def _infer_frag_class(raw_class, profile_name):
+def _resolve_frag_class(raw_class, kind, profile_name):
     inferred = px.select(
-        px.regex_match('.*-base', profile_name), 'base',
+        (kind == 'admission') or px.regex_match('.*-admission$', profile_name),
+        'admission',
         px.select(
-            px.regex_match('.*-admission', profile_name), 'admission',
+            (kind == 'overlay') or px.regex_match('.*-overlay$', profile_name),
+            'overlay',
             px.select(
-                px.regex_match('.*-overlay', profile_name), 'overlay',
-                px.select(
-                    px.regex_match('.*-runtime', profile_name), 'runtime',
-                    px.select(
-                        px.regex_match('k3s-.*', profile_name), 'host',
-                        'bound_sbob'
-                    )
-                )
+                (kind == 'base') or px.regex_match('.*-base$', profile_name),
+                'base',
+                px.select(kind == 'learned', 'learned', 'base'),
             )
         )
     )
     return px.select(raw_class != '', raw_class, inferred)
+
+
+def _frag_scope(fragment_type, subject, workload_kind, workload_container, profile_name):
+    return px.select(
+        (subject == 'host')
+        or (workload_kind == 'Node')
+        or (fragment_type == 'kernel')
+        or (fragment_type == 'other'),
+        'host',
+        px.select(
+            px.contains(workload_container, 'host-') or px.regex_match('k3s-.*', profile_name),
+            'host',
+            'container',
+        ),
+    )
 
 
 def _authored_rule_counts():
@@ -93,7 +100,9 @@ def _authored_rule_counts():
     rules.is_cp = px.select(rules.is_subtract == False and rules.surface == 'capability', 1, 0)
     rules.is_sub = px.select(rules.is_subtract == True, 1, 0)
     return rules.groupby(['profile_ns', 'profile_name']).agg(
+        rule_frag_type=('fragment_type', px.any),
         rule_frag_class=('fragment_class', px.any),
+        rule_bundle=('bundle', px.any),
         exec_n=('is_ex', px.sum),
         open_n=('is_op', px.sum),
         egress_n=('is_eg', px.sum),
@@ -112,7 +121,9 @@ def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     df = df[px.select(
         container == '',
         True,
-        px.contains(df.subject, container) or px.contains(df.workload_name, container),
+        px.contains(df.container_name, container)
+        or px.contains(df.subject, container)
+        or px.contains(df.workload_name, container),
     )]
     counts = _authored_rule_counts()
     df = df.merge(
@@ -125,6 +136,7 @@ def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     ch = px.DataFrame(
         'dx_profiles__latest',
         select=['kind', 'namespace', 'name', 'workload_name', 'workload_container',
+                'fragment_type', 'fragment_class', 'bundle',
                 'signed', 'signer_identity', 'execs', 'opens', 'egress', 'ingress',
                 'syscalls', 'capabilities'],
         clickhouse_dsn=clickhouse_dsn,
@@ -146,15 +158,17 @@ def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     )
     df.namespace = df.profile_ns
     df.name = df.profile_name
-    df.workload_container = df.subject
+    df.workload_container = px.select(df.container_name != '', df.container_name, df.subject)
     df.kind = 'user'
-    df.frag_class = _infer_frag_class(df.rule_frag_class, df.profile_name)
-    df.scope = px.select(
-        df.frag_class == 'host', 'host',
-        px.select(
-            px.regex_match('k3s-.*', df.profile_name), 'host',
-            px.select(df.profile_ns == '', 'host', 'container'),
-        ),
+    df.raw_ft = px.select(df.fragment_type != '', df.fragment_type, df.rule_frag_type)
+    df.raw_fc = px.select(df.fragment_class != '', df.fragment_class, df.rule_frag_class)
+    df.fragment_type = _resolve_frag_type(
+        df.raw_ft, df.workload_kind, df.subject, df.workload_container, df.profile_name,
+    )
+    df.fragment_class = _resolve_frag_class(df.raw_fc, df.kind, df.profile_name)
+    df.bundle = px.select(df.bundle != '', df.bundle, df.rule_bundle)
+    df.scope = _frag_scope(
+        df.fragment_type, df.subject, df.workload_kind, df.workload_container, df.profile_name,
     )
     df.signed = px.select(df.ch_signed == 1, 1, 0)
     df.signer_identity = df.ch_signer
@@ -174,13 +188,12 @@ def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     ch_only = ch_only[px.contains(ch_only.workload_container, container)]
     ch_only.kind = 'user'
     ch_only.signed = px.select(ch_only.signed == 1, 1, 0)
-    ch_only.frag_class = _infer_frag_class('', ch_only.name)
-    ch_only.scope = px.select(
-        ch_only.frag_class == 'host', 'host',
-        px.select(
-            px.regex_match('k3s-.*', ch_only.name), 'host',
-            px.select(ch_only.namespace == '', 'host', 'container'),
-        ),
+    ch_only.fragment_type = _resolve_frag_type(
+        ch_only.fragment_type, '', ch_only.workload_container, ch_only.workload_container, ch_only.name,
+    )
+    ch_only.fragment_class = _resolve_frag_class(ch_only.fragment_class, ch_only.kind, ch_only.name)
+    ch_only.scope = _frag_scope(
+        ch_only.fragment_type, ch_only.workload_container, '', ch_only.workload_container, ch_only.name,
     )
     ch_only.exec_n = _count_delim(ch_only.execs, '\n')
     ch_only.open_n = _count_delim(ch_only.opens, '\n')
@@ -201,7 +214,7 @@ def _authored_profiles(clickhouse_dsn: str, workload: str, container: str):
     ch_only.managed_by = ''
 
     cols = ['kind', 'namespace', 'name', 'workload_name', 'workload_container',
-            'signed', 'signer_identity', 'frag_class', 'scope',
+            'signed', 'signer_identity', 'fragment_type', 'fragment_class', 'bundle', 'scope',
             'exec_n', 'open_n', 'egress_n', 'ingress_n', 'syscall_n',
             'cap_n', 'subtract_n', 'total',
             'inferred_app_type', 'ecosystems', 'suspicious_subtracted',
@@ -222,14 +235,17 @@ def _profiles_ch(clickhouse_dsn: str, workload: str, container: str):
     df.cap_n = _count_delim(df.capabilities, ',')
     df.subtract_n = 0
     df.total = df.exec_n + df.open_n + df.egress_n + df.ingress_n + df.syscall_n + df.cap_n
-    df.frag_class = _fragment_class(df.kind, df.workload_container)
-    df.scope = px.select(px.contains(df.workload_container, 'host-'), 'host', 'container')
+    df.fragment_type = _resolve_frag_type(
+        df.fragment_type, '', '', df.workload_container, df.name,
+    )
+    df.fragment_class = _resolve_frag_class(df.fragment_class, df.kind, df.name)
+    df.scope = _frag_scope(df.fragment_type, '', '', df.workload_container, df.name)
     return df
 
 
 def _profiles(clickhouse_dsn: str, workload: str, container: str):
     cols = ['kind', 'namespace', 'name', 'workload_name', 'workload_container',
-            'signed', 'signer_identity', 'frag_class', 'scope',
+            'signed', 'signer_identity', 'fragment_type', 'fragment_class', 'bundle', 'scope',
             'exec_n', 'open_n', 'egress_n', 'ingress_n', 'syscall_n',
             'cap_n', 'subtract_n', 'total']
     ch = _profiles_ch(clickhouse_dsn, workload, container)[cols]
@@ -238,10 +254,10 @@ def _profiles(clickhouse_dsn: str, workload: str, container: str):
 
 
 def _surface_rows(agg, surface_name: str, col_name: str):
-    out = agg[['frag_class', col_name]]
+    out = agg[['frag_label', 'fragment_type', 'fragment_class', col_name]]
     out.surface = surface_name
     out.count = out[col_name]
-    return out[['frag_class', 'surface', 'count']]
+    return out[['frag_label', 'fragment_type', 'fragment_class', 'surface', 'count']]
 
 
 def kpi_host(start_time: str, clickhouse_dsn: str, workload: str, container: str):
@@ -254,7 +270,7 @@ def kpi_host(start_time: str, clickhouse_dsn: str, workload: str, container: str
 
 def kpi_container_frags(start_time: str, clickhouse_dsn: str, workload: str, container: str):
     df = _profiles(clickhouse_dsn, workload, container)
-    df.is_match = px.select(df.scope == 'container' and df.frag_class != 'learned', 1, 0)
+    df.is_match = px.select(df.scope == 'container' and df.fragment_class != 'learned', 1, 0)
     df.one = 'all'
     agg = df.groupby('one').agg(total=('is_match', px.sum))
     return agg[['total']]
@@ -278,8 +294,9 @@ def kpi_signed(start_time: str, clickhouse_dsn: str, workload: str, container: s
 def _bars_for_scope(clickhouse_dsn: str, workload: str, container: str, scope: str, include_learned: bool):
     df = _profiles(clickhouse_dsn, workload, container)
     df = df[df.scope == scope]
-    df = df[px.select(include_learned, True, df.frag_class != 'learned')]
-    agg = df.groupby('frag_class').agg(
+    df = df[px.select(include_learned, True, df.fragment_class != 'learned')]
+    df.frag_label = df.fragment_type + ':' + df.fragment_class
+    agg = df.groupby(['frag_label', 'fragment_type', 'fragment_class']).agg(
         ex=('exec_n', px.sum),
         op=('open_n', px.sum),
         eg=('egress_n', px.sum),
@@ -307,11 +324,11 @@ def container_bars(start_time: str, clickhouse_dsn: str, workload: str, containe
 def host_table(start_time: str, clickhouse_dsn: str, workload: str, container: str):
     df = _profiles(clickhouse_dsn, workload, container)
     df = df[df.scope == 'host']
-    df.frag_link = px.script_reference(df.frag_class, 'dx/fragment_detail', {
+    df.class_link = px.script_reference(df.fragment_class, 'dx/fragment_detail', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
         'fragment_name': df.name,
-        'frag_class': '',
+        'frag_class': df.fragment_class,
         'surface': '',
         'status': '',
     })
@@ -323,7 +340,7 @@ def host_table(start_time: str, clickhouse_dsn: str, workload: str, container: s
         'surface': '',
         'status': '',
     })
-    df.frag_class = df.frag_link
+    df.fragment_class = df.class_link
     df.name = df.name_link
     df.node = df.workload_name
     df.execs = df.exec_n
@@ -331,17 +348,17 @@ def host_table(start_time: str, clickhouse_dsn: str, workload: str, container: s
     df.net = df.egress_n + df.ingress_n
     df.syscalls = df.syscall_n
     df.caps = df.cap_n
-    return df[['frag_class', 'node', 'signed', 'execs', 'opens', 'net',
+    return df[['fragment_type', 'fragment_class', 'bundle', 'node', 'signed', 'execs', 'opens', 'net',
                'syscalls', 'caps', 'total', 'name']]
 
 
 def container_table(start_time: str, clickhouse_dsn: str, workload: str, container: str):
     df = _authored_profiles(clickhouse_dsn, workload, container)
-    df.frag_link = px.script_reference(df.frag_class, 'dx/fragment_detail', {
+    df.class_link = px.script_reference(df.fragment_class, 'dx/fragment_detail', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
         'fragment_name': df.name,
-        'frag_class': '',
+        'frag_class': df.fragment_class,
         'surface': '',
         'status': '',
     })
@@ -353,14 +370,14 @@ def container_table(start_time: str, clickhouse_dsn: str, workload: str, contain
         'surface': '',
         'status': '',
     })
-    df.container = px.script_reference(df.subject, 'dx/shadow_sbob', {
+    df.container = px.script_reference(df.workload_container, 'dx/shadow_sbob', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
         'namespace': df.namespace,
         'workload': df.workload_name,
-        'container': df.subject,
+        'container': df.workload_container,
     })
-    df.frag_class = df.frag_link
+    df.fragment_class = df.class_link
     df.name = df.name_link
     df.workload = df.workload_name
     df.ns = df.namespace
@@ -371,7 +388,7 @@ def container_table(start_time: str, clickhouse_dsn: str, workload: str, contain
     df.syscalls = df.syscall_n
     df.caps = df.cap_n
     df.subtracts = df.subtract_n
-    return df[['frag_class', 'container', 'workload', 'ns', 'signed', 'signer',
+    return df[['fragment_type', 'fragment_class', 'bundle', 'container', 'workload', 'ns', 'signed', 'signer',
                'inferred_app_type', 'ecosystems', 'suspicious_subtracted',
                'subtract_summary', 'version', 'byte_size', 'subject', 'managed_by',
                'execs', 'opens', 'net', 'syscalls', 'caps', 'subtracts', 'total', 'name']]
@@ -379,7 +396,7 @@ def container_table(start_time: str, clickhouse_dsn: str, workload: str, contain
 
 def class_summary(start_time: str, clickhouse_dsn: str, workload: str, container: str):
     df = _profiles(clickhouse_dsn, workload, container)
-    agg = df.groupby(['scope', 'frag_class']).agg(
+    agg = df.groupby(['scope', 'fragment_type', 'fragment_class']).agg(
         profiles=('name', px.count),
         signed=('signed', px.sum),
         execs=('exec_n', px.sum),
@@ -391,15 +408,15 @@ def class_summary(start_time: str, clickhouse_dsn: str, workload: str, container
         subtracts=('subtract_n', px.sum),
         total=('total', px.sum),
     )
-    agg.frag_class = px.script_reference(agg.frag_class, 'dx/fragment_detail', {
+    agg.fragment_class = px.script_reference(agg.fragment_class, 'dx/fragment_detail', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
         'fragment_name': '',
-        'frag_class': agg.frag_class,
+        'frag_class': agg.fragment_class,
         'surface': '',
         'status': '',
     })
-    return agg[['scope', 'frag_class', 'profiles', 'signed', 'execs', 'opens',
+    return agg[['scope', 'fragment_type', 'fragment_class', 'profiles', 'signed', 'execs', 'opens',
                 'egress', 'ingress', 'syscalls', 'caps', 'subtracts', 'total']]
 
 

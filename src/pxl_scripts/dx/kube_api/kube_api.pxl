@@ -56,8 +56,8 @@ def kube_api_summary(start_time: str, apiserver_port: int, kubelet_port: int, pa
                      client_filter: str):
     df = px.DataFrame(
         table='http_events',
-        select=['time_', 'upid', 'local_port', 'trace_role', 'remote_addr', 'req_headers',
-                'req_method', 'req_path', 'resp_status', 'resp_body_size'],
+        select=['time_', 'upid', 'local_addr', 'local_port', 'trace_role', 'remote_addr',
+                'req_headers', 'req_method', 'req_path', 'resp_status', 'resp_body_size'],
         start_time=start_time,
     )
     df = df[df.trace_role == 2]

@@ -51,8 +51,8 @@ def websocket_data(start_time: str, endpoint_filter: str, kind_filter: str, num_
 def websocket_summary(start_time: str, endpoint_filter: str, kind_filter: str):
     df = px.DataFrame(
         table='websocket_events',
-        select=['time_', 'upid', 'local_port', 'trace_role', 'subprotocol', 'kind', 'encrypted',
-                'payload_size', 'output_size'],
+        select=['time_', 'upid', 'local_port', 'trace_role', 'remote_addr', 'subprotocol',
+                'kind', 'encrypted', 'payload_size', 'output_size'],
         start_time=start_time,
     )
     df.node = px._exec_hostname()

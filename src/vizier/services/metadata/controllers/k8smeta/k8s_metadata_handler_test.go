@@ -624,6 +624,67 @@ func TestHandler_ProcessUpdates(t *testing.T) {
 	}, mds.ResourceStoreByTopic["unscoped"][5])
 }
 
+func TestHandler_ConcurrentCIDRAccess(t *testing.T) {
+	updateCh := make(chan *k8smeta.K8sResourceMessage, 64)
+	mds := &InMemoryStore{
+		ResourceStoreByTopic: make(map[string]ResourceStore),
+		RVStore:              map[string]int64{},
+		FullResourceStore:    make(map[int64]*storepb.K8SResource),
+	}
+	lps := &testutils.InMemoryPodLabelStore{
+		Store: make(map[string]string),
+	}
+
+	nc, natsCleanup := testingutils.MustStartTestNATS(t)
+	defer natsCleanup()
+
+	mdh := k8smeta.NewHandler(updateCh, mds, lps, nc)
+	defer mdh.Stop()
+
+	done := make(chan struct{})
+	var readers sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					_ = mdh.GetServiceCIDR()
+					cidrs := mdh.GetPodCIDRs()
+					// Mutating the returned slice must not race with Handler internal state.
+					if len(cidrs) > 0 {
+						cidrs[0] = "mutated"
+					}
+				}
+			}
+		}()
+	}
+
+	for i := 1; i <= 50; i++ {
+		pod := createPodObject(metadatapb.RUNNING)
+		pod.GetPod().Metadata.Name = fmt.Sprintf("pod-%d", i)
+		pod.GetPod().Status.PodIP = fmt.Sprintf("10.244.%d.%d", i/10, i%250)
+		updateCh <- &k8smeta.K8sResourceMessage{
+			Object:     pod,
+			ObjectType: "pods",
+		}
+
+		svc := createServiceObject()
+		svc.GetService().Metadata.Name = fmt.Sprintf("svc-%d", i)
+		svc.GetService().Spec.ClusterIP = fmt.Sprintf("10.96.%d.%d", i/10, i%250)
+		updateCh <- &k8smeta.K8sResourceMessage{
+			Object:     svc,
+			ObjectType: "services",
+		}
+	}
+
+	close(done)
+	readers.Wait()
+}
+
 func TestEndpointsUpdateProcessor_SetDeleted(t *testing.T) {
 	// Construct endpoints object.
 	o := createEndpointsObject()

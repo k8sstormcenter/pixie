@@ -485,6 +485,22 @@ inline rapidjson::GenericStringRef<char> StringRef(std::string_view s) {
   return rapidjson::GenericStringRef<char>(s.data(), s.size());
 }
 
+inline std::string TracepointStateToString(statuspb::LifeCycleState actual,
+                                           statuspb::LifeCycleState expected, bool ever_running) {
+  switch (actual) {
+    case statuspb::PENDING_STATE:
+      return "pending";
+    case statuspb::RUNNING_STATE:
+      return "running";
+    case statuspb::FAILED_STATE:
+      return ever_running ? "crashed" : "failed";
+    case statuspb::TERMINATED_STATE:
+      return actual != expected ? "terminating" : "terminated";
+    default:
+      return "unknown";
+  }
+}
+
 }  // namespace internal
 
 class GetUDTFList final : public carnot::udf::UDTF<GetUDTFList> {
@@ -956,32 +972,8 @@ class GetTracepointStatus final : public carnot::udf::UDTF<GetTracepointStatus> 
 
     auto actual = tracepoint_info.state();
     auto expected = tracepoint_info.expected_state();
-    std::string state;
-
-    switch (actual) {
-      case statuspb::PENDING_STATE: {
-        state = "pending";
-        break;
-      }
-      case statuspb::RUNNING_STATE: {
-        state = "running";
-        break;
-      }
-      case statuspb::FAILED_STATE: {
-        state = tracepoint_info.ever_running() ? "crashed" : "failed";
-        break;
-      }
-      case statuspb::TERMINATED_STATE: {
-        if (actual != expected) {
-          state = "terminating";
-        } else {
-          state = "terminated";
-        }
-        break;
-      }
-      default:
-        state = "unknown";
-    }
+    std::string state =
+        internal::TracepointStateToString(actual, expected, tracepoint_info.ever_running());
 
     rapidjson::Document tables;
     tables.SetArray();
@@ -1017,6 +1009,114 @@ class GetTracepointStatus final : public carnot::udf::UDTF<GetTracepointStatus> 
  private:
   int idx_ = 0;
   std::unique_ptr<px::vizier::services::metadata::GetTracepointInfoResponse> resp_;
+  std::shared_ptr<MDTPStub> stub_;
+  std::function<void(grpc::ClientContext*)> add_context_authentication_func_;
+};
+
+/**
+ * This UDTF fetches per-agent tracepoint status and event loss counters from MDS.
+ */
+class GetAgentTracepointStatus final : public carnot::udf::UDTF<GetAgentTracepointStatus> {
+ public:
+  using MDTPStub = vizier::services::metadata::MetadataTracepointService::Stub;
+  GetAgentTracepointStatus() = delete;
+  explicit GetAgentTracepointStatus(
+      std::shared_ptr<MDTPStub> stub,
+      std::function<void(grpc::ClientContext*)> add_context_authentication)
+      : idx_(0), stub_(stub), add_context_authentication_func_(add_context_authentication) {}
+
+  static constexpr auto Executor() { return carnot::udfspb::UDTFSourceExecutor::UDTF_ONE_KELVIN; }
+
+  static constexpr auto OutputRelation() {
+    return MakeArray(
+        ColInfo("tracepoint_id", types::DataType::UINT128, types::PatternType::GENERAL,
+                "The id of the tracepoint"),
+        ColInfo("name", types::DataType::STRING, types::PatternType::GENERAL,
+                "The name of the tracepoint"),
+        ColInfo("agent_id", types::DataType::UINT128, types::PatternType::GENERAL,
+                "The id of the agent"),
+        ColInfo("hostname", types::DataType::STRING, types::PatternType::GENERAL,
+                "The hostname of the agent"),
+        ColInfo("state", types::DataType::STRING, types::PatternType::GENERAL,
+                "The status of the tracepoint on the agent"),
+        ColInfo("status", types::DataType::STRING, types::PatternType::GENERAL,
+                "The status message if not healthy"),
+        ColInfo("events_lost", types::DataType::INT64, types::PatternType::GENERAL,
+                "The number of BPF perf buffer events lost by the tracepoint on the agent"));
+  }
+
+  Status Init(FunctionContext*) {
+    px::vizier::services::metadata::GetTracepointInfoRequest req;
+    px::vizier::services::metadata::GetTracepointInfoResponse resp;
+
+    grpc::ClientContext ctx;
+    add_context_authentication_func_(&ctx);
+    auto s = stub_->GetTracepointInfo(&ctx, req, &resp);
+    if (!s.ok()) {
+      return error::Internal("Failed to make RPC call to GetAgentTracepointStatus: $0",
+                             s.error_message());
+    }
+
+    rows_.clear();
+    idx_ = 0;
+    for (const auto& tp : resp.tracepoints()) {
+      auto tp_u_or_s = ParseUUID(tp.id());
+      sole::uuid tp_u;
+      if (tp_u_or_s.ok()) {
+        tp_u = tp_u_or_s.ConsumeValueOrDie();
+      }
+      auto tp_id = absl::MakeUint128(tp_u.ab, tp_u.cd);
+      for (const auto& as : tp.agent_statuses()) {
+        auto agt_u_or_s = ParseUUID(as.agent_id());
+        sole::uuid agt_u;
+        if (agt_u_or_s.ok()) {
+          agt_u = agt_u_or_s.ConsumeValueOrDie();
+        }
+        AgentTracepointRow row;
+        row.tracepoint_id = tp_id;
+        row.name = tp.name();
+        row.agent_id = absl::MakeUint128(agt_u.ab, agt_u.cd);
+        row.hostname = as.hostname();
+        row.state =
+            internal::TracepointStateToString(as.state(), tp.expected_state(), as.ever_running());
+        row.status = as.status().msg();
+        row.events_lost = static_cast<int64_t>(as.events_lost());
+        rows_.push_back(std::move(row));
+      }
+    }
+    return Status::OK();
+  }
+
+  bool NextRecord(FunctionContext*, RecordWriter* rw) {
+    if (idx_ >= static_cast<int>(rows_.size())) {
+      return false;
+    }
+    const auto& r = rows_[idx_];
+    rw->Append<IndexOf("tracepoint_id")>(r.tracepoint_id);
+    rw->Append<IndexOf("name")>(r.name);
+    rw->Append<IndexOf("agent_id")>(r.agent_id);
+    rw->Append<IndexOf("hostname")>(r.hostname);
+    rw->Append<IndexOf("state")>(r.state);
+    rw->Append<IndexOf("status")>(r.status);
+    rw->Append<IndexOf("events_lost")>(r.events_lost);
+
+    ++idx_;
+    return idx_ < static_cast<int>(rows_.size());
+  }
+
+ private:
+  struct AgentTracepointRow {
+    absl::uint128 tracepoint_id;
+    std::string name;
+    absl::uint128 agent_id;
+    std::string hostname;
+    std::string state;
+    std::string status;
+    int64_t events_lost = 0;
+  };
+
+  int idx_ = 0;
+  std::vector<AgentTracepointRow> rows_;
   std::shared_ptr<MDTPStub> stub_;
   std::function<void(grpc::ClientContext*)> add_context_authentication_func_;
 };

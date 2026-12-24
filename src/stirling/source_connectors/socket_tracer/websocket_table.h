@@ -43,7 +43,8 @@ static constexpr DataElement kWebSocketElements[] = {
          types::PatternType::GENERAL_ENUM},
         {"kind",
          "frame for a raw message; exec, input or exit for a decoded Kubernetes exec session; "
-         "call for a request with its response",
+         "call for a request with its response; stream for a stream that was opened inside the "
+         "connection, with its headers for a payload, and data for what was sent on a stream",
          types::DataType::STRING,
          types::SemanticType::ST_NONE,
          types::PatternType::GENERAL_ENUM},
@@ -71,7 +72,9 @@ static constexpr DataElement kWebSocketElements[] = {
          types::DataType::INT64,
          types::SemanticType::ST_BYTES,
          types::PatternType::METRIC_GAUGE},
-        {"output", "Output that followed an exec input or exit, or response of a call, truncated",
+        {"output",
+         "Output that followed an exec input or exit, response of a call, or what the server "
+         "sent on a stream, truncated",
          types::DataType::STRING,
          types::SemanticType::ST_NONE,
          types::PatternType::GENERAL},

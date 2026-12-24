@@ -1,0 +1,342 @@
+/*
+ * Copyright 2018- The Pixie Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/spdy_reader.h"
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "src/common/testing/testing.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/spdy_test_utils.h"
+
+namespace px {
+namespace stirling {
+namespace protocols {
+namespace websocket {
+
+using ::testing::ElementsAre;
+using ::testing::IsEmpty;
+using testing::kDataStreamHeaders;
+using testing::kErrorStreamHeaders;
+using testing::kReplyHeaders;
+using testing::kSpdyFlagFin;
+using testing::kSpdyFlagUnidirectional;
+using ::testing::Pair;
+using testing::SpdyControlFrame;
+using testing::SpdyDataFrame;
+using testing::SpdyPing;
+using testing::SpdyRstStream;
+using testing::SpdySynReply;
+using testing::SpdySynStream;
+
+namespace {
+
+// What a reader found, with a copy of the bytes.
+struct Found {
+  SpdyEvent::Type type;
+  uint32_t stream_id;
+  bool fin;
+  bool first;
+  std::string data;
+  size_t lost;
+  bool unidirectional;
+  bool has_headers;
+  std::map<std::string, std::string> headers;
+};
+
+}  // namespace
+
+class SpdyReaderTest : public ::testing::Test {
+ protected:
+  void Read(std::string_view bytes) { reader_.Read(bytes, callback_); }
+  void Lose(size_t size) { reader_.Lose(size, callback_); }
+
+  SpdyReader reader_;
+  std::vector<Found> found_;
+  const SpdyReader::Callback callback_ = [this](const SpdyEvent& event) {
+    found_.push_back(Found{event.type, event.stream_id, event.fin, event.first,
+                           std::string(event.data), event.lost, event.unidirectional,
+                           event.has_headers, event.headers});
+  };
+};
+
+TEST_F(SpdyReaderTest, StreamIsOpenedWithItsHeaders) {
+  Read(SpdySynStream(1, kErrorStreamHeaders));
+
+  ASSERT_EQ(found_.size(), 1U);
+  EXPECT_EQ(found_[0].type, SpdyEvent::Type::kOpen);
+  EXPECT_EQ(found_[0].stream_id, 1U);
+  EXPECT_FALSE(found_[0].fin);
+  EXPECT_FALSE(found_[0].unidirectional);
+  EXPECT_TRUE(found_[0].has_headers);
+  EXPECT_THAT(found_[0].headers,
+              ElementsAre(Pair("port", "80"), Pair("requestid", "0"), Pair("streamtype", "error")));
+  EXPECT_TRUE(reader_.synced());
+}
+
+TEST_F(SpdyReaderTest, HeadersOfAStreamBuildOnTheHeadersBeforeThem) {
+  Read(SpdySynStream(1, kErrorStreamHeaders));
+  Read(SpdySynStream(3, kDataStreamHeaders));
+
+  ASSERT_EQ(found_.size(), 2U);
+  EXPECT_EQ(found_[1].type, SpdyEvent::Type::kOpen);
+  EXPECT_EQ(found_[1].stream_id, 3U);
+  EXPECT_TRUE(found_[1].has_headers);
+  EXPECT_THAT(found_[1].headers,
+              ElementsAre(Pair("port", "80"), Pair("requestid", "0"), Pair("streamtype", "data")));
+}
+
+TEST_F(SpdyReaderTest, HeadersThatDoNotFollowTheOnesBeforeThemAreNotRead) {
+  Read(SpdySynStream(3, kDataStreamHeaders));
+
+  ASSERT_EQ(found_.size(), 1U);
+  EXPECT_EQ(found_[0].type, SpdyEvent::Type::kOpen);
+  EXPECT_EQ(found_[0].stream_id, 3U);
+  EXPECT_FALSE(found_[0].has_headers);
+  EXPECT_THAT(found_[0].headers, IsEmpty());
+  EXPECT_TRUE(reader_.synced());
+}
+
+TEST_F(SpdyReaderTest, StreamCanBeOpenedForOneSideOnly) {
+  Read(SpdySynStream(1, kErrorStreamHeaders, kSpdyFlagUnidirectional | kSpdyFlagFin));
+
+  ASSERT_EQ(found_.size(), 1U);
+  EXPECT_TRUE(found_[0].unidirectional);
+  EXPECT_TRUE(found_[0].fin);
+}
+
+TEST_F(SpdyReaderTest, DataFrameIsPassedOn) {
+  Read(SpdyDataFrame(3, "Hello"));
+
+  ASSERT_EQ(found_.size(), 1U);
+  EXPECT_EQ(found_[0].type, SpdyEvent::Type::kData);
+  EXPECT_EQ(found_[0].stream_id, 3U);
+  EXPECT_TRUE(found_[0].first);
+  EXPECT_FALSE(found_[0].fin);
+  EXPECT_EQ(found_[0].data, "Hello");
+  EXPECT_EQ(found_[0].lost, 0U);
+}
+
+TEST_F(SpdyReaderTest, PayloadOfADataFrameIsPassedOnAsItArrives) {
+  const std::string frame = SpdyDataFrame(3, "HelloWorld", kSpdyFlagFin);
+  Read(std::string_view(frame).substr(0, 11));
+  Read(std::string_view(frame).substr(11));
+
+  ASSERT_EQ(found_.size(), 2U);
+  EXPECT_EQ(found_[0].data, "Hel");
+  EXPECT_TRUE(found_[0].first);
+  // The frame is the last one of its side, which shows when the frame ends.
+  EXPECT_FALSE(found_[0].fin);
+  EXPECT_EQ(found_[1].data, "loWorld");
+  EXPECT_FALSE(found_[1].first);
+  EXPECT_TRUE(found_[1].fin);
+}
+
+TEST_F(SpdyReaderTest, FramesCanComeInPiecesOfAnySize) {
+  const std::string frames =
+      SpdySynStream(1, kErrorStreamHeaders) + SpdyDataFrame(1, "Hello", kSpdyFlagFin) + SpdyPing(1);
+  for (size_t i = 0; i < frames.size(); ++i) {
+    Read(std::string_view(frames).substr(i, 1));
+  }
+
+  ASSERT_EQ(found_.size(), 6U);
+  EXPECT_EQ(found_[0].type, SpdyEvent::Type::kOpen);
+  EXPECT_TRUE(found_[0].has_headers);
+  std::string data;
+  for (size_t i = 1; i < found_.size(); ++i) {
+    EXPECT_EQ(found_[i].type, SpdyEvent::Type::kData);
+    EXPECT_EQ(found_[i].first, i == 1);
+    EXPECT_EQ(found_[i].fin, i == 5);
+    data += found_[i].data;
+  }
+  EXPECT_EQ(data, "Hello");
+  EXPECT_TRUE(reader_.synced());
+}
+
+TEST_F(SpdyReaderTest, SeveralFramesCanComeInOnePiece) {
+  Read(SpdyDataFrame(1, "a") + SpdyPing(1) + SpdyDataFrame(3, "b"));
+
+  ASSERT_EQ(found_.size(), 2U);
+  EXPECT_EQ(found_[0].stream_id, 1U);
+  EXPECT_EQ(found_[0].data, "a");
+  EXPECT_EQ(found_[1].stream_id, 3U);
+  EXPECT_EQ(found_[1].data, "b");
+}
+
+TEST_F(SpdyReaderTest, DataFrameWithoutBytesCanEndAStream) {
+  Read(SpdyDataFrame(3, "", kSpdyFlagFin));
+
+  ASSERT_EQ(found_.size(), 1U);
+  EXPECT_EQ(found_[0].type, SpdyEvent::Type::kData);
+  EXPECT_TRUE(found_[0].first);
+  EXPECT_TRUE(found_[0].fin);
+  EXPECT_EQ(found_[0].data, "");
+}
+
+TEST_F(SpdyReaderTest, ReplyIsNotPassedOn) {
+  Read(SpdySynReply(1, kReplyHeaders));
+
+  EXPECT_THAT(found_, IsEmpty());
+  EXPECT_TRUE(reader_.synced());
+}
+
+TEST_F(SpdyReaderTest, ReplyCanEndAStream) {
+  Read(SpdySynReply(1, kReplyHeaders, kSpdyFlagFin));
+
+  ASSERT_EQ(found_.size(), 1U);
+  EXPECT_EQ(found_[0].type, SpdyEvent::Type::kData);
+  EXPECT_EQ(found_[0].stream_id, 1U);
+  EXPECT_TRUE(found_[0].fin);
+  EXPECT_EQ(found_[0].data, "");
+}
+
+TEST_F(SpdyReaderTest, ResetEndsAStream) {
+  Read(SpdyRstStream(3));
+
+  ASSERT_EQ(found_.size(), 1U);
+  EXPECT_EQ(found_[0].type, SpdyEvent::Type::kReset);
+  EXPECT_EQ(found_[0].stream_id, 3U);
+}
+
+TEST_F(SpdyReaderTest, LostBytesOfADataFrameArePassedOver) {
+  const std::string frame = SpdyDataFrame(3, "HelloWorld");
+  Read(std::string_view(frame).substr(0, 10));
+  Lose(3);
+  Read(std::string_view(frame).substr(13));
+  Read(SpdyDataFrame(3, "!"));
+
+  ASSERT_EQ(found_.size(), 4U);
+  EXPECT_EQ(found_[0].data, "He");
+  EXPECT_EQ(found_[0].lost, 0U);
+  EXPECT_EQ(found_[1].data, "");
+  EXPECT_EQ(found_[1].lost, 3U);
+  EXPECT_FALSE(found_[1].first);
+  EXPECT_EQ(found_[2].data, "World");
+  EXPECT_EQ(found_[3].data, "!");
+  EXPECT_TRUE(found_[3].first);
+  EXPECT_TRUE(reader_.synced());
+}
+
+TEST_F(SpdyReaderTest, LostBytesUpToTheEndOfADataFrameArePassedOver) {
+  const std::string frame = SpdyDataFrame(3, "HelloWorld", kSpdyFlagFin);
+  Read(std::string_view(frame).substr(0, 10));
+  Lose(8);
+  Read(SpdyDataFrame(5, "next"));
+
+  ASSERT_EQ(found_.size(), 3U);
+  EXPECT_EQ(found_[1].lost, 8U);
+  EXPECT_TRUE(found_[1].fin);
+  EXPECT_EQ(found_[2].stream_id, 5U);
+  EXPECT_EQ(found_[2].data, "next");
+}
+
+TEST_F(SpdyReaderTest, LostBytesBetweenFramesLoseTheFrames) {
+  Read(SpdyDataFrame(3, "a"));
+  Lose(10);
+  EXPECT_FALSE(reader_.synced());
+
+  // There is no telling whether these bytes begin with a frame.
+  Read(SpdyDataFrame(3, "b"));
+  EXPECT_FALSE(reader_.synced());
+  ASSERT_EQ(found_.size(), 1U);
+
+  Read(SpdyPing(1) + SpdyDataFrame(3, "c"));
+  EXPECT_TRUE(reader_.synced());
+  ASSERT_EQ(found_.size(), 2U);
+  EXPECT_EQ(found_[1].data, "c");
+}
+
+TEST_F(SpdyReaderTest, MoreLostBytesThanAFrameHasLeftLoseTheFrames) {
+  const std::string frame = SpdyDataFrame(3, "HelloWorld");
+  Read(std::string_view(frame).substr(0, 10));
+  Lose(9);
+
+  EXPECT_FALSE(reader_.synced());
+}
+
+TEST_F(SpdyReaderTest, LostBytesAfterAPartOfAHeaderLoseTheFrames) {
+  const std::string frame = SpdyDataFrame(3, "HelloWorld");
+  Read(std::string_view(frame).substr(0, 4));
+  Lose(4);
+
+  EXPECT_FALSE(reader_.synced());
+}
+
+TEST_F(SpdyReaderTest, HeadersAfterLostFramesAreNotRead) {
+  Read(SpdySynStream(1, kErrorStreamHeaders));
+  reader_.LoseTrack();
+  Read(SpdySynStream(3, kDataStreamHeaders));
+
+  ASSERT_EQ(found_.size(), 2U);
+  EXPECT_TRUE(reader_.synced());
+  EXPECT_EQ(found_[1].type, SpdyEvent::Type::kOpen);
+  EXPECT_EQ(found_[1].stream_id, 3U);
+  EXPECT_FALSE(found_[1].has_headers);
+}
+
+TEST_F(SpdyReaderTest, HeadersAfterHeadersWithLostBytesAreNotRead) {
+  const std::string first = SpdySynStream(1, kErrorStreamHeaders);
+  Read(std::string_view(first).substr(0, 20));
+  Lose(first.size() - 20);
+  Read(SpdySynStream(3, kDataStreamHeaders));
+
+  // The frame with the lost bytes is not passed on.
+  ASSERT_EQ(found_.size(), 1U);
+  EXPECT_TRUE(reader_.synced());
+  EXPECT_EQ(found_[0].stream_id, 3U);
+  EXPECT_FALSE(found_[0].has_headers);
+}
+
+TEST_F(SpdyReaderTest, LongControlFrameIsPassedOver) {
+  const uint16_t settings = 4;
+  Read(SpdyControlFrame(settings, 0, std::string(70000, 'x')) + SpdyDataFrame(3, "a"));
+  Read(SpdySynStream(1, kErrorStreamHeaders));
+
+  ASSERT_EQ(found_.size(), 2U);
+  EXPECT_EQ(found_[0].data, "a");
+  // The frame held no headers.
+  EXPECT_TRUE(found_[1].has_headers);
+}
+
+TEST_F(SpdyReaderTest, FrameOfAnotherVersionLosesTheFrames) {
+  const std::string frame("\x80\x02\x00\x06\x00\x00\x00\x04\x00\x00\x00\x01", 12);
+  Read(frame);
+
+  EXPECT_FALSE(reader_.synced());
+  EXPECT_THAT(found_, IsEmpty());
+}
+
+TEST_F(SpdyReaderTest, FrameOfAnUnknownTypeLosesTheFrames) {
+  const uint16_t unknown = 12;
+  Read(SpdyControlFrame(unknown, 0, std::string(4, 'x')));
+
+  EXPECT_FALSE(reader_.synced());
+}
+
+TEST_F(SpdyReaderTest, FrameThatIsTooShortForItsTypeLosesTheFrames) {
+  const uint16_t rst_stream = 3;
+  Read(SpdyControlFrame(rst_stream, 0, std::string(4, 'x')));
+
+  EXPECT_FALSE(reader_.synced());
+}
+
+}  // namespace websocket
+}  // namespace protocols
+}  // namespace stirling
+}  // namespace px

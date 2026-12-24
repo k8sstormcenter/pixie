@@ -78,6 +78,8 @@ struct Message {
   size_t fragments = 0;
   std::string payload;
   size_t payload_size = 0;
+  // Whether the payload was removed. It then says why, in the place of the bytes that were sent.
+  bool removed = false;
 
   std::string ToString() const {
     return absl::Substitute(
@@ -107,6 +109,8 @@ enum class RecordKind : uint8_t {
   kInput,
   kExit,
   kCall,
+  kStream,
+  kData,
 };
 
 inline std::string_view RecordKindName(RecordKind kind) {
@@ -121,6 +125,10 @@ inline std::string_view RecordKindName(RecordKind kind) {
       return "exit";
     case RecordKind::kCall:
       return "call";
+    case RecordKind::kStream:
+      return "stream";
+    case RecordKind::kData:
+      return "data";
   }
   return "unknown";
 }

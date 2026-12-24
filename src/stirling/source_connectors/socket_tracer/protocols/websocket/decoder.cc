@@ -18,17 +18,23 @@
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/decoder.h"
 
+#include <absl/strings/match.h>
+
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/call_decoder.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/spdy_decoder.h"
 
 namespace px {
 namespace stirling {
 namespace protocols {
 namespace websocket {
 
-std::shared_ptr<Decoder> MakeDecoder(const State& /*state*/) {
+std::shared_ptr<Decoder> MakeDecoder(const State& state) {
   if (!FLAGS_stirling_websocket_reconstruct_messages) {
     return nullptr;
+  }
+  if (absl::StartsWith(state.subprotocol, kSpdyTunnelPrefix)) {
+    return std::make_shared<SpdyDecoder>();
   }
   return std::make_shared<CallDecoder>();
 }

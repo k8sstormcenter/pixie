@@ -24,6 +24,7 @@
 
 #include "src/common/testing/testing.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/spdy_test_utils.h"
 
 namespace px {
 namespace stirling {
@@ -117,6 +118,7 @@ TEST_F(WebSocketStitcherTest, CompressedPayloadIsRemoved) {
   ASSERT_EQ(result.records.size(), 1U);
   EXPECT_TRUE(result.records[0].msg.compressed);
   EXPECT_EQ(result.records[0].msg.payload, "<removed: compressed>");
+  EXPECT_TRUE(result.records[0].msg.removed);
   EXPECT_EQ(result.records[0].msg.payload_size, 3U);
 }
 
@@ -235,9 +237,11 @@ TEST_F(WebSocketStitcherTest, MessageWithAGapInItIsIncomplete) {
   EXPECT_EQ(result.records[0].msg.timestamp_ns, 1U);
   EXPECT_EQ(result.records[0].msg.opcode, Opcode::kText);
   EXPECT_EQ(result.records[0].msg.payload, "<removed: incomplete>");
+  EXPECT_TRUE(result.records[0].msg.removed);
   EXPECT_EQ(result.records[0].msg.payload_size, 3U);
   EXPECT_EQ(result.records[0].msg.fragments, 1U);
   EXPECT_EQ(result.records[1].msg.payload, "next");
+  EXPECT_FALSE(result.records[1].msg.removed);
   EXPECT_EQ(result.error_count, 0);
   EXPECT_FALSE(state_.send.partial.has_value());
 }
@@ -492,6 +496,48 @@ TEST_F(WebSocketReconstructionTest, RequestAndResponseStayTwoRecordsByDefault) {
   ASSERT_EQ(result.records.size(), 2U);
   EXPECT_EQ(result.records[0].kind, RecordKind::kFrame);
   EXPECT_EQ(result.records[1].kind, RecordKind::kFrame);
+}
+
+TEST_F(WebSocketReconstructionTest, SpdyConnectionInTheMessagesIsDecoded) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  state_.global.subprotocol = "SPDY/3.1+portforward.k8s.io";
+  state_.global.path = "/api/v1/namespaces/default/pods/web/portforward";
+  req_frames_.push_back(
+      MakeFrame(Opcode::kBinary, true, testing::SpdySynStream(1, testing::kErrorStreamHeaders), 1));
+  req_frames_.push_back(
+      MakeFrame(Opcode::kBinary, true, testing::SpdySynStream(3, testing::kDataStreamHeaders), 2));
+  req_frames_.push_back(MakeFrame(Opcode::kBinary, true, testing::SpdyDataFrame(3, "ping"), 3));
+  resp_frames_.push_back(MakeFrame(Opcode::kBinary, true,
+                                   testing::SpdyDataFrame(3, "pong", testing::kSpdyFlagFin), 4));
+  req_frames_.push_back(
+      MakeFrame(Opcode::kBinary, true, testing::SpdyDataFrame(3, "", testing::kSpdyFlagFin), 5));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 3U);
+  EXPECT_EQ(result.records[0].kind, RecordKind::kStream);
+  EXPECT_EQ(result.records[0].msg.payload, "port: 80\nrequestid: 0\nstreamtype: error");
+  EXPECT_EQ(result.records[1].kind, RecordKind::kStream);
+  EXPECT_EQ(result.records[1].msg.payload, "port: 80\nrequestid: 0\nstreamtype: data");
+  EXPECT_EQ(result.records[2].kind, RecordKind::kData);
+  EXPECT_EQ(result.records[2].msg.timestamp_ns, 3U);
+  EXPECT_EQ(result.records[2].msg.payload, "ping");
+  EXPECT_EQ(result.records[2].output, "pong");
+  EXPECT_EQ(result.records[2].subprotocol, "SPDY/3.1+portforward.k8s.io");
+  EXPECT_EQ(result.records[2].req_path, "/api/v1/namespaces/default/pods/web/portforward");
+  EXPECT_EQ(result.error_count, 0);
+}
+
+TEST_F(WebSocketReconstructionTest, SpdyConnectionIsNotDecodedByDefault) {
+  state_.global.subprotocol = "SPDY/3.1+portforward.k8s.io";
+  const std::string frame = testing::SpdyDataFrame(3, "ping");
+  req_frames_.push_back(MakeFrame(Opcode::kBinary, true, frame, 1));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].kind, RecordKind::kFrame);
+  EXPECT_EQ(result.records[0].msg.payload, frame);
 }
 
 TEST_F(WebSocketReconstructionTest, CompressedMessagesAreInflated) {

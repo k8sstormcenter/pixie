@@ -160,12 +160,14 @@ Message FinishMessage(size_t payload_limit, DirectionState* direction) {
   if (partial.incomplete) {
     msg.payload = kIncompletePlaceholder;
     msg.payload_size = partial.wire_size;
+    msg.removed = true;
   } else if (partial.inflating) {
     msg.payload_size = partial.inflated_size;
   } else {
     msg.payload_size = partial.wire_size;
     if (msg.compressed) {
       msg.payload = kCompressedPlaceholder;
+      msg.removed = true;
     }
   }
   direction->partial.reset();

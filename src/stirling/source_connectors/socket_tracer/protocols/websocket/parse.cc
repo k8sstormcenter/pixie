@@ -22,6 +22,8 @@
 #include <optional>
 #include <string>
 
+#include <absl/strings/match.h>
+
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/extensions.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
 #include "src/stirling/utils/binary_decoder.h"
@@ -158,6 +160,17 @@ void Unmask(std::string_view masking_key, uint64_t payload_pos, std::string* pay
   }
 }
 
+// Bytes that were not captured are zeros in the stream (see
+// SocketDataEvent::ExtractFillerEvent()). Where a frame begins, two of them read as the header of
+// a frame that continues a message, and that neither adds to the message nor ends it.
+constexpr std::string_view kZeroHeader("\0\0", 2);
+
+// How many of the given bytes come before the first one that is not zero.
+size_t LeadingZeros(std::string_view buf) {
+  const size_t pos = buf.find_first_not_of('\0');
+  return pos == std::string_view::npos ? buf.size() : pos;
+}
+
 // Drops what a direction knows about the frame that it is in the middle of.
 void LoseFrame(DirectionState* direction) {
   direction->keep = 0;
@@ -267,6 +280,16 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
   websocket::DirectionState* direction = websocket::Direction(type, state);
   if (direction != nullptr && (direction->keep > 0 || direction->skip > 0)) {
     return websocket::ParseFrameRest(buf, frame, direction);
+  }
+
+  // Zeros where a frame begins are taken for bytes that were not captured, and the frames that
+  // were among them are lost.
+  if (absl::StartsWith(*buf, websocket::kZeroHeader)) {
+    buf->remove_prefix(websocket::LeadingZeros(*buf));
+    if (direction != nullptr) {
+      websocket::LoseFrame(direction);
+    }
+    return ParseState::kIgnored;
   }
 
   BinaryDecoder decoder(*buf);

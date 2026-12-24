@@ -562,6 +562,72 @@ TEST_F(WebSocketParseTest, ControlFrameIsParsedWhole) {
   EXPECT_EQ(Parse(&head), ParseState::kNeedsMoreData);
 }
 
+TEST_F(WebSocketParseTest, ZerosWhereAFrameBeginsAreNotFrames) {
+  std::string data = std::string(5, '\0') + Bytes(kMaskedText);
+  std::string_view buf = data;
+
+  ASSERT_EQ(Parse(&buf), ParseState::kIgnored);
+  EXPECT_EQ(buf.size(), sizeof(kMaskedText));
+  ASSERT_EQ(Parse(&buf), ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload, "Hello");
+  // The frames that were among the zeros are lost.
+  EXPECT_TRUE(frame_.after_gap);
+  EXPECT_TRUE(buf.empty());
+}
+
+TEST_F(WebSocketParseTest, BytesAfterZerosMustBeMaskedLikeTheirDirection) {
+  std::string data = std::string(4, '\0') + Bytes(kUnmaskedText);
+  std::string_view buf = data;
+
+  ASSERT_EQ(Parse(&buf), ParseState::kIgnored);
+  EXPECT_EQ(Parse(&buf), ParseState::kInvalid);
+}
+
+TEST_F(WebSocketParseTest, ZerosUpToTheEndOfTheBytesAreAllPassed) {
+  std::string data(1000, '\0');
+  std::string_view buf = data;
+
+  ASSERT_EQ(Parse(&buf), ParseState::kIgnored);
+  EXPECT_TRUE(buf.empty());
+}
+
+TEST_F(WebSocketParseTest, OneZeroIsNotEnoughToTell) {
+  std::string data(1, '\0');
+  std::string_view buf = data;
+
+  EXPECT_EQ(Parse(&buf), ParseState::kNeedsMoreData);
+  EXPECT_EQ(buf.size(), 1U);
+}
+
+TEST_F(WebSocketParseTest, ZerosInAPayloadArePayload) {
+  // A masked binary frame with four zeros for a payload, and with a key of zeros.
+  std::string data("\x82\x84\0\0\0\0\0\0\0\0", 10);
+  std::string_view buf = data;
+
+  ASSERT_EQ(Parse(&buf), ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload, std::string(4, '\0'));
+  EXPECT_FALSE(frame_.after_gap);
+  EXPECT_TRUE(buf.empty());
+}
+
+TEST_F(WebSocketParseTest, ZerosInThePartOfAPayloadThatIsNotKeptArePassedWithIt) {
+  PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, 16);
+  std::string data = Frame16(300);
+  data.replace(data.size() - 200, 200, std::string(200, '\0'));
+  data += Bytes(kUnmaskedPing);
+  std::string_view head(data.data(), 150);
+
+  ASSERT_EQ(Parse(&head), ParseState::kSuccess);
+  EXPECT_TRUE(head.empty());
+
+  std::string_view rest(data.data() + 150, data.size() - 150);
+  ASSERT_EQ(Parse(&rest), ParseState::kIgnored);
+  EXPECT_EQ(rest.size(), sizeof(kUnmaskedPing));
+  ASSERT_EQ(Parse(&rest), ParseState::kSuccess);
+  EXPECT_EQ(frame_.opcode, Opcode::kPing);
+  EXPECT_FALSE(frame_.after_gap);
+}
+
 TEST_F(WebSocketParseTest, K8sChannelProtocolKeepsLargerPayloads) {
   PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, 16);
   state_.global.subprotocol = "v5.channel.k8s.io";

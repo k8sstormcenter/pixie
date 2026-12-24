@@ -171,6 +171,34 @@ TEST_F(DataStreamTest, ProtocolLearnsOfBytesThatWereNotCaptured) {
   EXPECT_FALSE(frames[2].incomplete);
 }
 
+TEST_F(DataStreamTest, FramesAmongBytesThatWereNotCapturedAreLost) {
+  namespace websocket = protocols::websocket;
+  // Binary frames of a server, of which the ones in the middle were not captured.
+  const std::string whole("\x82\x05Hello", 7);
+  std::unique_ptr<SocketDataEvent> resp0 = event_gen_.InitRecvEvent<kProtocolHTTP>(whole);
+  std::unique_ptr<SocketDataEvent> filler =
+      event_gen_.InitRecvEvent<kProtocolHTTP>(std::string(21, '\0'));
+  filler->filler = true;
+  std::unique_ptr<SocketDataEvent> resp1 = event_gen_.InitRecvEvent<kProtocolHTTP>(whole);
+  websocket::StateWrapper state{};
+
+  DataStream stream;
+  stream.set_protocol(kProtocolWebSocket);
+  stream.AddData(std::move(resp0));
+  stream.AddData(std::move(filler));
+  stream.AddData(std::move(resp1));
+  stream.ProcessBytesToFrames<websocket::stream_id_t, websocket::Frame>(message_type_t::kResponse,
+                                                                        &state);
+
+  const std::deque<websocket::Frame>& frames =
+      stream.Frames<websocket::stream_id_t, websocket::Frame>()[0];
+  ASSERT_THAT(frames, SizeIs(2));
+  EXPECT_FALSE(frames[0].after_gap);
+  EXPECT_EQ(frames[1].payload, "Hello");
+  EXPECT_TRUE(frames[1].after_gap);
+  EXPECT_FALSE(frames[1].incomplete);
+}
+
 TEST_F(DataStreamTest, UncapturedBytesThatAFrameDoesNotKeepDoNotCount) {
   namespace websocket = protocols::websocket;
   // A binary frame with 2000 bytes of payload, of which a parser keeps the first 1024, and of

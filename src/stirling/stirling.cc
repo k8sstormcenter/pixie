@@ -262,8 +262,7 @@ class StirlingImpl final : public Stirling {
 
   // Initializes a new generation for trace_id under dynamic_trace_state_mutex_.
   uint64_t InitTraceLifecycleLocked(
-      const sole::uuid& trace_id,
-      const dynamic_tracing::ir::logical::TracepointDeployment& program)
+      const sole::uuid& trace_id, const dynamic_tracing::ir::logical::TracepointDeployment& program)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(dynamic_trace_state_mutex_);
 
   // Updates status map and appends a probe status record under dynamic_trace_state_mutex_.
@@ -573,8 +572,7 @@ StatusOr<std::unique_ptr<SourceConnector>> CreateDynamicSourceConnector(
 }  // namespace
 
 uint64_t StirlingImpl::InitTraceLifecycleLocked(
-    const sole::uuid& trace_id,
-    const dynamic_tracing::ir::logical::TracepointDeployment& program) {
+    const sole::uuid& trace_id, const dynamic_tracing::ir::logical::TracepointDeployment& program) {
   const uint64_t gen = ++next_dynamic_trace_gen_;
   auto& lifecycle = dynamic_trace_lifecycle_[trace_id];
   lifecycle.gen = gen;
@@ -582,9 +580,8 @@ uint64_t StirlingImpl::InitTraceLifecycleLocked(
   lifecycle.pending_gen_ops = 0;
 
   std::string source_connector =
-      (program.tracepoints_size() > 0 && program.tracepoints(0).has_bpftrace())
-          ? "dynamic_bpftrace"
-          : "dynamic_trace";
+      (program.tracepoints_size() > 0 && program.tracepoints(0).has_bpftrace()) ? "dynamic_bpftrace"
+                                                                                : "dynamic_trace";
   trace_id_info_map_[trace_id] = {.source_connector = std::move(source_connector),
                                   .tracepoint = program.name(),
                                   .output_table = ""};
@@ -626,8 +623,8 @@ void StirlingImpl::FinishDynamicTraceOp(const sole::uuid& trace_id, uint64_t gen
 void StirlingImpl::DrainDynamicTraceOps() {
   absl::MutexLock lock(&dynamic_trace_state_mutex_);
   dynamic_trace_stopping_ = true;
-  dynamic_trace_state_mutex_.Await(
-      absl::Condition(+[](int* count) { return *count == 0; }, &in_flight_dynamic_trace_ops_));
+  dynamic_trace_state_mutex_.Await(absl::Condition(
+      +[](int* count) { return *count == 0; }, &in_flight_dynamic_trace_ops_));
 }
 
 void StirlingImpl::DeployDynamicTraceConnector(
@@ -699,8 +696,8 @@ void StirlingImpl::DeployDynamicTraceConnector(
   {
     absl::MutexLock lock(&dynamic_trace_state_mutex_);
     auto it = dynamic_trace_lifecycle_.find(trace_id);
-    if (dynamic_trace_stopping_ || it == dynamic_trace_lifecycle_.end() ||
-        it->second.gen != gen || it->second.remove_requested) {
+    if (dynamic_trace_stopping_ || it == dynamic_trace_lifecycle_.end() || it->second.gen != gen ||
+        it->second.remove_requested) {
       LOG(INFO) << absl::Substitute(
           "DynamicTrace [$0]: Aborting deployment before AddSource because removal or stop was "
           "requested.",

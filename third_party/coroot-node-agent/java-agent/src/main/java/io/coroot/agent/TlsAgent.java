@@ -16,7 +16,6 @@ public class TlsAgent {
     private static synchronized void initialize(String nativeLibPath, Instrumentation inst) {
         if (initialized) return;
 
-        System.out.println("[coroot] Initializing Java TLS agent");
 
         if (nativeLibPath == null || nativeLibPath.isEmpty()) return;
         if (!NativeBridge.load(nativeLibPath)) return;
@@ -35,6 +34,5 @@ public class TlsAgent {
         }
 
         initialized = true;
-        System.out.println("[coroot] Java TLS agent initialized successfully");
     }
 }

@@ -52,7 +52,10 @@ pl_cc_test(
     name = "attach_test",
     srcs = ["attach_test.cc"],
     args = stirling_profiler_attach_args,
-    data = ["//src/stirling/source_connectors/perf_profiler/testing/java:profiler_test"] + agent_libs + [px_jattach],
+    data = [
+        "//src/stirling/source_connectors/perf_profiler/testing/java:profiler_test",
+        "//src/stirling/source_connectors/socket_tracer/java_tls:java_tls_agent",
+    ] + agent_libs + [px_jattach],
     tags = [
         "no_asan",
         "no_qemu",

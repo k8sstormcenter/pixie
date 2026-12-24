@@ -241,6 +241,43 @@ void AgentAttachApp::Attach() {
   AttachOrDie();
 }
 
+void AttachJavaTLSAgentOrDie(const struct upid_t& upid, const std::filesystem::path& agent_jar,
+                             const std::filesystem::path& native_lib) {
+  const std::string proc_path = absl::Substitute("/proc/$0", upid.pid);
+  const struct stat sb = fs::Stat(proc_path).ConsumeValueOrDie();
+
+  // The JVM loads the jar and the native library by path, so both have to exist in the target's
+  // file system and be readable by the target's user.
+  const std::filesystem::path stirling_dir = StirlingJavaTLSAgentArtifactsPath(upid);
+  const std::filesystem::path target_dir = JavaTLSAgentArtifactsPath(upid);
+
+  if (!fs::Exists(stirling_dir)) {
+    PX_EXIT_IF_ERROR(fs::CreateDirectories(stirling_dir));
+    PX_EXIT_IF_ERROR(fs::Chown(stirling_dir, sb.st_uid, sb.st_gid));
+  }
+
+  const auto copy_options = std::filesystem::copy_options::overwrite_existing;
+  for (const std::filesystem::path& src_path : {agent_jar, native_lib}) {
+    const std::filesystem::path dst_path = stirling_dir / src_path.filename();
+    PX_EXIT_IF_ERROR(fs::Copy(src_path, dst_path, copy_options));
+    PX_EXIT_IF_ERROR(fs::Chown(dst_path, sb.st_uid, sb.st_gid));
+  }
+
+  // "instrument" is the JVM's built-in agent library that loads a Java agent jar. Its option
+  // string is <jar>=<agent args>; the agent takes the path of its native library as argument.
+  const std::string agent_arg =
+      absl::Substitute("$0=$1", (target_dir / agent_jar.filename()).string(),
+                       (target_dir / native_lib.filename()).string());
+  constexpr int argc = 4;
+  const char* argv[argc] = {"load", "instrument", "false", agent_arg.c_str()};
+  const int r = jattach(upid.pid, argc, argv);
+  char const* const msg = "Java TLS agent attach finished. pid: $0, agent: $1, exit code: $2";
+  LOG(INFO) << absl::Substitute(msg, upid.pid, agent_arg, r);
+  if (r != 0) {
+    std::exit(r);
+  }
+}
+
 AgentAttachApp::AgentAttachApp(const struct upid_t& upid,
                                const std::vector<std::filesystem::path>& agent_libs)
     : target_upid_(upid), agent_libs_(agent_libs) {}
@@ -251,6 +288,22 @@ AgentAttachApp::AgentAttachApp(const struct upid_t& upid,
 
 int main(int argc, char** argv) {
   px::EnvironmentGuard env_guard(&argc, argv);
+
+  constexpr int kNumJavaTLSAgentArgs = 6;
+  if (argc == kNumJavaTLSAgentArgs &&
+      std::string_view(argv[1]) == px::stirling::java::kJavaTLSAgentArg) {
+    uint32_t pid;
+    uint64_t start_time_ticks;
+    if (!absl::SimpleAtoi(argv[2], &pid)) {
+      LOG(FATAL) << absl::Substitute(R"(Failed to parse "$0" to pid.)", argv[2]);
+    }
+    if (!absl::SimpleAtoi(argv[3], &start_time_ticks)) {
+      LOG(FATAL) << absl::Substitute(R"(Failed to parse "$0" to start_time_ticks.)", argv[3]);
+    }
+    const struct upid_t target_upid = {{pid}, start_time_ticks};
+    px::stirling::java::AttachJavaTLSAgentOrDie(target_upid, argv[4], argv[5]);
+    return 0;
+  }
 
   constexpr int kNumExpectedArgs = 4;
   if (argc != kNumExpectedArgs) {

@@ -59,6 +59,8 @@ struct Frame : public FrameBase {
   bool last = true;
   // Whether bytes of the stream were lost between the frame before this one and this one.
   bool after_gap = false;
+  // Whether some of the bytes of the object were not captured.
+  bool incomplete = false;
 
   size_t ByteSize() const override { return sizeof(Frame) + payload.size(); }
 
@@ -92,6 +94,8 @@ struct PartialMessage {
   size_t wire_size = 0;
   // How much of the payload of the last of these frames arrived.
   size_t frame_size = 0;
+  // Whether bytes of the message were not captured.
+  bool incomplete = false;
   // Whether the payloads of the frames are inflated as they arrive, and the size of the result.
   bool inflating = false;
   size_t inflated_size = 0;
@@ -211,6 +215,8 @@ struct DirectionState {
   bool compressed = false;
   // The message that the direction is in the middle of.
   std::optional<PartialMessage> partial;
+  // Whether the direction is in the middle of a message whose first frame was lost.
+  bool message_start_lost = false;
   // Inflates the compressed messages of the direction, if messages are reconstructed.
   std::shared_ptr<zlib::StreamInflater> inflater;
   // Whether compressed bytes of the direction were lost. The messages that follow can then only
@@ -235,8 +241,9 @@ struct ProtocolTraits : public BaseProtocolTraits<Record> {
   }
 };
 
-// Overloads protocols::HandleStreamGap().
+// Overload protocols::HandleStreamGap() and protocols::HandleUncapturedBytes().
 void HandleStreamGap(message_type_t type, StateWrapper* state);
+void HandleUncapturedBytes(Frame* frame, size_t offset);
 
 }  // namespace websocket
 }  // namespace protocols

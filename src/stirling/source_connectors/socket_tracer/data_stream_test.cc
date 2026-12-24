@@ -139,6 +139,69 @@ TEST_F(DataStreamTest, ProtocolLearnsOfLostBytes) {
   EXPECT_FALSE(frames[2].after_gap);
 }
 
+TEST_F(DataStreamTest, ProtocolLearnsOfBytesThatWereNotCaptured) {
+  namespace websocket = protocols::websocket;
+  // Binary frames of a server. Of the 20 bytes of payload of the second one, the last 15 were
+  // not captured.
+  const std::string whole("\x82\x05Hello", 7);
+  const std::string head("\x82\x14Hello", 7);
+  std::unique_ptr<SocketDataEvent> resp0 = event_gen_.InitRecvEvent<kProtocolHTTP>(whole);
+  std::unique_ptr<SocketDataEvent> resp1 = event_gen_.InitRecvEvent<kProtocolHTTP>(head);
+  std::unique_ptr<SocketDataEvent> filler =
+      event_gen_.InitRecvEvent<kProtocolHTTP>(std::string(15, '\0'));
+  filler->filler = true;
+  std::unique_ptr<SocketDataEvent> resp2 = event_gen_.InitRecvEvent<kProtocolHTTP>(whole);
+  websocket::StateWrapper state{};
+
+  DataStream stream;
+  stream.set_protocol(kProtocolWebSocket);
+  stream.AddData(std::move(resp0));
+  stream.AddData(std::move(resp1));
+  stream.AddData(std::move(filler));
+  stream.AddData(std::move(resp2));
+  stream.ProcessBytesToFrames<websocket::stream_id_t, websocket::Frame>(message_type_t::kResponse,
+                                                                        &state);
+
+  const std::deque<websocket::Frame>& frames =
+      stream.Frames<websocket::stream_id_t, websocket::Frame>()[0];
+  ASSERT_THAT(frames, SizeIs(3));
+  EXPECT_FALSE(frames[0].incomplete);
+  EXPECT_TRUE(frames[1].incomplete);
+  EXPECT_EQ(frames[1].payload_length, 20U);
+  EXPECT_FALSE(frames[2].incomplete);
+}
+
+TEST_F(DataStreamTest, UncapturedBytesThatAFrameDoesNotKeepDoNotCount) {
+  namespace websocket = protocols::websocket;
+  // A binary frame with 2000 bytes of payload, of which a parser keeps the first 1024, and of
+  // which the last 900 were not captured.
+  const std::string head = std::string("\x82\x7e\x07\xd0", 4) + std::string(1100, 'x');
+  const std::string whole("\x82\x05Hello", 7);
+  std::unique_ptr<SocketDataEvent> resp0 = event_gen_.InitRecvEvent<kProtocolHTTP>(head);
+  std::unique_ptr<SocketDataEvent> filler =
+      event_gen_.InitRecvEvent<kProtocolHTTP>(std::string(900, '\0'));
+  filler->filler = true;
+  std::unique_ptr<SocketDataEvent> resp1 = event_gen_.InitRecvEvent<kProtocolHTTP>(whole);
+  websocket::StateWrapper state{};
+
+  DataStream stream;
+  stream.set_protocol(kProtocolWebSocket);
+  stream.AddData(std::move(resp0));
+  stream.AddData(std::move(filler));
+  stream.AddData(std::move(resp1));
+  stream.ProcessBytesToFrames<websocket::stream_id_t, websocket::Frame>(message_type_t::kResponse,
+                                                                        &state);
+
+  const std::deque<websocket::Frame>& frames =
+      stream.Frames<websocket::stream_id_t, websocket::Frame>()[0];
+  ASSERT_THAT(frames, SizeIs(2));
+  EXPECT_EQ(frames[0].payload_length, 2000U);
+  EXPECT_EQ(frames[0].payload.size(), 1024U);
+  EXPECT_FALSE(frames[0].incomplete);
+  EXPECT_EQ(frames[1].payload, "Hello");
+  EXPECT_FALSE(frames[1].incomplete);
+}
+
 TEST_F(DataStreamTest, StuckTemporarily) {
   std::unique_ptr<SocketDataEvent> req0a =
       event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPReq0.substr(0, kHTTPReq0.length() - 10));

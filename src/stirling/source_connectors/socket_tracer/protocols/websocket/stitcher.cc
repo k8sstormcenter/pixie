@@ -39,6 +39,7 @@ namespace {
 constexpr uint8_t kRsv1 = 0x4;
 constexpr uint32_t kStitchesBeforeCloseFlush = 2;
 constexpr std::string_view kCompressedPlaceholder = "<removed: compressed>";
+constexpr std::string_view kIncompletePlaceholder = "<removed: incomplete>";
 
 // What the sender of a compressed message removes from the end of the message, and what goes
 // back there before the message is inflated (RFC 7692, section 7.2).
@@ -88,10 +89,14 @@ void StopInflating(DirectionState* direction) {
   direction->deflate_stream_broken = true;
 }
 
-// Records that frames of a direction went missing.
-void LoseFrames(DirectionState* direction) {
-  direction->partial.reset();
-  direction->deflate_stream_broken = true;
+// Records that bytes of the message that a direction is in the middle of were not captured.
+void MarkIncomplete(DirectionState* direction) {
+  PartialMessage& partial = direction->partial.value();
+  if (partial.inflating) {
+    StopInflating(direction);
+  }
+  partial.incomplete = true;
+  partial.msg.payload.clear();
 }
 
 // Starts the message whose first frame is the given one.
@@ -119,6 +124,9 @@ void AddPayload(std::string* payload, size_t payload_limit, DirectionState* dire
   PartialMessage& partial = direction->partial.value();
   Message& msg = partial.msg;
   partial.frame_size += payload->size();
+  if (partial.incomplete) {
+    return;
+  }
   if (partial.inflating) {
     if (!InflatePiece(*payload, payload_limit, direction)) {
       StopInflating(direction);
@@ -149,7 +157,10 @@ Message FinishMessage(size_t payload_limit, DirectionState* direction) {
     StopInflating(direction);
   }
   Message msg = std::move(partial.msg);
-  if (partial.inflating) {
+  if (partial.incomplete) {
+    msg.payload = kIncompletePlaceholder;
+    msg.payload_size = partial.wire_size;
+  } else if (partial.inflating) {
     msg.payload_size = partial.inflated_size;
   } else {
     msg.payload_size = partial.wire_size;
@@ -182,14 +193,20 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
   int error_count = 0;
   for (Frame& frame : *frames) {
     if (frame.after_gap) {
+      // The message that was on its way is shown as far as it is known. What comes next can be
+      // the rest of a message whose first frame was among the lost bytes.
       if (direction->partial.has_value()) {
-        ++error_count;
+        MarkIncomplete(direction);
+        messages->push_back(FinishMessage(payload_limit, direction));
       }
-      LoseFrames(direction);
+      direction->deflate_stream_broken = true;
+      direction->message_start_lost = true;
     }
 
     if (IsControl(frame.opcode)) {
-      messages->push_back(ControlMessage(type, &frame));
+      if (!frame.incomplete) {
+        messages->push_back(ControlMessage(type, &frame));
+      }
       continue;
     }
 
@@ -200,20 +217,29 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
       }
     } else if (frame.opcode == Opcode::kContinuation) {
       if (!direction->partial.has_value()) {
-        ++error_count;
-        LoseFrames(direction);
+        // A frame without a message is an error, unless lost bytes explain it.
+        if (!direction->message_start_lost && !frame.incomplete) {
+          ++error_count;
+        }
+        direction->message_start_lost = direction->message_start_lost && !frame.fin;
+        direction->deflate_stream_broken = true;
         continue;
       }
       StartFrame(frame, direction);
     } else {
       if (direction->partial.has_value()) {
         ++error_count;
-        LoseFrames(direction);
+        direction->partial.reset();
+        direction->deflate_stream_broken = true;
       }
+      direction->message_start_lost = false;
       StartMessage(type, frame, *state, direction);
       StartFrame(frame, direction);
     }
 
+    if (frame.incomplete) {
+      MarkIncomplete(direction);
+    }
     AddPayload(&frame.payload, payload_limit, direction);
     if (frame.last) {
       FinishFrame(frame, direction);

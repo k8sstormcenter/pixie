@@ -123,6 +123,18 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, TFrameType* fr
 inline void HandleStreamGap(message_type_t /*type*/, void* /*state*/) {}
 
 /**
+ * Tells a protocol that the parser took a frame from bytes of which some were not captured: the
+ * stream has zeros in their place (see SocketDataEvent::ExtractFillerEvent()). A protocol that
+ * shows the bytes of its frames overloads this for its frame, in the namespace and in the header
+ * of the frame.
+ *
+ * @param frame The frame.
+ * @param offset How many of the bytes that the parser took for the frame come before the first
+ *        one that was not captured.
+ */
+inline void HandleUncapturedBytes(void* /*frame*/, size_t /*offset*/) {}
+
+/**
  * Returns the stream ID of the given frame.
  *
  * @tparam TFrameType Type of frame to parse.

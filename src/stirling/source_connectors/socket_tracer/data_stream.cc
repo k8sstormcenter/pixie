@@ -53,6 +53,14 @@ void DataStream::AddData(std::unique_ptr<SocketDataEvent> event) {
                           event->attr.msg_size, event->msg.size());
 
   data_buffer_.Add(event->attr.pos, event->msg, event->attr.timestamp_ns);
+  if (event->filler) {
+    // The parser passes what is ahead of it sooner or later. This is for the case that it does
+    // not run at all.
+    if (uncaptured_.size() == kMaxUncapturedRanges) {
+      uncaptured_.pop_front();
+    }
+    uncaptured_.emplace_back(event->attr.pos, event->attr.pos + event->msg.size());
+  }
 
   has_new_events_ = true;
 }
@@ -126,6 +134,25 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     parse_result =
         protocols::ParseFrames(type, &data_buffer_, &typed_messages, IsSyncRequired(), state);
     next_parse_pos_ = parse_pos + parse_result.end_position;
+
+    // Tell the protocol which of the new frames have filler among their bytes.
+    for (const auto& [stream, positions] : parse_result.frame_positions) {
+      if (uncaptured_.empty()) {
+        break;
+      }
+      auto& frames = typed_messages[stream];
+      size_t idx = frames.size() - positions.size();
+      for (const protocols::StartEndPos& frame_pos : positions) {
+        const size_t first = parse_pos + frame_pos.start;
+        const size_t last = parse_pos + frame_pos.end;
+        if (std::optional<size_t> uncaptured = FirstUncaptured(first, last); uncaptured) {
+          // Not qualified, so that the overload of the protocol is found.
+          using protocols::HandleUncapturedBytes;
+          HandleUncapturedBytes(&frames[idx], uncaptured.value() - first);
+        }
+        ++idx;
+      }
+    }
     if (std::string reason = protocols::TakeParserBreakerReason(); !reason.empty()) {
       breaker_reason_ = std::move(reason);
     }
@@ -190,6 +217,10 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
   last_processed_pos_ = data_buffer_.position();
 
   last_parse_state_ = parse_result.state;
+
+  while (!uncaptured_.empty() && uncaptured_.front().second <= data_buffer_.position()) {
+    uncaptured_.pop_front();
+  }
 
   // has_new_events_ should be false for the next transfer cycle.
   has_new_events_ = false;

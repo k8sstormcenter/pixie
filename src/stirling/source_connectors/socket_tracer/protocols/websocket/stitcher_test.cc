@@ -221,7 +221,7 @@ TEST_F(WebSocketStitcherTest, MessagesOfBothDirectionsAreInTheOrderInWhichTheyBe
   EXPECT_EQ(result.records[3].msg.payload, "d");
 }
 
-TEST_F(WebSocketStitcherTest, MessageWithAGapInItIsDropped) {
+TEST_F(WebSocketStitcherTest, MessageWithAGapInItIsIncomplete) {
   req_frames_.push_back(MakeFrame(Opcode::kText, false, "Hel", 1));
   Frame after_gap = MakeFrame(Opcode::kContinuation, true, "lo", 2);
   after_gap.after_gap = true;
@@ -230,10 +230,68 @@ TEST_F(WebSocketStitcherTest, MessageWithAGapInItIsDropped) {
 
   RecordsWithErrorCount<Record> result = Stitch();
 
+  // The frame after the gap can be of a message that began among the lost bytes.
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.records[0].msg.timestamp_ns, 1U);
+  EXPECT_EQ(result.records[0].msg.opcode, Opcode::kText);
+  EXPECT_EQ(result.records[0].msg.payload, "<removed: incomplete>");
+  EXPECT_EQ(result.records[0].msg.payload_size, 3U);
+  EXPECT_EQ(result.records[0].msg.fragments, 1U);
+  EXPECT_EQ(result.records[1].msg.payload, "next");
+  EXPECT_EQ(result.error_count, 0);
+  EXPECT_FALSE(state_.send.partial.has_value());
+}
+
+TEST_F(WebSocketStitcherTest, RestOfAMessageWhoseStartWasLostIsDropped) {
+  Frame after_gap = MakeFrame(Opcode::kContinuation, false, "x", 1);
+  after_gap.after_gap = true;
+  req_frames_.push_back(std::move(after_gap));
+  req_frames_.push_back(MakeFrame(Opcode::kContinuation, true, "y", 2));
+  // The lost message ended with the frame before this one.
+  req_frames_.push_back(MakeFrame(Opcode::kContinuation, true, "z", 3));
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "next", 4));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
   ASSERT_EQ(result.records.size(), 1U);
   EXPECT_EQ(result.records[0].msg.payload, "next");
-  EXPECT_GT(result.error_count, 0);
-  EXPECT_FALSE(state_.send.partial.has_value());
+  EXPECT_EQ(result.error_count, 1);
+}
+
+TEST_F(WebSocketStitcherTest, MessageWithBytesThatWereNotCapturedIsRemoved) {
+  req_frames_.push_back(MakeFrame(Opcode::kText, false, "Hel", 1));
+  Frame incomplete = MakeFrame(Opcode::kContinuation, false, std::string(2, '\0'), 2);
+  incomplete.incomplete = true;
+  req_frames_.push_back(std::move(incomplete));
+  req_frames_.push_back(MakeFrame(Opcode::kContinuation, true, "!", 3));
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "next", 4));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.records[0].msg.payload, "<removed: incomplete>");
+  EXPECT_EQ(result.records[0].msg.payload_size, 6U);
+  EXPECT_EQ(result.records[0].msg.fragments, 3U);
+  EXPECT_EQ(result.records[1].msg.payload, "next");
+  EXPECT_EQ(result.error_count, 0);
+}
+
+TEST_F(WebSocketStitcherTest, FramesThatAreNothingButUncapturedBytesAreDropped) {
+  // Zeros read as a frame that continues a message, and has no payload.
+  Frame zeros = MakeFrame(Opcode::kContinuation, false, "", 1);
+  zeros.incomplete = true;
+  Frame ping = MakeFrame(Opcode::kPing, true, std::string(4, '\0'), 2);
+  ping.incomplete = true;
+  req_frames_.push_back(zeros);
+  req_frames_.push_back(zeros);
+  req_frames_.push_back(std::move(ping));
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "next", 3));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, "next");
+  EXPECT_EQ(result.error_count, 0);
 }
 
 TEST_F(WebSocketStitcherTest, GapBetweenMessagesIsNoError) {
@@ -574,6 +632,23 @@ TEST_F(WebSocketReconstructionTest, MessagesAfterAGapAreNotInflated) {
   EXPECT_EQ(result.records[3].msg.payload, "Hello");
   EXPECT_EQ(result.error_count, 0);
   EXPECT_EQ(state_.send.inflater, nullptr);
+}
+
+TEST_F(WebSocketReconstructionTest, MessageWithBytesThatWereNotCapturedIsNotInflated) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  Frame incomplete = Compressed(kHello, 1);
+  incomplete.incomplete = true;
+  req_frames_.push_back(std::move(incomplete));
+  req_frames_.push_back(Compressed(kHello, 2));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.records[0].msg.payload, "<removed: incomplete>");
+  EXPECT_EQ(result.records[0].msg.payload_size, kHello.size());
+  EXPECT_TRUE(result.records[0].msg.compressed);
+  // The window of the direction is unknown from here on.
+  EXPECT_EQ(result.records[1].msg.payload, kRemoved);
 }
 
 TEST_F(WebSocketReconstructionTest, WithoutContextTakeoverEachMessageIsInflatedOnItsOwn) {

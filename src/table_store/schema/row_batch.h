@@ -110,6 +110,10 @@ class RowBatch {
 
   bool eos() const { return eos_; }
   void set_eos(bool val) { eos_ = val; }
+
+  // truncated denotes whether the table stream was cut at max_output_rows_per_table.
+  bool truncated() const { return truncated_; }
+  void set_truncated(bool val) { truncated_ = val; }
   /**
    * @ return the row descriptor which describes the schema of the row batch.
    */
@@ -125,6 +129,7 @@ class RowBatch {
   int64_t num_rows_;
   bool eow_ = false;
   bool eos_ = false;
+  bool truncated_ = false;
   std::vector<std::shared_ptr<arrow::Array>> columns_;
 };
 

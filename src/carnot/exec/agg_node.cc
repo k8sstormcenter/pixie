@@ -153,6 +153,9 @@ Status AggNode::OpenImpl(ExecState* exec_state) {
 }
 
 Status AggNode::ConsumeNextImpl(ExecState* exec_state, const RowBatch& rb, size_t) {
+  if (rb.truncated()) {
+    saw_upstream_truncated_ = true;
+  }
   if (HasNoGroups()) {
     return AggregateGroupByNone(exec_state, rb);
   }
@@ -217,6 +220,7 @@ Status AggNode::AggregateGroupByNone(ExecState* exec_state, const RowBatch& rb) 
     }
     output_rb.set_eow(rb.eow());
     output_rb.set_eos(rb.eos());
+    output_rb.set_truncated(rb.truncated() || (rb.eos() && saw_upstream_truncated_));
     PX_RETURN_IF_ERROR(SendRowBatchToChildren(exec_state, output_rb));
     PX_RETURN_IF_ERROR(ClearAggState(exec_state));
   }
@@ -403,6 +407,7 @@ Status AggNode::AggregateGroupByClause(ExecState* exec_state, const RowBatch& rb
     PX_RETURN_IF_ERROR(ConvertAggHashMapToRowBatch(exec_state, &output_rb));
     output_rb.set_eow(rb.eow());
     output_rb.set_eos(rb.eos());
+    output_rb.set_truncated(rb.truncated() || (rb.eos() && saw_upstream_truncated_));
     PX_RETURN_IF_ERROR(SendRowBatchToChildren(exec_state, output_rb));
     PX_RETURN_IF_ERROR(ClearAggState(exec_state));
   }

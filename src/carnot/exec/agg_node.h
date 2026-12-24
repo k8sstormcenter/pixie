@@ -92,6 +92,7 @@ class AggNode : public ProcessingNode {
 
  private:
   AggHashMap agg_hash_map_;
+  bool saw_upstream_truncated_ = false;
   bool HasNoGroups() const { return plan_node_->groups().empty(); }
   // ReadyToEmitBatches returns true when the input stream has reached a point where output batches
   // can be emitted. In the windowed aggregate case, this happens whenever end of window (eow) is

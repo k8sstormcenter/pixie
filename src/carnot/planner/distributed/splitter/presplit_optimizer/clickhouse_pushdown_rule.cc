@@ -20,6 +20,7 @@
 
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -356,8 +357,12 @@ StatusOr<bool> ClickHousePushdownRule::Apply(IRNode* ir_node) {
   if (cur->Children().size() == 1 && Match(cur->Children()[0], Limit())) {
     auto* limit = static_cast<LimitIR*>(cur->Children()[0]);
     if (limit->parents().size() == 1 && limit->limit_value_set() && limit->limit_value() >= 0) {
-      if (!src->HasPushedLimit() || limit->limit_value() < src->pushed_limit()) {
-        src->SetPushedLimit(limit->limit_value());
+      int64_t pushed_limit = limit->limit_value();
+      if (limit->is_sink_truncation_limit() && pushed_limit < std::numeric_limits<int64_t>::max()) {
+        pushed_limit += 1;
+      }
+      if (!src->HasPushedLimit() || pushed_limit < src->pushed_limit()) {
+        src->SetPushedLimit(pushed_limit);
         changed = true;
       }
     }

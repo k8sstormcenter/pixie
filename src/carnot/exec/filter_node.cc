@@ -130,6 +130,9 @@ Status PredicateCopyValues<types::STRING>(const types::BoolValueColumnWrapper& p
 }
 
 Status FilterNode::ConsumeNextImpl(ExecState* exec_state, const RowBatch& rb, size_t) {
+  if (rb.truncated()) {
+    saw_upstream_truncated_ = true;
+  }
   // Current implementation does not merge across row batches, we should
   // consider this for cases where the filter has really low selectivity.
   PX_ASSIGN_OR_RETURN(auto pred_col, evaluator_->EvaluateSingleExpression(
@@ -166,6 +169,7 @@ Status FilterNode::ConsumeNextImpl(ExecState* exec_state, const RowBatch& rb, si
 
   output_rb.set_eow(rb.eow());
   output_rb.set_eos(rb.eos());
+  output_rb.set_truncated(rb.truncated() || (output_rb.eos() && saw_upstream_truncated_));
   PX_RETURN_IF_ERROR(SendRowBatchToChildren(exec_state, output_rb));
   return Status::OK();
 }

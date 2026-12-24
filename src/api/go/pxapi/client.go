@@ -48,6 +48,12 @@ type TableRecordHandler interface {
 	HandleDone(ctx context.Context) error
 }
 
+// TableTruncationHandler is an optional interface that a TableRecordHandler may implement
+// to be notified when a table was truncated at max_output_rows_per_table.
+type TableTruncationHandler interface {
+	HandleTruncated(ctx context.Context) error
+}
+
 // TableMuxer is an interface to route tables to the correct handler.
 type TableMuxer interface {
 	// AcceptTable is passed the table information, if nil is returned then the table stream is ignored.

@@ -92,6 +92,7 @@ class EquijoinNode : public ProcessingNode {
 
   bool build_eos_ = false;
   bool probe_eos_ = false;
+  bool saw_upstream_truncated_ = false;
   // Note whether the left or the right table is the probe table.
   JoinInputTable probe_table_;
   // output_rows_per_batch is only used in the ordered case, because in the unordered case,

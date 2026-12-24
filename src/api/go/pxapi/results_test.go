@@ -447,3 +447,67 @@ func TestExecuteScriptGetsOtherErrorOnStream(t *testing.T) {
 	assert.NotNil(t, err)
 	assert.EqualError(t, err, "invalid/missing arguments: Script should not be empty.")
 }
+
+type truncatingInt64Handler struct {
+	singleInt64Handler
+	truncatedCalls int
+	doneCalls      int
+	events         []string
+}
+
+func (t *truncatingInt64Handler) HandleTruncated(ctx context.Context) error {
+	t.truncatedCalls++
+	t.events = append(t.events, "truncated")
+	return nil
+}
+
+func (t *truncatingInt64Handler) HandleDone(ctx context.Context) error {
+	t.doneCalls++
+	t.events = append(t.events, "done")
+	return nil
+}
+
+type truncatingTableMux struct {
+	handler *truncatingInt64Handler
+}
+
+func (m *truncatingTableMux) AcceptTable(ctx context.Context, metadata types.TableMetadata) (TableRecordHandler, error) {
+	return m.handler, nil
+}
+
+func TestHandleTruncatedFiredOnlyWhenTruncated(t *testing.T) {
+	ft := NewFakeTable("t", "id1", &vizierpb.Relation{
+		Columns: []*vizierpb.Relation_ColumnInfo{
+			noSemTypeColInfo("val", vizierpb.INT64),
+		},
+	})
+
+	t.Run("not truncated", func(t *testing.T) {
+		h := &truncatingInt64Handler{}
+		results := newScriptResults()
+		results.tm = &truncatingTableMux{handler: h}
+		ctx := context.Background()
+
+		assert.NoError(t, results.handleGRPCMsg(ctx, ft.MetadataResponse()))
+		assert.NoError(t, results.handleGRPCMsg(ctx, ft.RowBatchResponse([]*vizierpb.Column{makeInt64Column([]int64{1, 2})}, 2)))
+		assert.NoError(t, results.handleGRPCMsg(ctx, ft.EndResponse()))
+		assert.Equal(t, 0, h.truncatedCalls)
+		assert.Equal(t, 1, h.doneCalls)
+		assert.Equal(t, []string{"done"}, h.events)
+	})
+
+	t.Run("truncated on eos batch", func(t *testing.T) {
+		h := &truncatingInt64Handler{}
+		results := newScriptResults()
+		results.tm = &truncatingTableMux{handler: h}
+		ctx := context.Background()
+
+		assert.NoError(t, results.handleGRPCMsg(ctx, ft.MetadataResponse()))
+		end := ft.EndResponse()
+		end.GetData().Batch.Truncated = true
+		assert.NoError(t, results.handleGRPCMsg(ctx, end))
+		assert.Equal(t, 1, h.truncatedCalls)
+		assert.Equal(t, 1, h.doneCalls)
+		assert.Equal(t, []string{"truncated", "done"}, h.events)
+	})
+}

@@ -83,6 +83,7 @@ class UnionNode : public ProcessingNode {
 
   size_t num_parents_;
   std::vector<bool> flushed_parent_eoses_;
+  bool saw_upstream_truncated_ = false;
 
   std::unique_ptr<plan::UnionOperator> plan_node_;
 

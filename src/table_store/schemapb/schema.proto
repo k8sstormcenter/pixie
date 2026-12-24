@@ -77,6 +77,8 @@ message RowBatchData {
   int64 num_rows = 2;
   bool eow = 3;
   bool eos = 4;
+  // True when rows were dropped because the query hit max_output_rows_per_table.
+  bool truncated = 5;
 }
 
 message Relation {

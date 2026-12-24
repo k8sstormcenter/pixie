@@ -19,6 +19,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -222,6 +223,48 @@ TEST_F(ClickHousePushdownTest, PreservesFullFloatPrecisionAndSkipsNullableColumn
   EXPECT_EQ(graph->FindNodesThatMatch(Filter()).size(), 1U);
   ASSERT_EQ(src->pushed_where_clauses().size(), 1U);
   EXPECT_EQ(src->pushed_where_clauses()[0], "score > 1234567.89012345");
+}
+
+TEST_F(ClickHousePushdownTest, PushesLimitPlusOneForSinkTruncationLimit) {
+  Relation rel({types::DataType::INT64, types::DataType::STRING}, {"event_time", "pod"});
+  {
+    auto* src = MakeCachedClickHouseSource(
+        "events_trunc", rel, {{"event_time", "UInt64"}, {"pod", "String"}}, 1798014000000000000LL);
+    LimitIR* limit = MakeLimit(src, 10);
+    limit->set_sink_truncation_limit(true);
+    MakeMemSink(limit, "out_trunc", {});
+
+    ResolveTypesRule type_rule(compiler_state_.get());
+    ASSERT_OK(type_rule.Execute(graph.get()));
+
+    ClickHousePushdownRule rule(compiler_state_.get());
+    auto res = rule.Execute(graph.get());
+    ASSERT_OK(res);
+    EXPECT_TRUE(res.ConsumeValueOrDie());
+    EXPECT_TRUE(src->HasPushedLimit());
+    EXPECT_EQ(src->pushed_limit(), 11);
+  }
+
+  // Fresh graph for explicit limit (is_sink_truncation_limit = false).
+  graph = std::make_unique<IR>();
+  {
+    auto* src = MakeCachedClickHouseSource("events_explicit", rel,
+                                           {{"event_time", "UInt64"}, {"pod", "String"}},
+                                           1798014000000000000LL);
+    LimitIR* limit = MakeLimit(src, 10);
+    limit->set_sink_truncation_limit(false);
+    MakeMemSink(limit, "out_explicit", {});
+
+    ResolveTypesRule type_rule(compiler_state_.get());
+    ASSERT_OK(type_rule.Execute(graph.get()));
+
+    ClickHousePushdownRule rule(compiler_state_.get());
+    auto res = rule.Execute(graph.get());
+    ASSERT_OK(res);
+    EXPECT_TRUE(res.ConsumeValueOrDie());
+    EXPECT_TRUE(src->HasPushedLimit());
+    EXPECT_EQ(src->pushed_limit(), 10);
+  }
 }
 
 }  // namespace distributed

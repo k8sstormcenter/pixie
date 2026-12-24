@@ -341,13 +341,10 @@ static std::map<Tag::Type, std::string_view> type_to_sub_str_ = {
 };
 
 Status RedactPIIUDF::Init(FunctionContext*) {
-  // Order is important here. For example, IPv6 has to go before IPv4 to support IPv6 addresses with
-  // the lowest 32 bits written like IPv4. Also Email has to go before IP since IP addresses can be
-  // part of valid emails.
+  // IPv4 and IPv6 addresses are intentionally not redacted here so network topology and endpoint
+  // correlation remain usable.
   taggers_.push_back(std::make_unique<RegexTagger<Tag::Type::IBAN>>());
   taggers_.push_back(std::make_unique<RegexTagger<Tag::Type::EMAIL_ADDR>>());
-  taggers_.push_back(std::make_unique<RegexTagger<Tag::Type::IPv6>>());
-  taggers_.push_back(std::make_unique<RegexTagger<Tag::Type::IPv4>>());
   taggers_.push_back(std::make_unique<RegexTagger<Tag::Type::MAC_ADDR>>());
   taggers_.push_back(std::make_unique<RegexTagger<Tag::Type::IMEI>>());
   taggers_.push_back(std::make_unique<RegexTagger<Tag::Type::IMEISV>>());

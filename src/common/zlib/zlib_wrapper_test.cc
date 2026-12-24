@@ -17,7 +17,9 @@
  */
 
 #include "src/common/zlib/zlib_wrapper.h"
+
 #include <zlib.h>
+
 #include <string>
 
 #include "src/common/testing/testing.h"
@@ -44,6 +46,25 @@ class ZlibTest : public ::testing::Test {
 TEST_F(ZlibTest, inflate_test) {
   auto result = px::zlib::Inflate(GetCompressedString());
   EXPECT_OK_AND_EQ(result, GetExpectedResult());
+}
+
+TEST_F(ZlibTest, inflate_exact_max_output_bytes_succeeds) {
+  auto expected = GetExpectedResult();
+  auto result = px::zlib::Inflate(GetCompressedString(), 4, expected.size());
+  EXPECT_OK_AND_EQ(result, expected);
+}
+
+TEST_F(ZlibTest, inflate_exceeding_max_output_bytes_fails_closed) {
+  auto expected = GetExpectedResult();
+  auto result = px::zlib::Inflate(GetCompressedString(), 4, expected.size() - 1);
+  ASSERT_NOT_OK(result);
+  EXPECT_EQ(result.status().code(), statuspb::RESOURCE_UNAVAILABLE);
+}
+
+TEST_F(ZlibTest, inflate_truncated_gzip_returns_error_safely) {
+  std::string truncated = GetCompressedString().substr(0, 12);
+  auto result = px::zlib::Inflate(truncated);
+  ASSERT_NOT_OK(result);
 }
 
 }  // namespace px

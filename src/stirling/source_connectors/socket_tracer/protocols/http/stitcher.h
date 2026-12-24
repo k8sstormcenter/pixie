@@ -28,6 +28,8 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/types.h"
 
 DECLARE_string(http_response_header_filters);
+DECLARE_uint64(http_max_inflated_body_bytes);
+DECLARE_uint64(http_binary_preview_bytes);
 
 namespace px {
 namespace stirling {

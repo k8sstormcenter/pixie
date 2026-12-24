@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -495,6 +496,8 @@ func (s *Server) GetTracepointInfo(ctx context.Context, req *metadatapb.GetTrace
 	}
 
 	tracepointState := make([]*metadatapb.GetTracepointInfoResponse_TracepointState, len(tracepointInfos))
+	var agentHostnames map[uuid.UUID]string
+	loadedAgentHostnames := false
 
 	for i, tp := range tracepointInfos {
 		if tp == nil { // TracepointDeployment does not exist.
@@ -516,6 +519,47 @@ func (s *Server) GetTracepointInfo(ctx context.Context, req *metadatapb.GetTrace
 
 		state, statuses, everRunningFailed, eventsLost := getTracepointStateFromAgentTracepointStates(tracepointStates)
 
+		agentStatuses := make([]*metadatapb.GetTracepointInfoResponse_AgentTracepointState, 0, len(tracepointStates))
+		for _, as := range tracepointStates {
+			if as == nil {
+				continue
+			}
+			var hostname string
+			if as.AgentID != nil {
+				if !loadedAgentHostnames {
+					loadedAgentHostnames = true
+					agentHostnames = make(map[uuid.UUID]string)
+					agents, agtErr := s.agtMgr.GetActiveAgents()
+					if agtErr != nil {
+						log.WithError(agtErr).Warn("Failed to fetch active agents for tracepoint hostnames")
+					} else {
+						for _, agt := range agents {
+							if agt == nil || agt.Info == nil || agt.Info.AgentID == nil || agt.Info.HostInfo == nil {
+								continue
+							}
+							agentHostnames[utils.UUIDFromProtoOrNil(agt.Info.AgentID)] = agt.Info.HostInfo.Hostname
+						}
+					}
+				}
+				hostname = agentHostnames[utils.UUIDFromProtoOrNil(as.AgentID)]
+			}
+			agentStatuses = append(agentStatuses, &metadatapb.GetTracepointInfoResponse_AgentTracepointState{
+				AgentID:     as.AgentID,
+				Hostname:    hostname,
+				State:       as.State,
+				Status:      as.Status,
+				EverRunning: as.EverRunning,
+				EventsLost:  as.EventsLost,
+			})
+		}
+		sort.Slice(agentStatuses, func(a, b int) bool {
+			if agentStatuses[a].Hostname != agentStatuses[b].Hostname {
+				return agentStatuses[a].Hostname < agentStatuses[b].Hostname
+			}
+			return utils.UUIDFromProtoOrNil(agentStatuses[a].AgentID).String() <
+				utils.UUIDFromProtoOrNil(agentStatuses[b].AgentID).String()
+		})
+
 		schemas := make([]string, len(tp.Tracepoint.Programs))
 		for i, t := range tp.Tracepoint.Programs {
 			schemas[i] = t.TableName
@@ -530,6 +574,7 @@ func (s *Server) GetTracepointInfo(ctx context.Context, req *metadatapb.GetTrace
 			SchemaNames:   schemas,
 			EverRunning:   everRunningFailed,
 			EventsLost:    eventsLost,
+			AgentStatuses: agentStatuses,
 		}
 	}
 

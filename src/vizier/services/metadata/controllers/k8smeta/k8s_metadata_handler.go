@@ -168,8 +168,9 @@ type Handler struct {
 	processHandlerMap map[string]UpdateProcessor
 
 	// State that should be shared across all update processors.
-	state ProcessorState
-	once  sync.Once
+	stateMu sync.RWMutex
+	state   ProcessorState
+	once    sync.Once
 }
 
 // NewHandler creates a new Handler.
@@ -236,7 +237,9 @@ func (m *Handler) processUpdates() {
 			}
 
 			// Check that the update is valid and should be handled.
+			m.stateMu.Lock()
 			valid := processor.ValidateUpdate(update, &m.state)
+			m.stateMu.Unlock()
 			if !valid {
 				continue
 			}
@@ -268,7 +271,10 @@ func (m *Handler) processUpdates() {
 			}
 
 			// Send the update to the agents.
-			for _, u := range processor.GetUpdatesToSend(storedProtos, &m.state) {
+			m.stateMu.Lock()
+			outgoingUpdates := processor.GetUpdatesToSend(storedProtos, &m.state)
+			m.stateMu.Unlock()
+			for _, u := range outgoingUpdates {
 				u.Update.PrevUpdateVersion = 0
 				storedUpdate := &storepb.K8SResourceUpdate{
 					Update: u.Update,
@@ -402,6 +408,8 @@ func (m *Handler) GetUpdatesForIP(ip string, from int64, to int64) ([]*metadatap
 
 // GetServiceCIDR returns the service CIDR for the current cluster.
 func (m *Handler) GetServiceCIDR() string {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
 	if m.state.ServiceCIDR != nil {
 		return m.state.ServiceCIDR.String()
 	}
@@ -410,7 +418,9 @@ func (m *Handler) GetServiceCIDR() string {
 
 // GetPodCIDRs returns the PodCIDRs for the cluster.
 func (m *Handler) GetPodCIDRs() []string {
-	return m.state.PodCIDRs
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	return append([]string(nil), m.state.PodCIDRs...)
 }
 
 func setDeleted(objMeta *metadatapb.ObjectMetadata) {

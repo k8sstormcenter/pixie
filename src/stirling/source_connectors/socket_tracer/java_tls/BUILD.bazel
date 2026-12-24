@@ -32,10 +32,10 @@ java_binary(
         "Can-Redefine-Classes: true",
         "Boot-Class-Path: coroot-java-tls-agent.jar",
     ],
+    # Upstream builds for Java 8. Unlike -source and -target, --release also compiles against the
+    # API of Java 8, so that the classes link on a Java 8 JVM.
     javacopts = [
-        "-source",
-        "8",
-        "-target",
+        "--release",
         "8",
     ],
     deps = ["@px_deps//:org_ow2_asm_asm"],

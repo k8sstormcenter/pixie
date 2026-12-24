@@ -498,7 +498,9 @@ std::vector<StatusRow> QueryTracepointStatus(
   arrow::StringBuilder state_b;
   arrow::StringBuilder status_b;
   arrow::StringBuilder tables_b;
-  std::vector<arrow::ArrayBuilder*> outs{&id_b, &name_b, &state_b, &status_b, &tables_b};
+  arrow::Int64Builder events_lost_b;
+  std::vector<arrow::ArrayBuilder*> outs{&id_b,     &name_b,   &state_b,
+                                         &status_b, &tables_b, &events_lost_b};
   wrapper.ExecBatchUpdate(udtf.get(), &ctx, 32, &outs);
 
   std::shared_ptr<arrow::Array> id_col, name_col, state_col, status_col;

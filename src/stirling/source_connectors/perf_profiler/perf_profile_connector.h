@@ -151,7 +151,8 @@ class PerfProfileConnector : public BCCSourceConnector {
   ProcTracker proc_tracker_;
 
   static void HandleHistoEvent(void* cb_cookie, void* data, int /*data_size*/);
-  static void HandleHistoLoss(void* cb_cookie, uint64_t lost);
+  static void HandleHistoALoss(void* cb_cookie, uint64_t lost);
+  static void HandleHistoBLoss(void* cb_cookie, uint64_t lost);
 
   // Called by HandleHistoEvent() to add the stack-trace-key to raw_histo_data_.
   void AcceptStackTraceKey(stack_trace_key_t* data);

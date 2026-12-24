@@ -282,7 +282,7 @@ func (m *Manager) GetAllTracepoints() ([]*storepb.TracepointInfo, error) {
 }
 
 // UpdateAgentTracepointStatus updates the tracepoint info with the new agent tracepoint status.
-func (m *Manager) UpdateAgentTracepointStatus(tracepointID *uuidpb.UUID, agentID *uuidpb.UUID, state statuspb.LifeCycleState, status *statuspb.Status) error {
+func (m *Manager) UpdateAgentTracepointStatus(tracepointID *uuidpb.UUID, agentID *uuidpb.UUID, state statuspb.LifeCycleState, status *statuspb.Status, eventsLost uint64) error {
 	if state == statuspb.TERMINATED_STATE { // If all agent tracepoint statuses are now terminated, we can finally delete the tracepoint from the datastore.
 		tID := utils.UUIDFromProtoOrNil(tracepointID)
 		states, err := m.GetTracepointStates(tID)
@@ -306,8 +306,13 @@ func (m *Manager) UpdateAgentTracepointStatus(tracepointID *uuidpb.UUID, agentID
 	if !everRunning && state != statuspb.TERMINATED_STATE {
 		if states, err := m.GetTracepointStates(utils.UUIDFromProtoOrNil(tracepointID)); err == nil {
 			for _, s := range states {
-				if s != nil && s.AgentID.Equal(agentID) && (s.State == statuspb.RUNNING_STATE || s.EverRunning) {
-					everRunning = true
+				if s != nil && s.AgentID.Equal(agentID) {
+					if s.State == statuspb.RUNNING_STATE || s.EverRunning {
+						everRunning = true
+					}
+					if s.EventsLost > eventsLost {
+						eventsLost = s.EventsLost
+					}
 					break
 				}
 			}
@@ -320,6 +325,7 @@ func (m *Manager) UpdateAgentTracepointStatus(tracepointID *uuidpb.UUID, agentID
 		ID:          tracepointID,
 		AgentID:     agentID,
 		EverRunning: everRunning,
+		EventsLost:  eventsLost,
 	}
 
 	return m.ts.UpdateTracepointState(tracepointState)

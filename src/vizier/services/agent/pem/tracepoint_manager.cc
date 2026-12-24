@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
 #include <string>
 #include <utility>
 
@@ -29,6 +30,7 @@ namespace vizier {
 namespace agent {
 
 constexpr auto kUpdateInterval = std::chrono::seconds(2);
+constexpr auto kLossPublishInterval = std::chrono::seconds(10);
 
 TracepointManager::TracepointManager(px::event::Dispatcher* dispatcher, Info* agent_info,
                                      Manager::VizierNATSConnector* nats_conn,
@@ -245,8 +247,33 @@ void TracepointManager::Poll() {
       current_state = statuspb::TERMINATED_STATE;
     }
 
+    uint64_t latest_events_lost = tracepoint.events_lost;
+    if (s_or_publish.ok()) {
+      latest_events_lost = std::max(latest_events_lost, s_or_publish.ValueOrDie().events_lost());
+    }
+
     if (current_state == tracepoint.current_state) {
-      // No state transition, nothing to do.
+      // No state transition; publish throttled loss-count updates when events_lost grows.
+      if (latest_events_lost > tracepoint.events_lost &&
+          (tracepoint.events_lost == 0 ||
+           (now - tracepoint.last_loss_published_at) >= kLossPublishInterval)) {
+        tracepoint.events_lost = latest_events_lost;
+        tracepoint.last_loss_published_at = now;
+        if (nats_conn_ != nullptr) {
+          px::vizier::messages::VizierMessage msg;
+          auto tracepoint_msg = msg.mutable_tracepoint_message();
+          auto update_msg = tracepoint_msg->mutable_tracepoint_info_update();
+          ToProto(agent_info()->agent_id, update_msg->mutable_agent_id());
+          ToProto(id, update_msg->mutable_id());
+          update_msg->set_state(tracepoint.current_state);
+          tracepoint.status.ToProto(update_msg->mutable_status());
+          update_msg->set_events_lost(tracepoint.events_lost);
+          auto s = nats_conn_->Publish(msg);
+          if (!s.ok()) {
+            LOG(ERROR) << "Failed to update nats";
+          }
+        }
+      }
       continue;
     }
 
@@ -291,6 +318,10 @@ void TracepointManager::Poll() {
     tracepoint.current_state = current_state;
     tracepoint.status = probe_status;
     tracepoint.last_updated_at = now;
+    if (latest_events_lost > tracepoint.events_lost) {
+      tracepoint.events_lost = latest_events_lost;
+      tracepoint.last_loss_published_at = now;
+    }
     if (nats_conn_ != nullptr) {
       // Update MDS with the latest status.
       px::vizier::messages::VizierMessage msg;
@@ -300,6 +331,7 @@ void TracepointManager::Poll() {
       ToProto(id, update_msg->mutable_id());
       update_msg->set_state(tracepoint.current_state);
       probe_status.ToProto(update_msg->mutable_status());
+      update_msg->set_events_lost(tracepoint.events_lost);
       auto s = nats_conn_->Publish(msg);
       if (!s.ok()) {
         LOG(ERROR) << "Failed to update nats";

@@ -68,4 +68,6 @@ message InfoClass {
 // data is being collected.
 message Publish {
   repeated InfoClass published_info_classes = 1;
+  // Total number of BPF perf ring buffer events lost by the source connector.
+  uint64 events_lost = 2;
 }

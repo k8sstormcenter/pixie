@@ -921,7 +921,9 @@ class GetTracepointStatus final : public carnot::udf::UDTF<GetTracepointStatus> 
                      ColInfo("status", types::DataType::STRING, types::PatternType::GENERAL,
                              "The status message if not healthy"),
                      ColInfo("output_tables", types::DataType::STRING, types::PatternType::GENERAL,
-                             "A list of tables output by the tracepoint"));
+                             "A list of tables output by the tracepoint"),
+                     ColInfo("events_lost", types::DataType::INT64, types::PatternType::GENERAL,
+                             "The total number of BPF perf buffer events lost by the tracepoint"));
     // TODO(zasgar): Add in the create time, and TTL in here after we add those attributes to the
     // GetTracepointInfo RPC call in MDS.
   }
@@ -1006,6 +1008,7 @@ class GetTracepointStatus final : public carnot::udf::UDTF<GetTracepointStatus> 
     rw->Append<IndexOf("status")>(statuses_sb.GetString());
 
     rw->Append<IndexOf("output_tables")>(tables_sb.GetString());
+    rw->Append<IndexOf("events_lost")>(static_cast<int64_t>(tracepoint_info.events_lost()));
 
     ++idx_;
     return idx_ < resp_->tracepoints_size();

@@ -209,6 +209,8 @@ message GetTracepointInfoResponse {
     repeated string schema_names = 6;
     // True if the tracepoint failed at runtime after reaching RUNNING_STATE on at least one agent.
     bool ever_running = 7;
+    // Total number of BPF perf ring buffer events lost across agents.
+    uint64 events_lost = 8;
   }
   // List of tracepoint states.
   repeated TracepointState tracepoints = 1;

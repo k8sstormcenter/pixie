@@ -166,14 +166,17 @@ void ProcExitConnector::AcceptCgroupEvent(const struct cgroup_event_t& event) {
 
 void ProcExitConnector::AcceptProcExitEventLoss(uint64_t lost) {
   proc_exit_event_loss_counter_.Increment(static_cast<double>(lost));
+  RecordPerfBufferEventsLost("proc_exit_tracer", "proc_exit_events", lost);
 }
 
 void ProcExitConnector::AcceptProcForkEventLoss(uint64_t lost) {
   proc_fork_events_lost_counter_.Increment(lost);
+  RecordPerfBufferEventsLost("proc_exit_tracer", "proc_fork_events", lost);
 }
 
 void ProcExitConnector::AcceptCgroupEventLoss(uint64_t lost) {
   cgroup_event_loss_counter_.Increment(static_cast<double>(lost));
+  RecordPerfBufferEventsLost("proc_exit_tracer", "cgroup_events", lost);
 }
 
 Status ProcExitConnector::InitImpl() {

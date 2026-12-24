@@ -60,8 +60,10 @@ void TCPStatsConnector::AcceptTcpEvent(const struct tcp_event_t& event) {
   events_.push_back(event);
 }
 
-void HandleTcpEventLoss(void* /*cb_cookie*/, uint64_t /*lost*/) {
-  // TODO(RagalahariP): Add stats counter.
+void HandleTcpEventLoss(void* cb_cookie, uint64_t lost) {
+  DCHECK(cb_cookie != nullptr) << "Perf buffer callback not set-up properly. Missing cb_cookie.";
+  static_cast<TCPStatsConnector*>(cb_cookie)->RecordPerfBufferEventsLost("tcp_stats", "tcp_events",
+                                                                         lost);
 }
 
 Status TCPStatsConnector::InitImpl() {

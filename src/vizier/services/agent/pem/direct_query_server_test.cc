@@ -1661,7 +1661,7 @@ px.display(px.DataFrame('test_rec_table'))
   EXPECT_CALL(mock_stirling, GetTracepointInfo(::testing::_))
       .WillRepeatedly([&](const sole::uuid& id) -> StatusOr<stirling::stirlingpb::Publish> {
         if (id == first_id && first_id_failed) {
-          return error::Internal("DynamicBPFTraceConnector [dt] runtime exception: map error");
+          return error::Internal("Dynamic BPFTrace tap 'dt' runtime failure: map error");
         }
         return pub;
       });
@@ -1727,7 +1727,7 @@ pxtrace.UpsertTracepoint('compile_bad_tp',
           return error::Internal("BPF compile error");
         }
         if (id == first_id) {
-          return error::Internal("DynamicBPFTraceConnector [dt] runtime exception: map error");
+          return error::Internal("Dynamic BPFTrace tap 'dt' runtime failure: map error");
         }
         return pub;
       });

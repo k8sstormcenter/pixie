@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -135,6 +136,16 @@ class SourceConnector : public NotCopyable {
     data_tables_ = std::move(data_tables);
   }
 
+  using RuntimeFailureCallback = std::function<void(const Status&)>;
+  void set_runtime_failure_callback(RuntimeFailureCallback cb) {
+    on_runtime_failure_ = std::move(cb);
+  }
+  void NotifyRuntimeFailure(const Status& err) {
+    if (on_runtime_failure_ != nullptr && !notified_runtime_failure_.exchange(true)) {
+      on_runtime_failure_(err);
+    }
+  }
+
  protected:
   explicit SourceConnector(std::string_view source_name,
                            const ArrayView<DataTableSchema>& table_schemas)
@@ -178,6 +189,9 @@ class SourceConnector : public NotCopyable {
 
   const std::string source_name_;
   const ArrayView<DataTableSchema> table_schemas_;
+
+  RuntimeFailureCallback on_runtime_failure_;
+  std::atomic<bool> notified_runtime_failure_{false};
 };
 
 class BCCSourceConnector : public SourceConnector {

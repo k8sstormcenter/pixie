@@ -966,7 +966,7 @@ class GetTracepointStatus final : public carnot::udf::UDTF<GetTracepointStatus> 
         break;
       }
       case statuspb::FAILED_STATE: {
-        state = "failed";
+        state = tracepoint_info.ever_running() ? "crashed" : "failed";
         break;
       }
       case statuspb::TERMINATED_STATE: {

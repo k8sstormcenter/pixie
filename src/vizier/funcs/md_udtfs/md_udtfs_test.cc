@@ -17,8 +17,11 @@
  */
 
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
+#include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 #include <sole.hpp>
 
@@ -60,6 +63,103 @@ TEST(GetProcessParentsTest, ListsParentsOfProcesses) {
   ASSERT_EQ(upid_col->length(), 1);
   EXPECT_EQ(static_cast<arrow::UInt128Array*>(upid_col.get())->Value(0), child.value());
   EXPECT_EQ(static_cast<arrow::UInt128Array*>(parent_upid_col.get())->Value(0), parent.value());
+}
+
+namespace {
+
+class FakeMetadataTracepointService final
+    : public vizier::services::metadata::MetadataTracepointService::Service {
+ public:
+  explicit FakeMetadataTracepointService(
+      vizier::services::metadata::GetTracepointInfoResponse resp)
+      : resp_(std::move(resp)) {}
+
+  grpc::Status GetTracepointInfo(
+      grpc::ServerContext*, const vizier::services::metadata::GetTracepointInfoRequest*,
+      vizier::services::metadata::GetTracepointInfoResponse* response) override {
+    *response = resp_;
+    return grpc::Status::OK;
+  }
+
+ private:
+  vizier::services::metadata::GetTracepointInfoResponse resp_;
+};
+
+void AddTracepoint(vizier::services::metadata::GetTracepointInfoResponse* resp,
+                   const std::string& name, statuspb::LifeCycleState state,
+                   statuspb::LifeCycleState expected_state, bool ever_running) {
+  auto* tp = resp->add_tracepoints();
+  auto id = sole::uuid4();
+  tp->mutable_id()->set_high_bits(id.ab);
+  tp->mutable_id()->set_low_bits(id.cd);
+  tp->set_name(name);
+  tp->set_state(state);
+  tp->set_expected_state(expected_state);
+  tp->set_ever_running(ever_running);
+  tp->add_schema_names("tbl_" + name);
+}
+
+}  // namespace
+
+TEST(GetTracepointStatusTest, MapsEverRunningFailedToCrashed) {
+  vizier::services::metadata::GetTracepointInfoResponse resp;
+  AddTracepoint(&resp, "tp_running", statuspb::RUNNING_STATE, statuspb::RUNNING_STATE, true);
+  AddTracepoint(&resp, "tp_pending", statuspb::PENDING_STATE, statuspb::RUNNING_STATE, false);
+  AddTracepoint(&resp, "tp_failed", statuspb::FAILED_STATE, statuspb::RUNNING_STATE, false);
+  AddTracepoint(&resp, "tp_crashed", statuspb::FAILED_STATE, statuspb::RUNNING_STATE, true);
+  AddTracepoint(&resp, "tp_terminating", statuspb::TERMINATED_STATE, statuspb::RUNNING_STATE, true);
+  AddTracepoint(&resp, "tp_terminated", statuspb::TERMINATED_STATE, statuspb::TERMINATED_STATE,
+                true);
+
+  FakeMetadataTracepointService service(std::move(resp));
+  int selected_port = 0;
+  grpc::ServerBuilder builder;
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &selected_port);
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+
+  auto channel = grpc::CreateChannel(absl::StrCat("127.0.0.1:", selected_port),
+                                     grpc::InsecureChannelCredentials());
+  std::shared_ptr<GetTracepointStatus::MDTPStub> stub(
+      vizier::services::metadata::MetadataTracepointService::NewStub(channel).release());
+
+  carnot::udf::UDTFWrapper<GetTracepointStatus> wrapper;
+  auto udtf = std::make_unique<GetTracepointStatus>(stub, [](grpc::ClientContext*) {});
+  carnot::udf::FunctionContext ctx(nullptr, nullptr);
+  ASSERT_OK(udtf->Init(&ctx));
+
+  arrow::UInt128Builder id_builder;
+  arrow::StringBuilder name_builder;
+  arrow::StringBuilder state_builder;
+  arrow::StringBuilder status_builder;
+  arrow::StringBuilder tables_builder;
+  std::vector<arrow::ArrayBuilder*> outs{&id_builder, &name_builder, &state_builder,
+                                         &status_builder, &tables_builder};
+  EXPECT_FALSE(wrapper.ExecBatchUpdate(udtf.get(), &ctx, 10, &outs));
+
+  std::shared_ptr<arrow::Array> name_col;
+  std::shared_ptr<arrow::Array> state_col;
+  ASSERT_TRUE(name_builder.Finish(&name_col).ok());
+  ASSERT_TRUE(state_builder.Finish(&state_col).ok());
+  auto* names = static_cast<arrow::StringArray*>(name_col.get());
+  auto* states = static_cast<arrow::StringArray*>(state_col.get());
+
+  ASSERT_EQ(names->length(), 6);
+  EXPECT_EQ(names->GetString(0), "tp_running");
+  EXPECT_EQ(states->GetString(0), "running");
+  EXPECT_EQ(names->GetString(1), "tp_pending");
+  EXPECT_EQ(states->GetString(1), "pending");
+  EXPECT_EQ(names->GetString(2), "tp_failed");
+  EXPECT_EQ(states->GetString(2), "failed");
+  EXPECT_EQ(names->GetString(3), "tp_crashed");
+  EXPECT_EQ(states->GetString(3), "crashed");
+  EXPECT_EQ(names->GetString(4), "tp_terminating");
+  EXPECT_EQ(states->GetString(4), "terminating");
+  EXPECT_EQ(names->GetString(5), "tp_terminated");
+  EXPECT_EQ(states->GetString(5), "terminated");
+
+  server->Shutdown();
 }
 
 }  // namespace md

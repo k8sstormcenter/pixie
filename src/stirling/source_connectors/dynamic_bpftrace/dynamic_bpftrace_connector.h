@@ -19,7 +19,6 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -40,8 +39,6 @@ class DynamicBPFTraceConnector : public SourceConnector {
   static constexpr auto kSamplingPeriod = std::chrono::milliseconds{100};
   static constexpr auto kPushPeriod = std::chrono::milliseconds{1000};
 
-  using RuntimeFailureCallback = std::function<void(const Status&)>;
-
   static StatusOr<std::unique_ptr<SourceConnector> > Create(
       std::string_view source_name,
       const dynamic_tracing::ir::logical::TracepointDeployment::Tracepoint& tracepoint);
@@ -51,9 +48,6 @@ class DynamicBPFTraceConnector : public SourceConnector {
 
   uint64_t throttled_events_total() const { return throttled_events_total_; }
   const Status& runtime_status() const { return runtime_status_; }
-  void set_runtime_failure_callback(RuntimeFailureCallback cb) {
-    on_runtime_failure_ = std::move(cb);
-  }
 
  protected:
   static constexpr uint64_t kRateWindowNS = 60ULL * 1000ULL * 1000ULL * 1000ULL;
@@ -93,7 +87,6 @@ class DynamicBPFTraceConnector : public SourceConnector {
   DataTable* data_table_ = nullptr;
 
   Status runtime_status_ = Status::OK();
-  RuntimeFailureCallback on_runtime_failure_;
 };
 
 }  // namespace stirling

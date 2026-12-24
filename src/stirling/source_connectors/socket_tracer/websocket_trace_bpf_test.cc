@@ -26,6 +26,7 @@
 #include <absl/strings/substitute.h>
 
 #include "src/common/testing/testing.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/container_images/go_websocket_client_container.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/container_images/go_websocket_server_container.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/socket_trace_bpf_test_fixture.h"
@@ -49,6 +50,17 @@ class WebSocketTraceTest
 
   ~WebSocketTraceTest() override { FLAGS_stirling_enable_websocket_tracing = TraceMode::Off; }
 
+  // Traces the server while the client talks to it in the given mode.
+  void TraceClient(std::string_view mode) {
+    StartTransferDataThread();
+    PX_CHECK_OK(client_.Run(std::chrono::seconds{10},
+                            {absl::Substitute("--network=container:$0", server_.container_name())},
+                            {"--iters=2", absl::Substitute("--mode=$0", mode)}));
+    client_.Wait();
+    std::this_thread::sleep_for(5 * kTransferDataPeriod);
+    StopTransferDataThread();
+  }
+
   ::px::stirling::testing::GoWebSocketServerContainer server_;
   ::px::stirling::testing::GoWebSocketClientContainer client_;
 };
@@ -59,6 +71,24 @@ std::string Row(const types::ColumnWrapperRecordBatch& records, size_t i) {
                           records[kWebSocketDirectionIdx]->Get<types::Int64Value>(i).val,
                           records[kWebSocketOpcodeIdx]->Get<types::Int64Value>(i).val,
                           records[kWebSocketPayloadIdx]->Get<types::StringValue>(i));
+}
+
+// What a row says about a message, or about what was decoded from messages.
+std::string DecodedRow(const types::ColumnWrapperRecordBatch& records, size_t i) {
+  return absl::Substitute("kind=$0 direction=$1 compressed=$2 payload=$3 output=$4",
+                          records[kWebSocketKindIdx]->Get<types::StringValue>(i),
+                          records[kWebSocketDirectionIdx]->Get<types::Int64Value>(i).val,
+                          records[kWebSocketCompressedIdx]->Get<types::BoolValue>(i).val,
+                          records[kWebSocketPayloadIdx]->Get<types::StringValue>(i),
+                          records[kWebSocketOutputIdx]->Get<types::StringValue>(i));
+}
+
+std::vector<std::string> DecodedRows(const types::ColumnWrapperRecordBatch& records, int pid) {
+  std::vector<std::string> rows;
+  for (size_t i : FindRecordIdxMatchesPID(records, kWebSocketUPIDIdx, pid)) {
+    rows.push_back(DecodedRow(records, i));
+  }
+  return rows;
 }
 
 TEST_F(WebSocketTraceTest, PlainAndTLSEchoSessions) {
@@ -111,6 +141,75 @@ TEST_F(WebSocketTraceTest, PlainAndTLSEchoSessions) {
   EXPECT_THAT(rows, IsSupersetOf(expected));
   EXPECT_THAT(subprotocols, Each(std::string("echo.pixie")));
   EXPECT_THAT(req_paths, Each(std::string("/echo")));
+}
+
+TEST_F(WebSocketTraceTest, CompressedMessagesAreRemovedByDefault) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_conn_trace_pid, server_.process_pid());
+
+  TraceClient("deflate");
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kWebSocketTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& record_batch, tablets);
+  EXPECT_THAT(DecodedRows(record_batch, server_.process_pid()),
+              IsSupersetOf({
+                  "kind=frame direction=1 compressed=true payload=<removed: compressed> output=",
+                  "kind=frame direction=2 compressed=true payload=<removed: compressed> output=",
+              }));
+}
+
+TEST_F(WebSocketTraceTest, CompressedMessagesAreInflatedWhenReconstructed) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_stirling_conn_trace_pid, server_.process_pid());
+
+  TraceClient("deflate");
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kWebSocketTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& record_batch, tablets);
+  EXPECT_THAT(DecodedRows(record_batch, server_.process_pid()),
+              IsSupersetOf({
+                  "kind=frame direction=1 compressed=true payload=compressed-hello-0 output=",
+                  "kind=frame direction=2 compressed=true payload=compressed-hello-0 output=",
+                  "kind=frame direction=1 compressed=true payload=compressed-hello-1 output=",
+                  "kind=frame direction=2 compressed=true payload=compressed-hello-1 output=",
+              }));
+}
+
+TEST_F(WebSocketTraceTest, RequestsArePairedWithTheirResponsesWhenReconstructed) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_stirling_conn_trace_pid, server_.process_pid());
+
+  TraceClient("call");
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kWebSocketTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& record_batch, tablets);
+  EXPECT_THAT(DecodedRows(record_batch, server_.process_pid()),
+              IsSupersetOf({
+                  R"(kind=call direction=1 compressed=false payload={"id":0,"method":"greet"} )"
+                  R"(output={"id":0,"result":"greet done"})",
+                  R"(kind=call direction=1 compressed=false payload={"id":1,"method":"greet"} )"
+                  R"(output={"id":1,"result":"greet done"})",
+              }));
+}
+
+TEST_F(WebSocketTraceTest, SpdyConnectionIsDecodedWhenReconstructed) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_stirling_conn_trace_pid, server_.process_pid());
+
+  TraceClient("tunnel");
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kWebSocketTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& record_batch, tablets);
+  EXPECT_THAT(DecodedRows(record_batch, server_.process_pid()),
+              IsSupersetOf({
+                  "kind=stream direction=1 compressed=false "
+                  "payload=port: 80\nrequestid: 0\nstreamtype: error output=",
+                  "kind=stream direction=1 compressed=false "
+                  "payload=port: 80\nrequestid: 0\nstreamtype: data output=",
+                  "kind=data direction=1 compressed=false "
+                  "payload=forwarded-hello-0 output=forwarded-hello-0",
+                  "kind=data direction=1 compressed=false "
+                  "payload=forwarded-hello-1 output=forwarded-hello-1",
+              }));
 }
 
 }  // namespace stirling

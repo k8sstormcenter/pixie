@@ -691,7 +691,7 @@ pl_cc_bpf_test(
 
 pl_cc_bpf_test(
     name = "websocket_trace_bpf_test",
-    timeout = "moderate",
+    timeout = "long",
     srcs = ["websocket_trace_bpf_test.cc"],
     tags = ["requires_bpf"],
     deps = [

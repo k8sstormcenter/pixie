@@ -102,6 +102,7 @@ constexpr int kWebSocketSubprotocolIdx = kWebSocketTable.ColIndex("subprotocol")
 constexpr int kWebSocketKindIdx = kWebSocketTable.ColIndex("kind");
 constexpr int kWebSocketDirectionIdx = kWebSocketTable.ColIndex("direction");
 constexpr int kWebSocketOpcodeIdx = kWebSocketTable.ColIndex("opcode");
+constexpr int kWebSocketCompressedIdx = kWebSocketTable.ColIndex("compressed");
 constexpr int kWebSocketPayloadIdx = kWebSocketTable.ColIndex("payload");
 constexpr int kWebSocketPayloadSizeIdx = kWebSocketTable.ColIndex("payload_size");
 constexpr int kWebSocketOutputIdx = kWebSocketTable.ColIndex("output");

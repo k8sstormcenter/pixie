@@ -360,11 +360,12 @@ func RowBatchToVizierRowBatch(rb *schemapb.RowBatchData, tableID string) (*vizie
 	}
 
 	return &vizierpb.RowBatchData{
-		TableID: tableID,
-		NumRows: rb.NumRows,
-		Eow:     rb.Eow,
-		Eos:     rb.Eos,
-		Cols:    cols,
+		TableID:   tableID,
+		NumRows:   rb.NumRows,
+		Eow:       rb.Eow,
+		Eos:       rb.Eos,
+		Truncated: rb.Truncated,
+		Cols:      cols,
 	}, nil
 }
 

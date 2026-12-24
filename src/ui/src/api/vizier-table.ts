@@ -45,6 +45,9 @@ export class VizierTable {
   /** Keeps track of the maximum p99 value in each column that contains quantile data. */
   readonly maxQuantiles = new Map<string, number>();
 
+  /** Whether the table was truncated at the server's max_output_rows_per_table limit. */
+  isTruncated = false;
+
   private readonly semanticTypeMap: Map<string, SemanticType>;
 
   constructor(
@@ -69,6 +72,9 @@ export class VizierTable {
     }
 
     this.batches.push(batch);
+    if (batch.getTruncated()) {
+      this.isTruncated = true;
+    }
     const newRows = parseRows(this.semanticTypeMap, dataFromProto(this.relation, [batch]));
 
     // Pruning: if the number of rows would put too much pressure on memory, forget the oldest ones to make room first.

@@ -54,6 +54,7 @@ TEST_F(AddLimitToBatchResultSinkRuleTest, basic) {
   auto limit = static_cast<LimitIR*>(limit_nodes[0]);
   EXPECT_TRUE(limit->limit_value_set());
   EXPECT_EQ(1000, limit->limit_value());
+  EXPECT_TRUE(limit->is_sink_truncation_limit());
   EXPECT_THAT(sink->parents(), ElementsAre(limit));
   EXPECT_THAT(limit->parents(), ElementsAre(src));
 }
@@ -77,6 +78,7 @@ TEST_F(AddLimitToBatchResultSinkRuleTest, overwrite_higher) {
   auto limit_nodes = graph->FindNodesOfType(IRNodeType::kLimit);
   EXPECT_EQ(1, limit_nodes.size());
   EXPECT_EQ(1000, limit->limit_value());
+  EXPECT_TRUE(limit->is_sink_truncation_limit());
 }
 
 TEST_F(AddLimitToBatchResultSinkRuleTest, dont_overwrite_lower) {
@@ -93,6 +95,7 @@ TEST_F(AddLimitToBatchResultSinkRuleTest, dont_overwrite_lower) {
   auto result = rule.Execute(graph.get());
   ASSERT_OK(result);
   EXPECT_FALSE(result.ValueOrDie());
+  EXPECT_FALSE(limit->is_sink_truncation_limit());
 }
 
 TEST_F(AddLimitToBatchResultSinkRuleTest, skip_if_no_limit) {
@@ -108,6 +111,7 @@ TEST_F(AddLimitToBatchResultSinkRuleTest, skip_if_no_limit) {
   auto result = rule.Execute(graph.get());
   ASSERT_OK(result);
   EXPECT_FALSE(result.ValueOrDie());
+  EXPECT_FALSE(limit->is_sink_truncation_limit());
 }
 
 TEST_F(AddLimitToBatchResultSinkRuleTest, skip_if_streaming) {
@@ -125,6 +129,7 @@ TEST_F(AddLimitToBatchResultSinkRuleTest, skip_if_streaming) {
   auto result = rule.Execute(graph.get());
   ASSERT_OK(result);
   EXPECT_FALSE(result.ValueOrDie());
+  EXPECT_FALSE(limit->is_sink_truncation_limit());
 }
 }  // namespace compiler
 }  // namespace planner

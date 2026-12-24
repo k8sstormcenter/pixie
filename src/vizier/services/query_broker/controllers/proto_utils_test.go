@@ -354,6 +354,12 @@ func TestRowBatchToVizierRowBatch(t *testing.T) {
 	qm, err := controllers.RowBatchToVizierRowBatch(sv, "")
 	require.NoError(t, err)
 	assert.Equal(t, expectedQd, qm)
+
+	sv.Truncated = true
+	qmTrunc, err := controllers.RowBatchToVizierRowBatch(sv, "t1")
+	require.NoError(t, err)
+	assert.True(t, qmTrunc.Truncated)
+	assert.Equal(t, "t1", qmTrunc.TableID)
 }
 
 func TestBuildExecuteScriptResponse_RowBatch(t *testing.T) {

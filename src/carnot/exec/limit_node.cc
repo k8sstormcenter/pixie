@@ -53,16 +53,45 @@ Status LimitNode::OpenImpl(ExecState* /*exec_state*/) { return Status::OK(); }
 Status LimitNode::CloseImpl(ExecState* /*exec_state*/) { return Status::OK(); }
 
 Status LimitNode::ConsumeNextImpl(ExecState* exec_state, const RowBatch& rb, size_t) {
+  if (rb.truncated()) {
+    saw_upstream_truncated_ = true;
+  }
+
+  if (limit_reached_) {
+    return Status::OK();
+  }
+
+  if (at_limit_awaiting_eos_) {
+    if (rb.num_rows() > 0) {
+      PX_ASSIGN_OR_RETURN(auto output_rb,
+                          RowBatch::WithZeroRows(*output_descriptor_, /*eow*/ true, /*eos*/ true));
+      output_rb->set_truncated(true);
+      limit_reached_ = true;
+      at_limit_awaiting_eos_ = false;
+
+      // Terminate execution.
+      for (const auto src_id : plan_node_->abortable_srcs()) {
+        exec_state->StopSource(src_id);
+      }
+      return SendRowBatchToChildren(exec_state, *output_rb);
+    }
+    if (rb.eos()) {
+      PX_ASSIGN_OR_RETURN(auto output_rb,
+                          RowBatch::WithZeroRows(*output_descriptor_, /*eow*/ true, /*eos*/ true));
+      output_rb->set_truncated(saw_upstream_truncated_);
+      limit_reached_ = true;
+      at_limit_awaiting_eos_ = false;
+      return SendRowBatchToChildren(exec_state, *output_rb);
+    }
+    return Status::OK();
+  }
+
   int64_t record_limit = plan_node_->record_limit();
   // We need to send over a slice of the input data.
   int64_t remainder_records = record_limit - records_processed_;
 
   if (remainder_records < 0) {
     remainder_records = 0;
-  }
-
-  if (limit_reached_) {
-    return Status::OK();
   }
 
   // Check if the entire row batch will fit.
@@ -76,6 +105,10 @@ Status LimitNode::ConsumeNextImpl(ExecState* exec_state, const RowBatch& rb, siz
     records_processed_ += rb.num_rows();
     output_rb.set_eos(rb.eos());
     output_rb.set_eow(rb.eow());
+    if (rb.eos()) {
+      output_rb.set_truncated(saw_upstream_truncated_);
+      limit_reached_ = true;
+    }
     return SendRowBatchToChildren(exec_state, output_rb);
   }
 
@@ -85,16 +118,49 @@ Status LimitNode::ConsumeNextImpl(ExecState* exec_state, const RowBatch& rb, siz
     auto col = rb.ColumnAt(input_col_idx);
     PX_RETURN_IF_ERROR(output_rb.AddColumn(col->Slice(0, remainder_records)));
   }
-  output_rb.set_eow(true);
-  output_rb.set_eos(true);
   records_processed_ += remainder_records;
-  limit_reached_ = true;
 
-  // Terminate execution.
-  for (const auto src_id : plan_node_->abortable_srcs()) {
-    exec_state->StopSource(src_id);
+  if (!plan_node_->is_sink_truncation_limit()) {
+    output_rb.set_eow(true);
+    output_rb.set_eos(true);
+    output_rb.set_truncated(saw_upstream_truncated_);
+    limit_reached_ = true;
+
+    // Terminate execution.
+    for (const auto src_id : plan_node_->abortable_srcs()) {
+      exec_state->StopSource(src_id);
+    }
+    return SendRowBatchToChildren(exec_state, output_rb);
   }
 
+  // Sink truncation limit: distinguish exact boundary from overflow.
+  if (remainder_records < rb.num_rows()) {
+    output_rb.set_eow(true);
+    output_rb.set_eos(true);
+    output_rb.set_truncated(true);
+    limit_reached_ = true;
+
+    // Terminate execution.
+    for (const auto src_id : plan_node_->abortable_srcs()) {
+      exec_state->StopSource(src_id);
+    }
+    return SendRowBatchToChildren(exec_state, output_rb);
+  }
+
+  // remainder_records == rb.num_rows()
+  if (rb.eos()) {
+    output_rb.set_eow(true);
+    output_rb.set_eos(true);
+    output_rb.set_truncated(saw_upstream_truncated_);
+    limit_reached_ = true;
+    return SendRowBatchToChildren(exec_state, output_rb);
+  }
+
+  // Wait for the next batch to tell whether more rows exist before declaring truncation.
+  output_rb.set_eow(false);
+  output_rb.set_eos(false);
+  output_rb.set_truncated(false);
+  at_limit_awaiting_eos_ = true;
   return SendRowBatchToChildren(exec_state, output_rb);
 }
 

@@ -281,6 +281,155 @@ TEST_F(LimitNodeTest, drop_input_columns_fewer_than_limit) {
       .Close();
 }
 
+TEST_F(LimitNodeTest, sink_truncation_overflow_single_batch) {
+  auto op_proto = planpb::testutils::CreateTestLimit1PB();
+  op_proto.mutable_limit_op()->set_is_sink_truncation_limit(true);
+  op_proto.mutable_limit_op()->add_abortable_srcs(7);
+  plan_node_ = plan::LimitOperator::FromProto(op_proto, 1);
+
+  RowDescriptor input_rd({types::DataType::INT64, types::DataType::INT64});
+  RowDescriptor output_rd({types::DataType::INT64, types::DataType::INT64});
+
+  exec_state_->SetCurrentSource(7);
+  auto tester = exec::ExecNodeTester<LimitNode, plan::LimitOperator>(*plan_node_, output_rd,
+                                                                     {input_rd}, exec_state_.get());
+  tester
+      .ConsumeNext(RowBatchBuilder(input_rd, 11, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
+                       .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
+                       .get(),
+                   0)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 10, true, true)
+                          .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                          .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                          .SetTruncated(true)
+                          .get())
+      .Close();
+  EXPECT_FALSE(exec_state_->keep_running());
+}
+
+TEST_F(LimitNodeTest, sink_truncation_exact_boundary_with_eos) {
+  auto op_proto = planpb::testutils::CreateTestLimit1PB();
+  op_proto.mutable_limit_op()->set_is_sink_truncation_limit(true);
+  plan_node_ = plan::LimitOperator::FromProto(op_proto, 1);
+
+  RowDescriptor input_rd({types::DataType::INT64, types::DataType::INT64});
+  RowDescriptor output_rd({types::DataType::INT64, types::DataType::INT64});
+
+  auto tester = exec::ExecNodeTester<LimitNode, plan::LimitOperator>(*plan_node_, output_rd,
+                                                                     {input_rd}, exec_state_.get());
+  tester
+      .ConsumeNext(RowBatchBuilder(input_rd, 10, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                       .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                       .get(),
+                   0)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 10, true, true)
+                          .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                          .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                          .SetTruncated(false)
+                          .get())
+      .Close();
+}
+
+TEST_F(LimitNodeTest, sink_truncation_exact_boundary_then_empty_eos) {
+  auto op_proto = planpb::testutils::CreateTestLimit1PB();
+  op_proto.mutable_limit_op()->set_is_sink_truncation_limit(true);
+  op_proto.mutable_limit_op()->add_abortable_srcs(7);
+  plan_node_ = plan::LimitOperator::FromProto(op_proto, 1);
+
+  RowDescriptor input_rd({types::DataType::INT64, types::DataType::INT64});
+  RowDescriptor output_rd({types::DataType::INT64, types::DataType::INT64});
+
+  exec_state_->SetCurrentSource(7);
+  auto tester = exec::ExecNodeTester<LimitNode, plan::LimitOperator>(*plan_node_, output_rd,
+                                                                     {input_rd}, exec_state_.get());
+  tester
+      .ConsumeNext(RowBatchBuilder(input_rd, 10, /*eow*/ false, /*eos*/ false)
+                       .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                       .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                       .get(),
+                   0)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 10, false, false)
+                          .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                          .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                          .SetTruncated(false)
+                          .get())
+      .ConsumeNext(RowBatchBuilder(input_rd, 0, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::Int64Value>({})
+                       .AddColumn<types::Int64Value>({})
+                       .get(),
+                   0)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 0, true, true)
+                          .AddColumn<types::Int64Value>({})
+                          .AddColumn<types::Int64Value>({})
+                          .SetTruncated(false)
+                          .get())
+      .Close();
+}
+
+TEST_F(LimitNodeTest, sink_truncation_exact_boundary_then_extra_row) {
+  auto op_proto = planpb::testutils::CreateTestLimit1PB();
+  op_proto.mutable_limit_op()->set_is_sink_truncation_limit(true);
+  op_proto.mutable_limit_op()->add_abortable_srcs(7);
+  plan_node_ = plan::LimitOperator::FromProto(op_proto, 1);
+
+  RowDescriptor input_rd({types::DataType::INT64, types::DataType::INT64});
+  RowDescriptor output_rd({types::DataType::INT64, types::DataType::INT64});
+
+  exec_state_->SetCurrentSource(7);
+  auto tester = exec::ExecNodeTester<LimitNode, plan::LimitOperator>(*plan_node_, output_rd,
+                                                                     {input_rd}, exec_state_.get());
+  tester
+      .ConsumeNext(RowBatchBuilder(input_rd, 10, /*eow*/ false, /*eos*/ false)
+                       .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                       .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                       .get(),
+                   0)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 10, false, false)
+                          .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                          .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+                          .SetTruncated(false)
+                          .get())
+      .ConsumeNext(RowBatchBuilder(input_rd, 1, /*eow*/ false, /*eos*/ false)
+                       .AddColumn<types::Int64Value>({11})
+                       .AddColumn<types::Int64Value>({11})
+                       .get(),
+                   0)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 0, true, true)
+                          .AddColumn<types::Int64Value>({})
+                          .AddColumn<types::Int64Value>({})
+                          .SetTruncated(true)
+                          .get())
+      .Close();
+  EXPECT_FALSE(exec_state_->keep_running());
+}
+
+TEST_F(LimitNodeTest, explicit_limit_preserves_upstream_truncated) {
+  auto op_proto = planpb::testutils::CreateTestLimit1PB();
+  op_proto.mutable_limit_op()->set_is_sink_truncation_limit(false);
+  plan_node_ = plan::LimitOperator::FromProto(op_proto, 1);
+
+  RowDescriptor input_rd({types::DataType::INT64, types::DataType::INT64});
+  RowDescriptor output_rd({types::DataType::INT64, types::DataType::INT64});
+
+  auto tester = exec::ExecNodeTester<LimitNode, plan::LimitOperator>(*plan_node_, output_rd,
+                                                                     {input_rd}, exec_state_.get());
+  tester
+      .ConsumeNext(RowBatchBuilder(input_rd, 4, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::Int64Value>({1, 2, 3, 4})
+                       .AddColumn<types::Int64Value>({1, 2, 3, 4})
+                       .SetTruncated(true)
+                       .get(),
+                   0)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 4, true, true)
+                          .AddColumn<types::Int64Value>({1, 2, 3, 4})
+                          .AddColumn<types::Int64Value>({1, 2, 3, 4})
+                          .SetTruncated(true)
+                          .get())
+      .Close();
+}
+
 }  // namespace exec
 }  // namespace carnot
 }  // namespace px

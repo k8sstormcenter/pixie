@@ -254,6 +254,7 @@ class LimitOperator : public Operator {
   std::vector<int64_t> selected_cols() { return selected_cols_; }
 
   int64_t record_limit() const { return record_limit_; }
+  bool is_sink_truncation_limit() const { return pb_.is_sink_truncation_limit(); }
 
   const std::vector<int64_t>& abortable_srcs() const { return abortable_srcs_; }
 

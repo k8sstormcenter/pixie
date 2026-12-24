@@ -63,9 +63,9 @@ def _select_client_rows(raw, apiserver_port: int, kubelet_port: int):
     k8s_path_re = r'^/(api|apis|version|readyz|livez|healthz|openapi)(/|$|\?)'
     cli = raw[raw.trace_role == 1]
     cli.is_k8s_path = px.regex_match(k8s_path_re, cli.req_path)
-    cli.is_apiserver_443 = (cli.remote_port == 443) and cli.is_k8s_path
-    cli = cli[((cli.remote_port == apiserver_port) or (cli.remote_port == kubelet_port))
-              or cli.is_apiserver_443]
+    cli.is_apiserver = ((cli.remote_port == apiserver_port)
+                        or (cli.remote_port == 443)) and cli.is_k8s_path
+    cli = cli[(cli.remote_port == kubelet_port) or cli.is_apiserver]
     cli.node = px._exec_hostname()
     cli.pod = cli.ctx['pod']
     cli.component = px.select(cli.remote_port == kubelet_port, 'kubelet', 'apiserver')

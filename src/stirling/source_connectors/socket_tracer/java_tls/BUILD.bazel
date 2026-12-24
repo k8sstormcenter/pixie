@@ -54,6 +54,16 @@ cc_binary(
     copts = [
         "-O2",
         "-fno-inline",
+        # The hand-off functions ignore their arguments, which are there for uprobes to read.
+        # Without this option, clang infers from the function bodies that callers need not pass
+        # the arguments.
+        "-fsemantic-interposition",
+    ],
+    # The JVMs that load this library are not built with a sanitizer.
+    features = [
+        "-asan",
+        "-msan",
+        "-tsan",
     ],
     linkopts = [
         "-nostdlib",

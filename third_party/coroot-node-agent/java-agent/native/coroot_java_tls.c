@@ -51,8 +51,15 @@ static const char *direct_address(JNIEnv *env, jobject buffer, jint offset) {
 JNIEXPORT void JNICALL Java_io_coroot_agent_NativeBridge_tlsWriteEnter(
     JNIEnv *env, jclass cls, jbyteArray data, jint offset, jint length)
 {
+    if (!data) {
+        return;
+    }
     jint n = length < MAX_PAYLOAD_SIZE ? length : MAX_PAYLOAD_SIZE;
     (*env)->GetByteArrayRegion(env, data, offset, n, (jbyte *)tls_buf);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return;
+    }
     coroot_java_tls_write_enter(tls_buf, length);
 }
 

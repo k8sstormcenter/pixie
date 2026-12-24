@@ -18,6 +18,23 @@
 
 export type EntityKind = 'workload' | 'job' | 'node' | 'external' | 'sbob';
 
+/**
+ * CoverageState — how a topology edge relates DECLARED allowlist rules to OBSERVED flows
+ * within the selected time window (source of truth: sbob_topology.pxl `row_kind`):
+ *
+ *   'bound'         — OBSERVED flow matched >=1 DECLARED rule in the merged SBoB fragment set
+ *                     (base + admission + overlay). Drawn SOLID, green #22c55e.
+ *   'uncovered'     — OBSERVED flow matched 0 declared rules (real traffic, no allowlist).
+ *                     Drawn SOLID, red #ef4444.
+ *   'declared_only' — DECLARED allowlist rule (kubescape_profiles / workload_profiles
+ *                     egress|ingress) with 0 matching observed flows in this window.
+ *                     NORMAL for idle allowlist entries — NOT a missing TLS/DNS/HTTP capture.
+ *                     Drawn DASHED, sky #38bdf8 (node border #38bdf8). Hidden by the
+ *                     'Declared' toolbar toggle; summarized in model.counts.{...}.
+ *
+ * Reading rule: SOLID = observed (green=bound, red=uncovered); DASHED cyan = declared-but-idle
+ * (no traffic in this window), e.g. an allowlisted 443->auth.docker.io egress that wasn't called.
+ */
 export type CoverageState = 'bound' | 'uncovered' | 'declared_only';
 
 export interface ParsedPortSpec {

@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import goldenChExport from './testdata/golden-ch-export.json';
 import {
   buildTopologyModel,
   parseAdmissionLines,
@@ -188,5 +189,24 @@ describe('topology-model', () => {
     expect(declEdge).toBeDefined();
     expect(declEdge?.src).toBe('sim-nginx/traffic-6b96688bfd-jvzz9');
     expect(declEdge?.dst).toBe('unused.example.com');
+  });
+
+  it('validates golden-ch-export.json contract (bound > 0, zero -admission orphan islands, zero legacy states)', () => {
+    const model = buildTopologyModel(goldenChExport);
+    expect(model.counts.bound).toBeGreaterThan(0);
+    expect(model.counts.uncovered).toBeGreaterThan(0);
+    expect(model.counts.declared_only).toBeGreaterThan(0);
+
+    const orphanSbobNodes = model.nodes.filter((n) => n.id.endsWith('-admission'));
+    expect(orphanSbobNodes).toHaveLength(0);
+
+    const allowedStates = new Set(['bound', 'uncovered', 'declared_only']);
+    for (const edge of model.edges) {
+      expect(allowedStates.has(edge.coverage)).toBe(true);
+    }
+
+    expect(model.counts.total).toBe(
+      model.counts.bound + model.counts.uncovered + model.counts.declared_only,
+    );
   });
 });

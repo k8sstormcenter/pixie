@@ -283,6 +283,12 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
     const q = query.trim().toLowerCase();
     const nodeById = new Map<string, TopologyNode>();
     for (const nd of model.nodes) nodeById.set(nd.id, nd);
+    // Edge line style encodes CoverageState (see topology-model.ts):
+    //   bound         -> SOLID  #22c55e (green): observed flow matched a declared rule
+    //   uncovered     -> SOLID  #ef4444 (red)  : observed flow matched no declared rule
+    //   declared_only -> DASHED #38bdf8 (sky)  : declared allowlist rule, 0 observed flows this
+    //                                            window (normal/idle; NOT a capture gap)
+    // DASHED = declared-but-not-observed; SOLID = observed. 'Declared' hides declared_only:
     const edges = model.edges.filter((e) => {
       if (!showDeclared && e.coverage === 'declared_only') return false;
       if (coverageFilter !== 'all' && e.coverage !== coverageFilter) return false;

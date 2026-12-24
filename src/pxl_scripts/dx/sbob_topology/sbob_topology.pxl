@@ -18,6 +18,12 @@ import px
 
 _PROFILE_WINDOW = '-720h'
 
+# row_kind: 'observed' = a flow seen in telemetry this window (conn_stats/dns/http);
+#           'declared' = a profile allowlist rule (egress/ingress), no observed match required.
+# The UI (topology-model.ts CoverageState) folds these into:
+#   observed & matched a declared rule -> 'bound'         (solid green #22c55e)
+#   observed & matched none            -> 'uncovered'     (solid red   #ef4444)
+#   declared & 0 observed matches      -> 'declared_only' (dashed sky  #38bdf8; idle allowlist)
 _COLS = [
     'row_kind',
     'src_entity',

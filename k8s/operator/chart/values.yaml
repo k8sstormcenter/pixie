@@ -50,3 +50,10 @@ pod:
   tolerations: []
   securityContext: {}
 patches: {}
+workloadProfiles:
+  enabled: true
+  group: ""
+  version: "v1beta1"
+  resource: "runtimeprofiles"
+  extraResources: []
+  extraRules: []

@@ -76,3 +76,11 @@ pod:
 # Currently, only a JSON format is accepted, such as:
 # `{"spec": {"template": {"spec": { "tolerations": [{"key": "test", "operator": "Exists", "effect": "NoExecute" }]}}}}`
 patches: {}
+# Workload profile discovery settings injected into vizier-metadata.
+workloadProfiles:
+  enabled: true
+  group: ""
+  version: "v1beta1"
+  resource: "runtimeprofiles"
+  extraResources: []
+  extraRules: []

@@ -1,0 +1,15 @@
+Source:   https://github.com/coroot/coroot-node-agent
+License:  Apache-2.0 (see LICENSE in this directory)
+Paths:    java-agent/, ebpftracer/ebpf/l7/java_tls.c, jvm/tls.go
+State:    identical to upstream commit 051acd3ebc14b35fdaa33bbc23fbf8410da82661 for these paths
+
+Each upstream commit that touched these paths was imported as its own commit with
+its original author and author date. Files in this directory are not modified here;
+Pixie's own code that builds on them lives under src/stirling/.
+
+Imported upstream commits, oldest first:
+  579eef8cb6c01db3c1356155b0cba472c8b925d5  2026-03-20  Nikolay Sivko  add Java TLS instrumentation via Java agent + eBPF uprobes
+  e5818fccf73e4ff2baa79aaa3a035f06ff3e3ba6  2026-04-01  Nikolay Sivko  add async-profiler support for Java applications (disabled by default)
+  fa6f50053b31ff3c8ed0d06820c4b3665bf368ee  2026-05-18  Nikolay Sivko  instrumenting inbound L7 requests via eBPF
+  adbaff86cfc020c69152c81bd52b2c849e8c645e  2026-11-26  Nikolay Sivko  java tls: support SSLEngine (Netty, java.net.http), cassandra: support protocol v5
+  051acd3ebc14b35fdaa33bbc23fbf8410da82661  2026-11-28  Yar Kravtsov  ebpftracer: disable preemption in uprobe programs that use private stacks

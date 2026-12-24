@@ -252,7 +252,7 @@ TEST_F(FilterNodeTest, preserves_truncated_when_filtered_to_zero_rows) {
       *plan_node_, output_rd, {input_rd}, exec_state_.get());
   tester
       .ConsumeNext(RowBatchBuilder(input_rd, 2, /*eow*/ true, /*eos*/ true)
-                       .AddColumn<types::Int64Value>({1, 3})
+                       .AddColumn<types::Int64Value>({5, 3})
                        .AddColumn<types::Int64Value>({2, 4})
                        .AddColumn<types::StringValue>({"A", "B"})
                        .SetTruncated(true)

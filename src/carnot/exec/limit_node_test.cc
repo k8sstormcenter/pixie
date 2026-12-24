@@ -447,11 +447,18 @@ TEST_F(LimitNodeTest, distributed_pem_union_kelvin_limit_preserves_truncated) {
   LimitNode pem_a_limit;
   ASSERT_OK(pem_a_limit.Init(*pem_limit_plan, rd, {rd}));
   auto capture_pem_a = std::make_unique<MockExecNode>();
+  EXPECT_CALL(*capture_pem_a, InitImpl(_)).WillOnce(::testing::Return(Status::OK()));
+  EXPECT_CALL(*capture_pem_a, PrepareImpl(_)).WillOnce(::testing::Return(Status::OK()));
+  EXPECT_CALL(*capture_pem_a, OpenImpl(_)).WillOnce(::testing::Return(Status::OK()));
+  EXPECT_CALL(*capture_pem_a, CloseImpl(_)).WillOnce(::testing::Return(Status::OK()));
   EXPECT_CALL(*capture_pem_a, ConsumeNextImpl(_, _, _))
       .WillRepeatedly([&pem_a_batches](ExecState*, const RowBatch& rb, size_t) {
         pem_a_batches.push_back(rb);
         return Status::OK();
       });
+  ASSERT_OK(capture_pem_a->Init(*pem_limit_plan, rd, {rd}));
+  ASSERT_OK(capture_pem_a->Prepare(exec_state_.get()));
+  ASSERT_OK(capture_pem_a->Open(exec_state_.get()));
   pem_a_limit.AddChild(capture_pem_a.get(), 0);
   ASSERT_OK(pem_a_limit.Prepare(exec_state_.get()));
   ASSERT_OK(pem_a_limit.Open(exec_state_.get()));
@@ -463,6 +470,7 @@ TEST_F(LimitNodeTest, distributed_pem_union_kelvin_limit_preserves_truncated) {
           .get(),
       0));
   ASSERT_OK(pem_a_limit.Close(exec_state_.get()));
+  ASSERT_OK(capture_pem_a->Close(exec_state_.get()));
   ASSERT_EQ(pem_a_batches.size(), 1U);
   EXPECT_EQ(pem_a_batches[0].num_rows(), 10);
   EXPECT_TRUE(pem_a_batches[0].eos());
@@ -504,6 +512,10 @@ TEST_F(LimitNodeTest, distributed_pem_union_kelvin_limit_preserves_truncated) {
   LimitNode kelvin_limit;
   std::vector<RowBatch> final_batches;
   auto capture_final = std::make_unique<MockExecNode>();
+  EXPECT_CALL(*capture_final, InitImpl(_)).WillOnce(::testing::Return(Status::OK()));
+  EXPECT_CALL(*capture_final, PrepareImpl(_)).WillOnce(::testing::Return(Status::OK()));
+  EXPECT_CALL(*capture_final, OpenImpl(_)).WillOnce(::testing::Return(Status::OK()));
+  EXPECT_CALL(*capture_final, CloseImpl(_)).WillOnce(::testing::Return(Status::OK()));
   EXPECT_CALL(*capture_final, ConsumeNextImpl(_, _, _))
       .WillRepeatedly([&final_batches](ExecState*, const RowBatch& rb, size_t) {
         final_batches.push_back(rb);
@@ -512,12 +524,15 @@ TEST_F(LimitNodeTest, distributed_pem_union_kelvin_limit_preserves_truncated) {
 
   ASSERT_OK(kelvin_union.Init(*union_plan, rd, {rd, rd}));
   ASSERT_OK(kelvin_limit.Init(*kelvin_limit_plan, rd, {rd}));
+  ASSERT_OK(capture_final->Init(*kelvin_limit_plan, rd, {rd}));
   kelvin_union.AddChild(&kelvin_limit, 0);
   kelvin_limit.AddChild(capture_final.get(), 0);
   ASSERT_OK(kelvin_union.Prepare(exec_state_.get()));
   ASSERT_OK(kelvin_limit.Prepare(exec_state_.get()));
+  ASSERT_OK(capture_final->Prepare(exec_state_.get()));
   ASSERT_OK(kelvin_union.Open(exec_state_.get()));
   ASSERT_OK(kelvin_limit.Open(exec_state_.get()));
+  ASSERT_OK(capture_final->Open(exec_state_.get()));
 
   // PEM A (10 rows, eos=true, truncated=true) arrives before PEM B (0 rows, eos=true,
   // truncated=false).
@@ -525,6 +540,7 @@ TEST_F(LimitNodeTest, distributed_pem_union_kelvin_limit_preserves_truncated) {
   ASSERT_OK(kelvin_union.ConsumeNext(exec_state_.get(), *pem_b_rx, 1));
   ASSERT_OK(kelvin_union.Close(exec_state_.get()));
   ASSERT_OK(kelvin_limit.Close(exec_state_.get()));
+  ASSERT_OK(capture_final->Close(exec_state_.get()));
 
   int64_t total_rows = 0;
   for (const auto& rb : final_batches) {

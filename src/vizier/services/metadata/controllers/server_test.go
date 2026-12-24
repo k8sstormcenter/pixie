@@ -605,6 +605,51 @@ func Test_Server_GetTracepointInfo(t *testing.T) {
 			tracepointExists: true,
 			expectAll:        true,
 		},
+		{
+			name:           "partial running with failed precondition stays running",
+			expectedState:  statuspb.RUNNING_STATE,
+			expectedStatus: nil,
+			agentStates: []*storepb.AgentTracepointStatus{
+				{
+					State: statuspb.RUNNING_STATE,
+				},
+				{
+					State: statuspb.RUNNING_STATE,
+				},
+				{
+					State: statuspb.FAILED_STATE,
+					Status: &statuspb.Status{
+						ErrCode: statuspb.FAILED_PRECONDITION,
+						Msg:     "target binary not found on node",
+					},
+				},
+			},
+			tracepointExists: true,
+		},
+		{
+			name:          "partial running with internal failure reports failed",
+			expectedState: statuspb.FAILED_STATE,
+			expectedStatus: &statuspb.Status{
+				ErrCode: statuspb.INTERNAL,
+				Msg:     "Dynamic BPFTrace tap runtime failure",
+			},
+			agentStates: []*storepb.AgentTracepointStatus{
+				{
+					State: statuspb.RUNNING_STATE,
+				},
+				{
+					State: statuspb.RUNNING_STATE,
+				},
+				{
+					State: statuspb.FAILED_STATE,
+					Status: &statuspb.Status{
+						ErrCode: statuspb.INTERNAL,
+						Msg:     "Dynamic BPFTrace tap runtime failure",
+					},
+				},
+			},
+			tracepointExists: true,
+		},
 	}
 
 	for _, test := range tests {

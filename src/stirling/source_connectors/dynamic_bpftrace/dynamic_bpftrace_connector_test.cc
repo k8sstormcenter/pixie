@@ -19,7 +19,9 @@
 #include "src/stirling/source_connectors/dynamic_bpftrace/dynamic_bpftrace_connector.h"
 
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,6 +46,21 @@ class TestableDynamicBPFTraceConnector final : public DynamicBPFTraceConnector {
   using DynamicBPFTraceConnector::HandleEventAt;
   using DynamicBPFTraceConnector::kRateWindowNS;
   using DynamicBPFTraceConnector::set_data_table_for_testing;
+
+  void set_poll_fn(std::function<void()> poll_fn) { poll_fn_ = std::move(poll_fn); }
+  int poll_calls() const { return poll_calls_; }
+
+ protected:
+  void PollPerfBuffers() override {
+    ++poll_calls_;
+    if (poll_fn_ != nullptr) {
+      poll_fn_();
+    }
+  }
+
+ private:
+  std::function<void()> poll_fn_;
+  int poll_calls_ = 0;
 };
 
 struct PackedTestEvent {
@@ -179,6 +196,83 @@ TEST(DynamicBPFTraceConnectorRateCapTest, DisabledByDefaultDoesNotThrottleHighVo
   auto records = data_table.ConsumeRecords();
   ASSERT_EQ(1U, records.size());
   EXPECT_EQ(static_cast<size_t>(kNumEvents), records[0].records[0]->Size());
+}
+
+TEST(DynamicBPFTraceConnectorRuntimeIsolationTest,
+     IsolatesThrowingTapAndPreservesHealthySiblingTap) {
+  auto make_fields = []() {
+    bpftrace::Field time_field;
+    time_field.name = "time_";
+    time_field.type = bpftrace::CreateUInt64();
+    time_field.offset = offsetof(PackedTestEvent, time_ns);
+    time_field.is_bitfield = false;
+
+    bpftrace::Field comm_field;
+    comm_field.name = "comm";
+    comm_field.type = bpftrace::CreateString(sizeof(PackedTestEvent::comm));
+    comm_field.offset = offsetof(PackedTestEvent, comm);
+    comm_field.is_bitfield = false;
+    return std::vector<bpftrace::Field>{time_field, comm_field};
+  };
+
+  auto make_schema = [](const std::string& table_name) {
+    BackedDataElements cols(2);
+    cols.emplace_back("time_", "", types::DataType::TIME64NS);
+    cols.emplace_back("comm", "", types::DataType::STRING);
+    return DynamicDataTableSchema::Create(table_name, "test dynamic table", std::move(cols));
+  };
+
+  auto schema_a = make_schema("dyn_tap_a_throwing");
+  DataTable table_a(/*id*/ 0, schema_a->Get());
+  TestableDynamicBPFTraceConnector tap_a("dt_tap_a", std::move(schema_a), make_fields());
+  tap_a.set_data_tables({&table_a});
+
+  Status callback_err = Status::OK();
+  int callback_count = 0;
+  tap_a.set_runtime_failure_callback([&](const Status& s) {
+    ++callback_count;
+    callback_err = s;
+  });
+  tap_a.set_poll_fn([]() { throw std::runtime_error("simulated clear_map failure"); });
+
+  auto schema_b = make_schema("dyn_tap_b_healthy");
+  DataTable table_b(/*id*/ 1, schema_b->Get());
+  TestableDynamicBPFTraceConnector tap_b("dt_tap_b", std::move(schema_b), make_fields());
+  tap_b.set_data_tables({&table_b});
+  uint64_t event_ts = 1000;
+  tap_b.set_poll_fn([&]() {
+    PackedTestEvent ev{};
+    ev.time_ns = event_ts++;
+    std::snprintf(ev.comm, sizeof(ev.comm), "healthy");
+    tap_b.HandleEventAt(reinterpret_cast<uint8_t*>(&ev), ev.time_ns);
+  });
+
+  SystemWideStandaloneContext ctx;
+
+  // Tick 1: Tap A throws during TransferData; exception must be contained and Tap B still runs.
+  EXPECT_NO_THROW(tap_a.TransferData(&ctx));
+  EXPECT_NO_THROW(tap_b.TransferData(&ctx));
+
+  EXPECT_EQ(1, tap_a.poll_calls());
+  EXPECT_EQ(1, callback_count);
+  EXPECT_EQ(statuspb::Code::INTERNAL, tap_a.runtime_status().code());
+  EXPECT_THAT(tap_a.runtime_status().msg(), ::testing::HasSubstr("simulated clear_map failure"));
+  EXPECT_EQ(statuspb::Code::INTERNAL, callback_err.code());
+  EXPECT_THAT(callback_err.msg(), ::testing::HasSubstr("simulated clear_map failure"));
+  EXPECT_OK(tap_b.runtime_status());
+
+  // Tick 2: Tap A must not poll again after entering failed state; Tap B continues emitting rows.
+  EXPECT_NO_THROW(tap_a.TransferData(&ctx));
+  EXPECT_NO_THROW(tap_b.TransferData(&ctx));
+
+  EXPECT_EQ(1, tap_a.poll_calls());
+  EXPECT_EQ(1, callback_count);
+  EXPECT_EQ(2, tap_b.poll_calls());
+  EXPECT_OK(tap_b.runtime_status());
+
+  auto records_b = table_b.ConsumeRecords();
+  ASSERT_EQ(1U, records_b.size());
+  EXPECT_EQ(2U, records_b[0].records[0]->Size());
 }
 
 }  // namespace stirling

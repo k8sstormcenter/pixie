@@ -85,6 +85,11 @@ class SourceConnector : public NotCopyable {
    */
   Status Stop();
 
+  /**
+   * Returns true if the source connector has been stopped or entered an error state.
+   */
+  bool stopped() const { return state_ == State::kStopped || state_ == State::kErrors; }
+
   const std::string& name() const { return source_name_; }
 
   const ArrayView<DataTableSchema>& table_schemas() const { return table_schemas_; }

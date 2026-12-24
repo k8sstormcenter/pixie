@@ -829,6 +829,17 @@ void DirectQueryServer::SyncInprocChannelMetric() {
       const std::string tp_name = stirling_tp->name();
 
       auto tp_info = options_.tracepoint_manager->GetTracepointByName(tp_name);
+      if (tp_info.has_value() && tp_info->current_state == statuspb::FAILED_STATE &&
+          tp_info->ever_running && tp_info->status.code() == statuspb::INTERNAL) {
+        LOG(WARNING) << absl::Substitute(
+            "direct-query: removing runtime-failed tracepoint '$0' ($1) before re-registration: $2",
+            tp_info->name, tp_info->id.str(), tp_info->status.msg());
+        auto rm_s = options_.tracepoint_manager->RemoveLocalTracepoint(tp_info->id);
+        LOG_IF(WARNING, !rm_s.ok())
+            << absl::Substitute("direct-query: failed to remove tracepoint '$0' ($1): $2",
+                                tp_info->name, tp_info->id.str(), rm_s.msg());
+        tp_info = options_.tracepoint_manager->GetTracepointByName(tp_name);
+      }
       if (!tp_info.has_value() || tp_info->current_state == statuspb::TERMINATED_STATE) {
         const auto tp_id = sole::uuid4();
         std::chrono::seconds ttl(0);

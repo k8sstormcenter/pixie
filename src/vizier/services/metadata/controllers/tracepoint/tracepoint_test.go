@@ -45,9 +45,11 @@ func TestCreateTracepoint(t *testing.T) {
 		name                    string
 		originalTracepoint      *logicalpb.TracepointDeployment
 		originalTracepointState statuspb.LifeCycleState
+		originalAgentStates     []*storepb.AgentTracepointStatus
 		newTracepoint           *logicalpb.TracepointDeployment
 		expectError             bool
 		expectOldUpdated        bool
+		expectOldTerminated     bool
 		expectTTLUpdateOnly     bool
 	}{
 		{
@@ -216,6 +218,95 @@ func TestCreateTracepoint(t *testing.T) {
 			},
 			expectError: false,
 		},
+		{
+			name:                    "existing tracepoint, match, runtime exception re-creates",
+			originalTracepointState: statuspb.RUNNING_STATE,
+			originalTracepoint: &logicalpb.TracepointDeployment{
+				Programs: []*logicalpb.TracepointDeployment_TracepointProgram{
+					{
+						TableName: "table1",
+						Spec: &logicalpb.TracepointSpec{
+							Outputs: []*logicalpb.Output{
+								{
+									Name:   "table1",
+									Fields: []string{"abc", "def"},
+								},
+							},
+						},
+					},
+				},
+			},
+			originalAgentStates: []*storepb.AgentTracepointStatus{
+				{
+					State: statuspb.FAILED_STATE,
+					Status: &statuspb.Status{
+						ErrCode: statuspb.INTERNAL,
+						Msg:     "DynamicBPFTraceConnector [dt] runtime exception: map error",
+					},
+				},
+			},
+			newTracepoint: &logicalpb.TracepointDeployment{
+				Programs: []*logicalpb.TracepointDeployment_TracepointProgram{
+					{
+						TableName: "table1",
+						Spec: &logicalpb.TracepointSpec{
+							Outputs: []*logicalpb.Output{
+								{
+									Name:   "table1",
+									Fields: []string{"abc", "def"},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectOldUpdated:    true,
+			expectOldTerminated: true,
+		},
+		{
+			name:                    "existing tracepoint, match, compile error does not re-create",
+			originalTracepointState: statuspb.RUNNING_STATE,
+			originalTracepoint: &logicalpb.TracepointDeployment{
+				Programs: []*logicalpb.TracepointDeployment_TracepointProgram{
+					{
+						TableName: "table1",
+						Spec: &logicalpb.TracepointSpec{
+							Outputs: []*logicalpb.Output{
+								{
+									Name:   "table1",
+									Fields: []string{"abc", "def"},
+								},
+							},
+						},
+					},
+				},
+			},
+			originalAgentStates: []*storepb.AgentTracepointStatus{
+				{
+					State: statuspb.FAILED_STATE,
+					Status: &statuspb.Status{
+						ErrCode: statuspb.INTERNAL,
+						Msg:     "BPF compile error",
+					},
+				},
+			},
+			newTracepoint: &logicalpb.TracepointDeployment{
+				Programs: []*logicalpb.TracepointDeployment_TracepointProgram{
+					{
+						TableName: "table1",
+						Spec: &logicalpb.TracepointSpec{
+							Outputs: []*logicalpb.Output{
+								{
+									Name:   "table1",
+									Fields: []string{"abc", "def"},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectTTLUpdateOnly: true,
+		},
 	}
 
 	for _, test := range tests {
@@ -246,10 +337,41 @@ func TestCreateTracepoint(t *testing.T) {
 					}, nil)
 			}
 
+			mockAgtMgr := mock_agent.NewMockManager(ctrl)
+
 			if test.expectTTLUpdateOnly {
 				mockTracepointStore.
 					EXPECT().
+					GetTracepointStates(origID).
+					Return(test.originalAgentStates, nil)
+				mockTracepointStore.
+					EXPECT().
 					SetTracepointTTL(origID, time.Second*5)
+			}
+
+			if test.expectOldTerminated {
+				mockTracepointStore.
+					EXPECT().
+					GetTracepointStates(origID).
+					Return(test.originalAgentStates, nil)
+				mockTracepointStore.
+					EXPECT().
+					GetTracepoint(origID).
+					Return(&storepb.TracepointInfo{
+						ExpectedState: test.originalTracepointState,
+						Tracepoint:    test.originalTracepoint,
+					}, nil)
+				mockTracepointStore.
+					EXPECT().
+					UpsertTracepoint(origID, gomock.Any()).
+					DoAndReturn(func(id uuid.UUID, tpInfo *storepb.TracepointInfo) error {
+						assert.Equal(t, statuspb.TERMINATED_STATE, tpInfo.ExpectedState)
+						return nil
+					})
+				mockAgtMgr.
+					EXPECT().
+					MessageActiveAgents(gomock.Any()).
+					Return(nil)
 			}
 
 			if test.expectOldUpdated {
@@ -293,7 +415,6 @@ func TestCreateTracepoint(t *testing.T) {
 					})
 			}
 
-			mockAgtMgr := mock_agent.NewMockManager(ctrl)
 			tracepointMgr := tracepoint.NewManager(mockTracepointStore, mockAgtMgr, 5*time.Second)
 			defer tracepointMgr.Close()
 

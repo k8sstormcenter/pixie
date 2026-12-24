@@ -501,12 +501,13 @@ func Test_Server_RegisterTracepoint_Exists(t *testing.T) {
 
 func Test_Server_GetTracepointInfo(t *testing.T) {
 	tests := []struct {
-		name             string
-		expectedState    statuspb.LifeCycleState
-		expectedStatus   *statuspb.Status
-		agentStates      []*storepb.AgentTracepointStatus
-		tracepointExists bool
-		expectAll        bool
+		name                string
+		expectedState       statuspb.LifeCycleState
+		expectedEverRunning bool
+		expectedStatus      *statuspb.Status
+		agentStates         []*storepb.AgentTracepointStatus
+		tracepointExists    bool
+		expectAll           bool
 	}{
 		{
 			name:           "healthy tracepoint",
@@ -605,6 +606,75 @@ func Test_Server_GetTracepointInfo(t *testing.T) {
 			tracepointExists: true,
 			expectAll:        true,
 		},
+		{
+			name:           "partial running with failed precondition stays running",
+			expectedState:  statuspb.RUNNING_STATE,
+			expectedStatus: nil,
+			agentStates: []*storepb.AgentTracepointStatus{
+				{
+					State: statuspb.RUNNING_STATE,
+				},
+				{
+					State: statuspb.RUNNING_STATE,
+				},
+				{
+					State: statuspb.FAILED_STATE,
+					Status: &statuspb.Status{
+						ErrCode: statuspb.FAILED_PRECONDITION,
+						Msg:     "target binary not found on node",
+					},
+				},
+			},
+			tracepointExists: true,
+		},
+		{
+			name:                "partial running with internal failure after running reports ever_running",
+			expectedState:       statuspb.FAILED_STATE,
+			expectedEverRunning: true,
+			expectedStatus: &statuspb.Status{
+				ErrCode: statuspb.INTERNAL,
+				Msg:     "Dynamic BPFTrace tap 'dt' runtime failure: map error",
+			},
+			agentStates: []*storepb.AgentTracepointStatus{
+				{
+					State:       statuspb.RUNNING_STATE,
+					EverRunning: true,
+				},
+				{
+					State:       statuspb.RUNNING_STATE,
+					EverRunning: true,
+				},
+				{
+					State:       statuspb.FAILED_STATE,
+					EverRunning: true,
+					Status: &statuspb.Status{
+						ErrCode: statuspb.INTERNAL,
+						Msg:     "Dynamic BPFTrace tap 'dt' runtime failure: map error",
+					},
+				},
+			},
+			tracepointExists: true,
+		},
+		{
+			name:                "compile failure never running reports ever_running false",
+			expectedState:       statuspb.FAILED_STATE,
+			expectedEverRunning: false,
+			expectedStatus: &statuspb.Status{
+				ErrCode: statuspb.INTERNAL,
+				Msg:     "BPF compile error",
+			},
+			agentStates: []*storepb.AgentTracepointStatus{
+				{
+					State:       statuspb.FAILED_STATE,
+					EverRunning: false,
+					Status: &statuspb.Status{
+						ErrCode: statuspb.INTERNAL,
+						Msg:     "BPF compile error",
+					},
+				},
+			},
+			tracepointExists: true,
+		},
 	}
 
 	for _, test := range tests {
@@ -674,6 +744,7 @@ func Test_Server_GetTracepointInfo(t *testing.T) {
 			assert.Equal(t, 1, len(resp.Tracepoints))
 			assert.Equal(t, utils.ProtoFromUUID(tID), resp.Tracepoints[0].ID)
 			assert.Equal(t, test.expectedState, resp.Tracepoints[0].State)
+			assert.Equal(t, test.expectedEverRunning, resp.Tracepoints[0].EverRunning)
 			var status *statuspb.Status
 			if len(resp.Tracepoints[0].Statuses) > 0 {
 				status = resp.Tracepoints[0].Statuses[0]
@@ -685,6 +756,114 @@ func Test_Server_GetTracepointInfo(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_Server_GetTracepointInfo_PerAgentStatuses(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockAgtMgr := mock_agent.NewMockManager(ctrl)
+	mockTracepointStore := mock_tracepoint.NewMockStore(ctrl)
+
+	tracepointMgr := tracepoint.NewManager(mockTracepointStore, mockAgtMgr, 5*time.Second)
+
+	tID := uuid.Must(uuid.NewV4())
+	agt1 := uuid.Must(uuid.NewV4())
+	agt2 := uuid.Must(uuid.NewV4())
+	agt3 := uuid.Must(uuid.NewV4())
+
+	mockAgtMgr.
+		EXPECT().
+		GetActiveAgents().
+		Return([]*agentpb.Agent{
+			{
+				Info: &agentpb.AgentInfo{
+					AgentID:  utils.ProtoFromUUID(agt1),
+					HostInfo: &agentpb.HostInfo{Hostname: "node-1"},
+				},
+			},
+			{
+				Info: &agentpb.AgentInfo{
+					AgentID:  utils.ProtoFromUUID(agt2),
+					HostInfo: &agentpb.HostInfo{Hostname: "node-2"},
+				},
+			},
+			{
+				Info: &agentpb.AgentInfo{
+					AgentID:  utils.ProtoFromUUID(agt3),
+					HostInfo: &agentpb.HostInfo{Hostname: "node-3"},
+				},
+			},
+		}, nil)
+
+	mockTracepointStore.
+		EXPECT().
+		GetTracepoints().
+		Return([]*storepb.TracepointInfo{{
+			ID:            utils.ProtoFromUUID(tID),
+			Name:          "dt_trace",
+			Tracepoint:    &logicalpb.TracepointDeployment{Programs: []*logicalpb.TracepointDeployment_TracepointProgram{{TableName: "tbl"}}},
+			ExpectedState: statuspb.RUNNING_STATE,
+		}}, nil)
+
+	// Return agents unsorted to verify deterministic sorting by hostname.
+	mockTracepointStore.
+		EXPECT().
+		GetTracepointStates(tID).
+		Return([]*storepb.AgentTracepointStatus{
+			{
+				AgentID:     utils.ProtoFromUUID(agt3),
+				State:       statuspb.RUNNING_STATE,
+				EverRunning: true,
+				EventsLost:  0,
+			},
+			{
+				AgentID:     utils.ProtoFromUUID(agt2),
+				State:       statuspb.FAILED_STATE,
+				EverRunning: true,
+				Status: &statuspb.Status{
+					ErrCode: statuspb.INTERNAL,
+					Msg:     "runtime error",
+				},
+				EventsLost: 85902,
+			},
+			{
+				AgentID:     utils.ProtoFromUUID(agt1),
+				State:       statuspb.RUNNING_STATE,
+				EverRunning: true,
+				EventsLost:  0,
+			},
+		}, nil)
+
+	env, err := metadataenv.New("vizier")
+	require.NoError(t, err)
+
+	s := controllers.NewServer(env, nil, nil, mockAgtMgr, tracepointMgr)
+	resp, err := s.GetTracepointInfo(context.Background(), &metadatapb.GetTracepointInfoRequest{})
+	require.NoError(t, err)
+	require.Len(t, resp.Tracepoints, 1)
+
+	tp := resp.Tracepoints[0]
+	assert.Equal(t, uint64(85902), tp.EventsLost)
+	assert.Equal(t, statuspb.FAILED_STATE, tp.State)
+	assert.True(t, tp.EverRunning)
+	require.Len(t, tp.AgentStatuses, 3)
+
+	assert.Equal(t, "node-1", tp.AgentStatuses[0].Hostname)
+	assert.Equal(t, utils.ProtoFromUUID(agt1), tp.AgentStatuses[0].AgentID)
+	assert.Equal(t, statuspb.RUNNING_STATE, tp.AgentStatuses[0].State)
+	assert.Equal(t, uint64(0), tp.AgentStatuses[0].EventsLost)
+
+	assert.Equal(t, "node-2", tp.AgentStatuses[1].Hostname)
+	assert.Equal(t, utils.ProtoFromUUID(agt2), tp.AgentStatuses[1].AgentID)
+	assert.Equal(t, statuspb.FAILED_STATE, tp.AgentStatuses[1].State)
+	assert.True(t, tp.AgentStatuses[1].EverRunning)
+	assert.Equal(t, "runtime error", tp.AgentStatuses[1].Status.Msg)
+	assert.Equal(t, uint64(85902), tp.AgentStatuses[1].EventsLost)
+
+	assert.Equal(t, "node-3", tp.AgentStatuses[2].Hostname)
+	assert.Equal(t, utils.ProtoFromUUID(agt3), tp.AgentStatuses[2].AgentID)
+	assert.Equal(t, statuspb.RUNNING_STATE, tp.AgentStatuses[2].State)
+	assert.Equal(t, uint64(0), tp.AgentStatuses[2].EventsLost)
 }
 
 func Test_Server_RemoveTracepoint(t *testing.T) {

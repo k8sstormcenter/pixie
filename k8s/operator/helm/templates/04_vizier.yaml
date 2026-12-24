@@ -33,8 +33,63 @@ spec:
   {{- if .Values.dataAccess }}
   dataAccess: {{ .Values.dataAccess }}
   {{- end }}
-  {{- if .Values.patches }}
-  patches: {{ .Values.patches | toYaml | nindent 4 }}
+  {{- $wp := index .Values "workloadProfiles" | default dict -}}
+  {{- $wpFlag := true -}}
+  {{- if hasKey $wp "enabled" -}}
+  {{- $wpFlag = index $wp "enabled" -}}
+  {{- end -}}
+  {{- $wpGroup := index $wp "group" | default "" -}}
+  {{- $wpEnabled := and $wpFlag (ne $wpGroup "") -}}
+  {{- $wpVersion := index $wp "version" | default "v1beta1" -}}
+  {{- $wpResource := index $wp "resource" | default "runtimeprofiles" -}}
+  {{- $mergedPatches := dict -}}
+  {{- if .Values.patches -}}
+  {{- range $k, $v := .Values.patches -}}
+  {{- $_ := set $mergedPatches $k $v -}}
+  {{- end -}}
+  {{- end -}}
+  {{- if $wpEnabled -}}
+  {{- $defaults := list (dict "name" "PL_WORKLOAD_PROFILE_GROUP" "value" $wpGroup) (dict "name" "PL_WORKLOAD_PROFILE_VERSION" "value" $wpVersion) (dict "name" "PL_WORKLOAD_PROFILE_RESOURCE" "value" $wpResource) -}}
+  {{- if or (not (hasKey $mergedPatches "vizier-metadata")) (not (index $mergedPatches "vizier-metadata")) -}}
+  {{- $patchObj := dict "spec" (dict "template" (dict "spec" (dict "containers" (list (dict "name" "app" "env" $defaults))))) -}}
+  {{- $_ := set $mergedPatches "vizier-metadata" (mustToJson $patchObj) -}}
+  {{- else -}}
+  {{- $patchObj := index $mergedPatches "vizier-metadata" | mustFromJson -}}
+  {{- $spec := index $patchObj "spec" | default dict -}}
+  {{- $tmpl := index $spec "template" | default dict -}}
+  {{- $podSpec := index $tmpl "spec" | default dict -}}
+  {{- $containers := index $podSpec "containers" | default list -}}
+  {{- $found := false -}}
+  {{- $newContainers := list -}}
+  {{- range $c := $containers -}}
+  {{- if eq (index $c "name") "app" -}}
+  {{- $found = true -}}
+  {{- $env := index $c "env" | default list -}}
+  {{- $existing := dict -}}
+  {{- range $e := $env -}}
+  {{- $_ := set $existing (index $e "name") true -}}
+  {{- end -}}
+  {{- range $d := $defaults -}}
+  {{- if not (hasKey $existing (index $d "name")) -}}
+  {{- $env = append $env $d -}}
+  {{- end -}}
+  {{- end -}}
+  {{- $_ := set $c "env" $env -}}
+  {{- end -}}
+  {{- $newContainers = append $newContainers $c -}}
+  {{- end -}}
+  {{- if not $found -}}
+  {{- $newContainers = append $newContainers (dict "name" "app" "env" $defaults) -}}
+  {{- end -}}
+  {{- $_ := set $podSpec "containers" $newContainers -}}
+  {{- $_ := set $tmpl "spec" $podSpec -}}
+  {{- $_ := set $spec "template" $tmpl -}}
+  {{- $_ := set $patchObj "spec" $spec -}}
+  {{- $_ := set $mergedPatches "vizier-metadata" (mustToJson $patchObj) -}}
+  {{- end -}}
+  {{- end -}}
+  {{- if $mergedPatches }}
+  patches: {{ $mergedPatches | toYaml | nindent 4 }}
   {{- end }}
   {{- if ((.Values.global).images).registry }}
   registry: {{ .Values.global.images.registry }}
@@ -98,3 +153,42 @@ spec:
       {{- end }}
     {{- end }}
   {{- end }}
+{{- $wp := index .Values "workloadProfiles" | default dict -}}
+{{- $wpFlag := true -}}
+{{- if hasKey $wp "enabled" -}}
+{{- $wpFlag = index $wp "enabled" -}}
+{{- end -}}
+{{- $wpGroup := index $wp "group" | default "" -}}
+{{- $wpEnabled := and $wpFlag (ne $wpGroup "") -}}
+{{- if $wpEnabled }}
+{{- $wpResource := index $wp "resource" | default "runtimeprofiles" }}
+{{- $wpExtraResources := index $wp "extraResources" | default list }}
+{{- $wpExtraRules := index $wp "extraRules" | default list }}
+{{- $wpResources := concat (list $wpResource) $wpExtraResources }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pl-vizier-metadata-workload-profile-reader
+rules:
+- apiGroups: [{{ $wpGroup | quote }}]
+  resources:
+    {{- toYaml $wpResources | nindent 4 }}
+  verbs: ["get", "list", "watch"]
+{{- if $wpExtraRules }}
+{{- toYaml $wpExtraRules | nindent 0 }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pl-vizier-metadata-workload-profile-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pl-vizier-metadata-workload-profile-reader
+subjects:
+- kind: ServiceAccount
+  name: metadata-service-account
+  namespace: {{ .Release.Namespace }}
+{{- end }}

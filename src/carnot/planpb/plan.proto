@@ -286,6 +286,9 @@ message LimitOperator {
   // List of node_ids corresponding to Memory/GRPC Sources that can be aborted
   // after this limit has processed all its rows.
   repeated uint64 abortable_srcs = 3;
+  // True when this limit was injected or clamped to enforce max_output_rows_per_table
+  // at a result sink, rather than representing an explicit user limit within the cap.
+  bool is_sink_truncation_limit = 4;
 }
 
 // Union merges multiple inputs into a single output result.

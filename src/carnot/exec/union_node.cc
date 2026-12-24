@@ -164,6 +164,9 @@ Status UnionNode::FlushBatch(ExecState* exec_state) {
   bool eos = InputsComplete();
   PX_ASSIGN_OR_RETURN(auto rb, RowBatch::FromColumnBuilders(*output_descriptor_, /*eow*/ eos,
                                                             /*eos*/ eos, &column_builders_));
+  if (eos) {
+    rb->set_truncated(saw_upstream_truncated_);
+  }
   PX_RETURN_IF_ERROR(InitializeColumnBuilders());
   last_data_flush_time_ = std::chrono::system_clock::now();
   return SendRowBatchToChildren(exec_state, *rb);
@@ -275,13 +278,18 @@ Status UnionNode::ConsumeNextUnordered(ExecState* exec_state, const RowBatch& rb
     PX_RETURN_IF_ERROR(output_rb.AddColumn(GetInputColumn(rb, parent_index, i)));
   }
 
-  output_rb.set_eow(InputsComplete());
-  output_rb.set_eos(InputsComplete());
+  bool eos = InputsComplete();
+  output_rb.set_eow(eos);
+  output_rb.set_eos(eos);
+  output_rb.set_truncated(rb.truncated() || (eos && saw_upstream_truncated_));
   PX_RETURN_IF_ERROR(SendRowBatchToChildren(exec_state, output_rb));
   return Status::OK();
 }
 
 Status UnionNode::ConsumeNextImpl(ExecState* exec_state, const RowBatch& rb, size_t parent_index) {
+  if (rb.truncated()) {
+    saw_upstream_truncated_ = true;
+  }
   if (plan_node_->order_by_time()) {
     return ConsumeNextOrdered(exec_state, rb, parent_index);
   }

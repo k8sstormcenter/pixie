@@ -133,6 +133,12 @@ class K8sMetadataState : NotCopyable {
 
   const std::vector<CIDRBlock>& pod_cidrs() const { return pod_cidrs_; }
 
+  void set_control_plane_cidrs(std::vector<CIDRBlock> cidrs) {
+    control_plane_cidrs_ = std::move(cidrs);
+  }
+
+  const std::vector<CIDRBlock>& control_plane_cidrs() const { return control_plane_cidrs_; }
+
   const PodsByNameMap& pods_by_name() const { return pods_by_name_; }
 
   /**
@@ -287,6 +293,9 @@ class K8sMetadataState : NotCopyable {
 
   // The CIDRs used for pods inside the cluster.
   std::vector<CIDRBlock> pod_cidrs_;
+
+  // Control-plane IPs (as /32 or /128 CIDR blocks) exempted from in-cluster client suppression.
+  std::vector<CIDRBlock> control_plane_cidrs_;
 
   // This stores K8s native objects (services, pods, etc).
   absl::flat_hash_map<UID, K8sMetadataObjectUPtr> k8s_objects_by_id_;

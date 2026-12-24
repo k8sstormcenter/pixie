@@ -246,6 +246,12 @@ class BCCWrapper {
    */
   virtual void Close() = 0;
 
+  /**
+   * Closes all attached probes and perf buffers and resets the underlying BPF state in-place so
+   * InitBPFProgram() can be retried without invalidating pointers to this wrapper.
+   */
+  virtual void Reset() { Close(); }
+
   // These are static counters of attached/open probes across all instances.
   // It is meant for verification that we have cleaned-up all resources in tests.
   static size_t num_attached_probes() { return num_attached_kprobes_ + num_attached_uprobes_; }
@@ -282,7 +288,7 @@ class BCCWrapperImpl : public BCCWrapper {
     Close();
   }
 
-  StatusOr<ebpf::BPF*> BPF() override { return &bpf_; }
+  StatusOr<ebpf::BPF*> BPF() override { return bpf_.get(); }
   StatusOr<BPFRecorder*> GetBPFRecorder() const override { return error::Internal("Wrong impl."); }
   StatusOr<BPFReplayer*> GetBPFReplayer() const override { return error::Internal("Wrong impl."); }
   bool IsRecording() const override { return false; }
@@ -307,12 +313,13 @@ class BCCWrapperImpl : public BCCWrapper {
   Status AttachPerfEvents(const ArrayView<PerfEventSpec>& perf_events) override;
   Status PopulateBPFPerfArray(const std::string& table_name, const uint32_t type,
                               const uint64_t config) override {
-    PX_RETURN_IF_ERROR(bpf_.open_perf_event(table_name, type, config));
+    PX_RETURN_IF_ERROR(bpf_->open_perf_event(table_name, type, config));
     return Status::OK();
   }
   void PollPerfBuffers(const int timeout_ms = 0) override;
   Status PollPerfBuffer(const std::string& name, const int timeout_ms = 0) override;
   void Close() override;
+  void Reset() override;
 
   Status ClosePerfBuffer(const PerfBufferSpec& perf_buffer) override;
 
@@ -362,7 +369,8 @@ class BCCWrapperImpl : public BCCWrapper {
   //   DEBUG_BPF_REGISTER_STATE = 0x10,
   //   DEBUG_BTF = 0x20,
  protected:
-  ebpf::BPF bpf_{0, nullptr, /*rw_engine_enabled=*/false};
+  std::unique_ptr<ebpf::BPF> bpf_ =
+      std::make_unique<ebpf::BPF>(0, nullptr, /*rw_engine_enabled=*/false);
 };
 
 class RecordingBCCWrapperImpl : public BCCWrapperImpl {

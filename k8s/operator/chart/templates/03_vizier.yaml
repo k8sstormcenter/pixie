@@ -36,9 +36,10 @@ spec:
   {{- if .Values.dataAccess }}
   dataAccess: {{ .Values.dataAccess | quote }}
   {{- end }}
-  {{- if .Values.patches }}
+  {{- $mergedPatches := include "pixie-operator.mergedPatches" . }}
+  {{- if $mergedPatches }}
   patches:
-    {{- toYaml .Values.patches | nindent 4 }}
+    {{- $mergedPatches | nindent 4 }}
   {{- end }}
   {{- if ((.Values.global).images).registry }}
   registry: {{ .Values.global.images.registry | quote }}

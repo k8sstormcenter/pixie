@@ -18,6 +18,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_set>
 
 #include "src/carnot/carnot.h"
 #include "src/carnot/carnotpb/carnot.grpc.pb.h"
@@ -360,7 +361,40 @@ Status CarnotImpl::ExecutePlan(const planpb::Plan& logical_plan, const sole::uui
             auto exec_graph = exec::ExecutionGraph();
             PX_RETURN_IF_ERROR(exec_graph.Init(schema.get(), plan_state.get(), exec_state.get(), pf,
                                                /* collect_exec_node_stats */ analyze));
-            PX_RETURN_IF_ERROR(exec_graph.Execute());
+            auto exec_status = exec_graph.Execute();
+            if (!exec_status.ok()) {
+              if (exec_status.code() == statuspb::RESOURCE_UNAVAILABLE &&
+                  logical_plan.incoming_agent_ids_size() > 0 &&
+                  exec_state->grpc_router() != nullptr) {
+                std::unordered_set<std::string> reported_agents;
+                auto stats_or = exec_state->grpc_router()->GetIncomingWorkerExecStats(query_id);
+                if (stats_or.ok()) {
+                  for (const auto& agent_stats : stats_or.ValueOrDie()) {
+                    auto agent_uuid = ParseUUID(agent_stats.agent_id());
+                    if (agent_uuid.ok()) {
+                      reported_agents.insert(agent_uuid.ValueOrDie().str());
+                    }
+                  }
+                }
+                std::vector<std::string> unreported_agents;
+                for (const auto& id : logical_plan.incoming_agent_ids()) {
+                  auto agent_uuid = ParseUUID(id);
+                  if (!agent_uuid.ok()) {
+                    continue;
+                  }
+                  std::string id_str = agent_uuid.ValueOrDie().str();
+                  if (reported_agents.find(id_str) == reported_agents.end()) {
+                    unreported_agents.push_back(id_str);
+                  }
+                }
+                if (!unreported_agents.empty()) {
+                  return error::ResourceUnavailable("$0, unreported_agent_ids=[$1]",
+                                                    exec_status.msg(),
+                                                    absl::StrJoin(unreported_agents, ", "));
+                }
+              }
+              return exec_status;
+            }
 
             // We must get this while exec_graph is alive. ExecutionGraph destructor calls
             // GRPCRouter::DeleteQuery() which would delete this data.
@@ -380,7 +414,8 @@ Status CarnotImpl::ExecutePlan(const planpb::Plan& logical_plan, const sole::uui
                 int64_t total_time_ns = stats->TotalExecTime();
                 int64_t self_time_ns = stats->SelfExecTime();
                 LOG(INFO) << absl::Substitute(
-                    "self_time:$1\ttotal_time: $2\tbytes_input: $3\tbytes_output: $4\trows_input: $5\trows_output: $6\tnode_id:$0",
+                    "self_time:$1\ttotal_time: $2\tbytes_input: $3\tbytes_output: $4\trows_input: "
+                    "$5\trows_output: $6\tnode_id:$0",
                     node_name, PrettyDuration(self_time_ns), PrettyDuration(total_time_ns),
                     stats->bytes_input, stats->bytes_output, stats->rows_input, stats->rows_output);
 

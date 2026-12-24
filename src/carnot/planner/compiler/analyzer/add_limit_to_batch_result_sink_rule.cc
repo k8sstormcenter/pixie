@@ -58,6 +58,7 @@ StatusOr<bool> AddLimitToBatchResultSinkRule::Apply(IRNode* ir_node) {
     DCHECK(limit->limit_value_set());
     if (limit->limit_value() > compiler_state_->max_output_rows_per_table()) {
       limit->SetLimitValue(compiler_state_->max_output_rows_per_table());
+      limit->set_sink_truncation_limit(true);
       return true;
     }
     return false;
@@ -66,6 +67,7 @@ StatusOr<bool> AddLimitToBatchResultSinkRule::Apply(IRNode* ir_node) {
   PX_ASSIGN_OR_RETURN(auto limit,
                       mem_sink->graph()->CreateNode<LimitIR>(
                           mem_sink->ast(), parent, compiler_state_->max_output_rows_per_table()));
+  limit->set_sink_truncation_limit(true);
   PX_RETURN_IF_ERROR(mem_sink->ReplaceParent(parent, limit));
   return true;
 }

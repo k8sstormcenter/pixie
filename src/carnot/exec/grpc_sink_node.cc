@@ -299,6 +299,7 @@ Status GRPCSinkNode::SplitAndSendBatch(ExecState* exec_state, const RowBatch& rb
                       rb.Slice(batch_idx, rb.num_rows() - batch_idx));
   output_rb->set_eos(rb.eos());
   output_rb->set_eow(rb.eow());
+  output_rb->set_truncated(rb.truncated());
   return ConsumeNextImplNoSplit(exec_state, *output_rb, parent_idx);
 }
 

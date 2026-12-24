@@ -22,6 +22,7 @@
 
 #include <magic_enum/magic_enum.hpp>
 
+#include "src/common/metrics/metrics.h"
 #include "src/stirling/core/source_connector.h"
 
 namespace px {
@@ -88,6 +89,18 @@ Status SourceConnector::Stop() {
     state_ = State::kErrors;
   }
   return s;
+}
+
+void SourceConnector::RecordPerfBufferEventsLost(std::string_view connector_name,
+                                                 std::string_view buffer_name, uint64_t lost) {
+  if (lost == 0) {
+    return;
+  }
+  perf_buffer_events_lost_->fetch_add(lost, std::memory_order_relaxed);
+  BuildCounterFamily("stirling_perf_buffer_events_lost_total",
+                     "Total number of BPF perf ring buffer events lost")
+      .Add({{"connector", std::string(connector_name)}, {"buffer", std::string(buffer_name)}})
+      .Increment(static_cast<double>(lost));
 }
 
 }  // namespace stirling

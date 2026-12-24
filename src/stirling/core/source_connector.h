@@ -18,8 +18,11 @@
 
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -85,6 +88,11 @@ class SourceConnector : public NotCopyable {
    */
   Status Stop();
 
+  /**
+   * Returns true if the source connector has been stopped or entered an error state.
+   */
+  bool stopped() const { return state_ == State::kStopped || state_ == State::kErrors; }
+
   const std::string& name() const { return source_name_; }
 
   const ArrayView<DataTableSchema>& table_schemas() const { return table_schemas_; }
@@ -130,6 +138,31 @@ class SourceConnector : public NotCopyable {
     data_tables_ = std::move(data_tables);
   }
 
+  using RuntimeFailureCallback = std::function<void(const Status&)>;
+  void set_runtime_failure_callback(RuntimeFailureCallback cb) {
+    on_runtime_failure_ = std::move(cb);
+  }
+  void NotifyRuntimeFailure(const Status& err) {
+    if (on_runtime_failure_ != nullptr && !notified_runtime_failure_.exchange(true)) {
+      on_runtime_failure_(err);
+    }
+  }
+
+  /**
+   * Records lost BPF perf ring buffer events on both this connector's atomic counter
+   * and the shared stirling_perf_buffer_events_lost_total Prometheus counter family.
+   */
+  void RecordPerfBufferEventsLost(std::string_view connector_name, std::string_view buffer_name,
+                                  uint64_t lost);
+
+  uint64_t perf_buffer_events_lost() const {
+    return perf_buffer_events_lost_->load(std::memory_order_relaxed);
+  }
+
+  std::shared_ptr<std::atomic<uint64_t>> perf_buffer_events_lost_ptr() const {
+    return perf_buffer_events_lost_;
+  }
+
  protected:
   explicit SourceConnector(std::string_view source_name,
                            const ArrayView<DataTableSchema>& table_schemas)
@@ -173,6 +206,11 @@ class SourceConnector : public NotCopyable {
 
   const std::string source_name_;
   const ArrayView<DataTableSchema> table_schemas_;
+
+  RuntimeFailureCallback on_runtime_failure_;
+  std::atomic<bool> notified_runtime_failure_{false};
+  std::shared_ptr<std::atomic<uint64_t>> perf_buffer_events_lost_ =
+      std::make_shared<std::atomic<uint64_t>>(0);
 };
 
 class BCCSourceConnector : public SourceConnector {

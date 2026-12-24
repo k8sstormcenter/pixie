@@ -162,6 +162,7 @@ Status RowBatch::ToProto(table_store::schemapb::RowBatchData* proto) const {
   proto->set_num_rows(num_rows_);
   proto->set_eow(eow_);
   proto->set_eos(eos_);
+  proto->set_truncated(truncated_);
 
   for (auto col_idx = 0; col_idx < num_columns(); ++col_idx) {
     auto input_col = ColumnAt(col_idx).get();
@@ -215,6 +216,7 @@ StatusOr<std::unique_ptr<RowBatch>> RowBatch::FromProto(
   std::unique_ptr<RowBatch> output_rb = std::make_unique<RowBatch>(desc, proto.num_rows());
   output_rb->set_eow(proto.eow());
   output_rb->set_eos(proto.eos());
+  output_rb->set_truncated(proto.truncated());
 
   for (auto i = 0; i < proto.cols_size(); ++i) {
     PX_RETURN_IF_ERROR(output_rb->AddColumn(data_columns[i]));

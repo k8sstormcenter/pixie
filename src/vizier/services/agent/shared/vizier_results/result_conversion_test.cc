@@ -83,6 +83,7 @@ TEST(ExecuteScriptResponseFromChunk, CopiesRowBatchScalarFields) {
   rb->set_num_rows(3);
   rb->set_eow(true);
   rb->set_eos(true);
+  rb->set_truncated(true);
 
   const auto resp = ExecuteScriptResponseFromChunk(chunk, kQueryID);
   ASSERT_TRUE(resp.has_value());
@@ -91,6 +92,7 @@ TEST(ExecuteScriptResponseFromChunk, CopiesRowBatchScalarFields) {
   EXPECT_EQ(3, batch.num_rows());
   EXPECT_TRUE(batch.eow());
   EXPECT_TRUE(batch.eos());
+  EXPECT_TRUE(batch.truncated());
 }
 
 TEST(ExecuteScriptResponseFromChunk, CopiesEveryColumnType) {

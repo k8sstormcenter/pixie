@@ -61,10 +61,14 @@ Status MapNode::CloseImpl(ExecState* exec_state) {
   return Status::OK();
 }
 Status MapNode::ConsumeNextImpl(ExecState* exec_state, const RowBatch& rb, size_t) {
+  if (rb.truncated()) {
+    saw_upstream_truncated_ = true;
+  }
   RowBatch output_rb(*output_descriptor_, rb.num_rows());
   PX_RETURN_IF_ERROR(evaluator_->Evaluate(exec_state, rb, &output_rb));
   output_rb.set_eow(rb.eow());
   output_rb.set_eos(rb.eos());
+  output_rb.set_truncated(rb.truncated() || (output_rb.eos() && saw_upstream_truncated_));
   PX_RETURN_IF_ERROR(SendRowBatchToChildren(exec_state, output_rb));
   return Status::OK();
 }

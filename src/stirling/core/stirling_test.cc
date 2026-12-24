@@ -20,6 +20,7 @@
 #include <ctime>
 #include <functional>
 #include <iomanip>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -29,6 +30,7 @@
 
 #include "src/common/base/base.h"
 #include "src/common/base/hash_utils.h"
+#include "src/common/metrics/metrics.h"
 #include "src/common/testing/testing.h"
 #include "src/stirling/core/info_class_manager.h"
 #include "src/stirling/core/source_registry.h"
@@ -418,6 +420,166 @@ TEST_F(StirlingTest, immediate_stop_and_destroy_drains_dynamic_trace_threads) {
       ASSERT_OK(stirling->RemoveTracepoint(trace_id));
     }
   }
+}
+
+class ThrowingSourceConnector : public SourceConnector {
+ public:
+  static constexpr std::string_view kName = "throwing_test_source";
+  static constexpr auto kSamplingPeriod = std::chrono::milliseconds{10};
+  static constexpr auto kPushPeriod = std::chrono::milliseconds{10};
+  static constexpr DataElement kElements[] = {
+      {"time_", "Timestamp", types::DataType::TIME64NS, types::SemanticType::ST_NONE,
+       types::PatternType::METRIC_COUNTER},
+      {"val", "Value", types::DataType::INT64, types::SemanticType::ST_NONE,
+       types::PatternType::GENERAL},
+  };
+  static constexpr auto kTable =
+      DataTableSchema("throwing_test_table", "Table for throwing source test", kElements);
+  static constexpr auto kTables = MakeArray(kTable);
+
+  static std::atomic<int>* throw_count;
+  static std::atomic<int>* stop_count;
+  static std::atomic<int>* failure_cb_count;
+  static statuspb::Code* failure_cb_code;
+
+  static std::unique_ptr<SourceConnector> Create(std::string_view name) {
+    return std::unique_ptr<SourceConnector>(new ThrowingSourceConnector(name));
+  }
+
+ protected:
+  explicit ThrowingSourceConnector(std::string_view name) : SourceConnector(name, kTables) {
+    set_runtime_failure_callback([](const Status& err) {
+      if (failure_cb_count != nullptr) {
+        failure_cb_count->fetch_add(1);
+      }
+      if (failure_cb_code != nullptr) {
+        *failure_cb_code = err.code();
+      }
+    });
+  }
+
+  Status InitImpl() override {
+    sampling_freq_mgr_.set_period(kSamplingPeriod);
+    push_freq_mgr_.set_period(kPushPeriod);
+    return Status::OK();
+  }
+
+  void TransferDataImpl(ConnectorContext* /* ctx */) override {
+    throw_count->fetch_add(1);
+    throw std::runtime_error("boom");
+  }
+
+  Status StopImpl() override {
+    stop_count->fetch_add(1);
+    return Status::OK();
+  }
+};
+
+std::atomic<int>* ThrowingSourceConnector::throw_count = nullptr;
+std::atomic<int>* ThrowingSourceConnector::stop_count = nullptr;
+std::atomic<int>* ThrowingSourceConnector::failure_cb_count = nullptr;
+statuspb::Code* ThrowingSourceConnector::failure_cb_code = nullptr;
+
+TEST(StirlingRunCoreIsolationTest, throwing_source_stopped_once_while_healthy_source_continues) {
+  std::atomic<int> throw_count{0};
+  std::atomic<int> stop_count{0};
+  std::atomic<int> failure_cb_count{0};
+  statuspb::Code failure_cb_code = statuspb::OK;
+  ThrowingSourceConnector::throw_count = &throw_count;
+  ThrowingSourceConnector::stop_count = &stop_count;
+  ThrowingSourceConnector::failure_cb_count = &failure_cb_count;
+  ThrowingSourceConnector::failure_cb_code = &failure_cb_code;
+
+  auto registry = std::make_unique<SourceRegistry>();
+  registry->RegisterOrDie<ThrowingSourceConnector>("throwing_source");
+  registry->RegisterOrDie<SeqGenConnector>("healthy_sequences");
+
+  auto stirling = Stirling::Create(std::move(registry));
+  std::atomic<int> healthy_batches{0};
+  stirling->RegisterDataPushCallback(
+      [&healthy_batches](uint64_t /* table_id */, types::TabletID /* tablet_id */,
+                         std::unique_ptr<ColumnWrapperRecordBatch> /* data */) {
+        healthy_batches.fetch_add(1);
+        return Status::OK();
+      });
+
+  ASSERT_OK(stirling->RunAsThread());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (healthy_batches.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  // Allow multiple 10ms ticks after healthy batches arrive to ensure the throwing source
+  // is not retried.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  stirling->Stop();
+
+  EXPECT_EQ(throw_count.load(), 1);
+  EXPECT_EQ(stop_count.load(), 1);
+  EXPECT_EQ(failure_cb_count.load(), 1);
+  EXPECT_EQ(failure_cb_code, statuspb::INTERNAL);
+  EXPECT_GT(healthy_batches.load(), 0);
+}
+
+class FailingInitSourceConnector : public SourceConnector {
+ public:
+  static constexpr std::string_view kName = "failing_init_test_source";
+  static constexpr auto kTables = MakeArray(SeqGenConnector::kSeq0Table);
+
+  static std::unique_ptr<SourceConnector> Create(std::string_view name) {
+    return std::unique_ptr<SourceConnector>(new FailingInitSourceConnector(name));
+  }
+
+ protected:
+  explicit FailingInitSourceConnector(std::string_view name) : SourceConnector(name, kTables) {}
+  Status InitImpl() override { return error::Internal("simulated init failure"); }
+  void TransferDataImpl(ConnectorContext* /*ctx*/) override {}
+  Status StopImpl() override { return Status::OK(); }
+};
+
+namespace {
+
+std::optional<double> FindMetricValueByConnector(const std::string& metric_name,
+                                                 const std::string& connector_name) {
+  for (const auto& family : GetMetricsRegistry().Collect()) {
+    if (family.name != metric_name) {
+      continue;
+    }
+    for (const auto& metric : family.metric) {
+      for (const auto& label : metric.label) {
+        if (label.name == "connector" && label.value == connector_name) {
+          if (family.type == prometheus::MetricType::Gauge) {
+            return metric.gauge.value;
+          }
+          if (family.type == prometheus::MetricType::Counter) {
+            return metric.counter.value;
+          }
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+TEST(StirlingSourceStatusMetricsTest, records_active_and_failed_connectors) {
+  TestOnlyResetMetricsRegistry();
+
+  auto registry = std::make_unique<SourceRegistry>();
+  registry->RegisterOrDie<SeqGenConnector>("active_source");
+  registry->RegisterOrDie<FailingInitSourceConnector>("failed_source");
+
+  auto stirling = Stirling::Create(std::move(registry));
+  stirling->Stop();
+
+  EXPECT_EQ(FindMetricValueByConnector("stirling_source_connector_status", "active_source"), 1.0);
+  EXPECT_EQ(
+      FindMetricValueByConnector("stirling_source_connector_init_failures_total", "active_source"),
+      0.0);
+  EXPECT_EQ(FindMetricValueByConnector("stirling_source_connector_status", "failed_source"), 0.0);
+  EXPECT_EQ(
+      FindMetricValueByConnector("stirling_source_connector_init_failures_total", "failed_source"),
+      1.0);
 }
 
 }  // namespace stirling

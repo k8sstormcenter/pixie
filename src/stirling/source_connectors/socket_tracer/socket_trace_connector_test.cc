@@ -30,6 +30,7 @@
 #include "src/shared/metadata/metadata.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp"
 
+#include "src/common/metrics/metrics.h"
 #include "src/common/testing/temp_dir.h"
 #include "src/common/testing/testing.h"
 #include "src/stirling/core/connector_context.h"
@@ -38,6 +39,7 @@
 #include "src/stirling/source_connectors/socket_tracer/testing/event_generator.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/socket_trace_connector_friend.h"
 #include "src/stirling/testing/common.h"
+#include "src/stirling/utils/monitor.h"
 
 namespace px {
 namespace stirling {
@@ -1722,6 +1724,239 @@ TEST_F(SocketTraceConnectorTest, InitSpecsGateDisabledGrpcCAndMMap) {
                                        "conn_stats_events", "mmap_events", "go_grpc_events"));
     EXPECT_TRUE(has_mmap_kprobe(SocketTraceConnectorFriend::InitKProbeSpecs()));
   }
+}
+
+TEST_F(SocketTraceConnectorTest, ControlPlaneAndNodeClientRowsAndTraceRoleDistinction) {
+  class ControlPlaneTestContext : public StandaloneContext {
+   public:
+    ControlPlaneTestContext(absl::flat_hash_set<md::UPID> upids,
+                            std::vector<CIDRBlock> cluster_cidrs,
+                            std::vector<CIDRBlock> control_plane_cidrs)
+        : StandaloneContext(std::move(upids)),
+          cluster_cidrs_(std::move(cluster_cidrs)),
+          control_plane_cidrs_(std::move(control_plane_cidrs)) {}
+
+    std::vector<CIDRBlock> GetClusterCIDRs() override { return cluster_cidrs_; }
+    std::vector<CIDRBlock> GetControlPlaneCIDRs() override { return control_plane_cidrs_; }
+
+   private:
+    std::vector<CIDRBlock> cluster_cidrs_;
+    std::vector<CIDRBlock> control_plane_cidrs_;
+  };
+
+  CIDRBlock pod_cidr;
+  CIDRBlock service_cidr;
+  CIDRBlock cp_svc_cidr;
+  CIDRBlock cp_ep_cidr;
+  ASSERT_OK(ParseCIDRBlock("10.42.0.0/16", &pod_cidr));
+  ASSERT_OK(ParseCIDRBlock("10.43.0.0/16", &service_cidr));
+  ASSERT_OK(ParseCIDRBlock("10.43.0.1/32", &cp_svc_cidr));
+  ASSERT_OK(ParseCIDRBlock("172.16.0.10/32", &cp_ep_cidr));
+
+  absl::flat_hash_set<md::UPID> upids = {md::UPID(kASID, kPID, kPIDStartTimeTicks)};
+  ControlPlaneTestContext cp_ctx(upids, {pod_cidr, service_cidr}, {cp_svc_cidr, cp_ep_cidr});
+
+  constexpr std::string_view kResp =
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Length: 2\r\n"
+      "\r\n"
+      "ok";
+
+  auto emit_http_exchange = [&](endpoint_role_t role, std::string_view ip, uint16_t port,
+                                std::string_view path) {
+    struct socket_control_event_t conn = event_gen_.InitConn(role);
+    testing::SetIPv4RemoteAddr(&conn, ip, port);
+    source_->AcceptControlEvent(conn);
+    std::string req = absl::StrCat("GET ", path, " HTTP/1.1\r\nHost: ", ip, "\r\n\r\n");
+    if (role == kRoleClient) {
+      source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolHTTP, kRoleClient>(req));
+      source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP, kRoleClient>(kResp));
+    } else {
+      source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP, kRoleServer>(req));
+      source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolHTTP, kRoleServer>(kResp));
+    }
+    source_->AcceptControlEvent(event_gen_.InitClose());
+  };
+
+  emit_http_exchange(kRoleClient, "10.43.0.1", 443, "/api/v1/svc");
+  emit_http_exchange(kRoleClient, "172.16.0.2", 10250, "/metrics");
+  emit_http_exchange(kRoleClient, "172.16.0.2", 6443, "/api/v1/node");
+  emit_http_exchange(kRoleServer, "10.42.1.5", 6443, "/api/v1/server");
+
+  connector_->TransferData(&cp_ctx);
+
+  std::vector<TaggedRecordBatch> tablets = http_table_->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+  ASSERT_THAT(records, RecordBatchSizeIs(4));
+
+  auto paths = ToStringVector(records[kHTTPReqPathIdx]);
+  auto roles = ToIntVector<types::Int64Value>(records[kHTTPTable.ColIndex("trace_role")]);
+  ASSERT_EQ(paths.size(), roles.size());
+
+  absl::flat_hash_map<std::string, int64_t> role_by_path;
+  for (size_t i = 0; i < paths.size(); ++i) {
+    role_by_path[paths[i]] = roles[i];
+  }
+  EXPECT_EQ(role_by_path["/api/v1/svc"], kRoleClient);
+  EXPECT_EQ(role_by_path["/metrics"], kRoleClient);
+  EXPECT_EQ(role_by_path["/api/v1/node"], kRoleClient);
+  EXPECT_EQ(role_by_path["/api/v1/server"], kRoleServer);
+}
+
+namespace {
+
+std::optional<double> FindGaugeValue(const std::string& metric_name) {
+  for (const auto& family : GetMetricsRegistry().Collect()) {
+    if (family.name == metric_name && !family.metric.empty()) {
+      return family.metric.front().gauge.value;
+    }
+  }
+  return std::nullopt;
+}
+
+class FakeStepDownBCCWrapper : public bpf_tools::ReplayingBCCWrapperImpl {
+ public:
+  Status InitBPFProgram(std::string_view /*bpf_program*/, std::vector<std::string> cflags = {},
+                        bool /*requires_linux_headers*/ = true,
+                        bool /*always_infer_task_struct_offsets*/ = false) override {
+    init_cflags.push_back(std::move(cflags));
+    return Status::OK();
+  }
+
+  Status AttachKProbes(const ArrayView<bpf_tools::KProbeSpec>& /*probes*/) override {
+    ++attach_attempts;
+    if (attach_attempts == 1 && fail_first_attach) {
+      return error::Internal("E2BIG: BPF program is too large");
+    }
+    return Status::OK();
+  }
+
+  void Reset() override { ++reset_count; }
+
+  bool fail_first_attach = true;
+  int attach_attempts = 0;
+  int reset_count = 0;
+  std::vector<std::vector<std::string>> init_cflags;
+};
+
+}  // namespace
+
+TEST(SocketTraceBPFLoopLimitTest, SelectBPFLoopLimitTiersAcrossKernels) {
+  EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({4, 19, 0}, true, true, 34, 4),
+              ElementsAre(BPFLoopLimitTier{34, 4}));
+  EXPECT_THAT(
+      SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({5, 15, 165}, true, true, 34, 4),
+      ElementsAre(BPFLoopLimitTier{882, 84}, BPFLoopLimitTier{100, 10}, BPFLoopLimitTier{41, 12}));
+  EXPECT_THAT(
+      SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 8, 12}, true, true, 34, 4),
+      ElementsAre(BPFLoopLimitTier{882, 84}, BPFLoopLimitTier{100, 10}, BPFLoopLimitTier{41, 12}));
+  EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 12, 121}, true, true, 34, 4),
+              ElementsAre(BPFLoopLimitTier{100, 10}, BPFLoopLimitTier{41, 12}));
+  EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 18, 67}, true, true, 34, 4),
+              ElementsAre(BPFLoopLimitTier{41, 12}));
+  EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({7, 0, 0}, true, true, 34, 4),
+              ElementsAre(BPFLoopLimitTier{41, 12}));
+
+  // Explicit non-default flags must never be overridden.
+  EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 12, 121}, false, true, 64, 4),
+              ElementsAre(BPFLoopLimitTier{64, 4}));
+  EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 18, 67}, true, false, 34, 8),
+              ElementsAre(BPFLoopLimitTier{34, 8}));
+  EXPECT_THAT(
+      SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({5, 15, 165}, false, false, 50, 6),
+      ElementsAre(BPFLoopLimitTier{50, 6}));
+}
+
+TEST(SocketTraceBPFLoopLimitTest, RecordBPFLoopLimitStatusDirectAndStepDown) {
+  auto* monitor = StirlingMonitor::GetInstance();
+  monitor->ConsumeSourceStatusRecords();
+
+  // Direct 6.18 and 7.0 tier selection (< 882 on kernel >= 5.1) emits INFO OK record.
+  for (const system::KernelVersion kernel :
+       {system::KernelVersion{6, 18, 67}, system::KernelVersion{7, 0, 0}}) {
+    const auto tiers =
+        SocketTraceConnectorFriend::SelectBPFLoopLimitTiers(kernel, true, true, 34, 4);
+    ASSERT_THAT(tiers, ElementsAre(BPFLoopLimitTier{41, 12}));
+    SocketTraceConnectorFriend::RecordBPFLoopLimitStatus(kernel, tiers, 0, true, true);
+    const auto records = monitor->ConsumeSourceStatusRecords();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records[0].source_connector, SocketTraceConnector::kName);
+    EXPECT_EQ(records[0].status, statuspb::Code::OK);
+    EXPECT_TRUE(absl::StartsWith(records[0].context, "INFO: "));
+    EXPECT_TRUE(absl::StrContains(
+        records[0].context,
+        absl::Substitute("BPF loop/chunk limits configured to 41/12 on kernel $0 (max 882/84)",
+                         kernel.ToString())));
+  }
+
+  // Legacy < 5.1 and 882/84 direct selection do not emit informational records.
+  SocketTraceConnectorFriend::RecordBPFLoopLimitStatus({4, 19, 0}, {{34, 4}}, 0, true, true);
+  SocketTraceConnectorFriend::RecordBPFLoopLimitStatus(
+      {5, 15, 165}, {{882, 84}, {100, 10}, {41, 12}}, 0, true, true);
+  EXPECT_TRUE(monitor->ConsumeSourceStatusRecords().empty());
+
+  // Step-down emits INFO OK record.
+  const system::KernelVersion step_kernel{6, 12, 121};
+  const auto step_tiers =
+      SocketTraceConnectorFriend::SelectBPFLoopLimitTiers(step_kernel, true, true, 34, 4);
+  SocketTraceConnectorFriend::RecordBPFLoopLimitStatus(step_kernel, step_tiers, 1, true, true);
+  const auto step_records = monitor->ConsumeSourceStatusRecords();
+  ASSERT_EQ(step_records.size(), 1U);
+  EXPECT_EQ(step_records[0].source_connector, SocketTraceConnector::kName);
+  EXPECT_EQ(step_records[0].status, statuspb::Code::OK);
+  EXPECT_TRUE(absl::StartsWith(step_records[0].context, "INFO: "));
+  EXPECT_TRUE(absl::StrContains(
+      step_records[0].context,
+      absl::Substitute("BPF loop/chunk limits stepped down from 100/10 to 41/12 on kernel $0",
+                       step_kernel.ToString())));
+}
+
+TEST_F(SocketTraceConnectorTest, InitBPFStepsDownOnAttachFailure) {
+  TestOnlyResetMetricsRegistry();
+  // Drain any stale monitor records before testing step-down reporting.
+  StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords();
+
+  const auto kernel = system::GetCachedKernelVersion();
+  const auto expected_tiers = SocketTraceConnectorFriend::SelectBPFLoopLimitTiers(
+      kernel, /*loop_limit_is_default=*/true, /*chunk_limit_is_default=*/true, 34, 4);
+  if (expected_tiers.size() < 2) {
+    GTEST_SKIP() << "Kernel " << kernel.ToString() << " has a single BPF loop-limit tier";
+  }
+
+  auto fake_bcc = std::make_unique<FakeStepDownBCCWrapper>();
+  auto* fake_ptr = fake_bcc.get();
+  source_->SetBCC(std::move(fake_bcc));
+
+  ASSERT_OK(source_->InitBPF());
+
+  EXPECT_EQ(fake_ptr->reset_count, 1);
+  EXPECT_EQ(fake_ptr->attach_attempts, 2);
+  ASSERT_EQ(fake_ptr->init_cflags.size(), 2U);
+  EXPECT_THAT(fake_ptr->init_cflags[0],
+              ::testing::Contains(absl::StrCat("-DBPF_LOOP_LIMIT=", expected_tiers[0].loop_limit)));
+  EXPECT_THAT(fake_ptr->init_cflags[0], ::testing::Contains(absl::StrCat(
+                                            "-DBPF_CHUNK_LIMIT=", expected_tiers[0].chunk_limit)));
+  EXPECT_THAT(fake_ptr->init_cflags[1],
+              ::testing::Contains(absl::StrCat("-DBPF_LOOP_LIMIT=", expected_tiers[1].loop_limit)));
+  EXPECT_THAT(fake_ptr->init_cflags[1], ::testing::Contains(absl::StrCat(
+                                            "-DBPF_CHUNK_LIMIT=", expected_tiers[1].chunk_limit)));
+
+  EXPECT_EQ(FindGaugeValue("stirling_socket_tracer_bpf_loop_limit"),
+            static_cast<double>(expected_tiers[1].loop_limit));
+  EXPECT_EQ(FindGaugeValue("stirling_socket_tracer_bpf_chunk_limit"),
+            static_cast<double>(expected_tiers[1].chunk_limit));
+
+  const auto records = StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords();
+  EXPECT_TRUE(std::any_of(records.begin(), records.end(), [&](const SourceStatusRecord& r) {
+    return r.source_connector == SocketTraceConnector::kName && r.status == statuspb::Code::OK &&
+           absl::StartsWith(r.context, "INFO: ") &&
+           absl::StrContains(
+               r.context,
+               absl::Substitute(
+                   "BPF loop/chunk limits stepped down from $0/$1 to $2/$3 on kernel $4",
+                   expected_tiers[0].loop_limit, expected_tiers[0].chunk_limit,
+                   expected_tiers[1].loop_limit, expected_tiers[1].chunk_limit, kernel.ToString()));
+  }));
 }
 
 }  // namespace stirling

@@ -37,9 +37,10 @@ import (
 )
 
 type tableTracker struct {
-	md      types.TableMetadata
-	handler TableRecordHandler
-	done    bool
+	md        types.TableMetadata
+	handler   TableRecordHandler
+	done      bool
+	truncated bool
 }
 
 // ResultsStats stores statistics about the data.
@@ -286,6 +287,10 @@ func (s *ScriptResults) handleTableRowbatch(ctx context.Context, b *vizierpb.Row
 		return errdefs.ErrInternalDataAfterEOS
 	}
 
+	if b.Truncated {
+		tracker.truncated = true
+	}
+
 	handler := tracker.handler
 	// Loop through records, do the type conversion and call HandleRecord for each row of data.
 	numCols := int64(len(b.Cols))
@@ -332,6 +337,13 @@ func (s *ScriptResults) handleTableRowbatch(ctx context.Context, b *vizierpb.Row
 	// This table has been completely streamed.
 	if b.Eos {
 		tracker.done = true
+		if tracker.truncated {
+			if th, ok := handler.(TableTruncationHandler); ok {
+				if err := th.HandleTruncated(ctx); err != nil {
+					return err
+				}
+			}
+		}
 		return handler.HandleDone(ctx)
 	}
 	return nil

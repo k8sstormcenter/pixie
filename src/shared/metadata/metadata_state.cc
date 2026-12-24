@@ -171,6 +171,7 @@ std::unique_ptr<K8sMetadataState> K8sMetadataState::Clone() const {
 
   other->pod_cidrs_ = pod_cidrs_;
   other->service_cidr_ = service_cidr_;
+  other->control_plane_cidrs_ = control_plane_cidrs_;
 
   other->k8s_objects_by_id_.reserve(k8s_objects_by_id_.size());
   for (const auto& [k, v] : k8s_objects_by_id_) {

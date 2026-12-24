@@ -94,6 +94,10 @@ class FakeAgentMetadataStateManager : public md::AgentMetadataStateManager {
 
   void SetPodCIDR(std::vector<CIDRBlock> cidrs) override { pod_cidr_ = cidrs; }
 
+  void SetControlPlaneCIDRs(std::vector<CIDRBlock> cidrs) override {
+    control_plane_cidrs_ = std::move(cidrs);
+  }
+
   void AddPIDStatusEvent(std::unique_ptr<md::PIDStatusEvent> event) {
     pid_status_events_.push(std::move(event));
   }
@@ -115,6 +119,7 @@ class FakeAgentMetadataStateManager : public md::AgentMetadataStateManager {
   std::vector<std::unique_ptr<md::ResourceUpdate>> updates_;
   CIDRBlock cidr_;
   std::vector<CIDRBlock> pod_cidr_;
+  std::vector<CIDRBlock> control_plane_cidrs_;
   std::queue<std::unique_ptr<md::PIDStatusEvent>> pid_status_events_;
 };
 

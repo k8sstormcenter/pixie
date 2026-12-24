@@ -188,3 +188,116 @@ jobs:
         git add "${ARTIFACT_MANIFEST_PATH}" "${ARTIFACT_MANIFEST_PATH}.sha256"
         git commit -s -m "Update artifact manifest"
         git push origin "gh-pages"
+  notify-soc:
+    name: Notify Downstream Lockset Receiver
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    needs: update-gh-artifacts-manifest
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      with:
+        fetch-depth: 0
+    - name: Dispatch pixie-candidate-ready
+      env:
+        GH_TOKEN: ${{ secrets.SOC_DISPATCH_TOKEN || secrets.BUILDBOT_GH_API_TOKEN }}
+        SOC_DISPATCH_REPO: ${{ secrets.SOC_DISPATCH_REPO }}
+        REF: ${{ github.event.ref }}
+        HEAD_SHA: ${{ github.sha }}
+        WORKFLOW_KIND: operator
+      shell: bash
+      run: |
+        if [ -n "${SOC_DISPATCH_REPO}" ]; then
+          echo "::add-mask::${SOC_DISPATCH_REPO}"
+          echo "::add-mask::${SOC_DISPATCH_REPO#*/}"
+        fi
+        if [ -z "${GH_TOKEN}" ] || [ -z "${SOC_DISPATCH_REPO}" ]; then
+          echo "::warning::Dispatch credentials or target repo secret not set; skipping repository_dispatch."
+          exit 0
+        fi
+        python3 - <<'PY'
+        import hashlib
+        import json
+        import os
+        import subprocess
+        import sys
+
+        kind = os.environ["WORKFLOW_KIND"]
+        ref = os.environ["REF"]
+        head_sha = os.environ["HEAD_SHA"]
+        repo = os.environ["SOC_DISPATCH_REPO"]
+
+        def strip_tag(raw_ref, tag_kind):
+            s = raw_ref.strip()
+            for prefix in (
+                "refs/tags/",
+                f"release/{tag_kind}/v",
+                f"release/{tag_kind}/",
+            ):
+                if s.startswith(prefix):
+                    s = s[len(prefix):]
+            return s
+
+        def latest_tag(tag_kind):
+            out = subprocess.check_output(
+                [
+                    "git",
+                    "for-each-ref",
+                    "--sort=-v:refname",
+                    "--format=%(refname:short)",
+                    f"refs/tags/release/{tag_kind}/v*",
+                ],
+                text=True,
+            )
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            return lines[0] if lines else ""
+
+        refs = {}
+        for k in ("vizier", "operator", "cloud"):
+            refs[k] = ref if k == kind else latest_tag(k)
+
+        versions = {k: strip_tag(refs[k], k) for k in ("vizier", "operator", "cloud")}
+
+        cloud_sha = head_sha if kind == "cloud" else ""
+        if not cloud_sha and refs["cloud"]:
+            cloud_sha = subprocess.check_output(
+                ["git", "rev-list", "-n", "1", refs["cloud"]],
+                text=True,
+            ).strip()
+
+        payload = {
+            "vizier_version": versions["vizier"],
+            "operator_version": versions["operator"],
+            "cloud_tag": versions["cloud"],
+            "cloud_sha": cloud_sha,
+        }
+        missing = [k for k, v in payload.items() if not v]
+        if missing:
+            print(f"Missing required dispatch fields: {', '.join(missing)}", file=sys.stderr)
+            sys.exit(1)
+
+        schema_path = "tools/contracts/ae-schema.tsv"
+        if os.path.isfile(schema_path):
+            with open(schema_path, "rb") as f:
+                data = f.read()
+            lines = [
+                ln.strip()
+                for ln in data.decode("utf-8", errors="replace").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            # Require at least a header row plus one data row.
+            if len(lines) >= 2:
+                payload["schema_tsv_sha256"] = hashlib.sha256(data).hexdigest()
+
+        body = json.dumps({
+            "event_type": "pixie-candidate-ready",
+            "client_payload": payload,
+        }).encode("utf-8")
+        subprocess.run(
+            ["gh", "api", f"repos/{repo}/dispatches", "--method", "POST", "--input", "-"],
+            input=body,
+            check=True,
+        )
+        print(f"Dispatched pixie-candidate-ready: {json.dumps(payload)}")
+        PY

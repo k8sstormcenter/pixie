@@ -22,7 +22,9 @@
 #include <string>
 #include <vector>
 
+#include <absl/strings/match.h>
 #include <absl/strings/str_replace.h>
+#include <absl/strings/str_split.h>
 
 #include "src/common/fs/fs_wrapper.h"
 #include "src/shared/metadata/cgroup_path_resolver.h"
@@ -85,9 +87,11 @@ StatusOr<std::string> FindSelfCGroupProcs(std::string_view base_path) {
     }
     if (it->path().filename() == "cgroup.procs") {
       std::string contents = ReadFileToString(it->path().string()).ValueOr("");
-      int contents_pid;
-      if (absl::SimpleAtoi(contents, &contents_pid) && pid == contents_pid) {
-        return it->path().string();
+      for (std::string_view line : absl::StrSplit(contents, '\n', absl::SkipWhitespace())) {
+        int contents_pid;
+        if (absl::SimpleAtoi(line, &contents_pid) && pid == contents_pid) {
+          return it->path().string();
+        }
       }
     }
   }
@@ -249,6 +253,23 @@ StatusOr<std::unique_ptr<LegacyCGroupPathResolver>> LegacyCGroupPathResolver::Cr
   return resolver;
 }
 
+namespace {
+bool HasKubepodsChild(const std::string& dir_path) {
+  if (!fs::Exists(dir_path)) {
+    return false;
+  }
+  std::error_code ec;
+  for (auto it = std::filesystem::directory_iterator(
+           dir_path, std::filesystem::directory_options::skip_permission_denied, ec);
+       !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+    if (absl::StartsWith(it->path().filename().string(), "kubepods")) {
+      return true;
+    }
+  }
+  return false;
+}
+}  // namespace
+
 Status LegacyCGroupPathResolver::Init(std::string_view sysfs_path) {
   // Note that as we create these templates, we often substitute in unresolved parameters:
   //  $0 = pod ID
@@ -272,11 +293,11 @@ Status LegacyCGroupPathResolver::Init(std::string_view sysfs_path) {
       return Status::OK();
     }
 
-    // Attempt assuming naming scheme #3.
-    // Must be before the scheme below, since there have been systems that have both paths,
-    // but this must take priority.
+    // Attempt assuming naming scheme #3 only when system.slice/containerd.service actually hosts
+    // kubepods* entries (standalone Docker/containerd on k3s control-plane nodes creates an empty
+    // containerd.service slice while real pods live under kubepods.slice).
     cgroup_kubepods_base_path = absl::Substitute("$0/system.slice/containerd.service", cgroup_dir);
-    if (fs::Exists(cgroup_kubepods_base_path)) {
+    if (HasKubepodsChild(cgroup_kubepods_base_path)) {
       cgroup_kubepod_guaranteed_path_template_ =
           absl::StrCat(cgroup_kubepods_base_path, "/kubepods-pod$0.slice:$2:$1/cgroup.procs");
       cgroup_kubepod_besteffort_path_template_ = absl::StrCat(

@@ -286,7 +286,7 @@ func (a *AgentTopicListener) onAgentTracepointMessage(pbMessage *messagespb.Trac
 }
 
 func (a *AgentTopicListener) onAgentTracepointInfoUpdate(m *messagespb.TracepointInfoUpdate) {
-	err := a.tpMgr.UpdateAgentTracepointStatus(m.ID, m.AgentID, m.State, m.Status)
+	err := a.tpMgr.UpdateAgentTracepointStatus(m.ID, m.AgentID, m.State, m.Status, m.EventsLost)
 	if err != nil {
 		log.WithError(err).Error("Could not update agent tracepoint status")
 	}
@@ -463,8 +463,9 @@ func (ah *AgentHandler) onAgentHeartbeat(m *messagespb.Heartbeat) {
 			HeartbeatAck: &messagespb.HeartbeatAck{
 				Time: time.Now().UnixNano(),
 				UpdateInfo: &messagespb.MetadataUpdateInfo{
-					ServiceCIDR: ah.agtMgr.GetServiceCIDR(),
-					PodCIDRs:    ah.agtMgr.GetPodCIDRs(),
+					ServiceCIDR:     ah.agtMgr.GetServiceCIDR(),
+					PodCIDRs:        ah.agtMgr.GetPodCIDRs(),
+					ControlPlaneIPs: ah.agtMgr.GetControlPlaneIPs(),
 				},
 				SequenceNumber: m.SequenceNumber,
 			},

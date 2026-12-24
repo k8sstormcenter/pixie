@@ -40,6 +40,10 @@ std::vector<CIDRBlock> AgentContext::GetClusterCIDRs() {
   return cluster_cidrs;
 }
 
+std::vector<CIDRBlock> AgentContext::GetControlPlaneCIDRs() {
+  return agent_metadata_state_->k8s_metadata_state().control_plane_cidrs();
+}
+
 namespace {
 StatusOr<CIDRBlock> ParseCIDRString(std::string_view cidr_str) {
   CIDRBlock cidr;

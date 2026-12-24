@@ -225,6 +225,9 @@ export class RowBatchData extends jspb.Message {
   getEos(): boolean;
   setEos(value: boolean): RowBatchData;
 
+  getTruncated(): boolean;
+  setTruncated(value: boolean): RowBatchData;
+
   serializeBinary(): Uint8Array;
   toObject(includeInstance?: boolean): RowBatchData.AsObject;
   static toObject(includeInstance: boolean, msg: RowBatchData): RowBatchData.AsObject;
@@ -240,6 +243,7 @@ export namespace RowBatchData {
     numRows: number;
     eow: boolean;
     eos: boolean;
+    truncated: boolean;
   };
 }
 

@@ -82,8 +82,8 @@ class RedactPIIUDF : public udf::ScalarUDF {
                "Make a best effort to redact Personally Identifiable Information (PII).")
         .Details(
             "Replace instances of PII with '<REDACTED_$TYPE>' eg. '<REDACTED_EMAIL>' or "
-            "'<REDACTED_IPv4>'. Currently, it will (on a best effort basis) redact IP addresses, "
-            "email addresses, MAC addresses, IMEI numbers, credit card numbers, and IBAN numbers. "
+            "'<REDACTED_SSN>'. Currently, it will (on a best effort basis) redact email "
+            "addresses, MAC addresses, IMEI numbers, credit card numbers, IBAN numbers, and SSNs. "
             "However, the "
             "redaction is not perfect, so it should not be used in a context where privacy needs "
             "to be guaranteed.")

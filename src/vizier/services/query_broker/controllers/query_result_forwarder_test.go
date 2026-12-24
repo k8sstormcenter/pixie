@@ -29,6 +29,8 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"px.dev/pixie/src/api/proto/vizierpb"
 	"px.dev/pixie/src/carnot/carnotpb"
@@ -38,7 +40,10 @@ import (
 	"px.dev/pixie/src/common/base/statuspb"
 	"px.dev/pixie/src/table_store/schemapb"
 	"px.dev/pixie/src/utils"
+	"px.dev/pixie/src/vizier/services/metadata/metadatapb"
 	"px.dev/pixie/src/vizier/services/query_broker/controllers"
+	"px.dev/pixie/src/vizier/services/query_broker/tracker"
+	"px.dev/pixie/src/vizier/services/shared/agentpb"
 )
 
 func makeInitiateConnectionRequest(queryID uuid.UUID) *carnotpb.TransferResultChunkRequest {
@@ -1070,4 +1075,250 @@ func TestStreamErrorWithMultipleProducers(t *testing.T) {
 	assert.Equal(t, queryID.String(), results[0].QueryID)
 	assert.Equal(t, expected0, results[0].GetData().Batch)
 	assert.Equal(t, controllers.StatusToVizierStatus(errorStatus), results[1].GetStatus())
+}
+
+type staticAgentsTracker struct {
+	info tracker.AgentsInfo
+}
+
+func (s *staticAgentsTracker) GetAgentInfo() tracker.AgentsInfo {
+	return s.info
+}
+
+func TestStreamResultsAnnotatesMissingAgentHostname(t *testing.T) {
+	queryID := uuid.Must(uuid.NewV4())
+	agentAlpha := uuid.Must(uuid.NewV4())
+	agentBeta := uuid.Must(uuid.NewV4())
+	agentGamma := uuid.Must(uuid.NewV4())
+
+	agentsInfo := tracker.NewAgentsInfo()
+	err := agentsInfo.UpdateAgentsInfo(&metadatapb.AgentUpdatesResponse{
+		AgentUpdates: []*metadatapb.AgentUpdate{
+			{
+				AgentID: utils.ProtoFromUUID(agentAlpha),
+				Update: &metadatapb.AgentUpdate_Agent{
+					Agent: &agentpb.Agent{
+						Info: &agentpb.AgentInfo{
+							AgentID:  utils.ProtoFromUUID(agentAlpha),
+							HostInfo: &agentpb.HostInfo{Hostname: "node-alpha"},
+						},
+					},
+				},
+			},
+			{
+				AgentID: utils.ProtoFromUUID(agentBeta),
+				Update: &metadatapb.AgentUpdate_Agent{
+					Agent: &agentpb.Agent{
+						Info: &agentpb.AgentInfo{
+							AgentID:  utils.ProtoFromUUID(agentBeta),
+							HostInfo: &agentpb.HostInfo{Hostname: "node-beta"},
+						},
+					},
+				},
+			},
+			{
+				AgentID: utils.ProtoFromUUID(agentGamma),
+				Update: &metadatapb.AgentUpdate_Agent{
+					Agent: &agentpb.Agent{
+						Info: &agentpb.AgentInfo{
+							AgentID:  utils.ProtoFromUUID(agentGamma),
+							HostInfo: &agentpb.HostInfo{Hostname: "node-gamma"},
+						},
+					},
+				},
+			},
+		},
+		EndOfVersion: true,
+	})
+	require.NoError(t, err)
+
+	f := controllers.NewQueryResultForwarderWithOptions(
+		controllers.WithResultSinkTimeout(1*time.Second),
+		controllers.WithAgentsTracker(&staticAgentsTracker{info: agentsInfo}),
+	)
+
+	expectedTables := map[string]string{"foo": "123"}
+	var results []*vizierpb.ExecuteScriptResponse
+	resultCh := make(chan *vizierpb.ExecuteScriptResponse)
+
+	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
+	defer cancelConsumer()
+	producerCtx, cancelProducer := context.WithCancel(context.Background())
+	defer cancelProducer()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case msg := <-resultCh:
+				results = append(results, msg)
+			case <-consumerCtx.Done():
+				return
+			}
+		}
+	}()
+
+	require.NoError(t, f.RegisterQuery(queryID, expectedTables, 350, nil, ""))
+
+	var streamErr error
+	go func() {
+		streamErr = f.StreamResults(consumerCtx, queryID, resultCh)
+		cancelConsumer()
+	}()
+
+	_, batchAlpha := makeRowBatchResult(t, queryID, "foo", "123", false)
+	_, batchBeta := makeRowBatchResult(t, queryID, "foo", "123", false)
+	execError := &carnotpb.TransferResultChunkRequest{
+		Address: "foo",
+		QueryID: utils.ProtoFromUUID(queryID),
+		Result: &carnotpb.TransferResultChunkRequest_ExecutionError{
+			ExecutionError: &statuspb.Status{
+				ErrCode: statuspb.RESOURCE_UNAVAILABLE,
+				Msg: fmt.Sprintf(
+					"Incomplete query result: remote source agent_id=%s timed out after 5000 ms waiting for connection (query %s)",
+					agentGamma.String(), queryID.String(),
+				),
+			},
+		},
+	}
+
+	require.NoError(t, f.ForwardQueryResult(producerCtx, makeInitiateConnectionRequest(queryID)))
+	require.NoError(t, f.ForwardQueryResult(producerCtx, batchAlpha))
+	require.NoError(t, f.ForwardQueryResult(producerCtx, batchBeta))
+	require.NoError(t, f.ForwardQueryResult(producerCtx, execError))
+	wg.Wait()
+
+	require.Error(t, streamErr)
+	st, ok := status.FromError(streamErr)
+	require.True(t, ok)
+	assert.Equal(t, codes.Unavailable, st.Code())
+	assert.Contains(t, st.Message(), "node node-gamma (agent "+agentGamma.String()+")")
+	assert.Contains(t, st.Message(), queryID.String())
+	assert.NotContains(t, st.Message(), "node-alpha")
+	assert.NotContains(t, st.Message(), "node-beta")
+	require.Len(t, results, 3)
+	assert.Equal(t, int32(codes.Unavailable), results[2].GetStatus().GetCode())
+	assert.Contains(t, results[2].GetStatus().GetMessage(), "node node-gamma (agent "+agentGamma.String()+")")
+}
+
+func TestStreamResultsResolvesExactGRPCSourceID(t *testing.T) {
+	queryID := uuid.Must(uuid.NewV4())
+	agentAlpha := uuid.Must(uuid.NewV4())
+	agentBeta := uuid.Must(uuid.NewV4())
+	agentGamma := uuid.Must(uuid.NewV4())
+
+	agentsInfo := tracker.NewAgentsInfo()
+	err := agentsInfo.UpdateAgentsInfo(&metadatapb.AgentUpdatesResponse{
+		AgentUpdates: []*metadatapb.AgentUpdate{
+			{
+				AgentID: utils.ProtoFromUUID(agentAlpha),
+				Update: &metadatapb.AgentUpdate_Agent{
+					Agent: &agentpb.Agent{
+						Info: &agentpb.AgentInfo{
+							AgentID:  utils.ProtoFromUUID(agentAlpha),
+							HostInfo: &agentpb.HostInfo{Hostname: "node-alpha"},
+						},
+					},
+				},
+			},
+			{
+				AgentID: utils.ProtoFromUUID(agentBeta),
+				Update: &metadatapb.AgentUpdate_Agent{
+					Agent: &agentpb.Agent{
+						Info: &agentpb.AgentInfo{
+							AgentID:  utils.ProtoFromUUID(agentBeta),
+							HostInfo: &agentpb.HostInfo{Hostname: "node-beta"},
+						},
+					},
+				},
+			},
+			{
+				AgentID: utils.ProtoFromUUID(agentGamma),
+				Update: &metadatapb.AgentUpdate_Agent{
+					Agent: &agentpb.Agent{
+						Info: &agentpb.AgentInfo{
+							AgentID:  utils.ProtoFromUUID(agentGamma),
+							HostInfo: &agentpb.HostInfo{Hostname: "node-gamma"},
+						},
+					},
+				},
+			},
+		},
+		EndOfVersion: true,
+	})
+	require.NoError(t, err)
+
+	f := controllers.NewQueryResultForwarderWithOptions(
+		controllers.WithResultSinkTimeout(1*time.Second),
+		controllers.WithAgentsTracker(&staticAgentsTracker{info: agentsInfo}),
+	)
+
+	expectedTables := map[string]string{"foo": "123"}
+	var results []*vizierpb.ExecuteScriptResponse
+	resultCh := make(chan *vizierpb.ExecuteScriptResponse)
+
+	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
+	defer cancelConsumer()
+	producerCtx, cancelProducer := context.WithCancel(context.Background())
+	defer cancelProducer()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case msg := <-resultCh:
+				results = append(results, msg)
+			case <-consumerCtx.Done():
+				return
+			}
+		}
+	}()
+
+	require.NoError(t, f.RegisterQuery(queryID, expectedTables, 350, nil, ""))
+	f.(*controllers.QueryResultForwarderImpl).SetQuerySourceAgents(queryID, map[uint64]uuid.UUID{
+		10: agentAlpha,
+		20: agentBeta,
+		30: agentGamma,
+	})
+
+	var streamErr error
+	go func() {
+		streamErr = f.StreamResults(consumerCtx, queryID, resultCh)
+		cancelConsumer()
+	}()
+
+	execError := &carnotpb.TransferResultChunkRequest{
+		Address: "foo",
+		QueryID: utils.ProtoFromUUID(queryID),
+		Result: &carnotpb.TransferResultChunkRequest_ExecutionError{
+			ExecutionError: &statuspb.Status{
+				ErrCode: statuspb.RESOURCE_UNAVAILABLE,
+				Msg: fmt.Sprintf(
+					"Incomplete query result: remote source Exec::GRPCSourceNode: <id: 30, output: ...> timed out after 5000 ms waiting for connection (query %s), unreported_agent_ids=[%s, %s]",
+					queryID.String(), agentAlpha.String(), agentGamma.String(),
+				),
+			},
+		},
+	}
+
+	require.NoError(t, f.ForwardQueryResult(producerCtx, makeInitiateConnectionRequest(queryID)))
+	require.NoError(t, f.ForwardQueryResult(producerCtx, execError))
+	wg.Wait()
+
+	require.Error(t, streamErr)
+	st, ok := status.FromError(streamErr)
+	require.True(t, ok)
+	assert.Equal(t, codes.Unavailable, st.Code())
+	assert.Contains(t, st.Message(), "node node-gamma (agent "+agentGamma.String()+")")
+	assert.NotContains(t, st.Message(), "node-alpha")
+	assert.NotContains(t, st.Message(), agentAlpha.String())
+	assert.NotContains(t, st.Message(), "node-beta")
+	assert.NotContains(t, st.Message(), "unreported_agent_ids")
+	require.Len(t, results, 1)
+	assert.Equal(t, int32(codes.Unavailable), results[0].GetStatus().GetCode())
+	assert.Contains(t, results[0].GetStatus().GetMessage(), "node node-gamma (agent "+agentGamma.String()+")")
 }

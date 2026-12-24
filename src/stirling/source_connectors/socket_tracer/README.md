@@ -9,6 +9,9 @@ captures data, and reassemble & parse them back into application-level protocol 
   Metadata Service).
 * OpenSSL tracing uses uprobes, which traces clear-text data trough probes on OpenSSL
   `SSL_{write,read}` functions.
+* See [TLS Client Tracing](tls_client_tracing.md) for when client-side tracing is active
+  (external endpoints, node IPs, and exempted `default/kubernetes` control-plane IPs), how
+  `trace_role` distinguishes client and server rows, and the TLS client readability matrix.
 
 ## Debugging missing records for a protocol
 

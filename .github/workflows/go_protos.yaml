@@ -17,6 +17,11 @@ on:
         description: "Space separated list of go_proto_library labels"
         required: true
         type: string
+      update_ts:
+        description: "Also update TS/JS protos for vizierapi.proto"
+        required: false
+        default: "false"
+        type: string
 permissions:
   contents: read
 jobs:
@@ -36,6 +41,7 @@ jobs:
       options: --cpus 7
     env:
       LABELS: ${{ inputs.labels }}
+      UPDATE_TS: ${{ inputs.update_ts }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
@@ -47,6 +53,10 @@ jobs:
       run: |
         read -r -a labels <<< "${LABELS}"
         scripts/update_go_protos.sh "${labels[@]}"
+        if [[ "${UPDATE_TS}" == "true" ]]; then
+          scripts/update_ts_protos.sh //src/api/proto/vizierpb:vizier_pl_grpc_web_proto
+          git checkout -- src/ui/src/types/generated/vis_pb.js src/ui/src/types/generated/vis_pb.d.ts || true
+        fi
         git diff --stat
         git diff --binary > go_protos.patch
     - name: Upload patch

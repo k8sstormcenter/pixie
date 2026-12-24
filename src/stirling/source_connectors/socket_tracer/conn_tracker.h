@@ -521,8 +521,8 @@ class ConnTracker : NotCopyMoveable {
    */
   void IterationPreTick(const std::chrono::time_point<std::chrono::steady_clock>& iteration_time,
                         const std::vector<CIDRBlock>& cluster_cidrs,
-                        system::ProcParser* proc_parser,
-                        system::SocketInfoManager* socket_info_mgr);
+                        system::ProcParser* proc_parser, system::SocketInfoManager* socket_info_mgr,
+                        const std::vector<CIDRBlock>& control_plane_cidrs = {});
 
   /**
    * Updates the any state that changes per iteration on this connection tracker.
@@ -727,8 +727,10 @@ class ConnTracker : NotCopyMoveable {
 
   void CheckProcForConnClose();
   void HandleInactivity();
-  bool IsRemoteAddrInCluster(const std::vector<CIDRBlock>& cluster_cidrs);
-  void UpdateState(const std::vector<CIDRBlock>& cluster_cidrs);
+  bool IsRemoteAddrInCluster(const std::vector<CIDRBlock>& cluster_cidrs,
+                             const std::vector<CIDRBlock>& control_plane_cidrs = {});
+  void UpdateState(const std::vector<CIDRBlock>& cluster_cidrs,
+                   const std::vector<CIDRBlock>& control_plane_cidrs = {});
 
   void UpdateDataStats(const SocketDataEvent& event);
 

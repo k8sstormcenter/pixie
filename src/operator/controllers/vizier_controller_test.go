@@ -20,8 +20,12 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,20 +39,24 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	testclient "k8s.io/client-go/kubernetes/fake"
 	metadatafake "k8s.io/client-go/metadata/fake"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"px.dev/pixie/src/operator/apis/px.dev/v1alpha1"
+	version "px.dev/pixie/src/shared/goversion"
 )
 
 type fakeVizierClient struct {
 	client.Client
-	mu     sync.Mutex
-	vizier *v1alpha1.Vizier
+	mu             sync.Mutex
+	vizier         *v1alpha1.Vizier
+	conflictStatus int
 }
 
 type fakeVizierStatusWriter struct {
@@ -91,6 +99,10 @@ func (w *fakeVizierStatusWriter) Update(
 ) error {
 	w.parent.mu.Lock()
 	defer w.parent.mu.Unlock()
+	if w.parent.conflictStatus > 0 {
+		w.parent.conflictStatus--
+		return k8serrors.NewConflict(schema.GroupResource{Group: "px.dev", Resource: "viziers"}, "pixie", fmt.Errorf("object has been modified"))
+	}
 	vzIn := obj.(*v1alpha1.Vizier)
 	if w.parent.vizier != nil {
 		w.parent.vizier.Status = *vzIn.Status.DeepCopy()
@@ -496,6 +508,7 @@ func TestUpdateVizier_TransientDeployErrorDoesNotLockOutRetry(t *testing.T) {
 			require.NoError(t, err)
 			cur.Status.Checksum = checksum
 			cur.SetReconciliationPhase(v1alpha1.ReconciliationPhaseReady)
+			cur.Status.Message = ""
 			return k8sClient.Status().Update(ctx, cur)
 		},
 	}
@@ -511,6 +524,7 @@ func TestUpdateVizier_TransientDeployErrorDoesNotLockOutRetry(t *testing.T) {
 
 	require.NoError(t, k8sClient.Get(context.Background(), req.NamespacedName, &current))
 	assert.Equal(t, v1alpha1.ReconciliationPhaseFailed, current.Status.ReconciliationPhase)
+	assert.Equal(t, "transient cloud rpc error", current.Status.Message)
 
 	// Immediate retry is NOT blocked by stale Updating phase and succeeds.
 	err = r.updateVizier(context.Background(), req, &current)
@@ -519,6 +533,7 @@ func TestUpdateVizier_TransientDeployErrorDoesNotLockOutRetry(t *testing.T) {
 
 	require.NoError(t, k8sClient.Get(context.Background(), req.NamespacedName, &current))
 	assert.Equal(t, v1alpha1.ReconciliationPhaseReady, current.Status.ReconciliationPhase)
+	assert.Empty(t, current.Status.Message)
 }
 
 func TestVizierSpecOrInitPredicate(t *testing.T) {
@@ -687,4 +702,424 @@ func TestVizierReconciler_ConfigOnlyMissingDoesNotRollWorkloads(t *testing.T) {
 	gotDS, err := cs.AppsV1().DaemonSets("pl").Get(context.Background(), "vizier-pem", metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Empty(t, gotDS.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
+}
+
+func TestVizierReconciler_EnsureOperatorVersionRetriesOnConflict(t *testing.T) {
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl", UID: "uid-1"},
+		Status: v1alpha1.VizierStatus{
+			VizierPhase:         v1alpha1.VizierPhaseHealthy,
+			ReconciliationPhase: v1alpha1.ReconciliationPhaseReady,
+		},
+	}
+	fc := &fakeVizierClient{vizier: vz.DeepCopy(), conflictStatus: 1}
+	r := &VizierReconciler{Client: fc}
+
+	nn := k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}
+	localCopy := vz.DeepCopy()
+	// Simulate concurrent monitor status update before our retry re-fetches.
+	fc.mu.Lock()
+	fc.vizier.Status.Version = "0.14.23-beta.4"
+	fc.mu.Unlock()
+
+	require.NoError(t, r.ensureOperatorVersion(context.Background(), nn, localCopy))
+	assert.Equal(t, version.GetVersion().ToString(), fc.vizier.Status.OperatorVersion)
+	assert.Equal(t, "0.14.23-beta.4", fc.vizier.Status.Version)
+	assert.Equal(t, v1alpha1.VizierPhaseHealthy, fc.vizier.Status.VizierPhase)
+}
+
+func TestVizierReconciler_PreservesUpdateVizierErrorWhenOperatorVersionSucceeds(t *testing.T) {
+	clusterSec := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: clusterSecretsName, Namespace: "pl"},
+		Data:       map[string][]byte{clusterSecretJWTKey: []byte("keep-me")},
+	}
+	tlsSec := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: serviceTLSCertsSecret, Namespace: "pl"},
+	}
+	cs := testclient.NewSimpleClientset(clusterSec, tlsSec)
+
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl", UID: "uid-1"},
+		Spec:       v1alpha1.VizierSpec{Version: "0.14.23-beta.4"},
+	}
+	checksum, err := getSpecChecksum(vz)
+	require.NoError(t, err)
+	vz.Status.ReconciliationPhase = v1alpha1.ReconciliationPhaseReady
+	vz.Status.VizierPhase = v1alpha1.VizierPhaseHealthy
+	vz.Status.Checksum = checksum
+
+	fc := &fakeVizierClient{vizier: vz.DeepCopy()}
+	expectedErr := fmt.Errorf("transient core config repair failure")
+	r := &VizierReconciler{
+		Client:       fc,
+		k8sClientset: cs,
+		monitor: &VizierMonitor{
+			namespace:   "pl",
+			expectedUID: "uid-1",
+		},
+		repairCoreFn: func(ctx context.Context, ns string, vz *v1alpha1.Vizier, missingConfigs, missingCerts bool) error {
+			return expectedErr
+		},
+	}
+
+	_, recErr := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"},
+	})
+	require.ErrorIs(t, recErr, expectedErr)
+	assert.Equal(t, version.GetVersion().ToString(), fc.vizier.Status.OperatorVersion)
+}
+
+func TestDeployVizierCore_RejectedDaemonSetUpdateFailsFastAndMarksStatusFailed(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIVersions{
+			TypeMeta: metav1.TypeMeta{Kind: "APIVersions"},
+			Versions: []string{"v1"},
+		})
+	})
+	mux.HandleFunc("/api/v1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIResourceList{GroupVersion: "v1"})
+	})
+	mux.HandleFunc("/apis", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIGroupList{
+			TypeMeta: metav1.TypeMeta{Kind: "APIGroupList"},
+			Groups: []metav1.APIGroup{
+				{
+					Name:             "apps",
+					Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}},
+					PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/apis/apps/v1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIResourceList{
+			GroupVersion: "apps/v1",
+			APIResources: []metav1.APIResource{
+				{Name: "daemonsets", Namespaced: true, Kind: "DaemonSet", Verbs: []string{"create", "get", "update"}},
+			},
+		})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/daemonsets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(metav1.Status{
+			TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+			Status:   metav1.StatusFailure,
+			Reason:   metav1.StatusReasonAlreadyExists,
+			Message:  `daemonsets.apps "vizier-pem" already exists`,
+			Code:     http.StatusConflict,
+		})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/daemonsets/vizier-pem", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "DaemonSet",
+				"metadata": map[string]interface{}{
+					"name":            "vizier-pem",
+					"namespace":       "pl",
+					"resourceVersion": "42",
+				},
+			})
+		case http.MethodPut:
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(metav1.Status{
+				TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+				Status:   metav1.StatusFailure,
+				Reason:   metav1.StatusReasonInvalid,
+				Message:  `must specify a handler type`,
+				Code:     http.StatusUnprocessableEntity,
+			})
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	restCfg := &rest.Config{Host: srv.URL}
+	cs, err := kubernetes.NewForConfig(restCfg)
+	require.NoError(t, err)
+
+	oldChecksum := []byte("old-checksum")
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl", UID: "uid-1"},
+		Spec: v1alpha1.VizierSpec{
+			Version: "0.14.24-beta.1",
+			Pod: &v1alpha1.PodPolicy{
+				Labels:      map[string]string{},
+				Annotations: map[string]string{},
+			},
+		},
+		Status: v1alpha1.VizierStatus{
+			VizierPhase:         v1alpha1.VizierPhaseHealthy,
+			ReconciliationPhase: v1alpha1.ReconciliationPhaseUpdating,
+			Version:             "0.14.23-beta.4",
+			Checksum:            oldChecksum,
+		},
+	}
+
+	yamlMap := map[string]string{
+		"vizier_persistent": `
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vizier-pem
+  namespace: pl
+spec: {}
+`,
+	}
+
+	fc := &fakeVizierClient{vizier: vz.DeepCopy()}
+	r := &VizierReconciler{
+		Client:     fc,
+		Clientset:  cs,
+		RestConfig: restCfg,
+	}
+	r.deployFn = func(ctx context.Context, req ctrl.Request, cur *v1alpha1.Vizier, update bool) error {
+		return r.deployVizierCore(ctx, req.Namespace, cur, yamlMap, update)
+	}
+
+	req := ctrl.Request{NamespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}}
+	start := time.Now()
+	err = r.updateVizier(context.Background(), req, vz)
+	elapsed := time.Since(start)
+
+	require.Error(t, err)
+	assert.Less(t, elapsed, 2*time.Second, "invalid update must fail fast without backoff retries")
+	assert.True(t, k8serrors.IsInvalid(err), "expected IsInvalid error, got: %v", err)
+
+	var after v1alpha1.Vizier
+	require.NoError(t, fc.Get(context.Background(), req.NamespacedName, &after))
+	assert.Equal(t, v1alpha1.ReconciliationPhaseFailed, after.Status.ReconciliationPhase)
+	assert.Contains(t, after.Status.Message, "vizier-pem")
+	assert.Equal(t, "0.14.23-beta.4", after.Status.Version)
+	assert.Equal(t, oldChecksum, after.Status.Checksum)
+}
+
+func TestDeployVizierCore_MiddleRejectedObjectUpdatesRestAndNamesRejectedInStatus(t *testing.T) {
+	var cmPutCalled atomic.Bool
+	var dsPutCalled atomic.Bool
+	var deployPutCalled atomic.Bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIVersions{
+			TypeMeta: metav1.TypeMeta{Kind: "APIVersions"},
+			Versions: []string{"v1"},
+		})
+	})
+	mux.HandleFunc("/api/v1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIResourceList{
+			GroupVersion: "v1",
+			APIResources: []metav1.APIResource{
+				{Name: "configmaps", Namespaced: true, Kind: "ConfigMap", Verbs: []string{"create", "get", "update"}},
+			},
+		})
+	})
+	mux.HandleFunc("/apis", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIGroupList{
+			TypeMeta: metav1.TypeMeta{Kind: "APIGroupList"},
+			Groups: []metav1.APIGroup{
+				{
+					Name:             "apps",
+					Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}},
+					PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/apis/apps/v1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIResourceList{
+			GroupVersion: "apps/v1",
+			APIResources: []metav1.APIResource{
+				{Name: "daemonsets", Namespaced: true, Kind: "DaemonSet", Verbs: []string{"create", "get", "update"}},
+				{Name: "deployments", Namespaced: true, Kind: "Deployment", Verbs: []string{"create", "get", "update"}},
+			},
+		})
+	})
+	mux.HandleFunc("/api/v1/namespaces/pl/configmaps", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(metav1.Status{
+			TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+			Status:   metav1.StatusFailure,
+			Reason:   metav1.StatusReasonAlreadyExists,
+			Message:  `configmaps "pl-tls-config" already exists`,
+			Code:     http.StatusConflict,
+		})
+	})
+	mux.HandleFunc("/api/v1/namespaces/pl/configmaps/pl-tls-config", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]interface{}{"name": "pl-tls-config", "namespace": "pl", "resourceVersion": "1"},
+			})
+		case http.MethodPut:
+			cmPutCalled.Store(true)
+			var body map[string]interface{}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			_ = json.NewEncoder(w).Encode(body)
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/daemonsets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(metav1.Status{
+			TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+			Status:   metav1.StatusFailure,
+			Reason:   metav1.StatusReasonAlreadyExists,
+			Message:  `daemonsets.apps "vizier-pem" already exists`,
+			Code:     http.StatusConflict,
+		})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/daemonsets/vizier-pem", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "DaemonSet",
+				"metadata":   map[string]interface{}{"name": "vizier-pem", "namespace": "pl", "resourceVersion": "42"},
+			})
+		case http.MethodPut:
+			dsPutCalled.Store(true)
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(metav1.Status{
+				TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+				Status:   metav1.StatusFailure,
+				Reason:   metav1.StatusReasonInvalid,
+				Message:  `must specify a handler type`,
+				Code:     http.StatusUnprocessableEntity,
+			})
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/deployments", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(metav1.Status{
+			TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+			Status:   metav1.StatusFailure,
+			Reason:   metav1.StatusReasonAlreadyExists,
+			Message:  `deployments.apps "kelvin" already exists`,
+			Code:     http.StatusConflict,
+		})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/deployments/kelvin", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]interface{}{"name": "kelvin", "namespace": "pl", "resourceVersion": "3"},
+			})
+		case http.MethodPut:
+			deployPutCalled.Store(true)
+			var body map[string]interface{}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			_ = json.NewEncoder(w).Encode(body)
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	restCfg := &rest.Config{Host: srv.URL}
+	cs, err := kubernetes.NewForConfig(restCfg)
+	require.NoError(t, err)
+
+	oldChecksum := []byte("old-checksum")
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl", UID: "uid-1"},
+		Spec: v1alpha1.VizierSpec{
+			Version: "0.14.24-beta.1",
+			Pod: &v1alpha1.PodPolicy{
+				Labels:      map[string]string{},
+				Annotations: map[string]string{},
+			},
+		},
+		Status: v1alpha1.VizierStatus{
+			VizierPhase:         v1alpha1.VizierPhaseHealthy,
+			ReconciliationPhase: v1alpha1.ReconciliationPhaseUpdating,
+			Version:             "0.14.23-beta.4",
+			Checksum:            oldChecksum,
+		},
+	}
+
+	yamlMap := map[string]string{
+		"vizier_persistent": `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pl-tls-config
+  namespace: pl
+data:
+  foo: bar
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vizier-pem
+  namespace: pl
+spec: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kelvin
+  namespace: pl
+spec: {}
+`,
+	}
+
+	fc := &fakeVizierClient{vizier: vz.DeepCopy()}
+	r := &VizierReconciler{
+		Client:     fc,
+		Clientset:  cs,
+		RestConfig: restCfg,
+	}
+	r.deployFn = func(ctx context.Context, req ctrl.Request, cur *v1alpha1.Vizier, update bool) error {
+		return r.deployVizierCore(ctx, req.Namespace, cur, yamlMap, update)
+	}
+
+	req := ctrl.Request{NamespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}}
+	start := time.Now()
+	err = r.updateVizier(context.Background(), req, vz)
+	elapsed := time.Since(start)
+
+	assert.True(t, cmPutCalled.Load(), "expected PUT on ConfigMap/pl-tls-config")
+	assert.True(t, dsPutCalled.Load(), "expected PUT on DaemonSet/vizier-pem")
+	assert.True(t, deployPutCalled.Load(), "expected PUT on Deployment/kelvin after rejected middle object")
+	require.Error(t, err)
+	assert.Less(t, elapsed, 2*time.Second, "invalid update must fail fast without backoff retries")
+	assert.True(t, k8serrors.IsInvalid(err), "expected IsInvalid error, got: %v", err)
+
+	var after v1alpha1.Vizier
+	require.NoError(t, fc.Get(context.Background(), req.NamespacedName, &after))
+	assert.Equal(t, v1alpha1.ReconciliationPhaseFailed, after.Status.ReconciliationPhase)
+	assert.Contains(t, after.Status.Message, "vizier-pem")
+	assert.Equal(t, "0.14.23-beta.4", after.Status.Version)
+	assert.Equal(t, oldChecksum, after.Status.Checksum)
 }

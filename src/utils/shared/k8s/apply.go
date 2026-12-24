@@ -26,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -188,6 +189,32 @@ func GetResourcesFromYAML(yamlFile io.Reader) ([]*Resource, error) {
 	return resources, nil
 }
 
+// AllInvalidErrors reports whether err is non-nil and every leaf error
+// (recursively unwrapping joined/wrapped errors) satisfies k8serrors.IsInvalid.
+func AllInvalidErrors(err error) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, e := range errs {
+			if !AllInvalidErrors(e) {
+				return false
+			}
+		}
+		return true
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		if inner := single.Unwrap(); inner != nil {
+			return AllInvalidErrors(inner)
+		}
+	}
+	return k8serrors.IsInvalid(err)
+}
+
 // ApplyResources applies the following resources to the give namespace/cluster.
 func ApplyResources(clientset kubernetes.Interface, config *rest.Config, resources []*Resource, namespace string, allowedResources []string, allowUpdate bool) error {
 	discoveryClient := clientset.Discovery()
@@ -198,10 +225,12 @@ func ApplyResources(clientset kubernetes.Interface, config *rest.Config, resourc
 	}
 	rm := restmapper.NewDiscoveryRESTMapper(apiGroupResources)
 
+	var applyErrs []error
 	for _, resource := range resources {
 		mapping, err := rm.RESTMapping(resource.GVK.GroupKind(), resource.GVK.Version)
 		if err != nil {
-			return err
+			applyErrs = append(applyErrs, err)
+			continue
 		}
 
 		k8sRes := mapping.Resource.Resource
@@ -217,14 +246,20 @@ func ApplyResources(clientset kubernetes.Interface, config *rest.Config, resourc
 			}
 		}
 
-		restconfig := config
+		var restconfig *rest.Config
+		if config == nil {
+			restconfig = &rest.Config{}
+		} else {
+			restconfig = rest.CopyConfig(config)
+		}
 		restconfig.GroupVersion = &schema.GroupVersion{
 			Group:   mapping.GroupVersionKind.Group,
 			Version: mapping.GroupVersionKind.Version,
 		}
 		dynamicClient, err := dynamic.NewForConfig(restconfig)
 		if err != nil {
-			return err
+			applyErrs = append(applyErrs, err)
+			continue
 		}
 
 		res := dynamicClient.Resource(mapping.Resource)
@@ -251,18 +286,261 @@ func ApplyResources(clientset kubernetes.Interface, config *rest.Config, resourc
 		_, err = createRes.Create(context.Background(), resource.Object, metav1.CreateOptions{})
 		if err != nil {
 			if !k8serrors.IsAlreadyExists(err) {
-				return err
+				applyErrs = append(applyErrs, err)
 			} else if (k8sRes == "clusterroles" || k8sRes == "cronjobs") || allowUpdate {
-				// TODO(michelle,vihang,philkuz) Update() fails on services and PVCs that are already running on the
-				// cluster. We will need to fix this before we can successfully update those resources. K8s is unhappy
-				// that we don't specify resourceVersion and clusterIP for services.
-				_, err = createRes.Update(context.Background(), resource.Object, metav1.UpdateOptions{})
+				err = updateExistingResource(context.Background(), createRes, k8sRes, resource.Object)
 				if err != nil {
-					log.WithError(err).Info("Could not update K8s resource")
+					log.WithError(err).WithFields(log.Fields{"resource": k8sRes, "name": resource.Object.GetName()}).Error("Could not update K8s resource")
+					applyErrs = append(applyErrs, fmt.Errorf("failed to update %s %q: %w", k8sRes, resource.Object.GetName(), err))
 				}
 			}
 		}
 	}
 
-	return nil
+	return errors.Join(applyErrs...)
+}
+
+func updateExistingResource(ctx context.Context, res dynamic.ResourceInterface, k8sRes string, desired *unstructured.Unstructured) error {
+	if k8sRes == "persistentvolumeclaims" || k8sRes == "jobs" {
+		log.WithFields(log.Fields{"resource": k8sRes, "name": desired.GetName()}).Warn("Skipping update for existing immutable K8s resource")
+		return nil
+	}
+
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		existing, getErr := res.Get(ctx, desired.GetName(), metav1.GetOptions{})
+		if getErr != nil {
+			return getErr
+		}
+
+		obj := desired.DeepCopy()
+		obj.SetResourceVersion(existing.GetResourceVersion())
+
+		if k8sRes == "secrets" || k8sRes == "configmaps" {
+			if imm, _ := existing.Object["immutable"].(bool); imm {
+				if desiredSubsetMatchesExisting(obj.Object, existing.Object, "apiVersion", "kind", "metadata", "immutable") {
+					obj.Object["immutable"] = true
+				} else {
+					log.WithFields(log.Fields{
+						"resource": k8sRes,
+						"name":     desired.GetName(),
+					}).Warn("Skipping update for immutable Secret/ConfigMap because immutable data differs")
+					return nil
+				}
+			}
+		}
+
+		if k8sRes == "services" {
+			preserveServiceImmutableFields(existing, obj)
+		}
+
+		if shouldSkipImmutableOnlyDiff(k8sRes, existing, obj) {
+			log.WithFields(log.Fields{"resource": k8sRes, "name": desired.GetName()}).Warn("Skipping update for K8s resource because only immutable fields differ")
+			return nil
+		}
+
+		_, err = res.Update(ctx, obj, metav1.UpdateOptions{})
+		if err == nil || !k8serrors.IsConflict(err) {
+			return err
+		}
+	}
+	return err
+}
+
+func shouldSkipImmutableOnlyDiff(k8sRes string, existing, obj *unstructured.Unstructured) bool {
+	switch k8sRes {
+	case "statefulsets":
+		existingSpec, _ := existing.Object["spec"].(map[string]interface{})
+		desiredSpec, _ := obj.Object["spec"].(map[string]interface{})
+		if existingSpec != nil && desiredSpec != nil {
+			if dVCT, ok := desiredSpec["volumeClaimTemplates"]; ok && dVCT != nil {
+				if eVCT, ok := existingSpec["volumeClaimTemplates"]; ok && desiredSubsetMatches(dVCT, eVCT) {
+					desiredSpec["volumeClaimTemplates"] = eVCT
+				}
+			}
+		}
+		return immutableSpecFieldsOnlyDiff(existing, obj, "volumeClaimTemplates", "selector", "serviceName", "podManagementPolicy")
+	case "deployments", "daemonsets":
+		return immutableSpecFieldsOnlyDiff(existing, obj, "selector")
+	case "rolebindings", "clusterrolebindings":
+		dRoleRef, ok := obj.Object["roleRef"]
+		if !ok || dRoleRef == nil {
+			return false
+		}
+		if desiredSubsetMatches(dRoleRef, existing.Object["roleRef"]) {
+			return false
+		}
+		return metadataLabelsAndAnnotationsMatch(obj, existing) &&
+			desiredSubsetMatchesExisting(obj.Object, existing.Object, "apiVersion", "kind", "metadata", "roleRef")
+	default:
+		return false
+	}
+}
+
+func immutableSpecFieldsOnlyDiff(existing, obj *unstructured.Unstructured, immutableFields ...string) bool {
+	existingSpec, _ := existing.Object["spec"].(map[string]interface{})
+	desiredSpec, _ := obj.Object["spec"].(map[string]interface{})
+	if desiredSpec == nil {
+		return false
+	}
+
+	immutableDiffers := false
+	for _, field := range immutableFields {
+		dv, hasDesired := desiredSpec[field]
+		if !hasDesired || dv == nil {
+			continue
+		}
+		if !desiredSubsetMatches(dv, existingSpec[field]) {
+			immutableDiffers = true
+			break
+		}
+	}
+	if !immutableDiffers {
+		return false
+	}
+
+	return metadataLabelsAndAnnotationsMatch(obj, existing) &&
+		desiredSubsetMatchesExisting(desiredSpec, existingSpec, immutableFields...)
+}
+
+func metadataLabelsAndAnnotationsMatch(desired, existing *unstructured.Unstructured) bool {
+	dMeta, _ := desired.Object["metadata"].(map[string]interface{})
+	if dMeta == nil {
+		return true
+	}
+	eMeta, _ := existing.Object["metadata"].(map[string]interface{})
+	for _, key := range []string{"labels", "annotations"} {
+		dv, has := dMeta[key]
+		if !has || dv == nil {
+			continue
+		}
+		if !desiredSubsetMatches(dv, eMeta[key]) {
+			return false
+		}
+	}
+	return true
+}
+
+func desiredSubsetMatchesExisting(desired, existing map[string]interface{}, excludeTopKeys ...string) bool {
+	excluded := make(map[string]struct{}, len(excludeTopKeys))
+	for _, k := range excludeTopKeys {
+		excluded[k] = struct{}{}
+	}
+	for k, dv := range desired {
+		if _, skip := excluded[k]; skip {
+			continue
+		}
+		if dv == nil {
+			continue
+		}
+		if !desiredSubsetMatches(dv, existing[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+func desiredSubsetMatches(desired, existing interface{}) bool {
+	if desired == nil {
+		return true
+	}
+	switch d := desired.(type) {
+	case map[string]interface{}:
+		if len(d) == 0 {
+			if existing == nil {
+				return true
+			}
+			_, ok := existing.(map[string]interface{})
+			return ok
+		}
+		e, ok := existing.(map[string]interface{})
+		if !ok {
+			return false
+		}
+		for k, dv := range d {
+			if dv == nil {
+				continue
+			}
+			if !desiredSubsetMatches(dv, e[k]) {
+				return false
+			}
+		}
+		return true
+	case []interface{}:
+		e, ok := existing.([]interface{})
+		if !ok || len(d) != len(e) {
+			return false
+		}
+		for i := range d {
+			if !desiredSubsetMatches(d[i], e[i]) {
+				return false
+			}
+		}
+		return true
+	default:
+		if df, ok := toFloat64(desired); ok {
+			ef, ok := toFloat64(existing)
+			return ok && df == ef
+		}
+		return reflect.DeepEqual(desired, existing)
+	}
+}
+
+func toFloat64(v interface{}) (float64, bool) {
+	switch n := v.(type) {
+	case int:
+		return float64(n), true
+	case int8:
+		return float64(n), true
+	case int16:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint:
+		return float64(n), true
+	case uint8:
+		return float64(n), true
+	case uint16:
+		return float64(n), true
+	case uint32:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	case float32:
+		return float64(n), true
+	case float64:
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+func preserveServiceImmutableFields(existing, desired *unstructured.Unstructured) {
+	existingSpec, ok := existing.Object["spec"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	desiredSpec, ok := desired.Object["spec"].(map[string]interface{})
+	if !ok || desiredSpec == nil {
+		desiredSpec = make(map[string]interface{})
+		desired.Object["spec"] = desiredSpec
+	}
+
+	immutableFields := []string{"clusterIP", "clusterIPs", "ipFamilies", "ipFamilyPolicy", "healthCheckNodePort"}
+	for _, field := range immutableFields {
+		existingVal, exists := existingSpec[field]
+		if !exists || existingVal == nil {
+			continue
+		}
+		desiredVal, hasDesired := desiredSpec[field]
+		if !hasDesired || desiredVal == nil {
+			desiredSpec[field] = existingVal
+			continue
+		}
+		if s, isStr := desiredVal.(string); isStr && s == "" {
+			desiredSpec[field] = existingVal
+		}
+	}
 }

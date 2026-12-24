@@ -84,6 +84,7 @@ type Store interface {
 type CIDRInfoProvider interface {
 	GetServiceCIDR() string
 	GetPodCIDRs() []string
+	GetControlPlaneIPs() []string
 }
 
 // Update describes the update info for a given agent.
@@ -137,6 +138,8 @@ type Manager interface {
 	GetServiceCIDR() string
 	// GetPodCIDRs returns the PodCIDRs for the cluster.
 	GetPodCIDRs() []string
+	// GetControlPlaneIPs returns the control-plane IPs for the cluster.
+	GetControlPlaneIPs() []string
 }
 
 // agentUpdateTracker stores the updates (in order) for agents for GetAgentUpdates.
@@ -704,4 +707,9 @@ func (m *ManagerImpl) GetServiceCIDR() string {
 // GetPodCIDRs returns the PodCIDRs for the cluster.
 func (m *ManagerImpl) GetPodCIDRs() []string {
 	return m.cidr.GetPodCIDRs()
+}
+
+// GetControlPlaneIPs returns the control-plane IPs for the cluster.
+func (m *ManagerImpl) GetControlPlaneIPs() []string {
+	return m.cidr.GetControlPlaneIPs()
 }

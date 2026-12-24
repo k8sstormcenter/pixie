@@ -63,6 +63,10 @@ class StandaloneAgentMetadataStateManager : public AgentMetadataStateManager {
     absl::base_internal::SpinLockHolder lock(&cidr_lock_);
     pod_cidrs_ = std::move(cidrs);
   }
+  void SetControlPlaneCIDRs(std::vector<CIDRBlock> cidrs) override {
+    absl::base_internal::SpinLockHolder lock(&cidr_lock_);
+    control_plane_cidrs_ = std::move(cidrs);
+  }
   std::unique_ptr<PIDStatusEvent> GetNextPIDStatusEvent() override { return nullptr; };
 
  private:
@@ -80,6 +84,7 @@ class StandaloneAgentMetadataStateManager : public AgentMetadataStateManager {
   absl::base_internal::SpinLock cidr_lock_;
   std::optional<CIDRBlock> service_cidr_;
   std::optional<std::vector<CIDRBlock>> pod_cidrs_;
+  std::optional<std::vector<CIDRBlock>> control_plane_cidrs_;
 };
 
 }  // namespace md

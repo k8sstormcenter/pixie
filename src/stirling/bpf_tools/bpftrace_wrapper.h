@@ -21,9 +21,13 @@
 #include <bpftrace.h>
 #include <driver.h>
 
+#include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/common/base/base.h"
@@ -46,7 +50,16 @@ class BPFTraceWrapper {
    */
   using PrintfCallback = std::function<void(uint8_t*)>;
 
+  /**
+   * Callback invoked whenever BPFTrace reports lost perf ring buffer events.
+   */
+  using LostEventsCallback = std::function<void(uint64_t)>;
+
   BPFTraceWrapper();
+
+  void SetLostEventsCallback(LostEventsCallback cb) { lost_events_cb_ = std::move(cb); }
+
+  uint64_t events_lost() const { return lost_events_->load(std::memory_order_relaxed); }
 
   ~BPFTraceWrapper() { Stop(); }
 
@@ -115,6 +128,10 @@ class BPFTraceWrapper {
   //  2) If there is more than one printf, all printfs have a consistent format string.
   //     In other words, all printfs must output to the same table.
   Status CheckPrintfs() const;
+
+  // Shared with CountingTextOutput so bpftrace's Output owns the pointer safely.
+  std::shared_ptr<std::atomic<uint64_t>> lost_events_ = std::make_shared<std::atomic<uint64_t>>(0);
+  LostEventsCallback lost_events_cb_;
 
   // The primary BPFtrace object.
   bpftrace::BPFtrace bpftrace_;

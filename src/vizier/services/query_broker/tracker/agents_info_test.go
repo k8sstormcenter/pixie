@@ -340,6 +340,15 @@ func TestAgentsInfo_UpdateAgentsInfo(t *testing.T) {
 	// Agent 3 should be created.
 	assert.Equal(t, expectedPEM2Info, agentsMap[uuids[2]])
 
+	hostname, ok := agentsInfo.AgentHostname(uuids[0])
+	assert.True(t, ok)
+	assert.Equal(t, "test_pem1", hostname)
+	hostname, ok = agentsInfo.AgentHostname(uuids[2])
+	assert.True(t, ok)
+	assert.Equal(t, "test_pem2", hostname)
+	_, ok = agentsInfo.AgentHostname(uuids[1])
+	assert.False(t, ok)
+
 	// Test the case where the schema is updated to be fully empty.
 	err = agentsInfo.UpdateAgentsInfo(&metadatapb.AgentUpdatesResponse{
 		AgentUpdates:        nil,

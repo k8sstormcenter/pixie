@@ -22,10 +22,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,7 @@
 
 #include "src/common/base/base.h"
 #include "src/common/json/json.h"
+#include "src/common/metrics/metrics.h"
 #include "src/common/perf/elapsed_timer.h"
 #include "src/stirling/utils/run_core_stats.h"
 #include "src/stirling/utils/system_info.h"
@@ -245,6 +248,7 @@ class StirlingImpl final : public Stirling {
     uint64_t installed_gen = 0;
     bool remove_requested = false;
     uint32_t pending_gen_ops = 0;
+    std::shared_ptr<std::atomic<uint64_t>> events_lost;
   };
 
   // Serializes dynamic trace connector compilation, AddSource, and RemoveSource across workers.
@@ -261,8 +265,7 @@ class StirlingImpl final : public Stirling {
 
   // Initializes a new generation for trace_id under dynamic_trace_state_mutex_.
   uint64_t InitTraceLifecycleLocked(
-      const sole::uuid& trace_id,
-      const dynamic_tracing::ir::logical::TracepointDeployment& program)
+      const sole::uuid& trace_id, const dynamic_tracing::ir::logical::TracepointDeployment& program)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(dynamic_trace_state_mutex_);
 
   // Updates status map and appends a probe status record under dynamic_trace_state_mutex_.
@@ -468,6 +471,18 @@ Status StirlingImpl::Init() {
 
     Status s = AddSource(std::move(source_ptr));
     monitor_.AppendSourceStatusRecord(name, s, "Init");
+    BuildGaugeFamily(
+        "stirling_source_connector_status",
+        "Initialization status of each Stirling source connector (1 = active, 0 = failed)")
+        .Add({{"connector", std::string(name)}})
+        .Set(s.ok() ? 1.0 : 0.0);
+    auto& init_failures =
+        BuildCounterFamily("stirling_source_connector_init_failures_total",
+                           "Total number of Stirling source connector initialization failures")
+            .Add({{"connector", std::string(name)}});
+    if (!s.ok()) {
+      init_failures.Increment(1.0);
+    }
 
     LOG_IF(WARNING, !s.ok()) << absl::Substitute(
         "Source Connector (registry name=$0) not instantiated, error: $1", name, s.ToString());
@@ -572,18 +587,17 @@ StatusOr<std::unique_ptr<SourceConnector>> CreateDynamicSourceConnector(
 }  // namespace
 
 uint64_t StirlingImpl::InitTraceLifecycleLocked(
-    const sole::uuid& trace_id,
-    const dynamic_tracing::ir::logical::TracepointDeployment& program) {
+    const sole::uuid& trace_id, const dynamic_tracing::ir::logical::TracepointDeployment& program) {
   const uint64_t gen = ++next_dynamic_trace_gen_;
   auto& lifecycle = dynamic_trace_lifecycle_[trace_id];
   lifecycle.gen = gen;
   lifecycle.remove_requested = false;
   lifecycle.pending_gen_ops = 0;
+  lifecycle.events_lost.reset();
 
   std::string source_connector =
-      (program.tracepoints_size() > 0 && program.tracepoints(0).has_bpftrace())
-          ? "dynamic_bpftrace"
-          : "dynamic_trace";
+      (program.tracepoints_size() > 0 && program.tracepoints(0).has_bpftrace()) ? "dynamic_bpftrace"
+                                                                                : "dynamic_trace";
   trace_id_info_map_[trace_id] = {.source_connector = std::move(source_connector),
                                   .tracepoint = program.name(),
                                   .output_table = ""};
@@ -625,8 +639,8 @@ void StirlingImpl::FinishDynamicTraceOp(const sole::uuid& trace_id, uint64_t gen
 void StirlingImpl::DrainDynamicTraceOps() {
   absl::MutexLock lock(&dynamic_trace_state_mutex_);
   dynamic_trace_stopping_ = true;
-  dynamic_trace_state_mutex_.Await(
-      absl::Condition(+[](int* count) { return *count == 0; }, &in_flight_dynamic_trace_ops_));
+  dynamic_trace_state_mutex_.Await(absl::Condition(
+      +[](int* count) { return *count == 0; }, &in_flight_dynamic_trace_ops_));
 }
 
 void StirlingImpl::DeployDynamicTraceConnector(
@@ -698,8 +712,8 @@ void StirlingImpl::DeployDynamicTraceConnector(
   {
     absl::MutexLock lock(&dynamic_trace_state_mutex_);
     auto it = dynamic_trace_lifecycle_.find(trace_id);
-    if (dynamic_trace_stopping_ || it == dynamic_trace_lifecycle_.end() ||
-        it->second.gen != gen || it->second.remove_requested) {
+    if (dynamic_trace_stopping_ || it == dynamic_trace_lifecycle_.end() || it->second.gen != gen ||
+        it->second.remove_requested) {
       LOG(INFO) << absl::Substitute(
           "DynamicTrace [$0]: Aborting deployment before AddSource because removal or stop was "
           "requested.",
@@ -711,6 +725,14 @@ void StirlingImpl::DeployDynamicTraceConnector(
       info_it->second.output_table = output_name;
     }
   }
+
+  source->set_runtime_failure_callback([this, trace_id, gen](const Status& err) {
+    // Lock order: RunCore() holds info_class_mgrs_lock_ and acquires dynamic_trace_state_mutex_.
+    // No path acquires info_class_mgrs_lock_ while holding dynamic_trace_state_mutex_.
+    UpdateDynamicTraceStatusForGen(trace_id, gen, err);
+  });
+
+  std::shared_ptr<std::atomic<uint64_t>> events_lost_ptr = source->perf_buffer_events_lost_ptr();
 
   timer.Start();
   // Next, try adding the source (this actually tries to deploy BPF code).
@@ -736,6 +758,7 @@ void StirlingImpl::DeployDynamicTraceConnector(
     if (it != dynamic_trace_lifecycle_.end()) {
       it->second.installed_gen = gen;
       if (it->second.gen == gen && !it->second.remove_requested) {
+        it->second.events_lost = std::move(events_lost_ptr);
         UpdateDynamicTraceStatusLocked(trace_id, publication);
       }
     }
@@ -867,8 +890,16 @@ StatusOr<stirlingpb::Publish> StirlingImpl::GetTracepointInfo(sole::uuid trace_i
     return error::NotFound("Tracepoint $0 not found.", trace_id.str());
   }
 
-  StatusOr<stirlingpb::Publish> s = iter->second;
-  return s;
+  if (!iter->second.ok()) {
+    return iter->second;
+  }
+
+  stirlingpb::Publish publish_pb = iter->second.ValueOrDie();
+  auto lc_it = dynamic_trace_lifecycle_.find(trace_id);
+  if (lc_it != dynamic_trace_lifecycle_.end() && lc_it->second.events_lost != nullptr) {
+    publish_pb.set_events_lost(lc_it->second.events_lost->load(std::memory_order_relaxed));
+  }
+  return publish_pb;
 }
 
 Status StirlingImpl::RemoveTracepoint(sole::uuid trace_id) {
@@ -967,6 +998,9 @@ std::chrono::milliseconds StirlingImpl::TimeUntilNextTick(const time_point now)
   constexpr std::chrono::milliseconds kMaxSleepDuration{1000};
   auto wakeup_time = now + kMaxSleepDuration;
   for (const auto& source : sources_) {
+    if (source->stopped()) {
+      continue;
+    }
     wakeup_time = std::min(wakeup_time, source->sampling_freq_mgr().next());
     wakeup_time = std::min(wakeup_time, source->push_freq_mgr().next());
   }
@@ -1052,14 +1086,36 @@ void StirlingImpl::RunCore() {
 
       // Run through every SourceConnector and InfoClassManager being managed.
       for (auto& source : sources_) {
+        if (source->stopped()) {
+          continue;
+        }
         // Phase 1: Probe each source for its data.
         if (source->sampling_freq_mgr().Expired(now_plus_run_window)) {
-          source->TransferData(ctx.get());
+          try {
+            source->TransferData(ctx.get());
+          } catch (const std::exception& ex) {
+            Status err = error::Internal(
+                "Unhandled exception in source '$0' TransferData, stopping source: $1",
+                source->name(), ex.what());
+            LOG(ERROR) << err.msg();
+            std::ignore = source->Stop();
+            source->NotifyRuntimeFailure(err);
+          } catch (...) {
+            Status err = error::Internal(
+                "Unhandled non-std exception in source '$0' TransferData, stopping source.",
+                source->name());
+            LOG(ERROR) << err.msg();
+            std::ignore = source->Stop();
+            source->NotifyRuntimeFailure(err);
+          }
 
           // TransferData() is normally a significant amount of work: update "time now".
           now = std::chrono::steady_clock::now();
           source->sampling_freq_mgr().Reset(now);
           run_core_stats_.IncrementTransferDataCount();
+        }
+        if (source->stopped()) {
+          continue;
         }
         // Phase 2: Push Data upstream.
         if (source->push_freq_mgr().Expired(now_plus_run_window) ||

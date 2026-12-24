@@ -70,6 +70,20 @@ pl_cc_test(
 )
 
 pl_cc_test(
+    name = "reconstruction_perf_test",
+    srcs = [
+        "reconstruction_perf_test.cc",
+        "spdy_test_utils.h",
+    ],
+    tags = [
+        # Measures throughput, so it runs alone and only when asked for.
+        "exclusive",
+        "manual",
+    ],
+    deps = [":cc_library"],
+)
+
+pl_cc_test(
     name = "spdy_decoder_test",
     srcs = [
         "spdy_decoder_test.cc",

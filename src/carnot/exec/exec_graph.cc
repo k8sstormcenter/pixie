@@ -209,7 +209,13 @@ Status ExecutionGraph::ExecuteSources() {
     absl::flat_hash_set<SourceNode*> completed_sources_execute_loop;
 
     for (SourceNode* source : running_sources) {
-      if (exec_state_->keep_running() && grpc_sources_.contains(source_to_id.at(source))) {
+      exec_state_->SetCurrentSource(source_to_id[source]);
+      if (!exec_state_->keep_running()) {
+        completed_sources_execute_loop.insert(source);
+        continue;
+      }
+
+      if (grpc_sources_.contains(source_to_id.at(source))) {
         auto s = CheckUpstreamGRPCConnectionHealth(static_cast<GRPCSourceNode*>(source));
         if (!s.ok()) {
           LOG(ERROR) << absl::Substitute(
@@ -219,8 +225,6 @@ Status ExecutionGraph::ExecuteSources() {
           return s;
         }
       }
-
-      exec_state_->SetCurrentSource(source_to_id[source]);
 
       for (auto i = 0; i < consecutive_generate_calls_per_source_; ++i) {
         if (!source->NextBatchReady() || !exec_state_->keep_running()) {
@@ -238,13 +242,20 @@ Status ExecutionGraph::ExecuteSources() {
     }
     PX_RETURN_IF_ERROR(CheckDownstreamGRPCConnectionsHealth());
 
+    for (SourceNode* source : running_sources) {
+      exec_state_->SetCurrentSource(source_to_id[source]);
+      if (!exec_state_->keep_running()) {
+        completed_sources_execute_loop.insert(source);
+      }
+    }
+
     // Flush all of the completed sources.
     for (SourceNode* source : completed_sources_execute_loop) {
       running_sources.erase(source);
     }
 
-    // If all sources are complete or a downstream limit stopped execution, the query is done.
-    if (!running_sources.size() || !exec_state_->keep_running()) {
+    // If all sources are complete, the query is done executing.
+    if (!running_sources.size()) {
       break;
     }
 
@@ -270,11 +281,16 @@ Status ExecutionGraph::ExecuteSources() {
       // have a mechanism to call Yield() on them while they are waiting.
       // Once we introduce Carnot ETL, we can have the ingest phase of Carnot ETL call yield.
       for (SourceNode* source : running_sources) {
+        exec_state_->SetCurrentSource(source_to_id[source]);
+        if (!exec_state_->keep_running()) {
+          completed_sources_wait_loop.insert(source);
+          continue;
+        }
         if (source->NextBatchReady()) {
           wait_for_more_data = false;
         }
         // Check the upstream connection health of all running GRPC sources after each yield.
-        if (exec_state_->keep_running() && grpc_sources_.contains(source_to_id.at(source))) {
+        if (grpc_sources_.contains(source_to_id.at(source))) {
           auto s = CheckUpstreamGRPCConnectionHealth(static_cast<GRPCSourceNode*>(source));
           if (!s.ok()) {
             LOG(ERROR) << absl::Substitute(

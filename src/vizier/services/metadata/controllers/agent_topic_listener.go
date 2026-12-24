@@ -463,8 +463,9 @@ func (ah *AgentHandler) onAgentHeartbeat(m *messagespb.Heartbeat) {
 			HeartbeatAck: &messagespb.HeartbeatAck{
 				Time: time.Now().UnixNano(),
 				UpdateInfo: &messagespb.MetadataUpdateInfo{
-					ServiceCIDR: ah.agtMgr.GetServiceCIDR(),
-					PodCIDRs:    ah.agtMgr.GetPodCIDRs(),
+					ServiceCIDR:     ah.agtMgr.GetServiceCIDR(),
+					PodCIDRs:        ah.agtMgr.GetPodCIDRs(),
+					ControlPlaneIPs: ah.agtMgr.GetControlPlaneIPs(),
 				},
 				SequenceNumber: m.SequenceNumber,
 			},

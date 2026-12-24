@@ -425,6 +425,11 @@ func TestAgentHeartbeat(t *testing.T) {
 
 	mockAgtMgr.
 		EXPECT().
+		GetControlPlaneIPs().
+		Return([]string{"10.43.0.1", "172.16.0.10"})
+
+	mockAgtMgr.
+		EXPECT().
 		UpdateHeartbeat(uuid.FromStringOrNil(testutils.UnhealthyKelvinAgentUUID)).
 		DoAndReturn(func(agentID uuid.UUID) error {
 			return nil

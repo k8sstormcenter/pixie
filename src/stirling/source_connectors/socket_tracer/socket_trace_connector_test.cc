@@ -1724,5 +1724,82 @@ TEST_F(SocketTraceConnectorTest, InitSpecsGateDisabledGrpcCAndMMap) {
   }
 }
 
+TEST_F(SocketTraceConnectorTest, ControlPlaneAndNodeClientRowsAndTraceRoleDistinction) {
+  class ControlPlaneTestContext : public StandaloneContext {
+   public:
+    ControlPlaneTestContext(absl::flat_hash_set<md::UPID> upids,
+                            std::vector<CIDRBlock> cluster_cidrs,
+                            std::vector<CIDRBlock> control_plane_cidrs)
+        : StandaloneContext(std::move(upids)),
+          cluster_cidrs_(std::move(cluster_cidrs)),
+          control_plane_cidrs_(std::move(control_plane_cidrs)) {}
+
+    std::vector<CIDRBlock> GetClusterCIDRs() override { return cluster_cidrs_; }
+    std::vector<CIDRBlock> GetControlPlaneCIDRs() override { return control_plane_cidrs_; }
+
+   private:
+    std::vector<CIDRBlock> cluster_cidrs_;
+    std::vector<CIDRBlock> control_plane_cidrs_;
+  };
+
+  CIDRBlock pod_cidr;
+  CIDRBlock service_cidr;
+  CIDRBlock cp_svc_cidr;
+  CIDRBlock cp_ep_cidr;
+  ASSERT_OK(ParseCIDRBlock("10.42.0.0/16", &pod_cidr));
+  ASSERT_OK(ParseCIDRBlock("10.43.0.0/16", &service_cidr));
+  ASSERT_OK(ParseCIDRBlock("10.43.0.1/32", &cp_svc_cidr));
+  ASSERT_OK(ParseCIDRBlock("172.16.0.10/32", &cp_ep_cidr));
+
+  absl::flat_hash_set<md::UPID> upids = {md::UPID(kASID, kPID, kPIDStartTimeTicks)};
+  ControlPlaneTestContext cp_ctx(upids, {pod_cidr, service_cidr}, {cp_svc_cidr, cp_ep_cidr});
+
+  constexpr std::string_view kResp =
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Length: 2\r\n"
+      "\r\n"
+      "ok";
+
+  auto emit_http_exchange = [&](endpoint_role_t role, std::string_view ip, uint16_t port,
+                                std::string_view path) {
+    struct socket_control_event_t conn = event_gen_.InitConn(role);
+    testing::SetIPv4RemoteAddr(&conn, ip, port);
+    source_->AcceptControlEvent(conn);
+    std::string req = absl::StrCat("GET ", path, " HTTP/1.1\r\nHost: ", ip, "\r\n\r\n");
+    if (role == kRoleClient) {
+      source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolHTTP, kRoleClient>(req));
+      source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP, kRoleClient>(kResp));
+    } else {
+      source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP, kRoleServer>(req));
+      source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolHTTP, kRoleServer>(kResp));
+    }
+    source_->AcceptControlEvent(event_gen_.InitClose());
+  };
+
+  emit_http_exchange(kRoleClient, "10.43.0.1", 443, "/api/v1/svc");
+  emit_http_exchange(kRoleClient, "172.16.0.2", 10250, "/metrics");
+  emit_http_exchange(kRoleClient, "172.16.0.2", 6443, "/api/v1/node");
+  emit_http_exchange(kRoleServer, "10.42.1.5", 6443, "/api/v1/server");
+
+  connector_->TransferData(&cp_ctx);
+
+  std::vector<TaggedRecordBatch> tablets = http_table_->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+  ASSERT_THAT(records, RecordBatchSizeIs(4));
+
+  auto paths = ToStringVector(records[kHTTPReqPathIdx]);
+  auto roles = ToIntVector<types::Int64Value>(records[kHTTPTable.ColIndex("trace_role")]);
+  ASSERT_EQ(paths.size(), roles.size());
+
+  absl::flat_hash_map<std::string, int64_t> role_by_path;
+  for (size_t i = 0; i < paths.size(); ++i) {
+    role_by_path[paths[i]] = roles[i];
+  }
+  EXPECT_EQ(role_by_path["/api/v1/svc"], kRoleClient);
+  EXPECT_EQ(role_by_path["/metrics"], kRoleClient);
+  EXPECT_EQ(role_by_path["/api/v1/node"], kRoleClient);
+  EXPECT_EQ(role_by_path["/api/v1/server"], kRoleServer);
+}
+
 }  // namespace stirling
 }  // namespace px

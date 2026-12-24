@@ -76,6 +76,11 @@ Status StandaloneAgentMetadataStateManager::PerformMetadataStateUpdate() {
       shadow_state->k8s_metadata_state()->set_pod_cidrs(std::move(pod_cidrs_.value()));
       pod_cidrs_.reset();
     }
+    if (control_plane_cidrs_.has_value()) {
+      shadow_state->k8s_metadata_state()->set_control_plane_cidrs(
+          std::move(control_plane_cidrs_.value()));
+      control_plane_cidrs_.reset();
+    }
   }
 
   if (shadow_state->k8s_metadata_state()->pod_cidrs().empty()) {

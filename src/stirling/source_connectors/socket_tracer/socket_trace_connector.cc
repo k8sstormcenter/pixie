@@ -899,6 +899,7 @@ void SocketTraceConnector::TransferDataImpl(ConnectorContext* ctx) {
   }
 
   std::vector<CIDRBlock> cluster_cidrs = ctx->GetClusterCIDRs();
+  std::vector<CIDRBlock> control_plane_cidrs = ctx->GetControlPlaneCIDRs();
 
   for (size_t i = 0; i < data_tables_.size(); ++i) {
     DataTable* data_table = data_tables_[i];
@@ -932,7 +933,7 @@ void SocketTraceConnector::TransferDataImpl(ConnectorContext* ctx) {
     }
 
     conn_tracker->IterationPreTick(iteration_time_, cluster_cidrs, proc_parser_.get(),
-                                   socket_info_mgr_.get());
+                                   socket_info_mgr_.get(), control_plane_cidrs);
 
     if (transfer_spec.transfer_fn != nullptr) {
       current_conn_tracker_buffer_size +=

@@ -314,6 +314,10 @@ TEST(K8sMetadataStateTest, CloneCopiedCIDR) {
   ASSERT_OK(ParseCIDRBlock("10.64.0.0/16", &service_cidr));
   state.set_service_cidr(service_cidr);
 
+  CIDRBlock cp_cidr;
+  ASSERT_OK(ParseCIDRBlock("10.43.0.1/32", &cp_cidr));
+  state.set_control_plane_cidrs({cp_cidr});
+
   auto state_copy = state.Clone();
 
   auto& state_copy_pod_cidrs = state_copy->pod_cidrs();
@@ -326,6 +330,11 @@ TEST(K8sMetadataStateTest, CloneCopiedCIDR) {
   ASSERT_TRUE(state_copy->service_cidr().has_value());
   EXPECT_EQ(service_cidr.ip_addr.AddrStr(), state_copy->service_cidr()->ip_addr.AddrStr());
   EXPECT_EQ(service_cidr.prefix_length, state_copy->service_cidr()->prefix_length);
+
+  const auto& state_copy_cp_cidrs = state_copy->control_plane_cidrs();
+  ASSERT_EQ(state_copy_cp_cidrs.size(), 1);
+  EXPECT_EQ(cp_cidr.ip_addr.AddrStr(), state_copy_cp_cidrs[0].ip_addr.AddrStr());
+  EXPECT_EQ(cp_cidr.prefix_length, state_copy_cp_cidrs[0].prefix_length);
 }
 
 TEST(K8sMetadataStateTest, HandleContainerUpdate) {

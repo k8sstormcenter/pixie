@@ -125,6 +125,7 @@ message MetadataUpdateInfo {
   // repeated px.shared.k8s.metadatapb.ResourceUpdate updates = 1;
   string service_cidr = 2 [ (gogoproto.customname) = "ServiceCIDR" ];
   repeated string pod_cidrs = 3 [ (gogoproto.customname) = "PodCIDRs" ];
+  repeated string control_plane_ips = 4 [ (gogoproto.customname) = "ControlPlaneIPs" ];
   // Formerly used for K8s updates.
   reserved 1;
 }

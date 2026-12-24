@@ -715,6 +715,63 @@ func TestEndpointsUpdateProcessor_ValidateUpdate(t *testing.T) {
 	assert.False(t, resp)
 }
 
+func TestControlPlaneIPs_ServiceAndEndpoints(t *testing.T) {
+	state := &k8smeta.ProcessorState{
+		LeaderMsgs: make(map[string]*metadatapb.Endpoints),
+	}
+	svcProc := k8smeta.ServiceUpdateProcessor{}
+	epProc := k8smeta.EndpointsUpdateProcessor{}
+
+	// Non-default/kubernetes Service and Endpoints must not be added to ControlPlaneIPs.
+	otherSvc := createServiceObject()
+	otherSvc.GetService().Metadata.Namespace = "app"
+	otherSvc.GetService().Metadata.Name = "backend"
+	otherSvc.GetService().Spec.ClusterIP = "10.43.0.55"
+	assert.True(t, svcProc.ValidateUpdate(otherSvc, state))
+
+	otherEP := createEndpointsObject()
+	otherEP.GetEndpoints().Metadata.Namespace = "app"
+	otherEP.GetEndpoints().Metadata.Name = "backend"
+	otherEP.GetEndpoints().Subsets[0].Addresses[0].IP = "10.42.1.9"
+	otherEP.GetEndpoints().Subsets[0].Addresses[0].NodeName = ""
+	assert.False(t, epProc.ValidateUpdate(otherEP, state))
+	assert.Empty(t, state.ControlPlaneIPs())
+
+	// default/kubernetes Service ClusterIP is recorded.
+	k8sSvc := createServiceObject()
+	k8sSvc.GetService().Metadata.Namespace = "default"
+	k8sSvc.GetService().Metadata.Name = "kubernetes"
+	k8sSvc.GetService().Metadata.DeletionTimestampNS = 0
+	k8sSvc.GetService().Spec.ClusterIP = "10.43.0.1"
+	assert.True(t, svcProc.ValidateUpdate(k8sSvc, state))
+	assert.Equal(t, []string{"10.43.0.1"}, state.ControlPlaneIPs())
+
+	// default/kubernetes Endpoints IPs are recorded even when NodeName is empty.
+	k8sEP := createEndpointsObject()
+	k8sEP.GetEndpoints().Metadata.Namespace = "default"
+	k8sEP.GetEndpoints().Metadata.Name = "kubernetes"
+	k8sEP.GetEndpoints().Metadata.DeletionTimestampNS = 0
+	k8sEP.GetEndpoints().Subsets = []*metadatapb.EndpointSubset{
+		{
+			Addresses: []*metadatapb.EndpointAddress{
+				{IP: "172.16.0.10", NodeName: ""},
+				{IP: "10.43.0.1", NodeName: ""},
+			},
+		},
+	}
+	assert.False(t, epProc.ValidateUpdate(k8sEP, state))
+	assert.Equal(t, []string{"10.43.0.1", "172.16.0.10"}, state.ControlPlaneIPs())
+
+	// Deletion clears the corresponding entry.
+	k8sEP.GetEndpoints().Metadata.DeletionTimestampNS = 123
+	assert.False(t, epProc.ValidateUpdate(k8sEP, state))
+	assert.Equal(t, []string{"10.43.0.1"}, state.ControlPlaneIPs())
+
+	k8sSvc.GetService().Metadata.DeletionTimestampNS = 123
+	assert.True(t, svcProc.ValidateUpdate(k8sSvc, state))
+	assert.Empty(t, state.ControlPlaneIPs())
+}
+
 func TestEndpointsUpdateProcessor_GetStoredProtos(t *testing.T) {
 	// Construct endpoints object.
 	o := createEndpointsObject()
@@ -991,6 +1048,29 @@ func TestPodUpdateProcessor_ValidateUpdate(t *testing.T) {
 	assert.Equal(t, []string{"127.0.0.1/32"}, state.PodCIDRs)
 	assert.Equal(t, 1, len(state.PodToIP))
 	assert.Equal(t, "127.0.0.5", state.PodToIP["/object_md"])
+}
+
+func TestPodUpdateProcessor_ExcludesHostNetworkPodFromPodCIDRs(t *testing.T) {
+	state := &k8smeta.ProcessorState{PodToIP: make(map[string]string)}
+	p := k8smeta.PodUpdateProcessor{}
+
+	// Host-network pod (PodIP == HostIP) must NOT be merged into PodCIDRs.
+	hostNetPod := createPodObject(metadatapb.RUNNING)
+	hostNetPod.GetPod().Metadata.Name = "hostnet-pod"
+	hostNetPod.GetPod().Metadata.DeletionTimestampNS = 0
+	hostNetPod.GetPod().Status.HostIP = "172.16.0.2"
+	hostNetPod.GetPod().Status.PodIP = "172.16.0.2"
+	assert.True(t, p.ValidateUpdate(hostNetPod, state))
+	assert.Empty(t, state.PodCIDRs)
+
+	// Regular pod (PodIP != HostIP) IS merged into PodCIDRs.
+	normalPod := createPodObject(metadatapb.RUNNING)
+	normalPod.GetPod().Metadata.Name = "app-pod"
+	normalPod.GetPod().Metadata.DeletionTimestampNS = 0
+	normalPod.GetPod().Status.HostIP = "172.16.0.2"
+	normalPod.GetPod().Status.PodIP = "10.42.0.5"
+	assert.True(t, p.ValidateUpdate(normalPod, state))
+	assert.Equal(t, []string{"10.42.0.5/32"}, state.PodCIDRs)
 }
 
 func TestPodUpdateProcessor_GetStoredProtos(t *testing.T) {

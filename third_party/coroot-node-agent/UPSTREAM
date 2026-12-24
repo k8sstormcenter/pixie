@@ -1,11 +1,13 @@
 Source:   https://github.com/coroot/coroot-node-agent
 License:  Apache-2.0 (see LICENSE in this directory)
-Paths:    java-agent/, ebpftracer/ebpf/l7/java_tls.c, jvm/tls.go
+Paths:    java-agent/, ebpftracer/ebpf/l7/java_tls.c
 State:    identical to upstream commit 051acd3ebc14b35fdaa33bbc23fbf8410da82661 for these paths
 
-Each upstream commit that touched these paths was imported as its own commit with
-its original author and author date. Files in this directory are not modified here;
-Pixie's own code that builds on them lives under src/stirling/.
+Each upstream commit that touched these paths or jvm/tls.go was imported as its own
+commit with its original author and author date. jvm/tls.go, the Go code that loads
+the agent upstream, was removed afterwards: Pixie loads the agent with px_jattach.
+Files in this directory are not modified here; Pixie's own code that builds on them
+lives under src/stirling/.
 
 Imported upstream commits, oldest first:
   579eef8cb6c01db3c1356155b0cba472c8b925d5  2026-03-20  Nikolay Sivko  add Java TLS instrumentation via Java agent + eBPF uprobes

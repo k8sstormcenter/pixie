@@ -280,7 +280,7 @@ maven_install(
     name = "px_deps",
     artifacts = [
         "org.antlr:antlr4:4.11.1",
-        "org.ow2.asm:asm:9.7",
+        "org.ow2.asm:asm:9.11.1",
     ],
     repositories = [
         "https://repo1.maven.org/maven2",

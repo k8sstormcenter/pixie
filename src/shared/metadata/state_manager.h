@@ -141,6 +141,12 @@ class AgentMetadataStateManager {
   virtual void SetPodCIDR(std::vector<CIDRBlock> cidrs) = 0;
 
   /**
+   * Sets the control-plane CIDRs exempted from in-cluster client suppression.
+   * @param the control-plane CIDRs.
+   */
+  virtual void SetControlPlaneCIDRs(std::vector<CIDRBlock> cidrs) = 0;
+
+  /**
    * Get the next pid status event. When no more events are available nullptr is returned.
    * @return unique_ptr with the PIDStatusEvent or nullptr.
    */
@@ -227,6 +233,11 @@ class AgentMetadataStateManagerImpl : public AgentMetadataStateManager {
     pod_cidrs_ = std::move(cidrs);
   }
 
+  void SetControlPlaneCIDRs(std::vector<CIDRBlock> cidrs) override {
+    absl::base_internal::SpinLockHolder lock(&cidr_lock_);
+    control_plane_cidrs_ = std::move(cidrs);
+  }
+
   std::unique_ptr<PIDStatusEvent> GetNextPIDStatusEvent() override;
 
   void SetStandaloneMode(bool enabled) override {
@@ -265,6 +276,7 @@ class AgentMetadataStateManagerImpl : public AgentMetadataStateManager {
   absl::base_internal::SpinLock cidr_lock_;
   std::optional<CIDRBlock> service_cidr_;
   std::optional<std::vector<CIDRBlock>> pod_cidrs_;
+  std::optional<std::vector<CIDRBlock>> control_plane_cidrs_;
 
   AgentMetadataFilter* metadata_filter_;
 

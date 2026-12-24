@@ -738,8 +738,18 @@ bool ConnTracker::ReadyForDestruction() const {
   return (death_countdown_ == 0) && final_conn_stats_reported_;
 }
 
-bool ConnTracker::IsRemoteAddrInCluster(const std::vector<CIDRBlock>& cluster_cidrs) {
+bool ConnTracker::IsRemoteAddrInCluster(const std::vector<CIDRBlock>& cluster_cidrs,
+                                        const std::vector<CIDRBlock>& control_plane_cidrs) {
   PX_ASSIGN_OR(InetAddr remote_addr, open_info_.remote_addr.ToInetAddr(), return false);
+
+  // Control-plane endpoints (e.g. default/kubernetes Service/Endpoints) are exempted from
+  // in-cluster suppression so client-side tracing remains active even when the server is not
+  // locally traced or runs inside a cluster CIDR.
+  for (const auto& cp_cidr : control_plane_cidrs) {
+    if (CIDRContainsIPAddr(cp_cidr, remote_addr)) {
+      return false;
+    }
+  }
 
   for (const auto& cluster_cidr : cluster_cidrs) {
     if (CIDRContainsIPAddr(cluster_cidr, remote_addr)) {
@@ -800,7 +810,8 @@ bool ConnTracker::ShouldTransferHandshake() const {
          (state_ == State::kCollecting && ShouldTraceProtocolRole(kProtocolTLS, role_));
 }
 
-void ConnTracker::UpdateState(const std::vector<CIDRBlock>& cluster_cidrs) {
+void ConnTracker::UpdateState(const std::vector<CIDRBlock>& cluster_cidrs,
+                              const std::vector<CIDRBlock>& control_plane_cidrs) {
   if (state_ == State::kDisabled) {
     return;
   }
@@ -854,7 +865,7 @@ void ConnTracker::UpdateState(const std::vector<CIDRBlock>& cluster_cidrs) {
       DCHECK(open_info_.remote_addr.family == SockAddrFamily::kIPv4 ||
              open_info_.remote_addr.family == SockAddrFamily::kIPv6);
 
-      if (IsRemoteAddrInCluster(cluster_cidrs) &&
+      if (IsRemoteAddrInCluster(cluster_cidrs, control_plane_cidrs) &&
           !FLAGS_stirling_conn_trace_client_side_in_cluster) {
         Disable("No client-side tracing: Remote endpoint is inside the cluster.");
         break;
@@ -897,7 +908,7 @@ void ConnTracker::UpdateDataStats(const SocketDataEvent& event) {
 void ConnTracker::IterationPreTick(
     const std::chrono::time_point<std::chrono::steady_clock>& iteration_time,
     const std::vector<CIDRBlock>& cluster_cidrs, system::ProcParser* proc_parser,
-    system::SocketInfoManager* socket_info_mgr) {
+    system::SocketInfoManager* socket_info_mgr, const std::vector<CIDRBlock>& control_plane_cidrs) {
   set_current_time(iteration_time);
 
   // Assume no activity. This flag will be flipped if there is any activity during the iteration.
@@ -922,7 +933,7 @@ void ConnTracker::IterationPreTick(
     //               We should also mark the ConnTracker for death.
   }
 
-  UpdateState(cluster_cidrs);
+  UpdateState(cluster_cidrs, control_plane_cidrs);
 }
 
 bool ConnTracker::MaybeUpgradeToWebSocket() {

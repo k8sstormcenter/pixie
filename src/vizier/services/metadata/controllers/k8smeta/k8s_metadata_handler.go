@@ -24,6 +24,7 @@ import (
 	"net"
 	"path"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -149,6 +150,35 @@ type ProcessorState struct {
 	NodeToIP map[string]string
 	// A map from pod name to its IP.
 	PodToIP map[string]string
+	// Control-plane IPs observed from the default/kubernetes Service and Endpoints.
+	KubernetesServiceIP   string
+	KubernetesEndpointIPs []string
+}
+
+// ControlPlaneIPs returns the deduplicated sorted list of non-empty control-plane IPs
+// observed from the default/kubernetes Service and Endpoints.
+func (s *ProcessorState) ControlPlaneIPs() []string {
+	if s == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, 1+len(s.KubernetesEndpointIPs))
+	if ip := strings.TrimSpace(s.KubernetesServiceIP); ip != "" {
+		seen[ip] = struct{}{}
+	}
+	for _, ip := range s.KubernetesEndpointIPs {
+		if trimmed := strings.TrimSpace(ip); trimmed != "" {
+			seen[trimmed] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for ip := range seen {
+		out = append(out, ip)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Handler handles any incoming k8s updates. It saves the update to the store for persistence, and
@@ -423,6 +453,12 @@ func (m *Handler) GetPodCIDRs() []string {
 	return append([]string(nil), m.state.PodCIDRs...)
 }
 
+// GetControlPlaneIPs returns the control-plane IPs observed from the default/kubernetes
+// Service and Endpoints.
+func (m *Handler) GetControlPlaneIPs() []string {
+	return m.state.ControlPlaneIPs()
+}
+
 func setDeleted(objMeta *metadatapb.ObjectMetadata) {
 	if objMeta.DeletionTimestampNS != 0 {
 		// Deletion timestamp already set.
@@ -482,6 +518,24 @@ func (p *EndpointsUpdateProcessor) ValidateUpdate(obj *storepb.K8SResource, stat
 			} else {
 				state.LeaderMsgs[e.Metadata.UID] = e
 			}
+		}
+	}
+
+	// Track default/kubernetes Endpoints IPs before the NodeName check below, because
+	// control-plane Endpoints entries frequently omit NodeName.
+	if e.Metadata != nil && e.Metadata.Namespace == "default" && e.Metadata.Name == "kubernetes" {
+		if e.Metadata.DeletionTimestampNS != 0 {
+			state.KubernetesEndpointIPs = nil
+		} else {
+			var ips []string
+			for _, subset := range e.Subsets {
+				for _, addr := range subset.Addresses {
+					if addr.IP != "" {
+						ips = append(ips, addr.IP)
+					}
+				}
+			}
+			state.KubernetesEndpointIPs = ips
 		}
 	}
 
@@ -575,6 +629,13 @@ func (p *ServiceUpdateProcessor) ValidateUpdate(obj *storepb.K8SResource, state 
 	}
 
 	p.updateServiceCIDR(e, state)
+	if e.Metadata != nil && e.Metadata.Namespace == "default" && e.Metadata.Name == "kubernetes" {
+		if e.Metadata.DeletionTimestampNS != 0 {
+			state.KubernetesServiceIP = ""
+		} else if e.Spec != nil && net.ParseIP(e.Spec.ClusterIP) != nil {
+			state.KubernetesServiceIP = e.Spec.ClusterIP
+		}
+	}
 	return true
 }
 
@@ -702,6 +763,10 @@ func (p *PodUpdateProcessor) GetStoredProtos(obj *storepb.K8SResource) []*storep
 
 func (p *PodUpdateProcessor) updatePodCIDR(pod *metadatapb.Pod, state *ProcessorState) {
 	if pod.Status.PodIP == "" {
+		return
+	}
+	// Host-network pods share the node IP; exclude them so node IPs are not merged into PodCIDRs.
+	if pod.Status.HostIP != "" && pod.Status.PodIP == pod.Status.HostIP {
 		return
 	}
 	mergedCIDRs, err := cidrman.MergeCIDRs(append(state.PodCIDRs, pod.Status.PodIP+"/32"))

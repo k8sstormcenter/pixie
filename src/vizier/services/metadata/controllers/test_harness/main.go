@@ -99,8 +99,9 @@ func (f *fakeAgentManager) GetComputedSchema() (*storepb.ComputedSchema, error) 
 func (f *fakeAgentManager) GetAgentIDForHostnamePair(*agent.HostnameIPPair) (string, error) {
 	return "", nil
 }
-func (f *fakeAgentManager) GetServiceCIDR() string { return "" }
-func (f *fakeAgentManager) GetPodCIDRs() []string  { return nil }
+func (f *fakeAgentManager) GetServiceCIDR() string       { return "" }
+func (f *fakeAgentManager) GetPodCIDRs() []string        { return nil }
+func (f *fakeAgentManager) GetControlPlaneIPs() []string { return nil }
 
 func (f *fakeAgentManager) GetActiveAgents() ([]*agentpb.Agent, error) {
 	f.mu.Lock()

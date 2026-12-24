@@ -579,17 +579,21 @@ TEST_F(AgentMetadataStateTest, cidr_test) {
   CIDRBlock pod_cidr0;
   CIDRBlock pod_cidr1;
   CIDRBlock svc_cidr;
+  CIDRBlock cp_cidr;
 
   ASSERT_OK(ParseCIDRBlock("1.2.3.4/10", &pod_cidr0));
   ASSERT_OK(ParseCIDRBlock("16.17.18.19/10", &pod_cidr1));
   ASSERT_OK(ParseCIDRBlock("1.2.3.7/10", &svc_cidr));
+  ASSERT_OK(ParseCIDRBlock("10.43.0.1/32", &cp_cidr));
 
   mgr.SetPodCIDR(std::vector<CIDRBlock>{pod_cidr0, pod_cidr1});
   mgr.SetServiceCIDR(svc_cidr);
+  mgr.SetControlPlaneCIDRs(std::vector<CIDRBlock>{cp_cidr});
 
   // Should not be updated yet.
   EXPECT_EQ(0, mgr.CurrentAgentMetadataState()->k8s_metadata_state().pod_cidrs().size());
   EXPECT_FALSE(mgr.CurrentAgentMetadataState()->k8s_metadata_state().service_cidr().has_value());
+  EXPECT_EQ(0, mgr.CurrentAgentMetadataState()->k8s_metadata_state().control_plane_cidrs().size());
 
   // Cause an update.
   EXPECT_OK(mgr.PerformMetadataStateUpdate());
@@ -601,6 +605,7 @@ TEST_F(AgentMetadataStateTest, cidr_test) {
   auto md_svc_cidr = k8s_state.service_cidr();
   EXPECT_TRUE(md_svc_cidr.has_value());
   EXPECT_EQ(svc_cidr, md_svc_cidr.value());
+  EXPECT_THAT(k8s_state.control_plane_cidrs(), ElementsAre(cp_cidr));
 }
 
 TEST_F(AgentMetadataStateTest, container_stopped_drains_active_upids) {
@@ -1019,8 +1024,7 @@ TEST_F(AgentMetadataStateTest, StandaloneModeProcScanAnc10AndNodeCIDRUpgrade) {
   testing::TempDir tmp_proc;
   PX_SET_FOR_SCOPE(FLAGS_proc_path, tmp_proc.path().string());
 
-  const std::string docker_cid =
-      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const std::string docker_cid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
   auto write_fake_pid = [&](uint32_t pid, uint32_t ppid, int64_t start_ticks,
                             std::string_view cmdline, std::string_view cgroup) {
     const auto dir = tmp_proc.path() / std::to_string(pid);

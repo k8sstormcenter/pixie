@@ -177,6 +177,7 @@ Status BCCWrapperImpl::InitBPFProgram(std::string_view bpf_program, std::vector<
       // Linux 6.19+ headers use -fms-extensions anonymous tagged struct members such as
       // `struct ns_tree;` in include/linux/ns/ns_common_types.h.
       cflags.push_back("-fms-extensions");
+      cflags.push_back("-Wno-microsoft-anon-tag");
     }
 
     if (kernel_version.code() >= system::KernelVersion{6, 15, 0}.code()) {

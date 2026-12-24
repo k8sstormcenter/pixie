@@ -1846,16 +1846,16 @@ TEST(SocketTraceBPFLoopLimitTest, SelectBPFLoopLimitTiersAcrossKernels) {
               ElementsAre(BPFLoopLimitTier{34, 4}));
   EXPECT_THAT(
       SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({5, 15, 165}, true, true, 34, 4),
-      ElementsAre(BPFLoopLimitTier{882, 84}, BPFLoopLimitTier{100, 10}, BPFLoopLimitTier{41, 4}));
+      ElementsAre(BPFLoopLimitTier{882, 84}, BPFLoopLimitTier{100, 10}, BPFLoopLimitTier{41, 12}));
   EXPECT_THAT(
       SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 8, 12}, true, true, 34, 4),
-      ElementsAre(BPFLoopLimitTier{882, 84}, BPFLoopLimitTier{100, 10}, BPFLoopLimitTier{41, 4}));
+      ElementsAre(BPFLoopLimitTier{882, 84}, BPFLoopLimitTier{100, 10}, BPFLoopLimitTier{41, 12}));
   EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 12, 121}, true, true, 34, 4),
-              ElementsAre(BPFLoopLimitTier{100, 10}, BPFLoopLimitTier{41, 4}));
+              ElementsAre(BPFLoopLimitTier{100, 10}, BPFLoopLimitTier{41, 12}));
   EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 18, 67}, true, true, 34, 4),
-              ElementsAre(BPFLoopLimitTier{41, 4}));
+              ElementsAre(BPFLoopLimitTier{41, 12}));
   EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({7, 0, 0}, true, true, 34, 4),
-              ElementsAre(BPFLoopLimitTier{41, 4}));
+              ElementsAre(BPFLoopLimitTier{41, 12}));
 
   // Explicit non-default flags must never be overridden.
   EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 12, 121}, false, true, 64, 4),
@@ -1865,6 +1865,50 @@ TEST(SocketTraceBPFLoopLimitTest, SelectBPFLoopLimitTiersAcrossKernels) {
   EXPECT_THAT(
       SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({5, 15, 165}, false, false, 50, 6),
       ElementsAre(BPFLoopLimitTier{50, 6}));
+}
+
+TEST(SocketTraceBPFLoopLimitTest, RecordBPFLoopLimitStatusDirectAndStepDown) {
+  auto* monitor = StirlingMonitor::GetInstance();
+  monitor->ConsumeSourceStatusRecords();
+
+  // Direct 6.18 and 7.0 tier selection (< 882 on kernel >= 5.1) emits INFO OK record.
+  for (const system::KernelVersion kernel :
+       {system::KernelVersion{6, 18, 67}, system::KernelVersion{7, 0, 0}}) {
+    const auto tiers =
+        SocketTraceConnectorFriend::SelectBPFLoopLimitTiers(kernel, true, true, 34, 4);
+    ASSERT_THAT(tiers, ElementsAre(BPFLoopLimitTier{41, 12}));
+    SocketTraceConnectorFriend::RecordBPFLoopLimitStatus(kernel, tiers, 0, true, true);
+    const auto records = monitor->ConsumeSourceStatusRecords();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records[0].source_connector, SocketTraceConnector::kName);
+    EXPECT_EQ(records[0].status, statuspb::Code::OK);
+    EXPECT_TRUE(absl::StartsWith(records[0].context, "INFO: "));
+    EXPECT_TRUE(absl::StrContains(
+        records[0].context,
+        absl::Substitute("BPF loop/chunk limits configured to 41/12 on kernel $0 (max 882/84)",
+                         kernel.ToString())));
+  }
+
+  // Legacy < 5.1 and 882/84 direct selection do not emit informational records.
+  SocketTraceConnectorFriend::RecordBPFLoopLimitStatus({4, 19, 0}, {{34, 4}}, 0, true, true);
+  SocketTraceConnectorFriend::RecordBPFLoopLimitStatus(
+      {5, 15, 165}, {{882, 84}, {100, 10}, {41, 12}}, 0, true, true);
+  EXPECT_TRUE(monitor->ConsumeSourceStatusRecords().empty());
+
+  // Step-down emits INFO OK record.
+  const system::KernelVersion step_kernel{6, 12, 121};
+  const auto step_tiers =
+      SocketTraceConnectorFriend::SelectBPFLoopLimitTiers(step_kernel, true, true, 34, 4);
+  SocketTraceConnectorFriend::RecordBPFLoopLimitStatus(step_kernel, step_tiers, 1, true, true);
+  const auto step_records = monitor->ConsumeSourceStatusRecords();
+  ASSERT_EQ(step_records.size(), 1U);
+  EXPECT_EQ(step_records[0].source_connector, SocketTraceConnector::kName);
+  EXPECT_EQ(step_records[0].status, statuspb::Code::OK);
+  EXPECT_TRUE(absl::StartsWith(step_records[0].context, "INFO: "));
+  EXPECT_TRUE(absl::StrContains(
+      step_records[0].context,
+      absl::Substitute("BPF loop/chunk limits stepped down from 100/10 to 41/12 on kernel $0",
+                       step_kernel.ToString())));
 }
 
 TEST_F(SocketTraceConnectorTest, InitBPFStepsDownOnAttachFailure) {
@@ -1905,11 +1949,13 @@ TEST_F(SocketTraceConnectorTest, InitBPFStepsDownOnAttachFailure) {
   const auto records = StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords();
   EXPECT_TRUE(std::any_of(records.begin(), records.end(), [&](const SourceStatusRecord& r) {
     return r.source_connector == SocketTraceConnector::kName && r.status == statuspb::Code::OK &&
+           absl::StartsWith(r.context, "INFO: ") &&
            absl::StrContains(
                r.context,
-               absl::Substitute("stepped down from $0/$1 to $2/$3", expected_tiers[0].loop_limit,
-                                expected_tiers[0].chunk_limit, expected_tiers[1].loop_limit,
-                                expected_tiers[1].chunk_limit));
+               absl::Substitute(
+                   "BPF loop/chunk limits stepped down from $0/$1 to $2/$3 on kernel $4",
+                   expected_tiers[0].loop_limit, expected_tiers[0].chunk_limit,
+                   expected_tiers[1].loop_limit, expected_tiers[1].chunk_limit, kernel.ToString()));
   }));
 }
 

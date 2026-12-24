@@ -542,16 +542,44 @@ std::vector<BPFLoopLimitTier> SocketTraceConnector::SelectBPFLoopLimitTiers(
   if (kernel.version == 5 || (kernel.version == 6 && kernel.major_rev < 10)) {
     // Kernels 5.1 through 6.9 support higher BPF verifier limits, allowing up to 882/84
     // with automatic step-down fallback if loading fails.
-    return {{882, 84}, {100, 10}, {41, 4}};
+    return {{882, 84}, {100, 10}, {41, 12}};
   }
   if (kernel.version == 6 && kernel.major_rev < 16) {
     // Kernels 6.10 through 6.15 have tighter verifier complexity ceilings (~110/11); start
     // at 100/10 to avoid a slow failing compile at 882/84 while preserving full TLS record
-    // byte scanning (BPF_LOOP_LIMIT > 41), with fallback to 41/4.
-    return {{100, 10}, {41, 4}};
+    // byte scanning (BPF_LOOP_LIMIT > 41), with fallback to 41/12.
+    return {{100, 10}, {41, 12}};
   }
-  // Kernels 6.16+ (including 7.x) enforce a verifier ceiling around 41.
-  return {{41, 4}};
+  // Kernels 6.16+ (including 7.x) enforce a verifier ceiling around 41 (360 KiB at 41/12).
+  return {{41, 12}};
+}
+
+void SocketTraceConnector::RecordBPFLoopLimitStatus(const system::KernelVersion& kernel,
+                                                    const std::vector<BPFLoopLimitTier>& tiers,
+                                                    size_t selected_index,
+                                                    bool loop_limit_is_default,
+                                                    bool chunk_limit_is_default) {
+  if (selected_index >= tiers.size()) {
+    return;
+  }
+  const auto& tier = tiers[selected_index];
+  const bool is_modern_kernel =
+      kernel.version > 5 || (kernel.version == 5 && kernel.major_rev >= 1);
+  if (selected_index > 0) {
+    StirlingMonitor::GetInstance()->AppendSourceStatusRecord(
+        std::string(kName), Status::OK(),
+        absl::Substitute(
+            "INFO: BPF loop/chunk limits stepped down from $0/$1 to $2/$3 on kernel $4",
+            tiers.front().loop_limit, tiers.front().chunk_limit, tier.loop_limit, tier.chunk_limit,
+            kernel.ToString()));
+  } else if (loop_limit_is_default && chunk_limit_is_default && is_modern_kernel &&
+             tier.loop_limit < 882) {
+    StirlingMonitor::GetInstance()->AppendSourceStatusRecord(
+        std::string(kName), Status::OK(),
+        absl::Substitute(
+            "INFO: BPF loop/chunk limits configured to $0/$1 on kernel $2 (max 882/84)",
+            tier.loop_limit, tier.chunk_limit, kernel.ToString()));
+  }
 }
 
 Status SocketTraceConnector::InitBPF() {
@@ -607,13 +635,7 @@ Status SocketTraceConnector::InitBPF() {
       BuildGauge("stirling_socket_tracer_bpf_chunk_limit",
                  "Active BPF_CHUNK_LIMIT configured for SocketTraceConnector")
           .Set(tier.chunk_limit);
-      if (i > 0) {
-        StirlingMonitor::GetInstance()->AppendSourceStatusRecord(
-            std::string(kName), Status::OK(),
-            absl::Substitute("BPF loop limit stepped down from $0/$1 to $2/$3",
-                             tiers.front().loop_limit, tiers.front().chunk_limit, tier.loop_limit,
-                             tier.chunk_limit));
-      }
+      RecordBPFLoopLimitStatus(kernel, tiers, i, loop_limit_is_default, chunk_limit_is_default);
       break;
     }
 

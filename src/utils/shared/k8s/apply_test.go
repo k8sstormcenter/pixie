@@ -20,6 +20,7 @@ package k8s_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -30,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
@@ -123,6 +125,7 @@ func serveDiscovery(mux *http.ServeMux) {
 		writeJSON(w, http.StatusOK, metav1.APIResourceList{
 			GroupVersion: "v1",
 			APIResources: []metav1.APIResource{
+				{Name: "configmaps", Namespaced: true, Kind: "ConfigMap", Verbs: []string{"create", "get", "update"}},
 				{Name: "services", Namespaced: true, Kind: "Service", Verbs: []string{"create", "get", "update"}},
 				{Name: "persistentvolumeclaims", Namespaced: true, Kind: "PersistentVolumeClaim", Verbs: []string{"create", "get", "update"}},
 			},
@@ -155,6 +158,8 @@ func serveDiscovery(mux *http.ServeMux) {
 			GroupVersion: "apps/v1",
 			APIResources: []metav1.APIResource{
 				{Name: "daemonsets", Namespaced: true, Kind: "DaemonSet", Verbs: []string{"create", "get", "update"}},
+				{Name: "deployments", Namespaced: true, Kind: "Deployment", Verbs: []string{"create", "get", "update"}},
+				{Name: "statefulsets", Namespaced: true, Kind: "StatefulSet", Verbs: []string{"create", "get", "update"}},
 			},
 		})
 	})
@@ -416,4 +421,264 @@ spec: {}
 	err := k8s.ApplyYAML(cs, cfg, "pl", strings.NewReader(yamlDoc), true)
 	require.NoError(t, err)
 	assert.Nil(t, cfg.GroupVersion, "caller rest.Config GroupVersion must not be mutated")
+}
+
+func TestApplyYAML_RejectedMiddleObjectStillUpdatesSubsequentObjects(t *testing.T) {
+	var cmPutCalled atomic.Bool
+	var dsPutCalled atomic.Bool
+	var deployPutCalled atomic.Bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/namespaces/pl/configmaps", func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		writeK8sStatus(w, http.StatusConflict, metav1.StatusReasonAlreadyExists, `configmaps "cm-before" already exists`)
+	})
+	mux.HandleFunc("/api/v1/namespaces/pl/configmaps/cm-before", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]interface{}{"name": "cm-before", "namespace": "pl", "resourceVersion": "1"},
+			})
+		case http.MethodPut:
+			cmPutCalled.Store(true)
+			var body map[string]interface{}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			writeJSON(w, http.StatusOK, body)
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/daemonsets", func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		writeK8sStatus(w, http.StatusConflict, metav1.StatusReasonAlreadyExists, `daemonsets.apps "vizier-pem" already exists`)
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/daemonsets/vizier-pem", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "DaemonSet",
+				"metadata":   map[string]interface{}{"name": "vizier-pem", "namespace": "pl", "resourceVersion": "2"},
+			})
+		case http.MethodPut:
+			dsPutCalled.Store(true)
+			writeK8sStatus(w, http.StatusUnprocessableEntity, metav1.StatusReasonInvalid, `DaemonSet.apps "vizier-pem" is invalid`)
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/deployments", func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		writeK8sStatus(w, http.StatusConflict, metav1.StatusReasonAlreadyExists, `deployments.apps "kelvin" already exists`)
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/deployments/kelvin", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]interface{}{"name": "kelvin", "namespace": "pl", "resourceVersion": "3"},
+			})
+		case http.MethodPut:
+			deployPutCalled.Store(true)
+			var body map[string]interface{}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			writeJSON(w, http.StatusOK, body)
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+
+	cs, cfg := newFakeK8sClient(t, mux)
+	yamlDoc := `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cm-before
+  namespace: pl
+data:
+  k: v
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vizier-pem
+  namespace: pl
+spec: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kelvin
+  namespace: pl
+spec: {}
+`
+	err := k8s.ApplyYAML(cs, cfg, "pl", strings.NewReader(yamlDoc), true)
+	assert.True(t, cmPutCalled.Load(), "expected PUT on ConfigMap/cm-before")
+	assert.True(t, dsPutCalled.Load(), "expected PUT on DaemonSet/vizier-pem")
+	assert.True(t, deployPutCalled.Load(), "expected PUT on Deployment/kelvin after rejected middle object")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `daemonsets "vizier-pem"`)
+	assert.True(t, k8serrors.IsInvalid(err), "expected IsInvalid error, got: %v", err)
+	assert.True(t, k8s.AllInvalidErrors(err), "expected AllInvalidErrors to be true, got: %v", err)
+}
+
+func TestAllInvalidErrors_MixedInvalidAndTransientReturnsFalse(t *testing.T) {
+	invalidErr1 := k8serrors.NewInvalid(schema.GroupKind{Group: "apps", Kind: "DaemonSet"}, "vizier-pem", nil)
+	invalidErr2 := k8serrors.NewInvalid(schema.GroupKind{Group: "apps", Kind: "Deployment"}, "kelvin", nil)
+	unavailableErr := k8serrors.NewServiceUnavailable("apiserver busy")
+
+	assert.False(t, k8s.AllInvalidErrors(nil))
+	assert.False(t, k8s.AllInvalidErrors(unavailableErr))
+	assert.False(t, k8s.AllInvalidErrors(errors.Join(invalidErr1, unavailableErr)))
+	assert.True(t, k8s.AllInvalidErrors(invalidErr1))
+	assert.True(t, k8s.AllInvalidErrors(errors.Join(invalidErr1, invalidErr2)))
+	assert.True(t, k8s.AllInvalidErrors(errors.Join(k8serrors.NewInvalid(schema.GroupKind{Group: "apps", Kind: "DaemonSet"}, "a", nil), invalidErr2)))
+}
+
+func TestApplyYAML_StatefulSetVolumeClaimTemplatesDiffOnlySkipsWithWarning(t *testing.T) {
+	var putCalled atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/statefulsets", func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		writeK8sStatus(w, http.StatusConflict, metav1.StatusReasonAlreadyExists, `statefulsets.apps "pl-etcd" already exists`)
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/statefulsets/pl-etcd", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "StatefulSet",
+				"metadata":   map[string]interface{}{"name": "pl-etcd", "namespace": "pl", "resourceVersion": "5"},
+				"spec": map[string]interface{}{
+					"serviceName": "pl-etcd",
+					"template": map[string]interface{}{
+						"spec": map[string]interface{}{
+							"dnsPolicy": "ClusterFirst",
+							"containers": []interface{}{
+								map[string]interface{}{"name": "etcd", "image": "etcd:v3.5"},
+							},
+						},
+					},
+					"volumeClaimTemplates": []interface{}{
+						map[string]interface{}{
+							"metadata": map[string]interface{}{"name": "data"},
+							"spec": map[string]interface{}{
+								"volumeMode": "Filesystem",
+								"resources": map[string]interface{}{
+									"requests": map[string]interface{}{"storage": "10Gi"},
+								},
+							},
+						},
+					},
+				},
+			})
+		case http.MethodPut:
+			putCalled.Store(true)
+			writeK8sStatus(w, http.StatusUnprocessableEntity, metav1.StatusReasonInvalid, "volumeClaimTemplates is immutable")
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+
+	cs, cfg := newFakeK8sClient(t, mux)
+	yamlDoc := `
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pl-etcd
+  namespace: pl
+spec:
+  serviceName: pl-etcd
+  template:
+    spec:
+      containers:
+        - name: etcd
+          image: etcd:v3.5
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        resources:
+          requests:
+            storage: 20Gi
+`
+	err := k8s.ApplyYAML(cs, cfg, "pl", strings.NewReader(yamlDoc), true)
+	require.NoError(t, err)
+	assert.False(t, putCalled.Load(), "PUT must not be called when only immutable volumeClaimTemplates differ")
+}
+
+func TestApplyYAML_StatefulSetVolumeClaimTemplatesAndImageDiffReturnsInvalid(t *testing.T) {
+	var putCalled atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/statefulsets", func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		writeK8sStatus(w, http.StatusConflict, metav1.StatusReasonAlreadyExists, `statefulsets.apps "pl-etcd" already exists`)
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/statefulsets/pl-etcd", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "StatefulSet",
+				"metadata":   map[string]interface{}{"name": "pl-etcd", "namespace": "pl", "resourceVersion": "5"},
+				"spec": map[string]interface{}{
+					"serviceName": "pl-etcd",
+					"template": map[string]interface{}{
+						"spec": map[string]interface{}{
+							"dnsPolicy": "ClusterFirst",
+							"containers": []interface{}{
+								map[string]interface{}{"name": "etcd", "image": "etcd:v3.5"},
+							},
+						},
+					},
+					"volumeClaimTemplates": []interface{}{
+						map[string]interface{}{
+							"metadata": map[string]interface{}{"name": "data"},
+							"spec": map[string]interface{}{
+								"volumeMode": "Filesystem",
+								"resources": map[string]interface{}{
+									"requests": map[string]interface{}{"storage": "10Gi"},
+								},
+							},
+						},
+					},
+				},
+			})
+		case http.MethodPut:
+			putCalled.Store(true)
+			writeK8sStatus(w, http.StatusUnprocessableEntity, metav1.StatusReasonInvalid, `StatefulSet.apps "pl-etcd" is invalid: spec: Forbidden: updates to statefulset spec for fields other than ...`)
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+
+	cs, cfg := newFakeK8sClient(t, mux)
+	yamlDoc := `
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pl-etcd
+  namespace: pl
+spec:
+  serviceName: pl-etcd
+  template:
+    spec:
+      containers:
+        - name: etcd
+          image: etcd:v3.6
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        resources:
+          requests:
+            storage: 20Gi
+`
+	err := k8s.ApplyYAML(cs, cfg, "pl", strings.NewReader(yamlDoc), true)
+	assert.True(t, putCalled.Load(), "PUT must be called when mutable image also differs alongside immutable volumeClaimTemplates")
+	require.Error(t, err)
+	assert.True(t, k8serrors.IsInvalid(err), "expected IsInvalid error, got: %v", err)
 }

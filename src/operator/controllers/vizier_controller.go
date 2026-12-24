@@ -1515,7 +1515,7 @@ func retryDeploy(clientset *kubernetes.Clientset, config *rest.Config, namespace
 
 	return backoff.Retry(func() error {
 		err := k8s.ApplyResources(clientset, config, resources, namespace, nil, allowUpdate)
-		if k8serrors.IsInvalid(err) {
+		if k8s.AllInvalidErrors(err) {
 			return backoff.Permanent(err)
 		}
 		return err

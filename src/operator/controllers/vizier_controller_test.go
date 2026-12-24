@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -892,6 +893,225 @@ spec: {}
 	err = r.updateVizier(context.Background(), req, vz)
 	elapsed := time.Since(start)
 
+	require.Error(t, err)
+	assert.Less(t, elapsed, 2*time.Second, "invalid update must fail fast without backoff retries")
+	assert.True(t, k8serrors.IsInvalid(err), "expected IsInvalid error, got: %v", err)
+
+	var after v1alpha1.Vizier
+	require.NoError(t, fc.Get(context.Background(), req.NamespacedName, &after))
+	assert.Equal(t, v1alpha1.ReconciliationPhaseFailed, after.Status.ReconciliationPhase)
+	assert.Contains(t, after.Status.Message, "vizier-pem")
+	assert.Equal(t, "0.14.23-beta.4", after.Status.Version)
+	assert.Equal(t, oldChecksum, after.Status.Checksum)
+}
+
+func TestDeployVizierCore_MiddleRejectedObjectUpdatesRestAndNamesRejectedInStatus(t *testing.T) {
+	var cmPutCalled atomic.Bool
+	var dsPutCalled atomic.Bool
+	var deployPutCalled atomic.Bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIVersions{
+			TypeMeta: metav1.TypeMeta{Kind: "APIVersions"},
+			Versions: []string{"v1"},
+		})
+	})
+	mux.HandleFunc("/api/v1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIResourceList{
+			GroupVersion: "v1",
+			APIResources: []metav1.APIResource{
+				{Name: "configmaps", Namespaced: true, Kind: "ConfigMap", Verbs: []string{"create", "get", "update"}},
+			},
+		})
+	})
+	mux.HandleFunc("/apis", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIGroupList{
+			TypeMeta: metav1.TypeMeta{Kind: "APIGroupList"},
+			Groups: []metav1.APIGroup{
+				{
+					Name:             "apps",
+					Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}},
+					PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/apis/apps/v1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(metav1.APIResourceList{
+			GroupVersion: "apps/v1",
+			APIResources: []metav1.APIResource{
+				{Name: "daemonsets", Namespaced: true, Kind: "DaemonSet", Verbs: []string{"create", "get", "update"}},
+				{Name: "deployments", Namespaced: true, Kind: "Deployment", Verbs: []string{"create", "get", "update"}},
+			},
+		})
+	})
+	mux.HandleFunc("/api/v1/namespaces/pl/configmaps", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(metav1.Status{
+			TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+			Status:   metav1.StatusFailure,
+			Reason:   metav1.StatusReasonAlreadyExists,
+			Message:  `configmaps "pl-tls-config" already exists`,
+			Code:     http.StatusConflict,
+		})
+	})
+	mux.HandleFunc("/api/v1/namespaces/pl/configmaps/pl-tls-config", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]interface{}{"name": "pl-tls-config", "namespace": "pl", "resourceVersion": "1"},
+			})
+		case http.MethodPut:
+			cmPutCalled.Store(true)
+			var body map[string]interface{}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			_ = json.NewEncoder(w).Encode(body)
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/daemonsets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(metav1.Status{
+			TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+			Status:   metav1.StatusFailure,
+			Reason:   metav1.StatusReasonAlreadyExists,
+			Message:  `daemonsets.apps "vizier-pem" already exists`,
+			Code:     http.StatusConflict,
+		})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/daemonsets/vizier-pem", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "DaemonSet",
+				"metadata":   map[string]interface{}{"name": "vizier-pem", "namespace": "pl", "resourceVersion": "42"},
+			})
+		case http.MethodPut:
+			dsPutCalled.Store(true)
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(metav1.Status{
+				TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+				Status:   metav1.StatusFailure,
+				Reason:   metav1.StatusReasonInvalid,
+				Message:  `must specify a handler type`,
+				Code:     http.StatusUnprocessableEntity,
+			})
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/deployments", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(metav1.Status{
+			TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+			Status:   metav1.StatusFailure,
+			Reason:   metav1.StatusReasonAlreadyExists,
+			Message:  `deployments.apps "kelvin" already exists`,
+			Code:     http.StatusConflict,
+		})
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/deployments/kelvin", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]interface{}{"name": "kelvin", "namespace": "pl", "resourceVersion": "3"},
+			})
+		case http.MethodPut:
+			deployPutCalled.Store(true)
+			var body map[string]interface{}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			_ = json.NewEncoder(w).Encode(body)
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	restCfg := &rest.Config{Host: srv.URL}
+	cs, err := kubernetes.NewForConfig(restCfg)
+	require.NoError(t, err)
+
+	oldChecksum := []byte("old-checksum")
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{Name: "pixie", Namespace: "pl", UID: "uid-1"},
+		Spec: v1alpha1.VizierSpec{
+			Version: "0.14.24-beta.1",
+			Pod: &v1alpha1.PodPolicy{
+				Labels:      map[string]string{},
+				Annotations: map[string]string{},
+			},
+		},
+		Status: v1alpha1.VizierStatus{
+			VizierPhase:         v1alpha1.VizierPhaseHealthy,
+			ReconciliationPhase: v1alpha1.ReconciliationPhaseUpdating,
+			Version:             "0.14.23-beta.4",
+			Checksum:            oldChecksum,
+		},
+	}
+
+	yamlMap := map[string]string{
+		"vizier_persistent": `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pl-tls-config
+  namespace: pl
+data:
+  foo: bar
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vizier-pem
+  namespace: pl
+spec: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kelvin
+  namespace: pl
+spec: {}
+`,
+	}
+
+	fc := &fakeVizierClient{vizier: vz.DeepCopy()}
+	r := &VizierReconciler{
+		Client:     fc,
+		Clientset:  cs,
+		RestConfig: restCfg,
+	}
+	r.deployFn = func(ctx context.Context, req ctrl.Request, cur *v1alpha1.Vizier, update bool) error {
+		return r.deployVizierCore(ctx, req.Namespace, cur, yamlMap, update)
+	}
+
+	req := ctrl.Request{NamespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"}}
+	start := time.Now()
+	err = r.updateVizier(context.Background(), req, vz)
+	elapsed := time.Since(start)
+
+	assert.True(t, cmPutCalled.Load(), "expected PUT on ConfigMap/pl-tls-config")
+	assert.True(t, dsPutCalled.Load(), "expected PUT on DaemonSet/vizier-pem")
+	assert.True(t, deployPutCalled.Load(), "expected PUT on Deployment/kelvin after rejected middle object")
 	require.Error(t, err)
 	assert.Less(t, elapsed, 2*time.Second, "invalid update must fail fast without backoff retries")
 	assert.True(t, k8serrors.IsInvalid(err), "expected IsInvalid error, got: %v", err)

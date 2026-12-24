@@ -280,6 +280,7 @@ maven_install(
     name = "px_deps",
     artifacts = [
         "org.antlr:antlr4:4.11.1",
+        "org.ow2.asm:asm:9.7",
     ],
     repositories = [
         "https://repo1.maven.org/maven2",
@@ -289,6 +290,10 @@ maven_install(
 load("@px_deps//:defs.bzl", px_deps_pinned_maven_install = "pinned_maven_install")
 
 px_deps_pinned_maven_install()
+
+load("@bazel_jar_jar//:jar_jar.bzl", "jar_jar_repositories")
+
+jar_jar_repositories()
 
 pip_parse(
     name = "mongodb_bpf_test_requirements",

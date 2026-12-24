@@ -113,15 +113,19 @@ jobs:
         fetch-depth: 0
     - name: Dispatch pixie-candidate-ready
       env:
-        GH_TOKEN: ${{ secrets.SOC_DISPATCH_TOKEN }}
-        SOC_DISPATCH_REPO: ${{ vars.SOC_DISPATCH_REPO || 'k8sstormcenter/soc' }}
+        GH_TOKEN: ${{ secrets.SOC_DISPATCH_TOKEN || secrets.BUILDBOT_GH_API_TOKEN }}
+        SOC_DISPATCH_REPO: ${{ secrets.SOC_DISPATCH_REPO }}
         REF: ${{ github.event.ref }}
         HEAD_SHA: ${{ github.sha }}
         WORKFLOW_KIND: cloud
       shell: bash
       run: |
-        if [ -z "${GH_TOKEN}" ]; then
-          echo "SOC_DISPATCH_TOKEN not configured; skipping repository_dispatch."
+        if [ -n "${SOC_DISPATCH_REPO}" ]; then
+          echo "::add-mask::${SOC_DISPATCH_REPO}"
+          echo "::add-mask::${SOC_DISPATCH_REPO#*/}"
+        fi
+        if [ -z "${GH_TOKEN}" ] || [ -z "${SOC_DISPATCH_REPO}" ]; then
+          echo "::warning::Dispatch credentials or target repo secret not set; skipping repository_dispatch."
           exit 0
         fi
         python3 - <<'PY'
@@ -207,5 +211,5 @@ jobs:
             input=body,
             check=True,
         )
-        print(f"Dispatched pixie-candidate-ready to {repo}: {json.dumps(payload)}")
+        print(f"Dispatched pixie-candidate-ready: {json.dumps(payload)}")
         PY

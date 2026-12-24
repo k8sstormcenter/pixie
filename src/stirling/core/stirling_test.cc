@@ -438,13 +438,24 @@ class ThrowingSourceConnector : public SourceConnector {
 
   static std::atomic<int>* throw_count;
   static std::atomic<int>* stop_count;
+  static std::atomic<int>* failure_cb_count;
+  static statuspb::Code* failure_cb_code;
 
   static std::unique_ptr<SourceConnector> Create(std::string_view name) {
     return std::unique_ptr<SourceConnector>(new ThrowingSourceConnector(name));
   }
 
  protected:
-  explicit ThrowingSourceConnector(std::string_view name) : SourceConnector(name, kTables) {}
+  explicit ThrowingSourceConnector(std::string_view name) : SourceConnector(name, kTables) {
+    set_runtime_failure_callback([](const Status& err) {
+      if (failure_cb_count != nullptr) {
+        failure_cb_count->fetch_add(1);
+      }
+      if (failure_cb_code != nullptr) {
+        *failure_cb_code = err.code();
+      }
+    });
+  }
 
   Status InitImpl() override {
     sampling_freq_mgr_.set_period(kSamplingPeriod);
@@ -465,12 +476,18 @@ class ThrowingSourceConnector : public SourceConnector {
 
 std::atomic<int>* ThrowingSourceConnector::throw_count = nullptr;
 std::atomic<int>* ThrowingSourceConnector::stop_count = nullptr;
+std::atomic<int>* ThrowingSourceConnector::failure_cb_count = nullptr;
+statuspb::Code* ThrowingSourceConnector::failure_cb_code = nullptr;
 
 TEST(StirlingRunCoreIsolationTest, throwing_source_stopped_once_while_healthy_source_continues) {
   std::atomic<int> throw_count{0};
   std::atomic<int> stop_count{0};
+  std::atomic<int> failure_cb_count{0};
+  statuspb::Code failure_cb_code = statuspb::OK;
   ThrowingSourceConnector::throw_count = &throw_count;
   ThrowingSourceConnector::stop_count = &stop_count;
+  ThrowingSourceConnector::failure_cb_count = &failure_cb_count;
+  ThrowingSourceConnector::failure_cb_code = &failure_cb_code;
 
   auto registry = std::make_unique<SourceRegistry>();
   registry->RegisterOrDie<ThrowingSourceConnector>("throwing_source");
@@ -497,6 +514,8 @@ TEST(StirlingRunCoreIsolationTest, throwing_source_stopped_once_while_healthy_so
 
   EXPECT_EQ(throw_count.load(), 1);
   EXPECT_EQ(stop_count.load(), 1);
+  EXPECT_EQ(failure_cb_count.load(), 1);
+  EXPECT_EQ(failure_cb_code, statuspb::INTERNAL);
   EXPECT_GT(healthy_batches.load(), 0);
 }
 

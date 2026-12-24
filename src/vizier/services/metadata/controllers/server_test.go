@@ -501,12 +501,13 @@ func Test_Server_RegisterTracepoint_Exists(t *testing.T) {
 
 func Test_Server_GetTracepointInfo(t *testing.T) {
 	tests := []struct {
-		name             string
-		expectedState    statuspb.LifeCycleState
-		expectedStatus   *statuspb.Status
-		agentStates      []*storepb.AgentTracepointStatus
-		tracepointExists bool
-		expectAll        bool
+		name                string
+		expectedState       statuspb.LifeCycleState
+		expectedEverRunning bool
+		expectedStatus      *statuspb.Status
+		agentStates         []*storepb.AgentTracepointStatus
+		tracepointExists    bool
+		expectAll           bool
 	}{
 		{
 			name:           "healthy tracepoint",
@@ -627,24 +628,48 @@ func Test_Server_GetTracepointInfo(t *testing.T) {
 			tracepointExists: true,
 		},
 		{
-			name:          "partial running with internal failure reports failed",
-			expectedState: statuspb.FAILED_STATE,
+			name:                "partial running with internal failure after running reports ever_running",
+			expectedState:       statuspb.FAILED_STATE,
+			expectedEverRunning: true,
 			expectedStatus: &statuspb.Status{
 				ErrCode: statuspb.INTERNAL,
-				Msg:     "Dynamic BPFTrace tap runtime failure",
+				Msg:     "Dynamic BPFTrace tap 'dt' runtime failure: map error",
 			},
 			agentStates: []*storepb.AgentTracepointStatus{
 				{
-					State: statuspb.RUNNING_STATE,
+					State:       statuspb.RUNNING_STATE,
+					EverRunning: true,
 				},
 				{
-					State: statuspb.RUNNING_STATE,
+					State:       statuspb.RUNNING_STATE,
+					EverRunning: true,
 				},
 				{
-					State: statuspb.FAILED_STATE,
+					State:       statuspb.FAILED_STATE,
+					EverRunning: true,
 					Status: &statuspb.Status{
 						ErrCode: statuspb.INTERNAL,
-						Msg:     "Dynamic BPFTrace tap runtime failure",
+						Msg:     "Dynamic BPFTrace tap 'dt' runtime failure: map error",
+					},
+				},
+			},
+			tracepointExists: true,
+		},
+		{
+			name:                "compile failure never running reports ever_running false",
+			expectedState:       statuspb.FAILED_STATE,
+			expectedEverRunning: false,
+			expectedStatus: &statuspb.Status{
+				ErrCode: statuspb.INTERNAL,
+				Msg:     "BPF compile error",
+			},
+			agentStates: []*storepb.AgentTracepointStatus{
+				{
+					State:       statuspb.FAILED_STATE,
+					EverRunning: false,
+					Status: &statuspb.Status{
+						ErrCode: statuspb.INTERNAL,
+						Msg:     "BPF compile error",
 					},
 				},
 			},
@@ -719,6 +744,7 @@ func Test_Server_GetTracepointInfo(t *testing.T) {
 			assert.Equal(t, 1, len(resp.Tracepoints))
 			assert.Equal(t, utils.ProtoFromUUID(tID), resp.Tracepoints[0].ID)
 			assert.Equal(t, test.expectedState, resp.Tracepoints[0].State)
+			assert.Equal(t, test.expectedEverRunning, resp.Tracepoints[0].EverRunning)
 			var status *statuspb.Status
 			if len(resp.Tracepoints[0].Statuses) > 0 {
 				status = resp.Tracepoints[0].Statuses[0]

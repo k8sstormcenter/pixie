@@ -539,9 +539,10 @@ func TestAgentTracepointInfoUpdate(t *testing.T) {
 	mockTracepointStore.
 		EXPECT().
 		UpdateTracepointState(&storepb.AgentTracepointStatus{
-			ID:      utils.ProtoFromUUID(tpID),
-			AgentID: utils.ProtoFromUUID(agentID),
-			State:   statuspb.RUNNING_STATE,
+			ID:          utils.ProtoFromUUID(tpID),
+			AgentID:     utils.ProtoFromUUID(agentID),
+			State:       statuspb.RUNNING_STATE,
+			EverRunning: true,
 		}).
 		Return(nil)
 

@@ -76,15 +76,33 @@ final class ArcanistProtoBreakCheckLinter extends ArcanistExternalLinter {
 
     list($err, $stdout, $stderr) = $this->future->resolve();
     if ($err !== 0) {
-      $lines = phutil_split_lines($stdout, false);
-      foreach ($lines as $line) {
-        $json = phutil_json_decode($line);
+      $trimmed = trim($stdout);
+      if ($trimmed === '') {
+        $path = count($paths) > 0 ? reset($paths) : '';
+        $stderr_trimmed = trim($stderr);
+        $description = $stderr_trimmed !== ''
+          ? $stderr_trimmed
+          : "prototool exited with status {$err}";
         $this->addLintMessage(id(new ArcanistLintMessage())
-          ->setPath(isset($json['filename']) ? $json['filename'] : '')
-          ->setCode(isset($json['lint_id']) ? $json['lint_id'] : '')
-          ->setName('prototool')
-          ->setDescription(isset($json['message']) ? $json['message'] : $line)
-          ->setSeverity(ArcanistLintSeverity::SEVERITY_WARNING));
+          ->setPath($path)
+          ->setCode('PROTOBREAK')
+          ->setName('prototool break check failed')
+          ->setDescription($description)
+          ->setSeverity(ArcanistLintSeverity::SEVERITY_ERROR));
+      } else {
+        $lines = phutil_split_lines($trimmed, false);
+        foreach ($lines as $line) {
+          if (trim($line) === '') {
+            continue;
+          }
+          $json = phutil_json_decode($line);
+          $this->addLintMessage(id(new ArcanistLintMessage())
+            ->setPath(isset($json['filename']) ? $json['filename'] : '')
+            ->setCode(isset($json['lint_id']) ? $json['lint_id'] : '')
+            ->setName('prototool')
+            ->setDescription(isset($json['message']) ? $json['message'] : $line)
+            ->setSeverity(ArcanistLintSeverity::SEVERITY_WARNING));
+        }
       }
     }
 

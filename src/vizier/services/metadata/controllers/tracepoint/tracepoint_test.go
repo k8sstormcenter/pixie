@@ -219,7 +219,7 @@ func TestCreateTracepoint(t *testing.T) {
 			expectError: false,
 		},
 		{
-			name:                    "existing tracepoint, match, runtime exception re-creates",
+			name:                    "existing tracepoint, match, runtime failure after running re-creates",
 			originalTracepointState: statuspb.RUNNING_STATE,
 			originalTracepoint: &logicalpb.TracepointDeployment{
 				Programs: []*logicalpb.TracepointDeployment_TracepointProgram{
@@ -238,10 +238,11 @@ func TestCreateTracepoint(t *testing.T) {
 			},
 			originalAgentStates: []*storepb.AgentTracepointStatus{
 				{
-					State: statuspb.FAILED_STATE,
+					State:       statuspb.FAILED_STATE,
+					EverRunning: true,
 					Status: &statuspb.Status{
 						ErrCode: statuspb.INTERNAL,
-						Msg:     "DynamicBPFTraceConnector [dt] runtime exception: map error",
+						Msg:     "Dynamic BPFTrace tap 'dt' runtime failure: map error",
 					},
 				},
 			},
@@ -283,7 +284,8 @@ func TestCreateTracepoint(t *testing.T) {
 			},
 			originalAgentStates: []*storepb.AgentTracepointStatus{
 				{
-					State: statuspb.FAILED_STATE,
+					State:       statuspb.FAILED_STATE,
+					EverRunning: false,
 					Status: &statuspb.Status{
 						ErrCode: statuspb.INTERNAL,
 						Msg:     "BPF compile error",
@@ -740,9 +742,10 @@ func TestUpdateAgentTracepointStatus(t *testing.T) {
 	agentUUID1 := uuid.Must(uuid.NewV4())
 	tpID := uuid.Must(uuid.NewV4())
 	expectedTracepointState := &storepb.AgentTracepointStatus{
-		ID:      utils.ProtoFromUUID(tpID),
-		AgentID: utils.ProtoFromUUID(agentUUID1),
-		State:   statuspb.RUNNING_STATE,
+		ID:          utils.ProtoFromUUID(tpID),
+		AgentID:     utils.ProtoFromUUID(agentUUID1),
+		State:       statuspb.RUNNING_STATE,
+		EverRunning: true,
 	}
 
 	mockTracepointStore.
@@ -751,6 +754,74 @@ func TestUpdateAgentTracepointStatus(t *testing.T) {
 		Return(nil)
 
 	err := tracepointMgr.UpdateAgentTracepointStatus(utils.ProtoFromUUID(tpID), utils.ProtoFromUUID(agentUUID1), statuspb.RUNNING_STATE, nil)
+	require.NoError(t, err)
+}
+
+func TestUpdateAgentTracepointStatus_PreservesEverRunning(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockAgtMgr := mock_agent.NewMockManager(ctrl)
+	mockTracepointStore := mock_tracepoint.NewMockStore(ctrl)
+
+	tracepointMgr := tracepoint.NewManager(mockTracepointStore, mockAgtMgr, 5*time.Second)
+	defer tracepointMgr.Close()
+
+	agentUUID := uuid.Must(uuid.NewV4())
+	tpID := uuid.Must(uuid.NewV4())
+	failStatus := &statuspb.Status{ErrCode: statuspb.INTERNAL, Msg: "boom"}
+
+	mockTracepointStore.
+		EXPECT().
+		GetTracepointStates(tpID).
+		Return([]*storepb.AgentTracepointStatus{
+			{ID: utils.ProtoFromUUID(tpID), AgentID: utils.ProtoFromUUID(agentUUID), State: statuspb.RUNNING_STATE, EverRunning: true},
+		}, nil)
+	mockTracepointStore.
+		EXPECT().
+		UpdateTracepointState(&storepb.AgentTracepointStatus{
+			ID:          utils.ProtoFromUUID(tpID),
+			AgentID:     utils.ProtoFromUUID(agentUUID),
+			State:       statuspb.FAILED_STATE,
+			Status:      failStatus,
+			EverRunning: true,
+		}).
+		Return(nil)
+
+	err := tracepointMgr.UpdateAgentTracepointStatus(utils.ProtoFromUUID(tpID), utils.ProtoFromUUID(agentUUID), statuspb.FAILED_STATE, failStatus)
+	require.NoError(t, err)
+}
+
+func TestUpdateAgentTracepointStatus_NeverRunningStaysFalse(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockAgtMgr := mock_agent.NewMockManager(ctrl)
+	mockTracepointStore := mock_tracepoint.NewMockStore(ctrl)
+
+	tracepointMgr := tracepoint.NewManager(mockTracepointStore, mockAgtMgr, 5*time.Second)
+	defer tracepointMgr.Close()
+
+	agentUUID := uuid.Must(uuid.NewV4())
+	tpID := uuid.Must(uuid.NewV4())
+	failStatus := &statuspb.Status{ErrCode: statuspb.INTERNAL, Msg: "compile error"}
+
+	mockTracepointStore.
+		EXPECT().
+		GetTracepointStates(tpID).
+		Return([]*storepb.AgentTracepointStatus{
+			{ID: utils.ProtoFromUUID(tpID), AgentID: utils.ProtoFromUUID(agentUUID), State: statuspb.PENDING_STATE},
+		}, nil)
+	mockTracepointStore.
+		EXPECT().
+		UpdateTracepointState(&storepb.AgentTracepointStatus{
+			ID:          utils.ProtoFromUUID(tpID),
+			AgentID:     utils.ProtoFromUUID(agentUUID),
+			State:       statuspb.FAILED_STATE,
+			Status:      failStatus,
+			EverRunning: false,
+		}).
+		Return(nil)
+
+	err := tracepointMgr.UpdateAgentTracepointStatus(utils.ProtoFromUUID(tpID), utils.ProtoFromUUID(agentUUID), statuspb.FAILED_STATE, failStatus)
 	require.NoError(t, err)
 }
 

@@ -178,6 +178,16 @@ func (m *Manager) deleteTracepoint(id uuid.UUID) error {
 	return m.ts.DeleteTracepoint(id)
 }
 
+func hasAgentRuntimeFailure(states []*storepb.AgentTracepointStatus) bool {
+	for _, s := range states {
+		if s != nil && s.State == statuspb.FAILED_STATE && s.EverRunning &&
+			s.Status != nil && s.Status.ErrCode == statuspb.INTERNAL {
+			return true
+		}
+	}
+	return false
+}
+
 // CreateTracepoint creates and stores info about the given tracepoint.
 func (m *Manager) CreateTracepoint(tracepointName string, tracepointDeployment *logicalpb.TracepointDeployment, ttl time.Duration) (*uuid.UUID, error) {
 	// Check to see if a tracepoint with the matching name already exists.
@@ -221,14 +231,7 @@ func (m *Manager) CreateTracepoint(tracepointName string, tracepointDeployment *
 			if allTpsSame {
 				isRuntimeFailure := false
 				if states, sErr := m.ts.GetTracepointStates(*prevTracepointID); sErr == nil {
-					for _, s := range states {
-						if s.State == statuspb.FAILED_STATE && s.Status != nil &&
-							s.Status.ErrCode == statuspb.INTERNAL &&
-							strings.Contains(s.Status.Msg, "runtime exception") {
-							isRuntimeFailure = true
-							break
-						}
-					}
+					isRuntimeFailure = hasAgentRuntimeFailure(states)
 				}
 				if !isRuntimeFailure {
 					err = m.ts.SetTracepointTTL(*prevTracepointID, ttl)
@@ -299,11 +302,24 @@ func (m *Manager) UpdateAgentTracepointStatus(tracepointID *uuidpb.UUID, agentID
 		}
 	}
 
+	everRunning := state == statuspb.RUNNING_STATE
+	if !everRunning && state != statuspb.TERMINATED_STATE {
+		if states, err := m.GetTracepointStates(utils.UUIDFromProtoOrNil(tracepointID)); err == nil {
+			for _, s := range states {
+				if s != nil && s.AgentID.Equal(agentID) && (s.State == statuspb.RUNNING_STATE || s.EverRunning) {
+					everRunning = true
+					break
+				}
+			}
+		}
+	}
+
 	tracepointState := &storepb.AgentTracepointStatus{
-		State:   state,
-		Status:  status,
-		ID:      tracepointID,
-		AgentID: agentID,
+		State:       state,
+		Status:      status,
+		ID:          tracepointID,
+		AgentID:     agentID,
+		EverRunning: everRunning,
 	}
 
 	return m.ts.UpdateTracepointState(tracepointState)

@@ -514,7 +514,7 @@ func (s *Server) GetTracepointInfo(ctx context.Context, req *metadatapb.GetTrace
 			return nil, err
 		}
 
-		state, statuses := getTracepointStateFromAgentTracepointStates(tracepointStates)
+		state, statuses, everRunningFailed := getTracepointStateFromAgentTracepointStates(tracepointStates)
 
 		schemas := make([]string, len(tp.Tracepoint.Programs))
 		for i, t := range tp.Tracepoint.Programs {
@@ -528,6 +528,7 @@ func (s *Server) GetTracepointInfo(ctx context.Context, req *metadatapb.GetTrace
 			Name:          tp.Name,
 			ExpectedState: tp.ExpectedState,
 			SchemaNames:   schemas,
+			EverRunning:   everRunningFailed,
 		}
 	}
 
@@ -536,15 +537,16 @@ func (s *Server) GetTracepointInfo(ctx context.Context, req *metadatapb.GetTrace
 	}, nil
 }
 
-func getTracepointStateFromAgentTracepointStates(agentStates []*storepb.AgentTracepointStatus) (statuspb.LifeCycleState, []*statuspb.Status) {
+func getTracepointStateFromAgentTracepointStates(agentStates []*storepb.AgentTracepointStatus) (statuspb.LifeCycleState, []*statuspb.Status, bool) {
 	if len(agentStates) == 0 {
-		return statuspb.PENDING_STATE, nil
+		return statuspb.PENDING_STATE, nil, false
 	}
 
 	numFailed := 0
 	numTerminated := 0
 	numPending := 0
 	numRunning := 0
+	everRunningFailed := false
 	statuses := make([]*statuspb.Status, 0)
 	internalStatuses := make([]*statuspb.Status, 0)
 
@@ -558,6 +560,9 @@ func getTracepointStateFromAgentTracepointStates(agentStates []*storepb.AgentTra
 				statuses = append(statuses, s.Status)
 				if s.Status.ErrCode == statuspb.INTERNAL {
 					internalStatuses = append(internalStatuses, s.Status)
+					if s.EverRunning {
+						everRunningFailed = true
+					}
 				}
 			}
 		case statuspb.PENDING_STATE:
@@ -568,29 +573,29 @@ func getTracepointStateFromAgentTracepointStates(agentStates []*storepb.AgentTra
 	}
 
 	if numTerminated > 0 { // If any agentTracepoints are terminated, then we consider the tracepoint in an terminated state.
-		return statuspb.TERMINATED_STATE, []*statuspb.Status{}
+		return statuspb.TERMINATED_STATE, []*statuspb.Status{}, false
 	}
 
 	if len(internalStatuses) > 0 { // Surface genuine INTERNAL runtime/deploy failures even when other agents are running.
-		return statuspb.FAILED_STATE, internalStatuses
+		return statuspb.FAILED_STATE, internalStatuses, everRunningFailed
 	}
 
 	if numRunning > 0 { // If a single agentTracepoint is running, then we consider the overall tracepoint as healthy.
-		return statuspb.RUNNING_STATE, []*statuspb.Status{}
+		return statuspb.RUNNING_STATE, []*statuspb.Status{}, false
 	}
 
 	if numPending > 0 { // If no agentTracepoints are running, but some are in a pending state, the tracepoint is pending.
-		return statuspb.PENDING_STATE, []*statuspb.Status{}
+		return statuspb.PENDING_STATE, []*statuspb.Status{}, false
 	}
 
 	if numFailed > 0 { // If there are no terminated/running/pending tracepoints, then the tracepoint is failed.
 		if len(statuses) == 0 {
-			return statuspb.FAILED_STATE, []*statuspb.Status{agentStates[0].Status} // If there are no non FAILED_PRECONDITION statuses, just use the error from the first agent.
+			return statuspb.FAILED_STATE, []*statuspb.Status{agentStates[0].Status}, false // If there are no non FAILED_PRECONDITION statuses, just use the error from the first agent.
 		}
-		return statuspb.FAILED_STATE, statuses
+		return statuspb.FAILED_STATE, statuses, false
 	}
 
-	return statuspb.UNKNOWN_STATE, []*statuspb.Status{}
+	return statuspb.UNKNOWN_STATE, []*statuspb.Status{}, false
 }
 
 // RemoveTracepoint is a request to evict the given tracepoint on all agents.

@@ -272,9 +272,7 @@ void DynamicBPFTraceConnector::TransferDataImpl(ConnectorContext* /* ctx */) {
     Status stop_status = Stop();
     LOG_IF(ERROR, !stop_status.ok()) << absl::Substitute(
         "Failed to stop dynamic BPFTrace tap '$0': $1", name_, stop_status.msg());
-    if (on_runtime_failure_ != nullptr) {
-      on_runtime_failure_(err);
-    }
+    NotifyRuntimeFailure(err);
     return;
   }
   data_table_ = nullptr;

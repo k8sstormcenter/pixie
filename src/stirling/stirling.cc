@@ -711,14 +711,11 @@ void StirlingImpl::DeployDynamicTraceConnector(
     }
   }
 
-  if (auto* dyn_bpftrace = dynamic_cast<DynamicBPFTraceConnector*>(source.get());
-      dyn_bpftrace != nullptr) {
-    dyn_bpftrace->set_runtime_failure_callback([this, trace_id, gen](const Status& err) {
-      // Lock order: RunCore() holds info_class_mgrs_lock_ and acquires dynamic_trace_state_mutex_.
-      // No path acquires info_class_mgrs_lock_ while holding dynamic_trace_state_mutex_.
-      UpdateDynamicTraceStatusForGen(trace_id, gen, err);
-    });
-  }
+  source->set_runtime_failure_callback([this, trace_id, gen](const Status& err) {
+    // Lock order: RunCore() holds info_class_mgrs_lock_ and acquires dynamic_trace_state_mutex_.
+    // No path acquires info_class_mgrs_lock_ while holding dynamic_trace_state_mutex_.
+    UpdateDynamicTraceStatusForGen(trace_id, gen, err);
+  });
 
   timer.Start();
   // Next, try adding the source (this actually tries to deploy BPF code).
@@ -1071,15 +1068,19 @@ void StirlingImpl::RunCore() {
           try {
             source->TransferData(ctx.get());
           } catch (const std::exception& ex) {
-            LOG(ERROR) << absl::Substitute(
+            Status err = error::Internal(
                 "Unhandled exception in source '$0' TransferData, stopping source: $1",
                 source->name(), ex.what());
+            LOG(ERROR) << err.msg();
             std::ignore = source->Stop();
+            source->NotifyRuntimeFailure(err);
           } catch (...) {
-            LOG(ERROR) << absl::Substitute(
+            Status err = error::Internal(
                 "Unhandled non-std exception in source '$0' TransferData, stopping source.",
                 source->name());
+            LOG(ERROR) << err.msg();
             std::ignore = source->Stop();
+            source->NotifyRuntimeFailure(err);
           }
 
           // TransferData() is normally a significant amount of work: update "time now".

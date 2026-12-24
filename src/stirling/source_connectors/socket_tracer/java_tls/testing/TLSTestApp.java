@@ -59,8 +59,8 @@ import javax.net.ssl.TrustManagerFactory;
 //   TLSTestApp serve <cert> <key> [<socket port> <engine_heap port> <engine_direct port>]
 //     Serves until killed.
 //   TLSTestApp loop <cert> <key>
-//     Serves, and sends itself one request per API every 200 ms. Prints "ROUND <n> ok" after each
-//     round whose responses were all as expected.
+//     Serves, and sends itself one request per API every 200 ms, followed by writes with
+//     arguments that the JDK rejects. Prints "ROUND <n> ok" after each round that went as expected.
 //   TLSTestApp bench <cert> <key> <warmup seconds> <measure seconds> <body bytes>
 //     Serves, and for one API after the other sends itself requests back to back on a single
 //     connection. Prints the number of requests that were answered in the measured time.
@@ -70,6 +70,8 @@ public class TLSTestApp {
   private static final String CONTENT_LENGTH = "Content-Length: ";
   // File name of the native library that the Java TLS agent loads.
   private static final String AGENT_LIB = "/libcoroot_java_tls.so";
+  // Length of a write that the JDK rejects, which no request or response has.
+  private static final int INVALID_WRITE_BYTES = 8;
 
   // Reads and writes the plaintext of one TLS connection.
   private interface Connection {
@@ -259,6 +261,24 @@ public class TLSTestApp {
       return response.toString("US-ASCII").substring(bodyStart);
     }
 
+    // Writes with arguments that the JDK rejects with an exception, and throws if it does not.
+    // The agent hooks the write before the JDK has checked its arguments.
+    void checkInvalidWrites() throws IOException {
+      OutputStream out = socket.getOutputStream();
+      try {
+        out.write(null, 0, 0);
+        throw new IOException("the write of a null array did not throw");
+      } catch (NullPointerException expected) {
+        // What the JDK throws for a null array.
+      }
+      try {
+        out.write(new byte[INVALID_WRITE_BYTES / 2], 0, INVALID_WRITE_BYTES);
+        throw new IOException("the write of a range outside of the array did not throw");
+      } catch (IndexOutOfBoundsException expected) {
+        // What the JDK throws for a range outside of the array.
+      }
+    }
+
     @Override
     public void close() throws IOException {
       socket.close();
@@ -369,6 +389,7 @@ public class TLSTestApp {
             if (!body.equals(body(MODES[i], 0))) {
               throw new IOException("unexpected response from " + MODES[i] + ": " + body);
             }
+            client.checkInvalidWrites();
           }
         }
         System.out.println("ROUND " + round + " ok");

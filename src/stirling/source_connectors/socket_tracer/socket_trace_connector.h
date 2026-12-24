@@ -98,6 +98,14 @@ enum TraceMode : int32_t {
   OnForNewerKernel = 2,
 };
 
+struct BPFLoopLimitTier {
+  uint32_t loop_limit;
+  uint32_t chunk_limit;
+  bool operator==(const BPFLoopLimitTier& other) const {
+    return loop_limit == other.loop_limit && chunk_limit == other.chunk_limit;
+  }
+};
+
 class SocketTraceConnector : public BCCSourceConnector {
  public:
   static constexpr std::string_view kName = "socket_tracer";
@@ -200,6 +208,11 @@ class SocketTraceConnector : public BCCSourceConnector {
   static void ResizePerfBufferSpecs(
       std::vector<bpf_tools::PerfBufferSpec>* perf_buffer_specs,
       const std::map<bpf_tools::PerfBufferSizeCategory, size_t>& category_maximums, size_t ncpus);
+  static std::vector<BPFLoopLimitTier> SelectBPFLoopLimitTiers(const system::KernelVersion& kernel,
+                                                               bool loop_limit_is_default,
+                                                               bool chunk_limit_is_default,
+                                                               uint32_t current_loop_limit,
+                                                               uint32_t current_chunk_limit);
   static std::vector<bpf_tools::KProbeSpec> InitKProbeSpecs();
   std::vector<bpf_tools::PerfBufferSpec> InitPerfBufferSpecs();
   std::vector<bpf_tools::PerfBufferSpec> InitPerfBufferSpecs(size_t ncpus);

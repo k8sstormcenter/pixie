@@ -21,6 +21,7 @@
 #include <string>
 
 #include <prometheus/counter.h>
+#include <prometheus/gauge.h>
 #include <prometheus/registry.h>
 
 // Returns the global metrics registry;
@@ -35,6 +36,13 @@ void TestOnlyResetMetricsRegistry();
 // very low cardinality.
 inline auto& BuildCounterFamily(const std::string& name, const std::string& help_message) {
   return prometheus::BuildCounter().Name(name).Help(help_message).Register(GetMetricsRegistry());
+}
+
+// A convenience wrapper to return a gauge with the specified name and help message when
+// dimensions aren't known at compile time. This should only be used when dimensional data is
+// very low cardinality.
+inline auto& BuildGaugeFamily(const std::string& name, const std::string& help_message) {
+  return prometheus::BuildGauge().Name(name).Help(help_message).Register(GetMetricsRegistry());
 }
 
 // A convenience wrapper to return a counter with the specified name and help message.

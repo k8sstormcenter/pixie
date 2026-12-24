@@ -30,6 +30,7 @@
 #include "src/shared/metadata/metadata.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp"
 
+#include "src/common/metrics/metrics.h"
 #include "src/common/testing/temp_dir.h"
 #include "src/common/testing/testing.h"
 #include "src/stirling/core/connector_context.h"
@@ -38,6 +39,7 @@
 #include "src/stirling/source_connectors/socket_tracer/testing/event_generator.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/socket_trace_connector_friend.h"
 #include "src/stirling/testing/common.h"
+#include "src/stirling/utils/monitor.h"
 
 namespace px {
 namespace stirling {
@@ -1799,6 +1801,116 @@ TEST_F(SocketTraceConnectorTest, ControlPlaneAndNodeClientRowsAndTraceRoleDistin
   EXPECT_EQ(role_by_path["/metrics"], kRoleClient);
   EXPECT_EQ(role_by_path["/api/v1/node"], kRoleClient);
   EXPECT_EQ(role_by_path["/api/v1/server"], kRoleServer);
+}
+
+namespace {
+
+std::optional<double> FindGaugeValue(const std::string& metric_name) {
+  for (const auto& family : GetMetricsRegistry().Collect()) {
+    if (family.name == metric_name && !family.metric.empty()) {
+      return family.metric.front().gauge.value;
+    }
+  }
+  return std::nullopt;
+}
+
+class FakeStepDownBCCWrapper : public bpf_tools::ReplayingBCCWrapperImpl {
+ public:
+  Status InitBPFProgram(std::string_view /*bpf_program*/, std::vector<std::string> cflags = {},
+                        bool /*requires_linux_headers*/ = true,
+                        bool /*always_infer_task_struct_offsets*/ = false) override {
+    init_cflags.push_back(std::move(cflags));
+    return Status::OK();
+  }
+
+  Status AttachKProbes(const ArrayView<bpf_tools::KProbeSpec>& /*probes*/) override {
+    ++attach_attempts;
+    if (attach_attempts == 1 && fail_first_attach) {
+      return error::Internal("E2BIG: BPF program is too large");
+    }
+    return Status::OK();
+  }
+
+  void Reset() override { ++reset_count; }
+
+  bool fail_first_attach = true;
+  int attach_attempts = 0;
+  int reset_count = 0;
+  std::vector<std::vector<std::string>> init_cflags;
+};
+
+}  // namespace
+
+TEST(SocketTraceBPFLoopLimitTest, SelectBPFLoopLimitTiersAcrossKernels) {
+  EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({4, 19, 0}, true, true, 34, 4),
+              ElementsAre(BPFLoopLimitTier{34, 4}));
+  EXPECT_THAT(
+      SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({5, 15, 165}, true, true, 34, 4),
+      ElementsAre(BPFLoopLimitTier{882, 84}, BPFLoopLimitTier{100, 10}, BPFLoopLimitTier{41, 4}));
+  EXPECT_THAT(
+      SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 8, 12}, true, true, 34, 4),
+      ElementsAre(BPFLoopLimitTier{882, 84}, BPFLoopLimitTier{100, 10}, BPFLoopLimitTier{41, 4}));
+  EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 12, 121}, true, true, 34, 4),
+              ElementsAre(BPFLoopLimitTier{100, 10}, BPFLoopLimitTier{41, 4}));
+  EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 18, 67}, true, true, 34, 4),
+              ElementsAre(BPFLoopLimitTier{41, 4}));
+  EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({7, 0, 0}, true, true, 34, 4),
+              ElementsAre(BPFLoopLimitTier{41, 4}));
+
+  // Explicit non-default flags must never be overridden.
+  EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 12, 121}, false, true, 64, 4),
+              ElementsAre(BPFLoopLimitTier{64, 4}));
+  EXPECT_THAT(SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({6, 18, 67}, true, false, 34, 8),
+              ElementsAre(BPFLoopLimitTier{34, 8}));
+  EXPECT_THAT(
+      SocketTraceConnectorFriend::SelectBPFLoopLimitTiers({5, 15, 165}, false, false, 50, 6),
+      ElementsAre(BPFLoopLimitTier{50, 6}));
+}
+
+TEST_F(SocketTraceConnectorTest, InitBPFStepsDownOnAttachFailure) {
+  TestOnlyResetMetricsRegistry();
+  // Drain any stale monitor records before testing step-down reporting.
+  StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords();
+
+  const auto kernel = system::GetCachedKernelVersion();
+  const auto expected_tiers = SocketTraceConnectorFriend::SelectBPFLoopLimitTiers(
+      kernel, /*loop_limit_is_default=*/true, /*chunk_limit_is_default=*/true, 34, 4);
+  if (expected_tiers.size() < 2) {
+    GTEST_SKIP() << "Kernel " << kernel.ToString() << " has a single BPF loop-limit tier";
+  }
+
+  auto fake_bcc = std::make_unique<FakeStepDownBCCWrapper>();
+  auto* fake_ptr = fake_bcc.get();
+  source_->SetBCC(std::move(fake_bcc));
+
+  ASSERT_OK(source_->InitBPF());
+
+  EXPECT_EQ(fake_ptr->reset_count, 1);
+  EXPECT_EQ(fake_ptr->attach_attempts, 2);
+  ASSERT_EQ(fake_ptr->init_cflags.size(), 2U);
+  EXPECT_THAT(fake_ptr->init_cflags[0],
+              ::testing::Contains(absl::StrCat("-DBPF_LOOP_LIMIT=", expected_tiers[0].loop_limit)));
+  EXPECT_THAT(fake_ptr->init_cflags[0], ::testing::Contains(absl::StrCat(
+                                            "-DBPF_CHUNK_LIMIT=", expected_tiers[0].chunk_limit)));
+  EXPECT_THAT(fake_ptr->init_cflags[1],
+              ::testing::Contains(absl::StrCat("-DBPF_LOOP_LIMIT=", expected_tiers[1].loop_limit)));
+  EXPECT_THAT(fake_ptr->init_cflags[1], ::testing::Contains(absl::StrCat(
+                                            "-DBPF_CHUNK_LIMIT=", expected_tiers[1].chunk_limit)));
+
+  EXPECT_EQ(FindGaugeValue("stirling_socket_tracer_bpf_loop_limit"),
+            static_cast<double>(expected_tiers[1].loop_limit));
+  EXPECT_EQ(FindGaugeValue("stirling_socket_tracer_bpf_chunk_limit"),
+            static_cast<double>(expected_tiers[1].chunk_limit));
+
+  const auto records = StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords();
+  EXPECT_TRUE(std::any_of(records.begin(), records.end(), [&](const SourceStatusRecord& r) {
+    return r.source_connector == SocketTraceConnector::kName && r.status == statuspb::Code::OK &&
+           absl::StrContains(
+               r.context,
+               absl::Substitute("stepped down from $0/$1 to $2/$3", expected_tiers[0].loop_limit,
+                                expected_tiers[0].chunk_limit, expected_tiers[1].loop_limit,
+                                expected_tiers[1].chunk_limit));
+  }));
 }
 
 }  // namespace stirling

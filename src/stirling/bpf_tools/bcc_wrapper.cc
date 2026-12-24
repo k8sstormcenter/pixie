@@ -121,6 +121,7 @@ Status BCCWrapperImpl::InitBPFProgram(std::string_view bpf_program, std::vector<
     return error::PermissionDenied("BCC currently only supported as the root user.");
   }
 
+  std::string program_source;
   if (requires_linux_headers) {
     auto kernel_version = system::GetCachedKernelVersion();
 
@@ -171,6 +172,28 @@ Status BCCWrapperImpl::InitBPFProgram(std::string_view bpf_program, std::vector<
         absl::Substitute("-DGROUP_LEADER_OFFSET_OVERRIDE=$0", offsets.group_leader_offset));
     cflags.push_back(
         absl::Substitute("-DSTART_BOOTTIME_OFFSET_OVERRIDE=$0", offsets.real_start_time_offset));
+
+    if (kernel_version.code() >= system::KernelVersion{6, 18, 0}.code()) {
+      // Linux 6.19+ headers use -fms-extensions anonymous tagged struct members such as
+      // `struct ns_tree;` in include/linux/ns/ns_common_types.h.
+      cflags.push_back("-fms-extensions");
+    }
+
+    if (kernel_version.code() >= system::KernelVersion{6, 15, 0}.code()) {
+      // BCC's embedded virtual uapi/linux/bpf.h defines _UAPI__LINUX_BPF_H__ from an earlier
+      // kernel snapshot without struct bpf_task_work, shadowing host/packaged uapi/linux/bpf.h
+      // when Linux 6.16+ include/linux/bpf.h evaluates sizeof/alignof(struct bpf_task_work).
+      constexpr std::string_view kModernKernelBpfUapiShim =
+          "#ifdef _UAPI__LINUX_BPF_H__\n"
+          "struct bpf_task_work {\n"
+          "  __u64 __opaque;\n"
+          "} __attribute__((aligned(8)));\n"
+          "#endif\n";
+      program_source = absl::StrCat(kModernKernelBpfUapiShim, bpf_program);
+    }
+  }
+  if (program_source.empty()) {
+    program_source = std::string(bpf_program);
   }
 
   PX_RETURN_IF_ERROR(MountDebugFS());
@@ -179,7 +202,7 @@ Status BCCWrapperImpl::InitBPFProgram(std::string_view bpf_program, std::vector<
   {
     LOG(INFO) << "Initializing BPF program ...";
     ScopedTimer timer("init_bpf_program");
-    auto init_res = bpf_.init(std::string(bpf_program), cflags);
+    auto init_res = bpf_->init(program_source, cflags);
     if (!init_res.ok()) {
       return error::Internal("Unable to initialize BCC BPF program: $0", init_res.msg());
     }
@@ -192,8 +215,8 @@ Status BCCWrapperImpl::AttachKProbe(const KProbeSpec& probe) {
   DCHECK(probe.attach_type != BPFProbeAttachType::kReturnInsts);
 
   auto status =
-      bpf_.attach_kprobe(GetKProbeTargetName(probe), std::string(probe.probe_fn), 0 /* offset */,
-                         static_cast<bpf_probe_attach_type>(probe.attach_type), kKprobeMaxActive);
+      bpf_->attach_kprobe(GetKProbeTargetName(probe), std::string(probe.probe_fn), 0 /* offset */,
+                          static_cast<bpf_probe_attach_type>(probe.attach_type), kKprobeMaxActive);
 
   if (!status.ok() && probe.fallback_probe != nullptr) {
     VLOG(1) << "kprobe attach failed... attempting fallback.";
@@ -215,7 +238,7 @@ Status BCCWrapperImpl::AttachKProbe(const KProbeSpec& probe) {
 Status BCCWrapperImpl::AttachTracepoint(const TracepointSpec& probe) {
   VLOG(1) << "Deploying tracepoint: " << probe.ToString();
 
-  PX_RETURN_IF_ERROR(bpf_.attach_tracepoint(probe.tracepoint, probe.probe_fn));
+  PX_RETURN_IF_ERROR(bpf_->attach_tracepoint(probe.tracepoint, probe.probe_fn));
   tracepoints_.push_back(probe);
   ++num_attached_tracepoints_;
   return Status::OK();
@@ -239,7 +262,7 @@ Status BCCWrapperImpl::AttachUProbe(const UProbeSpec& probe) {
     }
   }
 
-  auto status = bpf_.attach_uprobe(
+  auto status = bpf_->attach_uprobe(
       probe.binary_path, probe.symbol, std::string(probe.probe_fn), probe.address,
       static_cast<bpf_probe_attach_type>(probe.attach_type), probe.pid);
   if (!probe.is_optional) {
@@ -301,7 +324,7 @@ Status BCCWrapperImpl::AttachSamplingProbes(const ArrayView<SamplingProbeSpec>& 
 // https://lwn.net/Articles/801478/
 Status BCCWrapperImpl::AttachXDP(const std::string& dev_name, const std::string& fn_name) {
   int fn_fd = -1;
-  ebpf::StatusTuple load_status = bpf_.load_func(fn_name, BPF_PROG_TYPE_XDP, fn_fd);
+  ebpf::StatusTuple load_status = bpf_->load_func(fn_name, BPF_PROG_TYPE_XDP, fn_fd);
 
   if (!load_status.ok()) {
     return StatusAdapter(load_status);
@@ -310,7 +333,7 @@ Status BCCWrapperImpl::AttachXDP(const std::string& dev_name, const std::string&
   int res_fd = bpf_attach_xdp(dev_name.c_str(), fn_fd, /*flags*/ 0);
 
   if (res_fd < 0) {
-    bpf_.unload_func(fn_name);
+    bpf_->unload_func(fn_name);
     return error::Internal("Unable to attach xdp program for device $0 using $1, errorno: $2",
                            dev_name, fn_name, res_fd);
   }
@@ -323,7 +346,7 @@ Status BCCWrapperImpl::DetachKProbe(const KProbeSpec& probe) {
   VLOG(1) << "Detaching kprobe: " << probe.ToString();
   const std::string target = GetKProbeTargetName(probe);
   PX_RETURN_IF_ERROR(
-      bpf_.detach_kprobe(target, static_cast<bpf_probe_attach_type>(probe.attach_type)));
+      bpf_->detach_kprobe(target, static_cast<bpf_probe_attach_type>(probe.attach_type)));
   auto it = std::find_if(kprobes_.begin(), kprobes_.end(), [&](const KProbeSpec& entry) {
     return GetKProbeTargetName(entry) == target && entry.attach_type == probe.attach_type &&
            (probe.probe_fn.empty() || entry.probe_fn == probe.probe_fn);
@@ -343,15 +366,15 @@ Status BCCWrapperImpl::DetachAttachedUProbe(const AttachedUProbe& attached) {
 
   const auto attach_type = static_cast<bpf_probe_attach_type>(probe.attach_type);
   if (fs::Exists(probe.binary_path) || attached.offset == 0) {
-    PX_RETURN_IF_ERROR(
-        bpf_.detach_uprobe(probe.binary_path, probe.symbol, probe.address, attach_type, probe.pid));
+    PX_RETURN_IF_ERROR(bpf_->detach_uprobe(probe.binary_path, probe.symbol, probe.address,
+                                           attach_type, probe.pid));
   } else {
     // When probe.binary_path (e.g. /proc/<exited_pid>/root/...) no longer exists on disk,
     // passing an empty symbol with the physical file offset resolved at attach time allows
     // BCC's BPF::detach_uprobe() to look up and close the open perf_event_fd and remove the
     // tracefs uprobe_events entry without opening the missing file.
-    PX_RETURN_IF_ERROR(bpf_.detach_uprobe(probe.binary_path, /*symbol*/ "", attached.offset,
-                                          attach_type, probe.pid));
+    PX_RETURN_IF_ERROR(bpf_->detach_uprobe(probe.binary_path, /*symbol*/ "", attached.offset,
+                                           attach_type, probe.pid));
   }
   if (num_attached_uprobes_ > 0) {
     --num_attached_uprobes_;
@@ -378,16 +401,16 @@ Status BCCWrapperImpl::DetachUProbe(const UProbeSpec& probe) {
   if (probe.is_optional) {
     return Status::OK();
   }
-  PX_RETURN_IF_ERROR(bpf_.detach_uprobe(probe.binary_path, probe.symbol, probe.address,
-                                        static_cast<bpf_probe_attach_type>(probe.attach_type),
-                                        probe.pid));
+  PX_RETURN_IF_ERROR(bpf_->detach_uprobe(probe.binary_path, probe.symbol, probe.address,
+                                         static_cast<bpf_probe_attach_type>(probe.attach_type),
+                                         probe.pid));
   return Status::OK();
 }
 
 Status BCCWrapperImpl::DetachTracepoint(const TracepointSpec& probe) {
   VLOG(1) << "Detaching tracepoint " << probe.ToString();
 
-  PX_RETURN_IF_ERROR(bpf_.detach_tracepoint(probe.tracepoint));
+  PX_RETURN_IF_ERROR(bpf_->detach_tracepoint(probe.tracepoint));
 
   auto it =
       std::find_if(tracepoints_.begin(), tracepoints_.end(), [&probe](const TracepointSpec& entry) {
@@ -456,7 +479,7 @@ Status BCCWrapperImpl::OpenPerfBuffer(const PerfBufferSpec& perf_buffer_spec) {
   auto& data_fn = perf_buffer_spec.probe_output_fn;
   auto& loss_fn = perf_buffer_spec.probe_loss_fn;
 
-  auto status = bpf_.open_perf_buffer(name, data_fn, loss_fn, cb_cookie, num_pages);
+  auto status = bpf_->open_perf_buffer(name, data_fn, loss_fn, cb_cookie, num_pages);
   if (!status.ok()) {
     perf_buffer_specs_.pop_back();
     return StatusAdapter(status);
@@ -475,7 +498,7 @@ Status BCCWrapperImpl::OpenPerfBuffers(const ArrayView<PerfBufferSpec>& perf_buf
 
 Status BCCWrapperImpl::ClosePerfBuffer(const PerfBufferSpec& perf_buffer) {
   VLOG(1) << "Closing perf buffer: " << perf_buffer.name;
-  PX_RETURN_IF_ERROR(bpf_.close_perf_buffer(std::string(perf_buffer.name)));
+  PX_RETURN_IF_ERROR(bpf_->close_perf_buffer(std::string(perf_buffer.name)));
   auto it = std::find_if(
       perf_buffer_specs_.begin(), perf_buffer_specs_.end(),
       [&perf_buffer](const PerfBufferSpec& entry) { return entry.name == perf_buffer.name; });
@@ -500,9 +523,9 @@ void BCCWrapperImpl::ClosePerfBuffers() {
 Status BCCWrapperImpl::AttachPerfEvent(const PerfEventSpec& perf_event) {
   VLOG(1) << absl::Substitute("Attaching perf event:\n   type=$0\n   probe_fn=$1",
                               magic_enum::enum_name(perf_event.type), perf_event.probe_fn);
-  PX_RETURN_IF_ERROR(bpf_.attach_perf_event(perf_event.type, perf_event.config,
-                                            std::string(perf_event.probe_fn),
-                                            perf_event.sample_period, 0));
+  PX_RETURN_IF_ERROR(bpf_->attach_perf_event(perf_event.type, perf_event.config,
+                                             std::string(perf_event.probe_fn),
+                                             perf_event.sample_period, 0));
   perf_events_.push_back(perf_event);
   ++num_attached_perf_events_;
   return Status::OK();
@@ -518,7 +541,7 @@ Status BCCWrapperImpl::AttachPerfEvents(const ArrayView<PerfEventSpec>& perf_eve
 Status BCCWrapperImpl::DetachPerfEvent(const PerfEventSpec& perf_event) {
   VLOG(1) << absl::Substitute("Detaching perf event:\n   type=$0\n   probe_fn=$1",
                               magic_enum::enum_name(perf_event.type), perf_event.probe_fn);
-  PX_RETURN_IF_ERROR(bpf_.detach_perf_event(perf_event.type, perf_event.config));
+  PX_RETURN_IF_ERROR(bpf_->detach_perf_event(perf_event.type, perf_event.config));
   auto it = std::find_if(
       perf_events_.begin(), perf_events_.end(), [&perf_event](const PerfEventSpec& entry) {
         return entry.type == perf_event.type && entry.config == perf_event.config &&
@@ -545,13 +568,13 @@ void BCCWrapperImpl::DetachPerfEvents() {
 std::string BCCWrapperImpl::GetKProbeTargetName(const KProbeSpec& probe) {
   auto target = std::string(probe.kernel_fn);
   if (probe.is_syscall) {
-    target = bpf_.get_syscall_fnname(target);
+    target = bpf_->get_syscall_fnname(target);
   }
   return target;
 }
 
 Status BCCWrapperImpl::PollPerfBuffer(const std::string& name, const int timeout_ms) {
-  auto perf_buffer = bpf_.get_perf_buffer(name);
+  auto perf_buffer = bpf_->get_perf_buffer(name);
   if (perf_buffer == nullptr) {
     return error::NotFound(absl::Substitute("Perf buffer \"$0\" not found.", name));
   }
@@ -574,6 +597,11 @@ void BCCWrapperImpl::Close() {
   DetachTracepoints();
 }
 
+void BCCWrapperImpl::Reset() {
+  Close();
+  bpf_ = std::make_unique<ebpf::BPF>(0, nullptr, /*rw_engine_enabled=*/false);
+}
+
 Status RecordingBCCWrapperImpl::OpenPerfBuffer(const PerfBufferSpec& perf_buffer_spec) {
   PerfBufferSpec pbs(perf_buffer_spec);
   pbs.recorder = recorder_.get();
@@ -585,7 +613,7 @@ Status RecordingBCCWrapperImpl::OpenPerfBuffer(const PerfBufferSpec& perf_buffer
   auto data_fn = &RecordPerfBufferEvent;
   auto loss_fn = &RecordPerfBufferLoss;
 
-  PX_RETURN_IF_ERROR(bpf_.open_perf_buffer(name, data_fn, loss_fn, cb_cookie, num_pages));
+  PX_RETURN_IF_ERROR(bpf_->open_perf_buffer(name, data_fn, loss_fn, cb_cookie, num_pages));
   ++num_open_perf_buffers_;
 
   return Status::OK();

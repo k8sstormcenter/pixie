@@ -62,9 +62,23 @@ class SocketTraceConnectorFriend : public SocketTraceConnector {
     SocketTraceConnector::ResizePerfBufferSpecs(perf_buffer_specs, category_maximums, ncpus);
   }
 
+  static std::vector<BPFLoopLimitTier> SelectBPFLoopLimitTiers(const system::KernelVersion& kernel,
+                                                               bool loop_limit_is_default,
+                                                               bool chunk_limit_is_default,
+                                                               uint32_t current_loop_limit,
+                                                               uint32_t current_chunk_limit) {
+    return SocketTraceConnector::SelectBPFLoopLimitTiers(kernel, loop_limit_is_default,
+                                                         chunk_limit_is_default, current_loop_limit,
+                                                         current_chunk_limit);
+  }
+
   static std::vector<bpf_tools::KProbeSpec> InitKProbeSpecs() {
     return SocketTraceConnector::InitKProbeSpecs();
   }
+
+  Status InitBPF() { return SocketTraceConnector::InitBPF(); }
+
+  void SetBCC(std::unique_ptr<bpf_tools::BCCWrapper> bcc) { bcc_ = std::move(bcc); }
 
   std::vector<bpf_tools::PerfBufferSpec> InitPerfBufferSpecs() {
     return SocketTraceConnector::InitPerfBufferSpecs();

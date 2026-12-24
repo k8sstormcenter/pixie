@@ -30,6 +30,7 @@
 
 #include "src/common/base/base.h"
 #include "src/common/base/hash_utils.h"
+#include "src/common/metrics/metrics.h"
 #include "src/common/testing/testing.h"
 #include "src/stirling/core/info_class_manager.h"
 #include "src/stirling/core/source_registry.h"
@@ -517,6 +518,68 @@ TEST(StirlingRunCoreIsolationTest, throwing_source_stopped_once_while_healthy_so
   EXPECT_EQ(failure_cb_count.load(), 1);
   EXPECT_EQ(failure_cb_code, statuspb::INTERNAL);
   EXPECT_GT(healthy_batches.load(), 0);
+}
+
+class FailingInitSourceConnector : public SourceConnector {
+ public:
+  static constexpr std::string_view kName = "failing_init_test_source";
+  static constexpr auto kTables = MakeArray(SeqGenConnector::kSeq0Table);
+
+  static std::unique_ptr<SourceConnector> Create(std::string_view name) {
+    return std::unique_ptr<SourceConnector>(new FailingInitSourceConnector(name));
+  }
+
+ protected:
+  explicit FailingInitSourceConnector(std::string_view name) : SourceConnector(name, kTables) {}
+  Status InitImpl() override { return error::Internal("simulated init failure"); }
+  void TransferDataImpl(ConnectorContext* /*ctx*/) override {}
+  Status StopImpl() override { return Status::OK(); }
+};
+
+namespace {
+
+std::optional<double> FindMetricValueByConnector(const std::string& metric_name,
+                                                 const std::string& connector_name) {
+  for (const auto& family : GetMetricsRegistry().Collect()) {
+    if (family.name != metric_name) {
+      continue;
+    }
+    for (const auto& metric : family.metric) {
+      for (const auto& label : metric.label) {
+        if (label.name == "connector" && label.value == connector_name) {
+          if (family.type == prometheus::MetricType::Gauge) {
+            return metric.gauge.value;
+          }
+          if (family.type == prometheus::MetricType::Counter) {
+            return metric.counter.value;
+          }
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+TEST(StirlingSourceStatusMetricsTest, records_active_and_failed_connectors) {
+  TestOnlyResetMetricsRegistry();
+
+  auto registry = std::make_unique<SourceRegistry>();
+  registry->RegisterOrDie<SeqGenConnector>("active_source");
+  registry->RegisterOrDie<FailingInitSourceConnector>("failed_source");
+
+  auto stirling = Stirling::Create(std::move(registry));
+  stirling->Stop();
+
+  EXPECT_EQ(FindMetricValueByConnector("stirling_source_connector_status", "active_source"), 1.0);
+  EXPECT_EQ(
+      FindMetricValueByConnector("stirling_source_connector_init_failures_total", "active_source"),
+      0.0);
+  EXPECT_EQ(FindMetricValueByConnector("stirling_source_connector_status", "failed_source"), 0.0);
+  EXPECT_EQ(
+      FindMetricValueByConnector("stirling_source_connector_init_failures_total", "failed_source"),
+      1.0);
 }
 
 }  // namespace stirling

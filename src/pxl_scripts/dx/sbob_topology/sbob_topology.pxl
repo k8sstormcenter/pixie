@@ -557,6 +557,7 @@ def bound_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
         'frag_class': '',
         'surface': '',
         'status': '',
+        'entry_filter': '',
     })
     df.ns = px.script_reference(df.src_ns, 'dx/shadow_sbob', {
         'start_time': start_time,

@@ -314,6 +314,7 @@ def host_table(start_time: str, clickhouse_dsn: str, workload: str, container: s
         'frag_class': df.fragment_class,
         'surface': '',
         'status': '',
+        'entry_filter': '',
     })
     df.name_link = px.script_reference(df.name, 'dx/fragment_detail', {
         'start_time': start_time,
@@ -322,6 +323,7 @@ def host_table(start_time: str, clickhouse_dsn: str, workload: str, container: s
         'frag_class': '',
         'surface': '',
         'status': '',
+        'entry_filter': '',
     })
     df.fragment_class = df.class_link
     df.name = df.name_link
@@ -344,6 +346,7 @@ def container_table(start_time: str, clickhouse_dsn: str, workload: str, contain
         'frag_class': df.fragment_class,
         'surface': '',
         'status': '',
+        'entry_filter': '',
     })
     df.name_link = px.script_reference(df.name, 'dx/fragment_detail', {
         'start_time': start_time,
@@ -352,6 +355,7 @@ def container_table(start_time: str, clickhouse_dsn: str, workload: str, contain
         'frag_class': '',
         'surface': '',
         'status': '',
+        'entry_filter': '',
     })
     df.container = px.script_reference(df.workload_container, 'dx/shadow_sbob', {
         'start_time': start_time,
@@ -398,6 +402,7 @@ def class_summary(start_time: str, clickhouse_dsn: str, workload: str, container
         'frag_class': agg.fragment_class,
         'surface': '',
         'status': '',
+        'entry_filter': '',
     })
     return agg[['scope', 'fragment_type', 'fragment_class', 'profiles', 'signed', 'execs', 'opens',
                 'egress', 'ingress', 'syscalls', 'caps', 'subtracts', 'total']]

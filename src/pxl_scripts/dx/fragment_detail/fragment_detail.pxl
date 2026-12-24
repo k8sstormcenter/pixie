@@ -489,6 +489,7 @@ def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_clas
         'frag_class': '',
         'surface': '',
         'status': '',
+        'entry_filter': '',
     })
     df.fragment_class = px.script_reference(df.fragment_class, 'dx/shadow_fragments', {
         'start_time': start_time,
@@ -524,6 +525,7 @@ def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_clas
         'frag_class': '',
         'surface': '',
         'status': '',
+        'entry_filter': '',
     })
     df.node = df.hostname
     df.signer = df.signer_identity
@@ -534,14 +536,71 @@ def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_clas
                'subtract_summary', 'byte_size']]
 
 
+def _pad3(rem):
+    s = px.itoa(rem)
+    return px.select(rem < 10, '00' + s, px.select(rem < 100, '0' + s, s))
+
+
+def _fmt_int(col):
+    n = px.select(col > 0, col, 0)
+    millions = px.floor(px.divide(n, 1000000))
+    rem_m = px.modulo(n, 1000000)
+    thousands = px.floor(px.divide(rem_m, 1000))
+    ones = px.modulo(rem_m, 1000)
+    thou_all = px.floor(px.divide(n, 1000))
+    return px.select(
+        millions > 0,
+        px.itoa(millions) + ',' + _pad3(thousands) + ',' + _pad3(ones),
+        px.select(
+            thou_all > 0,
+            px.itoa(thou_all) + ',' + _pad3(ones),
+            px.itoa(n),
+        ),
+    )
+
+
 def fragment_lines(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
-                   surface: str, status: str):
+                   surface: str, status: str, entry_filter: str):
     cols = ['fragment_type', 'fragment_class', 'bundle', 'status', 'surface', 'entry',
             'matched_rule', 'sbob']
     ch = _entries(clickhouse_dsn, fragment_name, frag_class, surface, status)
     ch.sbob = ch.sbob_name
     sub = _kelvin_subtracts(fragment_name, frag_class, surface, status)
-    return ch[cols].append(sub[cols])
+    out = ch[cols].append(sub[cols])
+    return out[px.select(
+        entry_filter == '',
+        True,
+        px.contains(out.entry, entry_filter) or px.contains(out.matched_rule, entry_filter),
+    )]
+
+
+def fragment_lines_status(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+                          surface: str, status: str, entry_filter: str):
+    lines = fragment_lines(start_time, clickhouse_dsn, fragment_name, frag_class, surface, status, entry_filter)
+    lines.one = 'all'
+    lines.val = 1
+    m_agg = _kpi_zero_seed().append(lines[['one', 'val']]).groupby('one').agg(matching=('val', px.sum))
+
+    s = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
+    s.one = 'all'
+    s.val = s.total_n
+    sub = _kelvin_subtracts(fragment_name, frag_class, surface, status)
+    sub.one = 'all'
+    sub.val = sub.subtract_n
+    u_agg = _kpi_zero_seed().append(s[['one', 'val']]).append(sub[['one', 'val']]).groupby('one').agg(
+        uncapped_total=('val', px.sum),
+    )
+
+    df = m_agg.merge(u_agg, how='inner', left_on=['one'], right_on=['one'], suffixes=['', '_u'])
+    df.shown = px.select(df.matching > 10000, 10000, df.matching)
+    df.denom = px.select(
+        entry_filter == '',
+        px.select(df.uncapped_total > df.matching, df.uncapped_total, df.matching),
+        df.matching,
+    )
+    df.showing = _fmt_int(df.shown) + ' of ' + _fmt_int(df.denom) + ' shown'
+    df.truncated = px.select(df.denom > df.shown, 'yes (use entry_filter to narrow)', 'no')
+    return df[['showing', 'shown', 'matching', 'uncapped_total', 'truncated']]
 
 
 def trust_rules(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str):

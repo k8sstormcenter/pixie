@@ -37,6 +37,7 @@
     "(^src/ui/src/segment.js$)",
     "(^src/ui/src/types/generated/)",
     "(^src/ui/src/types/schema\\.ts$)",
+    "(^third_party/coroot-node-agent/)",
     "(^third_party/cpplint/cpplint.py$)",
     "(^third_party/gogoproto/gogo.proto$)",
     "(c_cpp_properties.json$)",

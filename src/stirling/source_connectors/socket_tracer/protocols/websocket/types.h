@@ -18,11 +18,13 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 
 #include "src/common/base/base.h"
+#include "src/common/zlib/stream_inflater.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/event_parser.h"
 
 namespace px {
@@ -50,6 +52,13 @@ struct Frame : public FrameBase {
   bool masked = false;
   uint64_t payload_length = 0;
   std::string payload;
+  // The payload of a long data frame is parsed as it arrives, so that the frame can come as
+  // several objects with the same header fields: whether this is the object that the frame starts
+  // with, and whether it is the one that the kept part of the payload ends with.
+  bool first = true;
+  bool last = true;
+  // Whether bytes of the stream were lost between the frame before this one and this one.
+  bool after_gap = false;
 
   size_t ByteSize() const override { return sizeof(Frame) + payload.size(); }
 
@@ -74,6 +83,18 @@ struct Message {
         magic_enum::enum_name(type), magic_enum::enum_name(opcode), compressed, fragments,
         payload_size);
   }
+};
+
+// A message whose last frame has not arrived.
+struct PartialMessage {
+  Message msg;
+  // The size of the payloads of the frames of the message, as their headers give it.
+  size_t wire_size = 0;
+  // How much of the payload of the last of these frames arrived.
+  size_t frame_size = 0;
+  // Whether the payloads of the frames are inflated as they arrive, and the size of the result.
+  bool inflating = false;
+  size_t inflated_size = 0;
 };
 
 enum class RecordKind : uint8_t {
@@ -160,13 +181,33 @@ struct ExecState {
 struct State {
   std::string path;
   std::string subprotocol;
+  // The Sec-WebSocket-Extensions header of the response that opened the connection.
+  std::string extensions;
   bool conn_closed = false;
   uint32_t stitches_since_close = 0;
   ExecState exec;
 };
 
 struct DirectionState {
+  // The frame whose payload has not arrived in full: its header fields and its masking key, how
+  // many bytes of its payload arrived, how many are still to come and kept, and how many are
+  // still to come and not kept.
+  Frame frame;
+  std::string masking_key;
+  uint64_t payload_pos = 0;
+  uint64_t keep = 0;
   uint64_t skip = 0;
+  // Whether bytes of the stream were lost since the last frame was parsed.
+  bool gap = false;
+  // Whether the message that the last data frame is a part of is compressed.
+  bool compressed = false;
+  // The message that the direction is in the middle of.
+  std::optional<PartialMessage> partial;
+  // Inflates the compressed messages of the direction, if messages are reconstructed.
+  std::shared_ptr<zlib::StreamInflater> inflater;
+  // Whether compressed bytes of the direction were lost. The messages that follow can then only
+  // be inflated if each of them starts with an empty window.
+  bool deflate_stream_broken = false;
 };
 
 struct StateWrapper {
@@ -185,6 +226,9 @@ struct ProtocolTraits : public BaseProtocolTraits<Record> {
     record->msg.timestamp_ns = func(record->msg.timestamp_ns);
   }
 };
+
+// Overloads protocols::HandleStreamGap().
+void HandleStreamGap(message_type_t type, StateWrapper* state);
 
 }  // namespace websocket
 }  // namespace protocols

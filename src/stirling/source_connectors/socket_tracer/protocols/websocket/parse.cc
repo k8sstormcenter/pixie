@@ -22,12 +22,24 @@
 #include <optional>
 #include <string>
 
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/extensions.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
 #include "src/stirling/utils/binary_decoder.h"
 
 DEFINE_uint32(websocket_payload_limit_bytes,
               gflags::Uint32FromEnv("PX_STIRLING_WEBSOCKET_PAYLOAD_LIMIT_BYTES", 1024),
               "The amount of a WebSocket frame payload that will be returned on a parse");
+DEFINE_bool(stirling_websocket_reconstruct_messages,
+            gflags::BoolFromEnv("PX_STIRLING_WEBSOCKET_RECONSTRUCT_MESSAGES", false),
+            "If true, stirling keeps WebSocket messages whole, up to "
+            "websocket_reconstruction_limit_bytes, and inflates the messages that are compressed "
+            "with permessage-deflate. This costs CPU, memory and table space, and is meant for "
+            "forensics.");
+DEFINE_uint32(websocket_reconstruction_limit_bytes,
+              gflags::Uint32FromEnv("PX_STIRLING_WEBSOCKET_RECONSTRUCTION_LIMIT_BYTES", 256 * 1024),
+              "The amount of a WebSocket message that is kept when messages are reconstructed. "
+              "A message is one row of the table, and a row cannot be split when a query result "
+              "is sent in batches of about 1 MiB.");
 
 namespace px {
 namespace stirling {
@@ -38,6 +50,7 @@ namespace {
 
 constexpr uint8_t kFinBit = 0x80;
 constexpr uint8_t kRsvBits = 0x70;
+constexpr uint8_t kRsv1Bit = 0x40;
 constexpr uint8_t kUnsupportedRsvBits = 0x30;
 constexpr uint8_t kRsvShift = 4;
 constexpr uint8_t kOpcodeBits = 0x0f;
@@ -48,6 +61,11 @@ constexpr uint8_t kPayloadLength64 = 127;
 constexpr uint64_t kPayloadLength64MSB = 1ULL << 63;
 constexpr uint64_t kMaxControlPayloadLength = 125;
 constexpr size_t kMaskingKeySize = 4;
+// A frame of which at most this much payload is kept is parsed when all of that payload arrived.
+// The payload of a frame of which more is kept is parsed as it arrives, so that the parser waits
+// neither for more bytes than a stream buffer holds, nor for longer than a stream may make no
+// progress.
+constexpr uint64_t kMaxWholeFramePayloadBytes = 64 * 1024;
 
 struct Header {
   bool fin = false;
@@ -58,7 +76,13 @@ struct Header {
   std::string_view masking_key;
 };
 
-ParseState ParseHeader(BinaryDecoder* decoder, Header* header) {
+// Whether a frame of the connection may set RSV1: the bit has no meaning unless an extension
+// gives it one (RFC 6455, section 5.2).
+bool MaySetRsv1(const StateWrapper* state) {
+  return state == nullptr || !state->global.extensions.empty();
+}
+
+ParseState ParseHeader(BinaryDecoder* decoder, bool may_set_rsv1, Header* header) {
   PX_ASSIGN_OR(uint8_t b0, decoder->ExtractBEInt<uint8_t>(), return ParseState::kNeedsMoreData);
   PX_ASSIGN_OR(uint8_t b1, decoder->ExtractBEInt<uint8_t>(), return ParseState::kNeedsMoreData);
 
@@ -69,6 +93,11 @@ ParseState ParseHeader(BinaryDecoder* decoder, Header* header) {
   header->fin = b0 & kFinBit;
   const bool control = IsControl(opcode.value());
   if (control && !header->fin) {
+    return ParseState::kInvalid;
+  }
+  // RSV1 marks a compressed message, on the first frame of a data message only (RFC 7692,
+  // section 6.1).
+  if ((b0 & kRsv1Bit) && (!may_set_rsv1 || control || opcode.value() == Opcode::kContinuation)) {
     return ParseState::kInvalid;
   }
 
@@ -105,10 +134,11 @@ DirectionState* Direction(message_type_t type, StateWrapper* state) {
   return type == message_type_t::kRequest ? &state->send : &state->recv;
 }
 
-ParseState CheckHeaderAt(message_type_t type, std::string_view buf, uint64_t* frame_size) {
+ParseState CheckHeaderAt(message_type_t type, std::string_view buf, bool may_set_rsv1,
+                         uint64_t* frame_size) {
   BinaryDecoder decoder(buf);
   Header header;
-  ParseState s = ParseHeader(&decoder, &header);
+  ParseState s = ParseHeader(&decoder, may_set_rsv1, &header);
   if (s != ParseState::kSuccess) {
     return s;
   }
@@ -119,9 +149,46 @@ ParseState CheckHeaderAt(message_type_t type, std::string_view buf, uint64_t* fr
   return ParseState::kSuccess;
 }
 
-bool IsFrameBoundary(message_type_t type, std::string_view buf, size_t pos) {
+// Removes the masking from a part of a payload that starts at the given position of the payload.
+void Unmask(std::string_view masking_key, uint64_t payload_pos, std::string* payload) {
+  for (size_t i = 0; i < payload->size(); ++i) {
+    (*payload)[i] ^= masking_key[(payload_pos + i) % kMaskingKeySize];
+  }
+}
+
+// Drops what a direction knows about the frame that it is in the middle of.
+void LoseFrame(DirectionState* direction) {
+  direction->keep = 0;
+  direction->skip = 0;
+  direction->gap = true;
+}
+
+// Parses what is there of the rest of the frame that a direction is in the middle of.
+ParseState ParseFrameRest(std::string_view* buf, Frame* frame, DirectionState* direction) {
+  if (direction->keep == 0) {
+    const size_t skipped = std::min<uint64_t>(direction->skip, buf->size());
+    buf->remove_prefix(skipped);
+    direction->skip -= skipped;
+    return ParseState::kIgnored;
+  }
+
+  const size_t size = std::min<uint64_t>(direction->keep, buf->size());
+  *frame = direction->frame;
+  frame->payload.assign(buf->substr(0, size));
+  if (frame->masked) {
+    Unmask(direction->masking_key, direction->payload_pos, &frame->payload);
+  }
+  direction->payload_pos += size;
+  direction->keep -= size;
+  frame->first = false;
+  frame->last = direction->keep == 0;
+  buf->remove_prefix(size);
+  return ParseState::kSuccess;
+}
+
+bool IsFrameBoundary(message_type_t type, std::string_view buf, size_t pos, bool may_set_rsv1) {
   uint64_t frame_size = 0;
-  if (CheckHeaderAt(type, buf.substr(pos), &frame_size) != ParseState::kSuccess) {
+  if (CheckHeaderAt(type, buf.substr(pos), may_set_rsv1, &frame_size) != ParseState::kSuccess) {
     return false;
   }
   const size_t remaining = buf.size() - pos;
@@ -129,17 +196,46 @@ bool IsFrameBoundary(message_type_t type, std::string_view buf, size_t pos) {
     return frame_size == remaining;
   }
   uint64_t next_frame_size = 0;
-  return CheckHeaderAt(type, buf.substr(pos + frame_size), &next_frame_size) !=
+  return CheckHeaderAt(type, buf.substr(pos + frame_size), may_set_rsv1, &next_frame_size) !=
          ParseState::kInvalid;
 }
 
 }  // namespace
 
 size_t PayloadLimitBytes(const StateWrapper* state) {
+  size_t limit = FLAGS_websocket_payload_limit_bytes;
   if (state != nullptr && IsK8sChannelProtocol(state->global.subprotocol)) {
-    return kK8sChannelPayloadLimitBytes;
+    limit = kK8sChannelPayloadLimitBytes;
   }
-  return FLAGS_websocket_payload_limit_bytes;
+  if (FLAGS_stirling_websocket_reconstruct_messages) {
+    limit = std::max<size_t>(limit, FLAGS_websocket_reconstruction_limit_bytes);
+  }
+  return limit;
+}
+
+Inflation InflationOf(message_type_t type, const StateWrapper& state) {
+  if (!FLAGS_stirling_websocket_reconstruct_messages) {
+    return Inflation::kNone;
+  }
+  const DeflateParams params = ParseDeflateParams(state.global.extensions);
+  if (!params.negotiated) {
+    return Inflation::kNone;
+  }
+  const bool request = type == message_type_t::kRequest;
+  if (request ? params.client_no_context_takeover : params.server_no_context_takeover) {
+    return Inflation::kPerMessage;
+  }
+  // With context takeover, a message is deflated with the window that the messages before it
+  // left behind, so that none can be inflated once compressed bytes were lost.
+  const DirectionState& direction = request ? state.send : state.recv;
+  return direction.deflate_stream_broken ? Inflation::kNone : Inflation::kStream;
+}
+
+void HandleStreamGap(message_type_t type, StateWrapper* state) {
+  DirectionState* direction = Direction(type, state);
+  if (direction != nullptr) {
+    LoseFrame(direction);
+  }
 }
 
 }  // namespace websocket
@@ -148,28 +244,43 @@ template <>
 ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Frame* frame,
                       websocket::StateWrapper* state) {
   websocket::DirectionState* direction = websocket::Direction(type, state);
-  if (direction != nullptr && direction->skip > 0) {
-    const size_t skipped = std::min<uint64_t>(direction->skip, buf->size());
-    buf->remove_prefix(skipped);
-    direction->skip -= skipped;
-    return ParseState::kIgnored;
+  if (direction != nullptr && (direction->keep > 0 || direction->skip > 0)) {
+    return websocket::ParseFrameRest(buf, frame, direction);
   }
 
   BinaryDecoder decoder(*buf);
   websocket::Header header;
-  ParseState s = websocket::ParseHeader(&decoder, &header);
+  ParseState s = websocket::ParseHeader(&decoder, websocket::MaySetRsv1(state), &header);
   if (s != ParseState::kSuccess) {
     return s;
   }
+  // After a gap, bytes are only taken for a frame if they are masked the way the frames of their
+  // direction are (RFC 6455, section 5.1).
+  const bool after_gap = direction != nullptr && direction->gap;
+  if (after_gap && header.masked != (type == message_type_t::kRequest)) {
+    return ParseState::kInvalid;
+  }
 
-  const uint64_t captured =
-      direction == nullptr
-          ? header.payload_length
-          : std::min<uint64_t>(header.payload_length, websocket::PayloadLimitBytes(state));
-  PX_ASSIGN_OR(std::string_view payload, decoder.ExtractString(captured),
+  uint64_t kept = header.payload_length;
+  if (direction != nullptr) {
+    const bool control = websocket::IsControl(header.opcode);
+    if (!control && header.opcode != websocket::Opcode::kContinuation) {
+      direction->compressed = header.rsv & (websocket::kRsv1Bit >> websocket::kRsvShift);
+    }
+    // A compressed message is inflated in full, or else the messages after it cannot be inflated.
+    const bool inflated = !control && direction->compressed &&
+                          websocket::InflationOf(type, *state) != websocket::Inflation::kNone;
+    if (!inflated) {
+      kept = std::min<uint64_t>(kept, websocket::PayloadLimitBytes(state));
+    }
+  }
+  const bool whole = direction == nullptr || kept <= websocket::kMaxWholeFramePayloadBytes;
+  if (whole && decoder.BufSize() < kept) {
+    return ParseState::kNeedsMoreData;
+  }
+  const size_t size = std::min<uint64_t>(kept, decoder.BufSize());
+  PX_ASSIGN_OR(std::string_view payload, decoder.ExtractString(size),
                return ParseState::kNeedsMoreData);
-  const uint64_t uncaptured = header.payload_length - captured;
-  const size_t consumed = std::min<uint64_t>(uncaptured, decoder.BufSize());
 
   frame->fin = header.fin;
   frame->rsv = header.rsv;
@@ -177,15 +288,28 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
   frame->masked = header.masked;
   frame->payload_length = header.payload_length;
   frame->payload.assign(payload);
+  frame->first = true;
+  frame->last = size == kept;
+  frame->after_gap = after_gap;
   if (header.masked) {
-    for (size_t i = 0; i < frame->payload.size(); ++i) {
-      frame->payload[i] ^= header.masking_key[i % websocket::kMaskingKeySize];
-    }
+    websocket::Unmask(header.masking_key, 0, &frame->payload);
   }
 
-  buf->remove_prefix(buf->size() - decoder.BufSize() + consumed);
+  // What follows the kept part of the payload is not kept.
+  const uint64_t not_kept = header.payload_length - kept;
+  const size_t skipped = frame->last ? std::min<uint64_t>(not_kept, decoder.BufSize()) : 0;
+  buf->remove_prefix(buf->size() - decoder.BufSize() + skipped);
   if (direction != nullptr) {
-    direction->skip = uncaptured - consumed;
+    direction->keep = kept - size;
+    direction->skip = not_kept - skipped;
+    direction->gap = false;
+    if (direction->keep > 0) {
+      direction->frame = *frame;
+      direction->frame.payload.clear();
+      direction->frame.after_gap = false;
+      direction->masking_key.assign(header.masking_key);
+      direction->payload_pos = size;
+    }
   }
   return ParseState::kSuccess;
 }
@@ -195,10 +319,11 @@ size_t FindFrameBoundary<websocket::Frame>(message_type_t type, std::string_view
                                            size_t start_pos, websocket::StateWrapper* state) {
   websocket::DirectionState* direction = websocket::Direction(type, state);
   if (direction != nullptr) {
-    direction->skip = 0;
+    websocket::LoseFrame(direction);
   }
+  const bool may_set_rsv1 = websocket::MaySetRsv1(state);
   for (size_t pos = start_pos; pos < buf.size(); ++pos) {
-    if (websocket::IsFrameBoundary(type, buf, pos)) {
+    if (websocket::IsFrameBoundary(type, buf, pos, may_set_rsv1)) {
       return pos;
     }
   }

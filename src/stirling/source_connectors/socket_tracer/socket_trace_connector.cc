@@ -52,6 +52,7 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/utils.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/grpc.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
 #include "src/stirling/utils/linux_headers.h"
 #include "src/stirling/utils/proc_path_tools.h"
 
@@ -1906,17 +1907,21 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   r.Append<r.ColIndex("opcode")>(static_cast<uint64_t>(msg.opcode));
   r.Append<r.ColIndex("compressed")>(msg.compressed);
   r.Append<r.ColIndex("fragments")>(msg.fragments);
-  auto printable = [](std::string_view data) {
-    return protocols::websocket::Printable(data.substr(0, FLAGS_max_body_bytes));
+  // A message that was reconstructed is kept up to its own limit.
+  const size_t body_limit = FLAGS_stirling_websocket_reconstruct_messages
+                                ? FLAGS_websocket_reconstruction_limit_bytes
+                                : FLAGS_max_body_bytes;
+  auto printable = [body_limit](std::string_view data) {
+    return protocols::websocket::Printable(data.substr(0, body_limit));
   };
   if (record.kind == protocols::websocket::RecordKind::kFrame &&
       msg.opcode == protocols::websocket::Opcode::kText) {
     r.Append<r.ColIndex("payload")>(RedactedBody(msg.payload), kNoTruncation);
   } else {
-    r.Append<r.ColIndex("payload")>(printable(msg.payload), FLAGS_max_body_bytes);
+    r.Append<r.ColIndex("payload")>(printable(msg.payload), body_limit);
   }
   r.Append<r.ColIndex("payload_size")>(msg.payload_size);
-  r.Append<r.ColIndex("output")>(printable(record.output), FLAGS_max_body_bytes);
+  r.Append<r.ColIndex("output")>(printable(record.output), body_limit);
   r.Append<r.ColIndex("output_size")>(record.output_size);
   r.Append<r.ColIndex("req_path")>(protocols::http::RedactCredentialPath(record.req_path));
 #ifndef NDEBUG

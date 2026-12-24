@@ -51,6 +51,7 @@ class DataStreamTest : public ::testing::Test {
     TestOnlyResetMetricsRegistry();
     SocketTracerMetrics::TestOnlyResetProtocolMetrics(kProtocolHTTP, kSSLNone);
     SocketTracerMetrics::TestOnlyResetProtocolMetrics(kProtocolHTTP, kSSLUnspecified);
+    SocketTracerMetrics::TestOnlyResetProtocolMetrics(kProtocolWebSocket, kSSLNone);
   }
 
   std::chrono::steady_clock::time_point now() {
@@ -104,6 +105,38 @@ TEST_F(DataStreamTest, LostEvent) {
       SocketTracerMetrics::GetProtocolMetrics(kProtocolHTTP, kSSLNone).data_loss_bytes.Value());
   EXPECT_EQ(0, SocketTracerMetrics::GetProtocolMetrics(kProtocolHTTP, kSSLUnspecified)
                    .data_loss_bytes.Value());
+}
+
+TEST_F(DataStreamTest, ProtocolLearnsOfLostBytes) {
+  namespace websocket = protocols::websocket;
+  // A masked text frame.
+  const std::string frame("\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58", 11);
+  std::unique_ptr<SocketDataEvent> req0 = event_gen_.InitSendEvent<kProtocolHTTP>(frame);
+  std::unique_ptr<SocketDataEvent> req1 = event_gen_.InitSendEvent<kProtocolHTTP>(frame);
+  std::unique_ptr<SocketDataEvent> req2 = event_gen_.InitSendEvent<kProtocolHTTP>(frame);
+  std::unique_ptr<SocketDataEvent> req3 = event_gen_.InitSendEvent<kProtocolHTTP>(frame);
+  websocket::StateWrapper state{};
+
+  DataStream stream;
+  stream.set_protocol(kProtocolWebSocket);
+
+  stream.AddData(std::move(req0));
+  stream.ProcessBytesToFrames<websocket::stream_id_t, websocket::Frame>(message_type_t::kRequest,
+                                                                        &state);
+  PX_UNUSED(req1);  // Lost event.
+  stream.AddData(std::move(req2));
+  stream.ProcessBytesToFrames<websocket::stream_id_t, websocket::Frame>(message_type_t::kRequest,
+                                                                        &state);
+  stream.AddData(std::move(req3));
+  stream.ProcessBytesToFrames<websocket::stream_id_t, websocket::Frame>(message_type_t::kRequest,
+                                                                        &state);
+
+  const std::deque<websocket::Frame>& frames =
+      stream.Frames<websocket::stream_id_t, websocket::Frame>()[0];
+  ASSERT_THAT(frames, SizeIs(3));
+  EXPECT_FALSE(frames[0].after_gap);
+  EXPECT_TRUE(frames[1].after_gap);
+  EXPECT_FALSE(frames[2].after_gap);
 }
 
 TEST_F(DataStreamTest, StuckTemporarily) {

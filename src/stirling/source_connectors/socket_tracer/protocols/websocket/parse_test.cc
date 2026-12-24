@@ -49,6 +49,22 @@ std::string Frame16(uint16_t len) {
   return frame + std::string(len, 'x');
 }
 
+// A masked frame with a payload in which no two neighbouring bytes are the same.
+std::string MaskedFrame64(uint64_t len, std::string* payload) {
+  constexpr std::string_view kKey("\x37\xfa\x21\x3d", 4);
+  std::string frame = {'\x82', '\xff'};
+  for (int shift = 56; shift >= 0; shift -= 8) {
+    frame.push_back(static_cast<char>((len >> shift) & 0xff));
+  }
+  frame.append(kKey);
+  payload->clear();
+  for (uint64_t i = 0; i < len; ++i) {
+    payload->push_back(static_cast<char>(i % 251));
+    frame.push_back(static_cast<char>(payload->back() ^ kKey[i % kKey.size()]));
+  }
+  return frame;
+}
+
 std::string Frame64(uint64_t len) {
   std::string frame = {'\x82', '\x7f'};
   for (int shift = 56; shift >= 0; shift -= 8) {
@@ -117,6 +133,7 @@ TEST_F(WebSocketParseTest, ControlFrames) {
 }
 
 TEST_F(WebSocketParseTest, CompressedFrameKeepsRsvBits) {
+  state_.global.extensions = "permessage-deflate";
   std::string_view buf = CreateCharArrayView<char>(kCompressedText);
 
   ASSERT_EQ(Parse(&buf), ParseState::kSuccess);
@@ -194,6 +211,23 @@ TEST_F(WebSocketParseTest, ReservedRsvBitsAreInvalid) {
   std::string rsv3 = {'\x91', '\x00'};
   std::string_view rsv3_view = rsv3;
   EXPECT_EQ(Parse(&rsv3_view), ParseState::kInvalid);
+}
+
+TEST_F(WebSocketParseTest, CompressedFrameWithoutAnExtensionIsInvalid) {
+  std::string_view buf = CreateCharArrayView<char>(kCompressedText);
+  EXPECT_EQ(Parse(&buf), ParseState::kInvalid);
+}
+
+TEST_F(WebSocketParseTest, CompressedControlAndContinuationFramesAreInvalid) {
+  state_.global.extensions = "permessage-deflate";
+
+  std::string ping = {'\xc9', '\x00'};
+  std::string_view ping_view = ping;
+  EXPECT_EQ(Parse(&ping_view), ParseState::kInvalid);
+
+  std::string continuation = {'\xc0', '\x00'};
+  std::string_view continuation_view = continuation;
+  EXPECT_EQ(Parse(&continuation_view), ParseState::kInvalid);
 }
 
 TEST_F(WebSocketParseTest, PayloadIsCappedAtLimit) {
@@ -284,6 +318,248 @@ TEST_F(WebSocketParseTest, ResyncDropsPendingSkip) {
   std::string_view next = std::string_view(data).substr(4);
   ASSERT_EQ(Parse(&next), ParseState::kSuccess);
   EXPECT_EQ(frame_.payload, "Hello");
+}
+
+TEST_F(WebSocketParseTest, FindFrameBoundaryTakesCompressedFramesOnlyWithAnExtension) {
+  std::string data = "x" + Bytes(kCompressedText) + Bytes(kUnmaskedText) + Bytes(kUnmaskedPing);
+
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kResponse, data, 0, &state_),
+            1 + sizeof(kCompressedText));
+
+  state_.global.extensions = "permessage-deflate";
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kResponse, data, 0, &state_), 1U);
+}
+
+TEST_F(WebSocketParseTest, FrameAfterAGapIsMarked) {
+  std::string_view first = CreateCharArrayView<char>(kMaskedText);
+  ASSERT_EQ(Parse(&first), ParseState::kSuccess);
+  EXPECT_FALSE(frame_.after_gap);
+
+  HandleStreamGap(message_type_t::kRequest, &state_);
+  std::string_view second = CreateCharArrayView<char>(kMaskedText);
+  ASSERT_EQ(Parse(&second), ParseState::kSuccess);
+  EXPECT_TRUE(frame_.after_gap);
+
+  std::string_view third = CreateCharArrayView<char>(kMaskedText);
+  ASSERT_EQ(Parse(&third), ParseState::kSuccess);
+  EXPECT_FALSE(frame_.after_gap);
+}
+
+TEST_F(WebSocketParseTest, FrameAfterAResyncIsMarked) {
+  std::string data = "xxxx" + Bytes(kMaskedText) + Bytes(kMaskedPong);
+  ASSERT_EQ(FindFrameBoundary<Frame>(message_type_t::kRequest, data, 1, &state_), 4U);
+
+  std::string_view next = std::string_view(data).substr(4);
+  ASSERT_EQ(Parse(&next), ParseState::kSuccess);
+  EXPECT_TRUE(frame_.after_gap);
+}
+
+TEST_F(WebSocketParseTest, GapOfOneDirectionLeavesTheOtherAlone) {
+  HandleStreamGap(message_type_t::kResponse, &state_);
+
+  std::string_view req = CreateCharArrayView<char>(kMaskedText);
+  ASSERT_EQ(ParseFrame(message_type_t::kRequest, &req, &frame_, &state_), ParseState::kSuccess);
+  EXPECT_FALSE(frame_.after_gap);
+
+  std::string_view resp = CreateCharArrayView<char>(kUnmaskedText);
+  ASSERT_EQ(ParseFrame(message_type_t::kResponse, &resp, &frame_, &state_), ParseState::kSuccess);
+  EXPECT_TRUE(frame_.after_gap);
+}
+
+TEST_F(WebSocketParseTest, GapDropsPendingSkip) {
+  PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, 16);
+  std::string big = Frame16(300);
+  std::string_view head(big.data(), 100);
+  ASSERT_EQ(Parse(&head), ParseState::kSuccess);
+
+  HandleStreamGap(message_type_t::kRequest, &state_);
+  std::string_view next = CreateCharArrayView<char>(kMaskedText);
+  ASSERT_EQ(Parse(&next), ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload, "Hello");
+}
+
+TEST_F(WebSocketParseTest, BytesAfterAGapMustBeMaskedLikeTheirDirection) {
+  HandleStreamGap(message_type_t::kRequest, &state_);
+
+  std::string_view unmasked = CreateCharArrayView<char>(kUnmaskedText);
+  EXPECT_EQ(Parse(&unmasked), ParseState::kInvalid);
+
+  std::string_view masked = CreateCharArrayView<char>(kMaskedText);
+  ASSERT_EQ(Parse(&masked), ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload, "Hello");
+}
+
+TEST_F(WebSocketParseTest, ReconstructionKeepsFramesWholeUpToItsLimit) {
+  PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, 16);
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, 1000);
+
+  std::string whole = Frame16(300);
+  std::string_view whole_view = whole;
+  ASSERT_EQ(Parse(&whole_view), ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload.size(), 300U);
+
+  std::string cut = Frame16(4000);
+  std::string_view cut_view = cut;
+  ASSERT_EQ(Parse(&cut_view), ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload_length, 4000U);
+  EXPECT_EQ(frame_.payload.size(), 1000U);
+  EXPECT_TRUE(cut_view.empty());
+}
+
+TEST_F(WebSocketParseTest, PayloadOfALongFrameIsParsedAsItArrives) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, 200000);
+  constexpr size_t kHeaderSize = 14;
+  std::string payload;
+  std::string data = MaskedFrame64(100000, &payload) + Bytes(kMaskedPong);
+
+  // The header alone is a frame that has no payload yet.
+  std::string_view header(data.data(), kHeaderSize);
+  ASSERT_EQ(Parse(&header), ParseState::kSuccess);
+  EXPECT_TRUE(header.empty());
+  EXPECT_TRUE(frame_.first);
+  EXPECT_FALSE(frame_.last);
+  EXPECT_EQ(frame_.opcode, Opcode::kBinary);
+  EXPECT_EQ(frame_.payload_length, 100000U);
+  EXPECT_TRUE(frame_.payload.empty());
+
+  // The pieces do not end where the masking key does.
+  std::string parsed;
+  size_t pos = kHeaderSize;
+  for (size_t size : {1001UL, 50002UL}) {
+    std::string_view piece(data.data() + pos, size);
+    ASSERT_EQ(Parse(&piece), ParseState::kSuccess);
+    EXPECT_TRUE(piece.empty());
+    EXPECT_FALSE(frame_.first);
+    EXPECT_FALSE(frame_.last);
+    EXPECT_TRUE(frame_.fin);
+    EXPECT_EQ(frame_.opcode, Opcode::kBinary);
+    EXPECT_EQ(frame_.payload_length, 100000U);
+    parsed += frame_.payload;
+    pos += size;
+  }
+
+  std::string_view rest = std::string_view(data).substr(pos);
+  ASSERT_EQ(Parse(&rest), ParseState::kSuccess);
+  EXPECT_FALSE(frame_.first);
+  EXPECT_TRUE(frame_.last);
+  parsed += frame_.payload;
+  EXPECT_EQ(parsed, payload);
+
+  EXPECT_EQ(rest.size(), sizeof(kMaskedPong));
+  ASSERT_EQ(Parse(&rest), ParseState::kSuccess);
+  EXPECT_EQ(frame_.opcode, Opcode::kPong);
+  EXPECT_TRUE(frame_.first);
+  EXPECT_TRUE(frame_.last);
+  EXPECT_EQ(frame_.payload, "Hello");
+}
+
+TEST_F(WebSocketParseTest, PayloadOfALongFrameIsKeptUpToTheLimit) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, 70000);
+  constexpr size_t kHeaderSize = 14;
+  std::string payload;
+  std::string data = MaskedFrame64(100000, &payload) + Bytes(kMaskedPong);
+
+  std::string_view head(data.data(), kHeaderSize + 60000);
+  ASSERT_EQ(Parse(&head), ParseState::kSuccess);
+  EXPECT_TRUE(frame_.first);
+  EXPECT_FALSE(frame_.last);
+  std::string parsed = frame_.payload;
+
+  std::string_view rest = std::string_view(data).substr(kHeaderSize + 60000);
+  ASSERT_EQ(Parse(&rest), ParseState::kSuccess);
+  EXPECT_TRUE(frame_.last);
+  EXPECT_EQ(frame_.payload_length, 100000U);
+  parsed += frame_.payload;
+  EXPECT_EQ(parsed, payload.substr(0, 70000));
+
+  // What is not kept is passed over.
+  EXPECT_EQ(Parse(&rest), ParseState::kIgnored);
+  EXPECT_EQ(rest.size(), sizeof(kMaskedPong));
+  ASSERT_EQ(Parse(&rest), ParseState::kSuccess);
+  EXPECT_EQ(frame_.opcode, Opcode::kPong);
+}
+
+TEST_F(WebSocketParseTest, GapDropsTheRestOfALongFrame) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, 200000);
+  std::string payload;
+  std::string data = MaskedFrame64(100000, &payload);
+
+  std::string_view head(data.data(), 1000);
+  ASSERT_EQ(Parse(&head), ParseState::kSuccess);
+  EXPECT_FALSE(frame_.last);
+
+  HandleStreamGap(message_type_t::kRequest, &state_);
+  std::string_view next = CreateCharArrayView<char>(kMaskedText);
+  ASSERT_EQ(Parse(&next), ParseState::kSuccess);
+  EXPECT_TRUE(frame_.first);
+  EXPECT_TRUE(frame_.last);
+  EXPECT_TRUE(frame_.after_gap);
+  EXPECT_EQ(frame_.payload, "Hello");
+}
+
+TEST_F(WebSocketParseTest, CompressedMessageThatIsInflatedIsKeptWhole) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, 16);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, 16);
+  state_.global.extensions = "permessage-deflate";
+
+  // The first frame of a compressed message, the frame that continues it, and a message that is
+  // not compressed.
+  std::string first = Frame16(300);
+  first[0] = '\x42';
+  std::string continuation = Frame16(300);
+  continuation[0] = '\x80';
+  std::string plain = Frame16(300);
+
+  std::string_view first_view = first;
+  ASSERT_EQ(ParseFrame(message_type_t::kResponse, &first_view, &frame_, &state_),
+            ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload.size(), 300U);
+
+  std::string_view continuation_view = continuation;
+  ASSERT_EQ(ParseFrame(message_type_t::kResponse, &continuation_view, &frame_, &state_),
+            ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload.size(), 300U);
+
+  std::string_view plain_view = plain;
+  ASSERT_EQ(ParseFrame(message_type_t::kResponse, &plain_view, &frame_, &state_),
+            ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload.size(), 16U);
+}
+
+TEST_F(WebSocketParseTest, CompressedMessageThatIsNotInflatedIsCappedAtLimit) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, 16);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, 16);
+  state_.global.extensions = "permessage-deflate";
+  state_.recv.deflate_stream_broken = true;
+
+  std::string first = Frame16(300);
+  first[0] = '\x42';
+  std::string_view first_view = first;
+  ASSERT_EQ(ParseFrame(message_type_t::kResponse, &first_view, &frame_, &state_),
+            ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload.size(), 16U);
+
+  // A side that starts each message with an empty window loses nothing for good.
+  state_.global.extensions = "permessage-deflate; server_no_context_takeover";
+  first_view = first;
+  ASSERT_EQ(ParseFrame(message_type_t::kResponse, &first_view, &frame_, &state_),
+            ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload.size(), 300U);
+}
+
+TEST_F(WebSocketParseTest, ControlFrameIsParsedWhole) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, 200000);
+  std::string pong = Bytes(kMaskedPong);
+
+  std::string_view head(pong.data(), pong.size() - 1);
+  EXPECT_EQ(Parse(&head), ParseState::kNeedsMoreData);
 }
 
 TEST_F(WebSocketParseTest, K8sChannelProtocolKeepsLargerPayloads) {

@@ -35,6 +35,7 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/mysql/test_utils.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/redis/parse.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/redis/types.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/event_generator.h"
 #include "src/stirling/testing/common.h"
 #include "src/stirling/utils/monitor.h"
@@ -52,8 +53,8 @@ namespace redis = protocols::redis;
 
 using ::testing::Field;
 using ::testing::HasSubstr;
-using ::testing::Not;
 using ::testing::IsEmpty;
+using ::testing::Not;
 using ::testing::SizeIs;
 using std::string_view_literals::operator""sv;
 
@@ -444,6 +445,97 @@ TEST_F(ConnTrackerTest, TrackerWebSocketUpgradeKeepsSubprotocol) {
   ASSERT_THAT(ws_records, SizeIs(1));
   EXPECT_EQ(ws_records[0].kind, websocket::RecordKind::kExec);
   EXPECT_EQ(ws_records[0].msg.payload, "hostname");
+}
+
+class WebSocketDeflateConnTrackerTest : public ConnTrackerTest {
+ protected:
+  static constexpr std::string_view kReq =
+      "GET /chat HTTP/1.1\r\n"
+      "Connection: Upgrade\r\n"
+      "Upgrade: websocket\r\n"
+      "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"
+      "\r\n";
+  static constexpr std::string_view kResp =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Extensions: permessage-deflate\r\n"
+      "\r\n";
+  // Frames of the server with "Hello" as the first and as the second compressed message
+  // (RFC 7692, sections 7.2.3.1 and 7.2.3.2). The second one refers to the first.
+  static constexpr std::string_view kHello = "\xc1\x07\xf2\x48\xcd\xc9\xc9\x07\x00"sv;
+  static constexpr std::string_view kHelloAgain = "\xc1\x05\xf2\x00\x11\x00\x00"sv;
+
+  void Upgrade() {
+    tracker_.InitProtocolState<http::StateWrapper>();
+    tracker_.AddControlEvent(event_gen_.InitConn());
+    tracker_.AddDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kReq));
+    tracker_.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kResp));
+    tracker_.ProcessToRecords<http::ProtocolTraits>();
+    ASSERT_TRUE(tracker_.MaybeUpgradeToWebSocket());
+    tracker_.IterationPostTick();
+  }
+
+  std::vector<websocket::Record> Receive(std::string_view data) {
+    tracker_.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(data));
+    std::vector<websocket::Record> records = tracker_.ProcessToRecords<websocket::ProtocolTraits>();
+    tracker_.IterationPostTick();
+    return records;
+  }
+
+  ConnTracker tracker_;
+};
+
+TEST_F(WebSocketDeflateConnTrackerTest, UpgradeKeepsExtensions) {
+  Upgrade();
+
+  auto* state = tracker_.protocol_state<websocket::StateWrapper>();
+  ASSERT_NE(state, nullptr);
+  EXPECT_EQ(state->global.extensions, "permessage-deflate");
+}
+
+TEST_F(WebSocketDeflateConnTrackerTest, CompressedMessagesAreInflatedOverSeveralIterations) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  Upgrade();
+
+  for (std::string_view frame : {kHello, kHelloAgain, kHelloAgain}) {
+    std::vector<websocket::Record> records = Receive(frame);
+    ASSERT_THAT(records, SizeIs(1));
+    EXPECT_TRUE(records[0].msg.compressed);
+    EXPECT_EQ(records[0].msg.payload, "Hello");
+    EXPECT_EQ(records[0].msg.payload_size, 5U);
+  }
+}
+
+TEST_F(WebSocketDeflateConnTrackerTest, CompressedMessagesAreRemovedByDefault) {
+  Upgrade();
+
+  std::vector<websocket::Record> records = Receive(kHello);
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_TRUE(records[0].msg.compressed);
+  EXPECT_EQ(records[0].msg.payload, "<removed: compressed>");
+}
+
+TEST_F(WebSocketDeflateConnTrackerTest, NothingIsInflatedAfterLostBytes) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  Upgrade();
+
+  std::vector<websocket::Record> records = Receive(kHello);
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].msg.payload, "Hello");
+
+  // An event that does not arrive.
+  PX_UNUSED(event_gen_.InitRecvEvent<kProtocolHTTP>(kHelloAgain));
+
+  records = Receive(kHelloAgain);
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].msg.payload, "<removed: compressed>");
+  EXPECT_EQ(records[0].msg.payload_size, 5U);
+
+  // Nor after that: the window of the server is unknown from here on.
+  records = Receive(kHello);
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].msg.payload, "<removed: compressed>");
 }
 
 TEST_F(ConnTrackerTest, TrackerWebSocketSessionClosedWithoutStatusIsFlushed) {

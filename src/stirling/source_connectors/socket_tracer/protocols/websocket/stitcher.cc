@@ -19,6 +19,8 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/stitcher.h"
 
 #include <algorithm>
+#include <memory>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -37,56 +39,189 @@ constexpr uint8_t kRsv1 = 0x4;
 constexpr uint32_t kStitchesBeforeCloseFlush = 2;
 constexpr std::string_view kCompressedPlaceholder = "<removed: compressed>";
 
-Message StartMessage(message_type_t type, Frame* frame) {
+// What the sender of a compressed message removes from the end of the message, and what goes
+// back there before the message is inflated (RFC 7692, section 7.2).
+constexpr std::string_view kDeflateTail("\x00\x00\xff\xff", 4);
+
+// A compressed message is not inflated beyond this size. Deflate shrinks data to as little as a
+// thousandth of its size, so a small message can stand for a very large one.
+constexpr size_t kMaxInflatedSize = 64 * 1024 * 1024;
+
+// Whether a compressed message that starts in a direction is inflated. If it is, the inflater of
+// the direction is ready for it.
+bool StartInflating(message_type_t type, const StateWrapper& state, DirectionState* direction) {
+  const Inflation inflation = InflationOf(type, state);
+  if (inflation == Inflation::kNone) {
+    direction->inflater.reset();
+    return false;
+  }
+  if (direction->inflater == nullptr) {
+    direction->inflater =
+        std::make_shared<zlib::StreamInflater>(zlib::StreamInflater::Format::kRaw);
+  } else if (inflation == Inflation::kPerMessage) {
+    direction->inflater->Reset();
+  }
+  return true;
+}
+
+// Inflates the next piece of the message that a direction is in the middle of. Returns false if
+// the piece cannot be inflated.
+bool InflatePiece(std::string_view piece, size_t payload_limit, DirectionState* direction) {
+  PartialMessage& partial = direction->partial.value();
+  std::string* payload = &partial.msg.payload;
+  const size_t room = payload_limit - std::min(payload_limit, payload->size());
+  const size_t max_size = kMaxInflatedSize - std::min(kMaxInflatedSize, partial.inflated_size);
+  StatusOr<size_t> size = direction->inflater->Inflate(piece, max_size, room, payload);
+  if (!size.ok()) {
+    return false;
+  }
+  partial.inflated_size += size.ValueOrDie();
+  return true;
+}
+
+// Gives up on inflating the message that a direction is in the middle of.
+void StopInflating(DirectionState* direction) {
+  PartialMessage& partial = direction->partial.value();
+  partial.inflating = false;
+  partial.msg.payload.clear();
+  direction->deflate_stream_broken = true;
+}
+
+// Records that frames of a direction went missing.
+void LoseFrames(DirectionState* direction) {
+  direction->partial.reset();
+  direction->deflate_stream_broken = true;
+}
+
+// Starts the message whose first frame is the given one.
+void StartMessage(message_type_t type, const Frame& frame, const StateWrapper& state,
+                  DirectionState* direction) {
+  PartialMessage partial;
+  partial.msg.timestamp_ns = frame.timestamp_ns;
+  partial.msg.type = type;
+  partial.msg.opcode = frame.opcode;
+  partial.msg.compressed = frame.rsv & kRsv1;
+  partial.inflating = partial.msg.compressed && StartInflating(type, state, direction);
+  direction->partial = std::move(partial);
+}
+
+// Adds a frame to the message that a direction is in the middle of.
+void StartFrame(const Frame& frame, DirectionState* direction) {
+  PartialMessage& partial = direction->partial.value();
+  ++partial.msg.fragments;
+  partial.wire_size += frame.payload_length;
+  partial.frame_size = 0;
+}
+
+// Adds payload of the last frame of the message that a direction is in the middle of.
+void AddPayload(std::string* payload, size_t payload_limit, DirectionState* direction) {
+  PartialMessage& partial = direction->partial.value();
+  Message& msg = partial.msg;
+  partial.frame_size += payload->size();
+  if (partial.inflating) {
+    if (!InflatePiece(*payload, payload_limit, direction)) {
+      StopInflating(direction);
+    }
+  } else if (!msg.compressed) {
+    if (msg.payload.empty() && payload->size() <= payload_limit) {
+      msg.payload = std::move(*payload);
+    } else {
+      const size_t room = payload_limit - std::min(payload_limit, msg.payload.size());
+      msg.payload.append(*payload, 0, room);
+    }
+  }
+}
+
+// Ends the last frame of the message that a direction is in the middle of.
+void FinishFrame(const Frame& frame, DirectionState* direction) {
+  PartialMessage& partial = direction->partial.value();
+  // The part of a frame that was not kept is missing from the compressed stream.
+  if (partial.inflating && partial.frame_size != frame.payload_length) {
+    StopInflating(direction);
+  }
+}
+
+// Ends the message that a direction is in the middle of.
+Message FinishMessage(size_t payload_limit, DirectionState* direction) {
+  PartialMessage& partial = direction->partial.value();
+  if (partial.inflating && !InflatePiece(kDeflateTail, payload_limit, direction)) {
+    StopInflating(direction);
+  }
+  Message msg = std::move(partial.msg);
+  if (partial.inflating) {
+    msg.payload_size = partial.inflated_size;
+  } else {
+    msg.payload_size = partial.wire_size;
+    if (msg.compressed) {
+      msg.payload = kCompressedPlaceholder;
+    }
+  }
+  direction->partial.reset();
+  return msg;
+}
+
+Message ControlMessage(message_type_t type, Frame* frame) {
   Message msg;
   msg.timestamp_ns = frame->timestamp_ns;
   msg.type = type;
   msg.opcode = frame->opcode;
-  msg.compressed = frame->rsv & kRsv1;
   msg.fragments = 1;
   msg.payload = std::move(frame->payload);
   msg.payload_size = frame->payload_length;
   return msg;
 }
 
-int StitchDirection(message_type_t type, size_t payload_limit, std::deque<Frame>* frames,
+// Turns the frames of a direction into messages. A message whose last frame has not arrived
+// stays in the state of the direction.
+int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper* state,
                     std::vector<Message>* messages) {
-  int error_count = 0;
-  std::deque<Frame> pending;
+  const size_t payload_limit = PayloadLimitBytes(state);
+  DirectionState* direction = type == message_type_t::kRequest ? &state->send : &state->recv;
 
+  int error_count = 0;
   for (Frame& frame : *frames) {
+    if (frame.after_gap) {
+      if (direction->partial.has_value()) {
+        ++error_count;
+      }
+      LoseFrames(direction);
+    }
+
     if (IsControl(frame.opcode)) {
-      messages->push_back(StartMessage(type, &frame));
+      messages->push_back(ControlMessage(type, &frame));
       continue;
     }
-    if (frame.opcode == Opcode::kContinuation) {
-      if (pending.empty()) {
-        ++error_count;
+
+    if (!frame.first) {
+      // More payload of a frame that is not part of a message.
+      if (!direction->partial.has_value()) {
         continue;
       }
-      pending.push_back(std::move(frame));
-    } else {
-      if (!pending.empty()) {
+    } else if (frame.opcode == Opcode::kContinuation) {
+      if (!direction->partial.has_value()) {
         ++error_count;
-        pending.clear();
+        LoseFrames(direction);
+        continue;
       }
-      pending.push_back(std::move(frame));
+      StartFrame(frame, direction);
+    } else {
+      if (direction->partial.has_value()) {
+        ++error_count;
+        LoseFrames(direction);
+      }
+      StartMessage(type, frame, *state, direction);
+      StartFrame(frame, direction);
     }
-    if (!pending.back().fin) {
-      continue;
-    }
-    Message msg = StartMessage(type, &pending.front());
-    for (size_t i = 1; i < pending.size(); ++i) {
-      const size_t room = payload_limit - std::min(payload_limit, msg.payload.size());
-      msg.payload.append(pending[i].payload, 0, room);
-      msg.payload_size += pending[i].payload_length;
-      ++msg.fragments;
-    }
-    messages->push_back(std::move(msg));
-    pending.clear();
-  }
 
-  *frames = std::move(pending);
+    AddPayload(&frame.payload, payload_limit, direction);
+    if (frame.last) {
+      FinishFrame(frame, direction);
+      if (frame.fin) {
+        messages->push_back(FinishMessage(payload_limit, direction));
+      }
+    }
+  }
+  frames->clear();
   return error_count;
 }
 
@@ -97,21 +232,25 @@ template <>
 RecordsWithErrorCount<websocket::Record> StitchFrames(std::deque<websocket::Frame>* req_frames,
                                                       std::deque<websocket::Frame>* resp_frames,
                                                       websocket::StateWrapper* state) {
+  websocket::StateWrapper empty_state;
+  if (state == nullptr) {
+    state = &empty_state;
+  }
+  websocket::State* global = &state->global;
+
   RecordsWithErrorCount<websocket::Record> result;
   std::vector<websocket::Message> messages;
-  const size_t payload_limit = websocket::PayloadLimitBytes(state);
   result.error_count +=
-      websocket::StitchDirection(message_type_t::kRequest, payload_limit, req_frames, &messages);
+      websocket::StitchDirection(message_type_t::kRequest, req_frames, state, &messages);
   result.error_count +=
-      websocket::StitchDirection(message_type_t::kResponse, payload_limit, resp_frames, &messages);
+      websocket::StitchDirection(message_type_t::kResponse, resp_frames, state, &messages);
+  // The messages of both directions, in the order in which they began.
+  std::stable_sort(messages.begin(), messages.end(),
+                   [](const websocket::Message& a, const websocket::Message& b) {
+                     return a.timestamp_ns < b.timestamp_ns;
+                   });
 
-  websocket::State empty_state;
-  websocket::State* global = state == nullptr ? &empty_state : &state->global;
   if (websocket::IsK8sChannelProtocol(global->subprotocol)) {
-    std::stable_sort(messages.begin(), messages.end(),
-                     [](const websocket::Message& a, const websocket::Message& b) {
-                       return a.timestamp_ns < b.timestamp_ns;
-                     });
     websocket::DecodeK8sExec(global->path, std::move(messages), &global->exec, &result.records);
     if (global->conn_closed &&
         ++global->stitches_since_close >= websocket::kStitchesBeforeCloseFlush) {
@@ -119,14 +258,12 @@ RecordsWithErrorCount<websocket::Record> StitchFrames(std::deque<websocket::Fram
     }
   } else {
     for (websocket::Message& msg : messages) {
-      if (msg.compressed) {
-        msg.payload = websocket::kCompressedPlaceholder;
-      }
       websocket::Record record;
       record.msg = std::move(msg);
       result.records.push_back(std::move(record));
     }
   }
+
   for (websocket::Record& record : result.records) {
     record.subprotocol = global->subprotocol;
     record.req_path = global->path;

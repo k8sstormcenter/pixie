@@ -42,6 +42,25 @@ Frame MakeFrame(Opcode opcode, bool fin, std::string payload, uint64_t timestamp
   return frame;
 }
 
+// The first object of a frame whose payload comes in pieces.
+Frame MakeFirstPiece(Opcode opcode, bool fin, std::string payload, uint64_t payload_length,
+                     uint64_t timestamp_ns, uint8_t rsv = 0) {
+  Frame frame = MakeFrame(opcode, fin, std::move(payload), timestamp_ns, rsv);
+  frame.payload_length = payload_length;
+  frame.last = false;
+  return frame;
+}
+
+// An object that follows the given one with more of the payload of the same frame.
+Frame MakeNextPiece(const Frame& prev, std::string payload, bool last) {
+  Frame frame = prev;
+  frame.timestamp_ns = prev.timestamp_ns + 1;
+  frame.payload = std::move(payload);
+  frame.first = false;
+  frame.last = last;
+  return frame;
+}
+
 class WebSocketStitcherTest : public ::testing::Test {
  protected:
   RecordsWithErrorCount<Record> Stitch() {
@@ -135,10 +154,10 @@ TEST_F(WebSocketStitcherTest, ControlFrameBetweenFragments) {
   RecordsWithErrorCount<Record> result = Stitch();
 
   ASSERT_EQ(result.records.size(), 2U);
-  EXPECT_EQ(result.records[0].msg.opcode, Opcode::kPing);
-  EXPECT_EQ(result.records[0].msg.payload, "p");
-  EXPECT_EQ(result.records[1].msg.opcode, Opcode::kText);
-  EXPECT_EQ(result.records[1].msg.payload, "Hello");
+  EXPECT_EQ(result.records[0].msg.opcode, Opcode::kText);
+  EXPECT_EQ(result.records[0].msg.payload, "Hello");
+  EXPECT_EQ(result.records[1].msg.opcode, Opcode::kPing);
+  EXPECT_EQ(result.records[1].msg.payload, "p");
   EXPECT_TRUE(req_frames_.empty());
 }
 
@@ -150,8 +169,9 @@ TEST_F(WebSocketStitcherTest, IncompleteMessageWaitsForItsLastFragment) {
 
   ASSERT_EQ(first.records.size(), 1U);
   EXPECT_EQ(first.records[0].msg.opcode, Opcode::kPing);
-  ASSERT_EQ(req_frames_.size(), 1U);
-  EXPECT_EQ(req_frames_.front().payload, "Hel");
+  EXPECT_TRUE(req_frames_.empty());
+  ASSERT_TRUE(state_.send.partial.has_value());
+  EXPECT_EQ(state_.send.partial->msg.payload, "Hel");
 
   req_frames_.push_back(MakeFrame(Opcode::kContinuation, true, "lo", 3));
   RecordsWithErrorCount<Record> second = Stitch();
@@ -184,6 +204,96 @@ TEST_F(WebSocketStitcherTest, NewMessageBeforeLastFragmentIsAnError) {
   EXPECT_EQ(result.records[0].msg.payload, "next");
   EXPECT_EQ(result.error_count, 1);
   EXPECT_TRUE(req_frames_.empty());
+}
+
+TEST_F(WebSocketStitcherTest, MessagesOfBothDirectionsAreInTheOrderInWhichTheyBegan) {
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "b", 2));
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "d", 4));
+  resp_frames_.push_back(MakeFrame(Opcode::kText, true, "a", 1));
+  resp_frames_.push_back(MakeFrame(Opcode::kText, true, "c", 3));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 4U);
+  EXPECT_EQ(result.records[0].msg.payload, "a");
+  EXPECT_EQ(result.records[1].msg.payload, "b");
+  EXPECT_EQ(result.records[2].msg.payload, "c");
+  EXPECT_EQ(result.records[3].msg.payload, "d");
+}
+
+TEST_F(WebSocketStitcherTest, MessageWithAGapInItIsDropped) {
+  req_frames_.push_back(MakeFrame(Opcode::kText, false, "Hel", 1));
+  Frame after_gap = MakeFrame(Opcode::kContinuation, true, "lo", 2);
+  after_gap.after_gap = true;
+  req_frames_.push_back(std::move(after_gap));
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "next", 3));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, "next");
+  EXPECT_GT(result.error_count, 0);
+  EXPECT_FALSE(state_.send.partial.has_value());
+}
+
+TEST_F(WebSocketStitcherTest, GapBetweenMessagesIsNoError) {
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "one", 1));
+  Frame after_gap = MakeFrame(Opcode::kText, true, "two", 2);
+  after_gap.after_gap = true;
+  req_frames_.push_back(std::move(after_gap));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.records[1].msg.payload, "two");
+  EXPECT_EQ(result.error_count, 0);
+}
+
+TEST_F(WebSocketStitcherTest, FrameThatComesInPiecesIsOneFragment) {
+  Frame first = MakeFirstPiece(Opcode::kText, false, "H", 3, 1);
+  Frame second = MakeNextPiece(first, "e", false);
+  req_frames_.push_back(first);
+  req_frames_.push_back(second);
+  EXPECT_TRUE(Stitch().records.empty());
+
+  req_frames_.push_back(MakeNextPiece(second, "l", true));
+  req_frames_.push_back(MakeFrame(Opcode::kContinuation, true, "lo", 9));
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, "Hello");
+  EXPECT_EQ(result.records[0].msg.payload_size, 5U);
+  EXPECT_EQ(result.records[0].msg.fragments, 2U);
+  EXPECT_EQ(result.records[0].msg.timestamp_ns, 1U);
+  EXPECT_EQ(result.error_count, 0);
+}
+
+TEST_F(WebSocketStitcherTest, MessageEndsWithTheLastPieceOfItsLastFrame) {
+  Frame first = MakeFirstPiece(Opcode::kText, true, "Hel", 5, 1);
+  req_frames_.push_back(first);
+  EXPECT_TRUE(Stitch().records.empty());
+  ASSERT_TRUE(state_.send.partial.has_value());
+
+  req_frames_.push_back(MakeNextPiece(first, "lo", true));
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, "Hello");
+  EXPECT_EQ(result.records[0].msg.fragments, 1U);
+  EXPECT_FALSE(state_.send.partial.has_value());
+}
+
+TEST_F(WebSocketStitcherTest, PiecesOfAFrameWithoutAMessageAreDropped) {
+  Frame first = MakeFirstPiece(Opcode::kContinuation, true, "x", 2, 1);
+  req_frames_.push_back(first);
+  req_frames_.push_back(MakeNextPiece(first, "y", true));
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "next", 5));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, "next");
+  EXPECT_EQ(result.error_count, 1);
 }
 
 TEST_F(WebSocketStitcherTest, RawFramesCarrySubprotocol) {
@@ -260,6 +370,252 @@ TEST_F(WebSocketStitcherTest, K8sSessionWithStatusIsNotFlushedAgain) {
   ASSERT_EQ(Stitch().records.size(), 2U);
   EXPECT_TRUE(Stitch().records.empty());
   EXPECT_TRUE(Stitch().records.empty());
+}
+
+// "Hello" as the first and as the second compressed message of a direction (RFC 7692, sections
+// 7.2.3.1 and 7.2.3.2). The second one cannot be inflated without the first.
+constexpr std::string_view kHello("\xf2\x48\xcd\xc9\xc9\x07\x00", 7);
+constexpr std::string_view kHelloAgain("\xf2\x00\x11\x00\x00", 5);
+constexpr uint8_t kRsv1 = 0x4;
+constexpr char kRemoved[] = "<removed: compressed>";
+
+class WebSocketReconstructionTest : public WebSocketStitcherTest {
+ protected:
+  WebSocketReconstructionTest() { state_.global.extensions = "permessage-deflate"; }
+
+  static Frame Compressed(std::string_view payload, uint64_t timestamp_ns) {
+    return MakeFrame(Opcode::kText, true, std::string(payload), timestamp_ns, kRsv1);
+  }
+};
+
+TEST_F(WebSocketReconstructionTest, CompressedMessagesAreInflated) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  req_frames_.push_back(Compressed(kHello, 1));
+  req_frames_.push_back(Compressed(kHelloAgain, 2));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  for (const Record& record : result.records) {
+    EXPECT_TRUE(record.msg.compressed);
+    EXPECT_EQ(record.msg.payload, "Hello");
+    EXPECT_EQ(record.msg.payload_size, 5U);
+    EXPECT_EQ(record.msg.fragments, 1U);
+  }
+  EXPECT_EQ(result.error_count, 0);
+}
+
+TEST_F(WebSocketReconstructionTest, WindowLastsFromOneCallToTheNext) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  req_frames_.push_back(Compressed(kHello, 1));
+  ASSERT_EQ(Stitch().records.size(), 1U);
+
+  req_frames_.push_back(Compressed(kHelloAgain, 2));
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, "Hello");
+}
+
+TEST_F(WebSocketReconstructionTest, FragmentsOfACompressedMessageAreInflated) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  req_frames_.push_back(
+      MakeFrame(Opcode::kText, false, std::string(kHello.substr(0, 3)), 1, kRsv1));
+  RecordsWithErrorCount<Record> first = Stitch();
+  EXPECT_TRUE(first.records.empty());
+
+  req_frames_.push_back(MakeFrame(Opcode::kContinuation, true, std::string(kHello.substr(3)), 2));
+  RecordsWithErrorCount<Record> second = Stitch();
+
+  ASSERT_EQ(second.records.size(), 1U);
+  EXPECT_EQ(second.records[0].msg.payload, "Hello");
+  EXPECT_EQ(second.records[0].msg.payload_size, 5U);
+  EXPECT_EQ(second.records[0].msg.fragments, 2U);
+  EXPECT_EQ(second.records[0].msg.timestamp_ns, 1U);
+}
+
+TEST_F(WebSocketReconstructionTest, PiecesOfACompressedFrameAreInflated) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  Frame first = MakeFirstPiece(Opcode::kText, true, std::string(kHello.substr(0, 3)), kHello.size(),
+                               1, kRsv1);
+  req_frames_.push_back(first);
+  EXPECT_TRUE(Stitch().records.empty());
+
+  req_frames_.push_back(MakeNextPiece(first, std::string(kHello.substr(3)), true));
+  req_frames_.push_back(Compressed(kHelloAgain, 5));
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.records[0].msg.payload, "Hello");
+  EXPECT_EQ(result.records[0].msg.payload_size, 5U);
+  EXPECT_EQ(result.records[0].msg.fragments, 1U);
+  EXPECT_EQ(result.records[1].msg.payload, "Hello");
+}
+
+TEST_F(WebSocketReconstructionTest, EachDirectionHasItsOwnWindow) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  req_frames_.push_back(Compressed(kHello, 1));
+  resp_frames_.push_back(Compressed(kHello, 2));
+  req_frames_.push_back(Compressed(kHelloAgain, 3));
+  resp_frames_.push_back(Compressed(kHelloAgain, 4));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 4U);
+  for (const Record& record : result.records) {
+    EXPECT_EQ(record.msg.payload, "Hello");
+  }
+}
+
+TEST_F(WebSocketReconstructionTest, MessagesThatAreNotCompressedPassInBetween) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  req_frames_.push_back(Compressed(kHello, 1));
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "plain", 2));
+  req_frames_.push_back(MakeFrame(Opcode::kPing, true, "p", 3));
+  req_frames_.push_back(Compressed(kHelloAgain, 4));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 4U);
+  EXPECT_EQ(result.records[0].msg.payload, "Hello");
+  EXPECT_EQ(result.records[1].msg.payload, "plain");
+  EXPECT_FALSE(result.records[1].msg.compressed);
+  EXPECT_EQ(result.records[2].msg.payload, "p");
+  EXPECT_EQ(result.records[3].msg.payload, "Hello");
+}
+
+TEST_F(WebSocketReconstructionTest, NothingIsInflatedUnlessMessagesAreReconstructed) {
+  req_frames_.push_back(Compressed(kHello, 1));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, kRemoved);
+  EXPECT_EQ(result.records[0].msg.payload_size, kHello.size());
+  EXPECT_EQ(state_.send.inflater, nullptr);
+}
+
+TEST_F(WebSocketReconstructionTest, NothingIsInflatedWithoutTheExtension) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  state_.global.extensions = "";
+  req_frames_.push_back(Compressed(kHello, 1));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, kRemoved);
+}
+
+TEST_F(WebSocketReconstructionTest, MessagesAfterAGapAreNotInflated) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  req_frames_.push_back(Compressed(kHello, 1));
+  Frame after_gap = Compressed(kHello, 2);
+  after_gap.after_gap = true;
+  req_frames_.push_back(std::move(after_gap));
+  req_frames_.push_back(Compressed(kHello, 3));
+  resp_frames_.push_back(Compressed(kHello, 4));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 4U);
+  EXPECT_EQ(result.records[0].msg.payload, "Hello");
+  EXPECT_EQ(result.records[1].msg.payload, kRemoved);
+  EXPECT_EQ(result.records[1].msg.payload_size, kHello.size());
+  EXPECT_EQ(result.records[2].msg.payload, kRemoved);
+  // The other direction lost nothing.
+  EXPECT_EQ(result.records[3].msg.payload, "Hello");
+  EXPECT_EQ(result.error_count, 0);
+  EXPECT_EQ(state_.send.inflater, nullptr);
+}
+
+TEST_F(WebSocketReconstructionTest, WithoutContextTakeoverEachMessageIsInflatedOnItsOwn) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  state_.global.extensions = "permessage-deflate; client_no_context_takeover";
+  req_frames_.push_back(Compressed(kHello, 1));
+  // Needs a window that it does not get.
+  req_frames_.push_back(Compressed(kHelloAgain, 2));
+  Frame after_gap = Compressed(kHello, 3);
+  after_gap.after_gap = true;
+  req_frames_.push_back(std::move(after_gap));
+  req_frames_.push_back(Compressed(kHello, 4));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 4U);
+  EXPECT_EQ(result.records[0].msg.payload, "Hello");
+  EXPECT_EQ(result.records[1].msg.payload, kRemoved);
+  EXPECT_EQ(result.records[2].msg.payload, "Hello");
+  EXPECT_EQ(result.records[3].msg.payload, "Hello");
+}
+
+TEST_F(WebSocketReconstructionTest, ContextTakeoverIsPerDirection) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  state_.global.extensions = "permessage-deflate; client_no_context_takeover";
+  resp_frames_.push_back(Compressed(kHello, 1));
+  resp_frames_.push_back(Compressed(kHelloAgain, 2));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.records[0].msg.payload, "Hello");
+  EXPECT_EQ(result.records[1].msg.payload, "Hello");
+}
+
+TEST_F(WebSocketReconstructionTest, FrameThatWasCutIsNotInflated) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  Frame cut = Compressed(kHello, 1);
+  cut.payload_length = 100;
+  req_frames_.push_back(std::move(cut));
+  req_frames_.push_back(Compressed(kHello, 2));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.records[0].msg.payload, kRemoved);
+  EXPECT_EQ(result.records[0].msg.payload_size, 100U);
+  EXPECT_EQ(result.records[1].msg.payload, kRemoved);
+}
+
+TEST_F(WebSocketReconstructionTest, BytesThatAreNotDeflatedAreRemoved) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  req_frames_.push_back(Compressed("\xff\xff\xff", 1));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, kRemoved);
+  EXPECT_EQ(result.records[0].msg.payload_size, 3U);
+}
+
+TEST_F(WebSocketReconstructionTest, InflatedPayloadIsCappedAtLimit) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, 3);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, 3);
+  req_frames_.push_back(Compressed(kHello, 1));
+  req_frames_.push_back(Compressed(kHelloAgain, 2));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  for (const Record& record : result.records) {
+    EXPECT_EQ(record.msg.payload, "Hel");
+    EXPECT_EQ(record.msg.payload_size, 5U);
+  }
+}
+
+TEST_F(WebSocketReconstructionTest, ReassembledPayloadIsKeptUpToTheReconstructionLimit) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, 4);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, 6);
+  req_frames_.push_back(MakeFrame(Opcode::kText, false, "Hel", 1));
+  req_frames_.push_back(MakeFrame(Opcode::kContinuation, false, "lo", 2));
+  req_frames_.push_back(MakeFrame(Opcode::kContinuation, true, "!!", 3));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, "Hello!");
+  EXPECT_EQ(result.records[0].msg.payload_size, 7U);
 }
 
 }  // namespace websocket

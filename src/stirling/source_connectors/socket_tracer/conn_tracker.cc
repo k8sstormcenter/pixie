@@ -923,6 +923,7 @@ bool ConnTracker::MaybeUpgradeToWebSocket() {
   protocols::websocket::StateWrapper ws_state;
   ws_state.global.path = std::move(state->global.websocket_path);
   ws_state.global.subprotocol = std::move(state->global.websocket_subprotocol);
+  ws_state.global.extensions = std::move(state->global.websocket_extensions);
   ws_state.global.conn_closed = state->global.conn_closed;
 
   CONN_TRACE(1) << "Protocol upgraded: HTTP->WebSocket";
@@ -1034,8 +1035,7 @@ void ConnTracker::EmitBreakerRow(bool open, int64_t now_ns) {
       magic_enum::enum_name(role()), R"(","remote_addr":")", open_info_.remote_addr.AddrStr(),
       R"(","remote_port":)", open_info_.remote_addr.port(), "}");
   Status status = open ? error::ResourceUnavailable(breaker_.reason) : Status::OK();
-  StirlingMonitor::GetInstance()->AppendProbeStatusRecord("socket_tracer", "breaker", status,
-                                                          info);
+  StirlingMonitor::GetInstance()->AppendProbeStatusRecord("socket_tracer", "breaker", status, info);
 }
 
 void ConnTracker::CheckProcForConnClose() {

@@ -70,8 +70,7 @@ namespace {
 class FakeMetadataTracepointService final
     : public vizier::services::metadata::MetadataTracepointService::Service {
  public:
-  explicit FakeMetadataTracepointService(
-      vizier::services::metadata::GetTracepointInfoResponse resp)
+  explicit FakeMetadataTracepointService(vizier::services::metadata::GetTracepointInfoResponse resp)
       : resp_(std::move(resp)) {}
 
   grpc::Status GetTracepointInfo(

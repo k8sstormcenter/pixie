@@ -167,6 +167,12 @@ class HarnessProcess {
   explicit HarnessProcess(const std::vector<sole::uuid>& agent_ids) {
     int pipe_fd[2];
     CHECK_EQ(::pipe(pipe_fd), 0);
+    // Keep child stdin open via a dedicated pipe: Bazel connects test stdin to
+    // /dev/null (immediate EOF), which would trigger test_harness's EOF shutdown
+    // right after printing READY. Closing stdin_write_fd_ in the destructor (or
+    // automatically on parent crash) lets test_harness self-terminate cleanly.
+    int stdin_pipe[2];
+    CHECK_EQ(::pipe(stdin_pipe), 0);
     std::vector<std::string> id_strs;
     for (const auto& id : agent_ids) {
       id_strs.push_back(id.str());
@@ -177,12 +183,17 @@ class HarnessProcess {
     pid_ = ::fork();
     CHECK_GE(pid_, 0);
     if (pid_ == 0) {
+      ::dup2(stdin_pipe[0], STDIN_FILENO);
+      ::close(stdin_pipe[0]);
+      ::close(stdin_pipe[1]);
       ::dup2(pipe_fd[1], STDOUT_FILENO);
       ::close(pipe_fd[0]);
       ::close(pipe_fd[1]);
       ::execl(bin.c_str(), bin.c_str(), arg.c_str(), nullptr);
       _exit(127);
     }
+    ::close(stdin_pipe[0]);
+    stdin_write_fd_ = stdin_pipe[1];
     ::close(pipe_fd[1]);
 
     std::string line;
@@ -211,6 +222,10 @@ class HarnessProcess {
   }
 
   ~HarnessProcess() {
+    if (stdin_write_fd_ >= 0) {
+      ::close(stdin_write_fd_);
+      stdin_write_fd_ = -1;
+    }
     if (pid_ > 0) {
       ::kill(pid_, SIGTERM);
       int status = 0;
@@ -248,6 +263,7 @@ class HarnessProcess {
 
  private:
   pid_t pid_ = -1;
+  int stdin_write_fd_ = -1;
   std::string grpc_addr_;
   std::string http_host_;
   int http_port_ = 0;
@@ -400,14 +416,12 @@ class HarnessStirling final : public Stirling {
     auto schema = DynamicDataTableSchema::Create(table_name, "e2e dynamic table", std::move(cols));
     auto data_table = std::make_unique<DataTable>(/*id*/ 0, schema->Get());
 
-    auto conn =
-        std::make_unique<TestableDynamicBPFTraceConnector>(absl::StrCat("dt_", trace_id.str()),
-                                                           std::move(schema));
+    auto conn = std::make_unique<TestableDynamicBPFTraceConnector>(
+        absl::StrCat("dt_", trace_id.str()), std::move(schema));
     ASSERT_OK(conn->Init());
     conn->set_data_tables({data_table.get()});
-    conn->set_runtime_failure_callback([this, trace_id](const Status& err) {
-      statuses_[trace_id] = err;
-    });
+    conn->set_runtime_failure_callback(
+        [this, trace_id](const Status& err) { statuses_[trace_id] = err; });
     conn->set_poll_fn([this, table_name]() {
       if (throw_next_poll_) {
         throw_next_poll_ = false;
@@ -567,8 +581,8 @@ TEST(TracepointCrashRecoveryE2ETest, DynamicBpftraceCrashRecoveryRunCoreAndCompi
     return count;
   };
 
-  auto register_tp = [&](const std::string& name, const std::string& table_name)
-      -> RegisterTracepointResponse {
+  auto register_tp = [&](const std::string& name,
+                         const std::string& table_name) -> RegisterTracepointResponse {
     RegisterTracepointRequest req;
     auto* r = req.add_requests();
     r->set_name(name);

@@ -95,6 +95,7 @@ func (f *fakeAgentManager) UpdateConfig(string, string, string, string) error { 
 func (f *fakeAgentManager) GetComputedSchema() (*storepb.ComputedSchema, error) {
 	return &storepb.ComputedSchema{}, nil
 }
+
 func (f *fakeAgentManager) GetAgentIDForHostnamePair(*agent.HostnameIPPair) (string, error) {
 	return "", nil
 }

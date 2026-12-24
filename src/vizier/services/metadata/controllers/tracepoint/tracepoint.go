@@ -219,11 +219,25 @@ func (m *Manager) CreateTracepoint(tracepointName string, tracepointDeployment *
 			}
 
 			if allTpsSame {
-				err = m.ts.SetTracepointTTL(*prevTracepointID, ttl)
-				if err != nil {
-					return nil, err
+				isRuntimeFailure := false
+				if states, sErr := m.ts.GetTracepointStates(*prevTracepointID); sErr == nil {
+					for _, s := range states {
+						if s.State == statuspb.FAILED_STATE && s.Status != nil &&
+							s.Status.ErrCode == statuspb.INTERNAL &&
+							strings.Contains(s.Status.Msg, "runtime exception") {
+							isRuntimeFailure = true
+							break
+						}
+					}
 				}
-				return prevTracepointID, ErrTracepointAlreadyExists
+				if !isRuntimeFailure {
+					err = m.ts.SetTracepointTTL(*prevTracepointID, ttl)
+					if err != nil {
+						return nil, err
+					}
+					return prevTracepointID, ErrTracepointAlreadyExists
+				}
+				_ = m.terminateTracepoint(*prevTracepointID)
 			}
 
 			// Something has changed, so trigger termination of the old tracepoint.

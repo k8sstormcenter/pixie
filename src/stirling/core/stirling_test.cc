@@ -20,6 +20,7 @@
 #include <ctime>
 #include <functional>
 #include <iomanip>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -418,6 +419,85 @@ TEST_F(StirlingTest, immediate_stop_and_destroy_drains_dynamic_trace_threads) {
       ASSERT_OK(stirling->RemoveTracepoint(trace_id));
     }
   }
+}
+
+class ThrowingSourceConnector : public SourceConnector {
+ public:
+  static constexpr std::string_view kName = "throwing_test_source";
+  static constexpr auto kSamplingPeriod = std::chrono::milliseconds{10};
+  static constexpr auto kPushPeriod = std::chrono::milliseconds{10};
+  static constexpr DataElement kElements[] = {
+      {"time_", "Timestamp", types::DataType::TIME64NS, types::SemanticType::ST_NONE,
+       types::PatternType::METRIC_COUNTER},
+      {"val", "Value", types::DataType::INT64, types::SemanticType::ST_NONE,
+       types::PatternType::GENERAL},
+  };
+  static constexpr auto kTable =
+      DataTableSchema("throwing_test_table", "Table for throwing source test", kElements);
+  static constexpr auto kTables = MakeArray(kTable);
+
+  static std::atomic<int>* throw_count;
+  static std::atomic<int>* stop_count;
+
+  static std::unique_ptr<SourceConnector> Create(std::string_view name) {
+    return std::unique_ptr<SourceConnector>(new ThrowingSourceConnector(name));
+  }
+
+ protected:
+  explicit ThrowingSourceConnector(std::string_view name) : SourceConnector(name, kTables) {}
+
+  Status InitImpl() override {
+    sampling_freq_mgr_.set_period(kSamplingPeriod);
+    push_freq_mgr_.set_period(kPushPeriod);
+    return Status::OK();
+  }
+
+  void TransferDataImpl(ConnectorContext* /* ctx */) override {
+    throw_count->fetch_add(1);
+    throw std::runtime_error("boom");
+  }
+
+  Status StopImpl() override {
+    stop_count->fetch_add(1);
+    return Status::OK();
+  }
+};
+
+std::atomic<int>* ThrowingSourceConnector::throw_count = nullptr;
+std::atomic<int>* ThrowingSourceConnector::stop_count = nullptr;
+
+TEST(StirlingRunCoreIsolationTest, throwing_source_stopped_once_while_healthy_source_continues) {
+  std::atomic<int> throw_count{0};
+  std::atomic<int> stop_count{0};
+  ThrowingSourceConnector::throw_count = &throw_count;
+  ThrowingSourceConnector::stop_count = &stop_count;
+
+  auto registry = std::make_unique<SourceRegistry>();
+  registry->RegisterOrDie<ThrowingSourceConnector>("throwing_source");
+  registry->RegisterOrDie<SeqGenConnector>("healthy_sequences");
+
+  auto stirling = Stirling::Create(std::move(registry));
+  std::atomic<int> healthy_batches{0};
+  stirling->RegisterDataPushCallback(
+      [&healthy_batches](uint64_t /* table_id */, types::TabletID /* tablet_id */,
+                         std::unique_ptr<ColumnWrapperRecordBatch> /* data */) {
+        healthy_batches.fetch_add(1);
+        return Status::OK();
+      });
+
+  ASSERT_OK(stirling->RunAsThread());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (healthy_batches.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  // Allow multiple 10ms ticks after healthy batches arrive to ensure the throwing source
+  // is not retried.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  stirling->Stop();
+
+  EXPECT_EQ(throw_count.load(), 1);
+  EXPECT_EQ(stop_count.load(), 1);
+  EXPECT_GT(healthy_batches.load(), 0);
 }
 
 }  // namespace stirling

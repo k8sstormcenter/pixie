@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -974,6 +975,9 @@ std::chrono::milliseconds StirlingImpl::TimeUntilNextTick(const time_point now)
   constexpr std::chrono::milliseconds kMaxSleepDuration{1000};
   auto wakeup_time = now + kMaxSleepDuration;
   for (const auto& source : sources_) {
+    if (source->stopped()) {
+      continue;
+    }
     wakeup_time = std::min(wakeup_time, source->sampling_freq_mgr().next());
     wakeup_time = std::min(wakeup_time, source->push_freq_mgr().next());
   }
@@ -1059,19 +1063,32 @@ void StirlingImpl::RunCore() {
 
       // Run through every SourceConnector and InfoClassManager being managed.
       for (auto& source : sources_) {
+        if (source->stopped()) {
+          continue;
+        }
         // Phase 1: Probe each source for its data.
         if (source->sampling_freq_mgr().Expired(now_plus_run_window)) {
           try {
             source->TransferData(ctx.get());
           } catch (const std::exception& ex) {
-            LOG(ERROR) << absl::Substitute("Unhandled exception in source '$0' TransferData: $1",
-                                           source->name(), ex.what());
+            LOG(ERROR) << absl::Substitute(
+                "Unhandled exception in source '$0' TransferData, stopping source: $1",
+                source->name(), ex.what());
+            std::ignore = source->Stop();
+          } catch (...) {
+            LOG(ERROR) << absl::Substitute(
+                "Unhandled non-std exception in source '$0' TransferData, stopping source.",
+                source->name());
+            std::ignore = source->Stop();
           }
 
           // TransferData() is normally a significant amount of work: update "time now".
           now = std::chrono::steady_clock::now();
           source->sampling_freq_mgr().Reset(now);
           run_core_stats_.IncrementTransferDataCount();
+        }
+        if (source->stopped()) {
+          continue;
         }
         // Phase 2: Push Data upstream.
         if (source->push_freq_mgr().Expired(now_plus_run_window) ||

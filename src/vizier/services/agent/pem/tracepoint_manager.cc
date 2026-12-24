@@ -154,6 +154,17 @@ bool TracepointManager::HasPendingTracepoints() const {
   return false;
 }
 
+Status TracepointManager::RemoveLocalTracepoint(sole::uuid id) {
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = tracepoints_.find(id);
+  if (it == tracepoints_.end()) {
+    return error::NotFound("Tracepoint with ID: $0, not found", id.str());
+  }
+  it->second.expected_state = statuspb::TERMINATED_STATE;
+  it->second.current_state = statuspb::TERMINATED_STATE;
+  return stirling_->RemoveTracepoint(id);
+}
+
 Status TracepointManager::HandleRemoveTracepointRequest(
     const messages::RemoveTracepointRequest& req) {
   PX_ASSIGN_OR_RETURN(auto id, ParseUUID(req.id()));
@@ -263,6 +274,8 @@ void TracepointManager::Poll() {
       if (!s.ok()) {
         current_state = statuspb::FAILED_STATE;
         probe_status = s;
+      } else {
+        tracepoint.ever_running = true;
       }
     } else if (tracepoint.current_state == statuspb::PENDING_STATE &&
                current_state == statuspb::TERMINATED_STATE) {

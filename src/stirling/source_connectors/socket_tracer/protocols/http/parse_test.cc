@@ -384,6 +384,47 @@ TEST_F(HTTPParserTest, WebSocketUpgradeKeepsPathAndSubprotocol) {
   EXPECT_EQ(state.global.websocket_subprotocol, "v5.channel.k8s.io");
 }
 
+TEST_F(HTTPParserTest, WebSocketUpgradeKeepsTheExtensionsOfTheResponse) {
+  StateWrapper state{};
+  std::string req =
+      "GET /chat HTTP/1.1\r\n"
+      "Host: 127.0.0.1:8080\r\n"
+      "Connection: Upgrade\r\n"
+      "Upgrade: websocket\r\n"
+      "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits, x-offered\r\n"
+      "\r\n";
+  std::string resp =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "sec-websocket-extensions: permessage-deflate; server_no_context_takeover\r\n"
+      "Sec-WebSocket-Extensions: x-second\r\n"
+      "\r\n";
+
+  absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+  ParseFramesLoop(message_type_t::kRequest, req, &parsed_messages, &state);
+  ParseFramesLoop(message_type_t::kResponse, resp, &parsed_messages, &state);
+
+  EXPECT_TRUE(state.global.websocket_upgrade_accepted);
+  EXPECT_EQ(state.global.websocket_extensions,
+            "permessage-deflate; server_no_context_takeover, x-second");
+}
+
+TEST_F(HTTPParserTest, WebSocketUpgradeWithoutExtensions) {
+  StateWrapper state{};
+  std::string resp =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "\r\n";
+
+  absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+  ParseFramesLoop(message_type_t::kResponse, resp, &parsed_messages, &state);
+
+  EXPECT_TRUE(state.global.websocket_upgrade_accepted);
+  EXPECT_EQ(state.global.websocket_extensions, "");
+}
+
 TEST_F(HTTPParserTest, Status204) {
   StateWrapper state{};
   std::string msg =

@@ -48,6 +48,7 @@ inline constexpr char kTransferEncoding[] = "Transfer-Encoding";
 inline constexpr char kUpgrade[] = "Upgrade";
 inline constexpr char kWebSocketUpgrade[] = "websocket";
 inline constexpr char kSecWebSocketProtocol[] = "Sec-WebSocket-Protocol";
+inline constexpr char kSecWebSocketExtensions[] = "Sec-WebSocket-Extensions";
 
 struct Message : public FrameBase {
   message_type_t type = message_type_t::kUnknown;
@@ -109,6 +110,7 @@ struct State {
   bool websocket_upgrade_accepted = false;
   std::string websocket_path;
   std::string websocket_subprotocol;
+  std::string websocket_extensions;
 };
 
 struct StateWrapper {

@@ -200,6 +200,15 @@ ParseState ParseResponseBody(std::string_view* buf, Message* result, State* stat
         if (subprotocol_iter != result->headers.end()) {
           state->websocket_subprotocol = subprotocol_iter->second;
         }
+        // The list of extensions can be spread over several headers (RFC 6455, section 9.1).
+        state->websocket_extensions.clear();
+        const auto extensions = result->headers.equal_range(kSecWebSocketExtensions);
+        for (auto iter = extensions.first; iter != extensions.second; ++iter) {
+          if (!state->websocket_extensions.empty()) {
+            state->websocket_extensions.append(", ");
+          }
+          state->websocket_extensions.append(iter->second);
+        }
         return ParseState::kEOS;
       }
 

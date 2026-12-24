@@ -690,6 +690,13 @@ TEST(TracepointCrashRecoveryE2ETest, DynamicBpftraceCrashRecoveryRunCoreAndCompi
   ASSERT_EQ(rc_reg2.tracepoints(0).status().err_code(), statuspb::OK);
   ASSERT_OK_AND_ASSIGN(sole::uuid rc_id2, ParseUUID(rc_reg2.tracepoints(0).id()));
   EXPECT_NE(rc_id1, rc_id2);
+  ASSERT_EQ(pump_bus(), 6);
+  for (auto& pem : pems) {
+    pem->tp_mgr->Poll();
+  }
+  rows = QueryTracepointStatus(stub);
+  row = FindRow(rows, "runcore_tp", rc_id2);
+  EXPECT_EQ(row.state, "running");
 
   // (c) Compile-failure non-loop E2E: never RUNNING -> state == "failed", no re-create.
   for (auto& pem : pems) {

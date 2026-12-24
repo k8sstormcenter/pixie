@@ -15,7 +15,13 @@
     {
       "name": "fragment_name",
       "type": "PX_STRING",
-      "description": "Substring or exact match on profile/fragment name. Empty shows all.",
+      "description": "Substring, exact name, or comma-separated exact profile list. Empty shows all unless exact_match is 'true'.",
+      "defaultValue": ""
+    },
+    {
+      "name": "exact_match",
+      "type": "PX_STRING",
+      "description": "Set to 'true' for exact fragment name match (or exact comma-list membership). Empty allows substring match.",
       "defaultValue": ""
     },
     {
@@ -62,6 +68,10 @@
             "variable": "fragment_name"
           },
           {
+            "name": "exact_match",
+            "variable": "exact_match"
+          },
+          {
             "name": "frag_class",
             "variable": "frag_class"
           },
@@ -92,6 +102,10 @@
           {
             "name": "fragment_name",
             "variable": "fragment_name"
+          },
+          {
+            "name": "exact_match",
+            "variable": "exact_match"
           },
           {
             "name": "frag_class",
@@ -126,6 +140,10 @@
             "variable": "fragment_name"
           },
           {
+            "name": "exact_match",
+            "variable": "exact_match"
+          },
+          {
             "name": "frag_class",
             "variable": "frag_class"
           },
@@ -156,6 +174,10 @@
           {
             "name": "fragment_name",
             "variable": "fragment_name"
+          },
+          {
+            "name": "exact_match",
+            "variable": "exact_match"
           },
           {
             "name": "frag_class",
@@ -190,6 +212,10 @@
             "variable": "fragment_name"
           },
           {
+            "name": "exact_match",
+            "variable": "exact_match"
+          },
+          {
             "name": "frag_class",
             "variable": "frag_class"
           },
@@ -222,6 +248,10 @@
             "variable": "fragment_name"
           },
           {
+            "name": "exact_match",
+            "variable": "exact_match"
+          },
+          {
             "name": "frag_class",
             "variable": "frag_class"
           }
@@ -244,6 +274,10 @@
           {
             "name": "fragment_name",
             "variable": "fragment_name"
+          },
+          {
+            "name": "exact_match",
+            "variable": "exact_match"
           },
           {
             "name": "frag_class",
@@ -278,6 +312,10 @@
             "variable": "fragment_name"
           },
           {
+            "name": "exact_match",
+            "variable": "exact_match"
+          },
+          {
             "name": "frag_class",
             "variable": "frag_class"
           },
@@ -310,6 +348,10 @@
             "variable": "fragment_name"
           },
           {
+            "name": "exact_match",
+            "variable": "exact_match"
+          },
+          {
             "name": "frag_class",
             "variable": "frag_class"
           },
@@ -340,6 +382,10 @@
           {
             "name": "fragment_name",
             "variable": "fragment_name"
+          },
+          {
+            "name": "exact_match",
+            "variable": "exact_match"
           },
           {
             "name": "frag_class",
@@ -378,6 +424,10 @@
             "variable": "fragment_name"
           },
           {
+            "name": "exact_match",
+            "variable": "exact_match"
+          },
+          {
             "name": "frag_class",
             "variable": "frag_class"
           },
@@ -412,6 +462,10 @@
           {
             "name": "fragment_name",
             "variable": "fragment_name"
+          },
+          {
+            "name": "exact_match",
+            "variable": "exact_match"
           },
           {
             "name": "frag_class",

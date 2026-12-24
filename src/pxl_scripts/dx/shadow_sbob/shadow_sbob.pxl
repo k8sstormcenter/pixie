@@ -723,15 +723,20 @@ def fragments(start_time: str, clickhouse_dsn: str, namespace: str, workload: st
         'workload': workload,
         'container': container,
     })
-    df.name = px.script_reference(df.name, 'dx/fragment_detail', {
-        'start_time': start_time,
-        'clickhouse_dsn': clickhouse_dsn,
-        'fragment_name': df.name,
-        'frag_class': '',
-        'surface': '',
-        'status': '',
-        'entry_filter': '',
-    })
+    df.name = px.select(
+        df.name == '',
+        px.script_reference('', ''),
+        px.script_reference(df.name, 'dx/fragment_detail', {
+            'start_time': start_time,
+            'clickhouse_dsn': clickhouse_dsn,
+            'fragment_name': df.name,
+            'exact_match': 'true',
+            'frag_class': '',
+            'surface': '',
+            'status': '',
+            'entry_filter': '',
+        }),
+    )
     df.container = df.workload_container
     df.execs = df.exec_n
     df.opens = df.open_n
@@ -805,15 +810,20 @@ def containers(start_time: str, clickhouse_dsn: str, namespace: str, workload: s
     df.workload = df.workload_name
     df.ns = df.namespace
     df.pairing = df.eff_pairing
-    df.sbob = px.script_reference(df.eff_sbob, 'dx/fragment_detail', {
-        'start_time': start_time,
-        'clickhouse_dsn': clickhouse_dsn,
-        'fragment_name': df.eff_sbob,
-        'frag_class': '',
-        'surface': '',
-        'status': '',
-        'entry_filter': '',
-    })
+    df.sbob = px.select(
+        df.eff_sbob == '',
+        px.script_reference('', ''),
+        px.script_reference(df.eff_sbob, 'dx/fragment_detail', {
+            'start_time': start_time,
+            'clickhouse_dsn': clickhouse_dsn,
+            'fragment_name': df.eff_sbob,
+            'exact_match': 'true',
+            'frag_class': '',
+            'surface': '',
+            'status': '',
+            'entry_filter': '',
+        }),
+    )
     df.execs = df.exec_n
     df.opens = df.open_n
     df.net = df.egress_n + df.ingress_n
@@ -833,24 +843,34 @@ def containers(start_time: str, clickhouse_dsn: str, namespace: str, workload: s
 
 def residual_detail(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
     df = _compare_residual_detail(clickhouse_dsn, namespace, workload, container)
-    df.container = px.script_reference(df.workload_container, 'dx/fragment_detail', {
-        'start_time': start_time,
-        'clickhouse_dsn': clickhouse_dsn,
-        'fragment_name': df.learned_name,
-        'frag_class': '',
-        'surface': '',
-        'status': 'residual',
-        'entry_filter': '',
-    })
-    df.sbob = px.script_reference(df.sbob_name, 'dx/fragment_detail', {
-        'start_time': start_time,
-        'clickhouse_dsn': clickhouse_dsn,
-        'fragment_name': df.sbob_name,
-        'frag_class': '',
-        'surface': '',
-        'status': '',
-        'entry_filter': '',
-    })
+    df.container = px.select(
+        df.learned_name == '',
+        px.script_reference('', ''),
+        px.script_reference(df.workload_container, 'dx/fragment_detail', {
+            'start_time': start_time,
+            'clickhouse_dsn': clickhouse_dsn,
+            'fragment_name': df.learned_name,
+            'exact_match': 'true',
+            'frag_class': '',
+            'surface': '',
+            'status': 'residual',
+            'entry_filter': '',
+        }),
+    )
+    df.sbob = px.select(
+        df.sbob_name == '',
+        px.script_reference('', ''),
+        px.script_reference(df.sbob_name, 'dx/fragment_detail', {
+            'start_time': start_time,
+            'clickhouse_dsn': clickhouse_dsn,
+            'fragment_name': df.sbob_name,
+            'exact_match': 'true',
+            'frag_class': '',
+            'surface': '',
+            'status': '',
+            'entry_filter': '',
+        }),
+    )
     df.execs = df.only_in_shadow_execs
     df.opens = df.only_in_shadow_opens
     df.egress = df.only_in_shadow_egress

@@ -114,7 +114,8 @@ func NewServer(env querybrokerenv.QueryBrokerEnv, agentsTracker AgentsTracker, d
 		return nil, err
 	}
 
-	return NewServerWithForwarderAndPlanner(env, agentsTracker, dataPrivacy, NewQueryResultForwarder(), mds, mdconf,
+	return NewServerWithForwarderAndPlanner(env, agentsTracker, dataPrivacy,
+		NewQueryResultForwarderWithOptions(WithAgentsTracker(agentsTracker)), mds, mdconf,
 		natsConn, c, queryExecFactory)
 }
 

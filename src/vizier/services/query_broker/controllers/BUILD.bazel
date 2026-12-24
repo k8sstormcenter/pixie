@@ -128,6 +128,7 @@ pl_go_test(
         "//src/vizier/services/query_broker/controllers/mock",
         "//src/vizier/services/query_broker/querybrokerenv",
         "//src/vizier/services/query_broker/tracker",
+        "//src/vizier/services/shared/agentpb:agent_pl_go_proto",
         "@com_github_gofrs_uuid//:uuid",
         "@com_github_gogo_protobuf//proto",
         "@com_github_gogo_protobuf//types",

@@ -21,6 +21,8 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -167,11 +169,84 @@ type activeQuery struct {
 
 	// Name used for labeling metrics recorded for this query.
 	queryName string
+
+	// Optional tracker used to annotate agent UUIDs in error messages with node hostnames.
+	agentsTracker AgentsTracker
+
+	// Maps GRPCSourceNode plan IDs on Kelvin to the upstream PEM agent UUID feeding them.
+	sourceAgents   map[uint64]uuid.UUID
+	sourceAgentsMu sync.RWMutex
+}
+
+var (
+	uuidRegexp             = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
+	grpcSourceIDRegexp     = regexp.MustCompile(`Exec::GRPCSourceNode: <id: (\d+),`)
+	unreportedAgentsRegexp = regexp.MustCompile(`, unreported_agent_ids=\[[^\]]*\]`)
+)
+
+func formatAgentLabel(agentID uuid.UUID, tracker AgentsTracker) string {
+	if tracker != nil {
+		if info := tracker.GetAgentInfo(); info != nil {
+			if hostname, ok := info.AgentHostname(agentID); ok && hostname != "" {
+				return fmt.Sprintf("node %s (agent %s)", hostname, agentID.String())
+			}
+		}
+	}
+	return fmt.Sprintf("agent %s", agentID.String())
+}
+
+func annotateAgentHostnames(msg string, tracker AgentsTracker, sourceAgents map[uint64]uuid.UUID) string {
+	if msg == "" {
+		return msg
+	}
+
+	resolvedExactSource := false
+	if len(sourceAgents) > 0 {
+		msg = grpcSourceIDRegexp.ReplaceAllStringFunc(msg, func(match string) string {
+			sub := grpcSourceIDRegexp.FindStringSubmatch(match)
+			if len(sub) != 2 {
+				return match
+			}
+			sourceID, err := strconv.ParseUint(sub[1], 10, 64)
+			if err != nil {
+				return match
+			}
+			agentID, ok := sourceAgents[sourceID]
+			if !ok {
+				return match
+			}
+			resolvedExactSource = true
+			return fmt.Sprintf("%s %s", formatAgentLabel(agentID, tracker), match)
+		})
+	}
+	if resolvedExactSource {
+		return unreportedAgentsRegexp.ReplaceAllString(msg, "")
+	}
+
+	if tracker == nil {
+		return msg
+	}
+	info := tracker.GetAgentInfo()
+	if info == nil {
+		return msg
+	}
+	return uuidRegexp.ReplaceAllStringFunc(msg, func(match string) string {
+		agentID, err := uuid.FromString(match)
+		if err != nil {
+			return match
+		}
+		hostname, ok := info.AgentHostname(agentID)
+		if !ok || hostname == "" {
+			return match
+		}
+		return fmt.Sprintf("node %s (agent %s)", hostname, match)
+	})
 }
 
 func newActiveQuery(producerCtx context.Context, tableIDMap map[string]string,
 	compilationTimeNs int64,
 	queryPlanOpts *QueryPlanOpts, watchdogCancel context.CancelFunc, queryName string,
+	agentsTracker AgentsTracker,
 ) *activeQuery {
 	aq := &activeQuery{
 		queryResultCh: make(chan *carnotpb.TransferResultChunkRequest, activeQueryBufferSize),
@@ -194,7 +269,8 @@ func newActiveQuery(producerCtx context.Context, tableIDMap map[string]string,
 		cancelQueryFunc: watchdogCancel,
 		producerCtx:     producerCtx,
 
-		queryName: queryName,
+		queryName:     queryName,
+		agentsTracker: agentsTracker,
 	}
 
 	for tableName := range tableIDMap {
@@ -356,6 +432,13 @@ func (a *activeQuery) handleRequest(ctx context.Context, queryID uuid.UUID, msg 
 		return nil
 	}
 
+	if status := resp.GetStatus(); status != nil && status.Code != 0 {
+		a.sourceAgentsMu.RLock()
+		sourceAgents := a.sourceAgents
+		a.sourceAgentsMu.RUnlock()
+		status.Message = annotateAgentHostnames(status.Message, a.agentsTracker, sourceAgents)
+	}
+
 	select {
 	case <-ctx.Done():
 		return nil
@@ -423,6 +506,7 @@ type QueryResultForwarderImpl struct {
 
 	consumerTimeout time.Duration
 	producerTimeout time.Duration
+	agentsTracker   AgentsTracker
 }
 
 // QueryResultForwarderOption allows specifying options for new QueryResultForwarders.
@@ -446,6 +530,14 @@ func WithProducerTimeout(timeout time.Duration) QueryResultForwarderOption {
 func WithConsumerTimeout(timeout time.Duration) QueryResultForwarderOption {
 	return func(rf *QueryResultForwarderImpl) {
 		rf.consumerTimeout = timeout
+	}
+}
+
+// WithAgentsTracker configures an AgentsTracker used to annotate agent UUIDs in execution errors
+// with human-readable node hostnames.
+func WithAgentsTracker(agentsTracker AgentsTracker) QueryResultForwarderOption {
+	return func(rf *QueryResultForwarderImpl) {
+		rf.agentsTracker = agentsTracker
 	}
 }
 
@@ -484,7 +576,7 @@ func (f *QueryResultForwarderImpl) RegisterQuery(queryID uuid.UUID, tableIDMap m
 	}
 	watchdogCtx, watchdogCancel := context.WithCancel(context.Background())
 	producerCtx, producerCancel := context.WithCancel(context.Background())
-	aq := newActiveQuery(producerCtx, tableIDMap, compilationTimeNs, queryPlanOpts, watchdogCancel, queryName)
+	aq := newActiveQuery(producerCtx, tableIDMap, compilationTimeNs, queryPlanOpts, watchdogCancel, queryName, f.agentsTracker)
 	f.activeQueries[queryID] = aq
 
 	deleteQuery := func() {
@@ -612,4 +704,22 @@ func (f *QueryResultForwarderImpl) ProducerCancelStream(queryID uuid.UUID, err e
 	}
 	// Cancel the query if it hasn't already been cancelled.
 	activeQuery.cancelQuery(err)
+}
+
+// SetQuerySourceAgents records the mapping of Kelvin GRPCSourceNode plan IDs to upstream PEM agent UUIDs
+// for exact single-source error attribution without blaming still-streaming siblings.
+func (f *QueryResultForwarderImpl) SetQuerySourceAgents(queryID uuid.UUID, sourceAgents map[uint64]uuid.UUID) {
+	f.activeQueriesMutex.Lock()
+	activeQuery, present := f.activeQueries[queryID]
+	f.activeQueriesMutex.Unlock()
+	if !present || len(sourceAgents) == 0 {
+		return
+	}
+	copied := make(map[uint64]uuid.UUID, len(sourceAgents))
+	for sourceID, agentID := range sourceAgents {
+		copied[sourceID] = agentID
+	}
+	activeQuery.sourceAgentsMu.Lock()
+	activeQuery.sourceAgents = copied
+	activeQuery.sourceAgentsMu.Unlock()
 }

@@ -624,6 +624,77 @@ TEST_F(UnionNodeTest, ordered_timeout_hit) {
       .Close();
 }
 
+TEST_F(UnionNodeTest, unordered_preserves_truncated_across_parents) {
+  auto op_proto = planpb::testutils::CreateTestUnionUnorderedPB();
+  plan_node_ = plan::UnionOperator::FromProto(op_proto, /*id*/ 1);
+
+  RowDescriptor input_rd_0({types::DataType::STRING, types::DataType::INT64});
+  RowDescriptor input_rd_1({types::DataType::INT64, types::DataType::STRING});
+  RowDescriptor output_rd({types::DataType::STRING, types::DataType::INT64});
+
+  auto tester = exec::ExecNodeTester<UnionNode, plan::UnionOperator>(
+      *plan_node_, output_rd, {input_rd_0, input_rd_1}, exec_state_.get());
+  tester.node()->disable_data_flush_timeout();
+
+  tester
+      .ConsumeNext(RowBatchBuilder(input_rd_0, 2, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::StringValue>({"A", "B"})
+                       .AddColumn<types::Int64Value>({1, 2})
+                       .SetTruncated(true)
+                       .get(),
+                   0)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 2, false, false)
+                          .AddColumn<types::StringValue>({"A", "B"})
+                          .AddColumn<types::Int64Value>({1, 2})
+                          .SetTruncated(true)
+                          .get())
+      .ConsumeNext(RowBatchBuilder(input_rd_1, 0, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::Int64Value>({})
+                       .AddColumn<types::StringValue>({})
+                       .SetTruncated(false)
+                       .get(),
+                   1)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 0, true, true)
+                          .AddColumn<types::StringValue>({})
+                          .AddColumn<types::Int64Value>({})
+                          .SetTruncated(true)
+                          .get())
+      .Close();
+}
+
+TEST_F(UnionNodeTest, ordered_preserves_truncated_across_parents) {
+  auto op_proto = planpb::testutils::CreateTestUnionOrderedPB();
+  plan_node_ = plan::UnionOperator::FromProto(op_proto, /*id*/ 1);
+
+  RowDescriptor input_rd_0({types::DataType::STRING, types::DataType::TIME64NS});
+  RowDescriptor input_rd_1({types::DataType::TIME64NS, types::DataType::STRING});
+  RowDescriptor output_rd({types::DataType::STRING, types::DataType::TIME64NS});
+
+  auto tester = exec::ExecNodeTester<UnionNode, plan::UnionOperator>(
+      *plan_node_, output_rd, {input_rd_0, input_rd_1}, exec_state_.get());
+  tester.node()->disable_data_flush_timeout();
+
+  tester
+      .ConsumeNext(RowBatchBuilder(input_rd_0, 2, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::StringValue>({"A", "B"})
+                       .AddColumn<types::Time64NSValue>({10, 20})
+                       .SetTruncated(true)
+                       .get(),
+                   0, 0)
+      .ConsumeNext(RowBatchBuilder(input_rd_1, 0, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::Time64NSValue>({})
+                       .AddColumn<types::StringValue>({})
+                       .SetTruncated(false)
+                       .get(),
+                   1, 1)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 2, true, true)
+                          .AddColumn<types::StringValue>({"A", "B"})
+                          .AddColumn<types::Time64NSValue>({10, 20})
+                          .SetTruncated(true)
+                          .get())
+      .Close();
+}
+
 }  // namespace exec
 }  // namespace carnot
 }  // namespace px

@@ -54,6 +54,7 @@ class MapNode : public ProcessingNode {
   std::unique_ptr<ExpressionEvaluator> evaluator_;
   std::unique_ptr<plan::MapOperator> plan_node_;
   std::unique_ptr<udf::FunctionContext> function_ctx_;
+  bool saw_upstream_truncated_ = false;
 };
 
 }  // namespace exec

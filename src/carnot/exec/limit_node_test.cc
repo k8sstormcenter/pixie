@@ -26,11 +26,13 @@
 #include <sole.hpp>
 
 #include "src/carnot/exec/test_utils.h"
+#include "src/carnot/exec/union_node.h"
 #include "src/carnot/planpb/test_proto.h"
 #include "src/carnot/udf/base.h"
 #include "src/carnot/udf/registry.h"
 #include "src/common/base/base.h"
 #include "src/shared/types/types.h"
+#include "src/table_store/schemapb/schema.pb.h"
 
 namespace px {
 namespace carnot {
@@ -431,6 +433,107 @@ TEST_F(LimitNodeTest, explicit_limit_preserves_upstream_truncated) {
                           .SetTruncated(true)
                           .get())
       .Close();
+}
+
+TEST_F(LimitNodeTest, distributed_pem_union_kelvin_limit_preserves_truncated) {
+  RowDescriptor rd({types::DataType::INT64, types::DataType::INT64});
+
+  // Step 1: PEM A has 12 rows cut to 10 by its sink-truncation LimitNode(10).
+  auto limit_proto = planpb::testutils::CreateTestLimit1PB();
+  limit_proto.mutable_limit_op()->set_is_sink_truncation_limit(true);
+  auto pem_limit_plan = plan::LimitOperator::FromProto(limit_proto, 1);
+
+  std::vector<RowBatch> pem_a_batches;
+  LimitNode pem_a_limit;
+  ASSERT_OK(pem_a_limit.Init(*pem_limit_plan, rd, {rd}));
+  auto capture_pem_a = std::make_unique<MockExecNode>();
+  EXPECT_CALL(*capture_pem_a, ConsumeNextImpl(_, _, _))
+      .WillRepeatedly([&pem_a_batches](ExecState*, const RowBatch& rb, size_t) {
+        pem_a_batches.push_back(rb);
+        return Status::OK();
+      });
+  pem_a_limit.AddChild(capture_pem_a.get(), 0);
+  ASSERT_OK(pem_a_limit.Prepare(exec_state_.get()));
+  ASSERT_OK(pem_a_limit.Open(exec_state_.get()));
+  ASSERT_OK(pem_a_limit.ConsumeNext(
+      exec_state_.get(),
+      RowBatchBuilder(rd, 12, /*eow*/ true, /*eos*/ true)
+          .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
+          .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
+          .get(),
+      0));
+  ASSERT_OK(pem_a_limit.Close(exec_state_.get()));
+  ASSERT_EQ(pem_a_batches.size(), 1U);
+  EXPECT_EQ(pem_a_batches[0].num_rows(), 10);
+  EXPECT_TRUE(pem_a_batches[0].eos());
+  EXPECT_TRUE(pem_a_batches[0].truncated());
+
+  // Step 2: PEM B produces 0 rows with eos=true, truncated=false.
+  auto pem_b_rb = RowBatchBuilder(rd, 0, /*eow*/ true, /*eos*/ true)
+                      .AddColumn<types::Int64Value>({})
+                      .AddColumn<types::Int64Value>({})
+                      .SetTruncated(false)
+                      .get();
+
+  // Step 3: Serialize both batches via RowBatch::ToProto/FromProto (GRPC transport boundary).
+  table_store::schemapb::RowBatchData pem_a_proto;
+  ASSERT_OK(pem_a_batches[0].ToProto(&pem_a_proto));
+  ASSERT_OK_AND_ASSIGN(auto pem_a_rx, RowBatch::FromProto(pem_a_proto));
+  EXPECT_TRUE(pem_a_rx->truncated());
+
+  table_store::schemapb::RowBatchData pem_b_proto;
+  ASSERT_OK(pem_b_rb.ToProto(&pem_b_proto));
+  ASSERT_OK_AND_ASSIGN(auto pem_b_rx, RowBatch::FromProto(pem_b_proto));
+  EXPECT_FALSE(pem_b_rx->truncated());
+
+  // Step 4: Kelvin UnionNode(unordered) -> LimitNode(10, is_sink_truncation_limit=true).
+  planpb::Operator union_proto;
+  union_proto.set_op_type(planpb::OperatorType::UNION_OPERATOR);
+  auto* union_op = union_proto.mutable_union_op();
+  union_op->add_column_names("c0");
+  union_op->add_column_names("c1");
+  for (int p = 0; p < 2; ++p) {
+    auto* mapping = union_op->add_column_mappings();
+    mapping->add_column_indexes(0);
+    mapping->add_column_indexes(1);
+  }
+  auto union_plan = plan::UnionOperator::FromProto(union_proto, 2);
+  auto kelvin_limit_plan = plan::LimitOperator::FromProto(limit_proto, 3);
+
+  UnionNode kelvin_union;
+  LimitNode kelvin_limit;
+  std::vector<RowBatch> final_batches;
+  auto capture_final = std::make_unique<MockExecNode>();
+  EXPECT_CALL(*capture_final, ConsumeNextImpl(_, _, _))
+      .WillRepeatedly([&final_batches](ExecState*, const RowBatch& rb, size_t) {
+        final_batches.push_back(rb);
+        return Status::OK();
+      });
+
+  ASSERT_OK(kelvin_union.Init(*union_plan, rd, {rd, rd}));
+  ASSERT_OK(kelvin_limit.Init(*kelvin_limit_plan, rd, {rd}));
+  kelvin_union.AddChild(&kelvin_limit, 0);
+  kelvin_limit.AddChild(capture_final.get(), 0);
+  ASSERT_OK(kelvin_union.Prepare(exec_state_.get()));
+  ASSERT_OK(kelvin_limit.Prepare(exec_state_.get()));
+  ASSERT_OK(kelvin_union.Open(exec_state_.get()));
+  ASSERT_OK(kelvin_limit.Open(exec_state_.get()));
+
+  // PEM A (10 rows, eos=true, truncated=true) arrives before PEM B (0 rows, eos=true,
+  // truncated=false).
+  ASSERT_OK(kelvin_union.ConsumeNext(exec_state_.get(), *pem_a_rx, 0));
+  ASSERT_OK(kelvin_union.ConsumeNext(exec_state_.get(), *pem_b_rx, 1));
+  ASSERT_OK(kelvin_union.Close(exec_state_.get()));
+  ASSERT_OK(kelvin_limit.Close(exec_state_.get()));
+
+  int64_t total_rows = 0;
+  for (const auto& rb : final_batches) {
+    total_rows += rb.num_rows();
+  }
+  ASSERT_FALSE(final_batches.empty());
+  EXPECT_EQ(total_rows, 10);
+  EXPECT_TRUE(final_batches.back().eos());
+  EXPECT_TRUE(final_batches.back().truncated());
 }
 
 }  // namespace exec

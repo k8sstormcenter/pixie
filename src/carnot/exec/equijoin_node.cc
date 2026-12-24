@@ -439,6 +439,9 @@ Status EquijoinNode::ConsumeProbeBatch(ExecState* exec_state,
 
 Status EquijoinNode::ConsumeNextImpl(ExecState* exec_state, const table_store::schema::RowBatch& rb,
                                      size_t parent_index) {
+  if (rb.truncated()) {
+    saw_upstream_truncated_ = true;
+  }
   if (IsProbeTable(parent_index)) {
     DCHECK(!probe_eos_);
     PX_RETURN_IF_ERROR(ConsumeProbeBatch(exec_state, rb));
@@ -466,6 +469,7 @@ Status EquijoinNode::ConsumeNextImpl(ExecState* exec_state, const table_store::s
       pending_output_batch_->set_eos(true);
       pending_output_batch_->set_eow(true);
     }
+    pending_output_batch_->set_truncated(saw_upstream_truncated_);
     PX_RETURN_IF_ERROR(SendRowBatchToChildren(exec_state, *pending_output_batch_));
   }
 

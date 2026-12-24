@@ -307,6 +307,27 @@ TEST_F(MergeNodesTest, limit_merge_different_relations_shouldnt_merge) {
   EXPECT_FALSE(rule.CanMerge(limit1, limit2));
 }
 
+TEST_F(MergeNodesTest, limit_merge_different_sink_truncation_flag_shouldnt_merge) {
+  auto mem_src = MakeMemSource("cpu", {"upid", "cpu0"});
+  mem_src->SetTimeStartNS(10);
+  mem_src->SetTimeStopNS(100);
+  auto map = MakeMap(mem_src, {{"cpu0_mo", MakeAddFunc(MakeColumn("cpu0", 0), MakeInt(2))}});
+  auto explicit_limit = MakeLimit(map, 100);
+  auto sink_trunc_limit = MakeLimit(map, 100);
+  sink_trunc_limit->set_sink_truncation_limit(true);
+  auto sink_trunc_limit_2 = MakeLimit(map, 100);
+  sink_trunc_limit_2->set_sink_truncation_limit(true);
+  MakeMemSink(explicit_limit, "1");
+  MakeMemSink(sink_trunc_limit, "2");
+  MakeMemSink(sink_trunc_limit_2, "3");
+
+  EXPECT_OK(Analyze(graph));
+
+  MergeNodesRule rule(compiler_state_.get());
+  EXPECT_FALSE(rule.CanMerge(explicit_limit, sink_trunc_limit));
+  EXPECT_TRUE(rule.CanMerge(sink_trunc_limit, sink_trunc_limit_2));
+}
+
 TEST_F(MergeNodesTest, merge_clickhouse_sources_and_downstream_ops) {
   table_store::schema::Relation ch_rel(
       {types::DataType::INT64, types::DataType::STRING, types::DataType::STRING},

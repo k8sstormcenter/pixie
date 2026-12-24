@@ -1,0 +1,483 @@
+/*
+ * Copyright 2018- The Pixie Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
+import java.io.EOFException;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.ByteBuffer;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.security.KeyFactory;
+import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.util.Base64;
+import java.util.Locale;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLEngineResult;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManagerFactory;
+
+// An HTTPS server and client that use the TLS implementation of the JDK (JSSE) through each of
+// its APIs, to test the tracing of JSSE plaintext:
+//   socket:        SSLSocket, the blocking stream API.
+//   engine_heap:   SSLEngine with heap buffers.
+//   engine_direct: SSLEngine with direct buffers, which is what Netty uses by default.
+// The server listens on one port per API and answers every GET with a body that names the API.
+// The client uses SSLSocket for all of its requests.
+//
+// Usage:
+//   TLSTestApp serve <cert> <key> [<socket port> <engine_heap port> <engine_direct port>]
+//     Serves until killed.
+//   TLSTestApp loop <cert> <key>
+//     Serves, and sends itself one request per API every 200 ms. Prints "ROUND <n> ok" after each
+//     round whose responses were all as expected.
+//   TLSTestApp bench <cert> <key> <warmup seconds> <measure seconds> <body bytes>
+//     Serves, and for one API after the other sends itself requests back to back on a single
+//     connection. Prints the number of requests that were answered in the measured time.
+public class TLSTestApp {
+  private static final String[] MODES = {"socket", "engine_heap", "engine_direct"};
+  private static final String EMPTY_LINE = "\r\n\r\n";
+  private static final String CONTENT_LENGTH = "Content-Length: ";
+  // File name of the native library that the Java TLS agent loads.
+  private static final String AGENT_LIB = "/libcoroot_java_tls.so";
+
+  // Reads and writes the plaintext of one TLS connection.
+  private interface Connection {
+    // Returns the number of bytes that were read into buf, or -1 at the end of the stream.
+    int read(byte[] buf) throws IOException;
+
+    void write(byte[] data) throws IOException;
+  }
+
+  private static final class SocketConnection implements Connection {
+    private final InputStream in;
+    private final OutputStream out;
+
+    SocketConnection(SSLSocket socket) throws IOException {
+      in = socket.getInputStream();
+      out = socket.getOutputStream();
+    }
+
+    @Override
+    public int read(byte[] buf) throws IOException {
+      return in.read(buf);
+    }
+
+    @Override
+    public void write(byte[] data) throws IOException {
+      out.write(data);
+      out.flush();
+    }
+  }
+
+  // Drives an SSLEngine over a blocking SocketChannel.
+  private static final class EngineConnection implements Connection {
+    private final SocketChannel channel;
+    private final SSLEngine engine;
+    private final boolean direct;
+    // Ciphertext from the peer that the engine has not consumed yet.
+    private final ByteBuffer netIn;
+    private final ByteBuffer netOut;
+    // Plaintext from the peer that read() has not returned yet.
+    private final ByteBuffer appIn;
+    private ByteBuffer appOut;
+
+    EngineConnection(SocketChannel channel, SSLEngine engine, boolean direct) throws IOException {
+      this.channel = channel;
+      this.engine = engine;
+      this.direct = direct;
+      netIn = allocate(engine.getSession().getPacketBufferSize());
+      netOut = allocate(engine.getSession().getPacketBufferSize());
+      appIn = allocate(engine.getSession().getApplicationBufferSize());
+      appOut = allocate(0);
+
+      engine.beginHandshake();
+      boolean handshaking = true;
+      while (handshaking) {
+        handshaking = handshakeStep();
+      }
+    }
+
+    @Override
+    public int read(byte[] buf) throws IOException {
+      while (appIn.position() == 0) {
+        // The engine can ask for handshake steps at any time, e.g. for a TLS 1.3 session ticket.
+        if (!handshakeStep() && unwrap() < 0) {
+          return -1;
+        }
+      }
+      appIn.flip();
+      int n = Math.min(buf.length, appIn.remaining());
+      appIn.get(buf, 0, n);
+      appIn.compact();
+      return n;
+    }
+
+    @Override
+    public void write(byte[] data) throws IOException {
+      if (appOut.capacity() < data.length) {
+        appOut = allocate(data.length);
+      }
+      appOut.clear();
+      appOut.put(data);
+      appOut.flip();
+      wrap(appOut);
+    }
+
+    private ByteBuffer allocate(int size) {
+      return direct ? ByteBuffer.allocateDirect(size) : ByteBuffer.allocate(size);
+    }
+
+    // Does what the engine asks for to move the handshake forward. Returns false if the engine
+    // asks for nothing.
+    private boolean handshakeStep() throws IOException {
+      switch (engine.getHandshakeStatus()) {
+        case NEED_WRAP:
+          wrap(ByteBuffer.allocate(0));
+          return true;
+        case NEED_UNWRAP:
+          if (unwrap() < 0) {
+            throw new EOFException("connection closed during the handshake");
+          }
+          return true;
+        case NEED_TASK:
+          Runnable task;
+          while ((task = engine.getDelegatedTask()) != null) {
+            task.run();
+          }
+          return true;
+        default:
+          return false;
+      }
+    }
+
+    // Encrypts src and sends the resulting records.
+    private void wrap(ByteBuffer src) throws IOException {
+      do {
+        netOut.clear();
+        SSLEngineResult result = engine.wrap(src, netOut);
+        if (result.getStatus() != SSLEngineResult.Status.OK) {
+          throw new IOException("wrap: " + result.getStatus());
+        }
+        netOut.flip();
+        while (netOut.hasRemaining()) {
+          channel.write(netOut);
+        }
+      } while (src.hasRemaining());
+    }
+
+    // Decrypts one record into appIn, reading from the channel as needed. Returns the number of
+    // plaintext bytes in that record, or -1 if the peer closed the connection.
+    private int unwrap() throws IOException {
+      while (true) {
+        netIn.flip();
+        SSLEngineResult result = engine.unwrap(netIn, appIn);
+        netIn.compact();
+        switch (result.getStatus()) {
+          case OK:
+            return result.bytesProduced();
+          case BUFFER_UNDERFLOW:
+            if (channel.read(netIn) < 0) {
+              return -1;
+            }
+            break;
+          case CLOSED:
+            return -1;
+          default:
+            throw new IOException("unwrap: " + result.getStatus());
+        }
+      }
+    }
+  }
+
+  // An HTTP client with a persistent connection.
+  private static final class Client implements Closeable {
+    private final SSLSocket socket;
+    private final Connection connection;
+    private final byte[] buf = new byte[8192];
+
+    Client(SSLContext context, int port) throws IOException {
+      InetAddress loopback = InetAddress.getLoopbackAddress();
+      socket = (SSLSocket) context.getSocketFactory().createSocket(loopback, port);
+      connection = new SocketConnection(socket);
+    }
+
+    // Sends a GET for the given path and returns the body of the response.
+    String get(String path) throws IOException {
+      connection.write(ascii("GET " + path + " HTTP/1.1\r\nHost: localhost" + EMPTY_LINE));
+
+      ByteArrayOutputStream response = new ByteArrayOutputStream();
+      int bodyStart = -1;
+      int bodyEnd = -1;
+      while (bodyStart < 0 || response.size() < bodyEnd) {
+        int n = connection.read(buf);
+        if (n < 0) {
+          throw new EOFException("connection closed in the middle of a response");
+        }
+        response.write(buf, 0, n);
+        if (bodyStart < 0) {
+          String head = response.toString("US-ASCII");
+          int headEnd = head.indexOf(EMPTY_LINE);
+          if (headEnd >= 0) {
+            int value = head.indexOf(CONTENT_LENGTH) + CONTENT_LENGTH.length();
+            int length = Integer.parseInt(head.substring(value, head.indexOf('\r', value)));
+            bodyStart = headEnd + EMPTY_LINE.length();
+            bodyEnd = bodyStart + length;
+          }
+        }
+      }
+      return response.toString("US-ASCII").substring(bodyStart);
+    }
+
+    @Override
+    public void close() throws IOException {
+      socket.close();
+    }
+  }
+
+  private interface Task {
+    void run() throws Exception;
+  }
+
+  private static void spawn(final Task task) {
+    Thread thread =
+        new Thread(
+            () -> {
+              try {
+                task.run();
+              } catch (Exception e) {
+                e.printStackTrace();
+              }
+            });
+    thread.setDaemon(true);
+    thread.start();
+  }
+
+  private static byte[] ascii(String text) {
+    return text.getBytes(StandardCharsets.US_ASCII);
+  }
+
+  private static String body(String mode, int bodyBytes) {
+    StringBuilder body = new StringBuilder("served-by=" + mode);
+    while (body.length() < bodyBytes) {
+      body.append('.');
+    }
+    return body.toString();
+  }
+
+  // Answers the requests on one connection until the client closes it.
+  private static void serve(Connection connection, byte[] response) throws IOException {
+    byte[] buf = new byte[4096];
+    StringBuilder request = new StringBuilder();
+    int n;
+    while ((n = connection.read(buf)) > 0) {
+      request.append(new String(buf, 0, n, StandardCharsets.US_ASCII));
+      // The client sends one GET at a time and no body, so an empty line ends a request.
+      if (request.length() >= EMPTY_LINE.length()
+          && request.lastIndexOf(EMPTY_LINE) == request.length() - EMPTY_LINE.length()) {
+        connection.write(response);
+        request.setLength(0);
+      }
+    }
+  }
+
+  // Starts one server per mode on the given ports, where 0 stands for any free port. Returns the
+  // ports that the servers listen on.
+  private static int[] startServers(final SSLContext context, int[] ports, int bodyBytes)
+      throws IOException {
+    int[] bound = new int[MODES.length];
+    for (int i = 0; i < MODES.length; i++) {
+      String body = body(MODES[i], bodyBytes);
+      String head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n";
+      final byte[] response = ascii(head + CONTENT_LENGTH + body.length() + EMPTY_LINE + body);
+
+      if (MODES[i].equals("socket")) {
+        final ServerSocket server = context.getServerSocketFactory().createServerSocket(ports[i]);
+        bound[i] = server.getLocalPort();
+        spawn(
+            () -> {
+              while (true) {
+                final SSLSocket socket = (SSLSocket) server.accept();
+                spawn(
+                    () -> {
+                      try (SSLSocket s = socket) {
+                        serve(new SocketConnection(s), response);
+                      }
+                    });
+              }
+            });
+      } else {
+        final boolean direct = MODES[i].equals("engine_direct");
+        final ServerSocketChannel server = ServerSocketChannel.open();
+        server.socket().bind(new InetSocketAddress(ports[i]));
+        bound[i] = server.socket().getLocalPort();
+        spawn(
+            () -> {
+              while (true) {
+                final SocketChannel channel = server.accept();
+                spawn(
+                    () -> {
+                      try (SocketChannel c = channel) {
+                        SSLEngine engine = context.createSSLEngine();
+                        engine.setUseClientMode(false);
+                        serve(new EngineConnection(c, engine, direct), response);
+                      }
+                    });
+              }
+            });
+      }
+    }
+    return bound;
+  }
+
+  private static void loop(SSLContext context, int[] ports) throws InterruptedException {
+    for (int round = 1; ; round++) {
+      try {
+        for (int i = 0; i < MODES.length; i++) {
+          try (Client client = new Client(context, ports[i])) {
+            String body = client.get("/" + MODES[i]);
+            if (!body.equals(body(MODES[i], 0))) {
+              throw new IOException("unexpected response from " + MODES[i] + ": " + body);
+            }
+          }
+        }
+        System.out.println("ROUND " + round + " ok");
+      } catch (IOException e) {
+        System.out.println("ROUND " + round + " FAILED: " + e);
+      }
+      Thread.sleep(200);
+    }
+  }
+
+  // Sends requests back to back for the given time and returns how many were answered.
+  private static long run(Client client, String path, String body, long seconds)
+      throws IOException {
+    long requests = 0;
+    long end = System.nanoTime() + seconds * 1000000000L;
+    while (System.nanoTime() < end) {
+      if (!client.get(path).equals(body)) {
+        throw new IOException("unexpected response to " + path);
+      }
+      requests++;
+    }
+    return requests;
+  }
+
+  private static void bench(
+      SSLContext context, int[] ports, long warmupSeconds, long measureSeconds, int bodyBytes)
+      throws IOException {
+    // Whether the agent is active, i.e. whether its native library is mapped into this process.
+    boolean agent = false;
+    for (String line : Files.readAllLines(Paths.get("/proc/self/maps"))) {
+      agent |= line.endsWith(AGENT_LIB);
+    }
+
+    for (int i = 0; i < MODES.length; i++) {
+      String path = "/" + MODES[i];
+      String body = body(MODES[i], bodyBytes);
+      try (Client client = new Client(context, ports[i])) {
+        run(client, path, body, warmupSeconds);
+        long start = System.nanoTime();
+        long requests = run(client, path, body, measureSeconds);
+        double seconds = (System.nanoTime() - start) / 1e9;
+        System.out.println(
+            String.format(
+                Locale.ROOT,
+                "BENCH mode=%s agent=%b body_bytes=%d requests=%d seconds=%.3f",
+                MODES[i],
+                agent,
+                body.length(),
+                requests,
+                seconds));
+      }
+    }
+  }
+
+  // Returns a context that serves with the given certificate and key, both PEM files, and that
+  // trusts the servers which present that certificate.
+  private static SSLContext context(String certPath, String keyPath) throws Exception {
+    Certificate cert;
+    try (InputStream in = new FileInputStream(certPath)) {
+      cert = CertificateFactory.getInstance("X.509").generateCertificate(in);
+    }
+    String pem = new String(Files.readAllBytes(Paths.get(keyPath)), StandardCharsets.US_ASCII);
+    byte[] der = Base64.getDecoder().decode(pem.replaceAll("-----[A-Z ]+-----|\\s", ""));
+    PrivateKey key = KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(der));
+
+    char[] password = "password".toCharArray();
+    KeyStore store = KeyStore.getInstance(KeyStore.getDefaultType());
+    store.load(null, null);
+    store.setKeyEntry("server", key, password, new Certificate[] {cert});
+    store.setCertificateEntry("trusted", cert);
+
+    KeyManagerFactory keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+    keys.init(store, password);
+    TrustManagerFactory trust =
+        TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    trust.init(store);
+
+    SSLContext context = SSLContext.getInstance("TLS");
+    context.init(keys.getKeyManagers(), trust.getTrustManagers(), null);
+    return context;
+  }
+
+  public static void main(String[] args) throws Exception {
+    String command = args.length >= 3 ? args[0] : "";
+    boolean serve = command.equals("serve") && (args.length == 3 || args.length == 6);
+    boolean loop = command.equals("loop") && args.length == 3;
+    boolean bench = command.equals("bench") && args.length == 6;
+    if (!serve && !loop && !bench) {
+      System.err.println("usage: TLSTestApp serve|loop|bench <cert> <key> ...");
+      System.exit(2);
+    }
+
+    int[] ports = new int[MODES.length];
+    for (int i = 0; serve && args.length == 6 && i < MODES.length; i++) {
+      ports[i] = Integer.parseInt(args[3 + i]);
+    }
+    int bodyBytes = bench ? Integer.parseInt(args[5]) : 0;
+
+    SSLContext context = context(args[1], args[2]);
+    ports = startServers(context, ports, bodyBytes);
+    System.out.println(
+        "READY socket=" + ports[0] + " engine_heap=" + ports[1] + " engine_direct=" + ports[2]);
+
+    if (serve) {
+      Thread.currentThread().join();
+    } else if (loop) {
+      loop(context, ports);
+    } else {
+      bench(context, ports, Long.parseLong(args[3]), Long.parseLong(args[4]), bodyBytes);
+    }
+  }
+}

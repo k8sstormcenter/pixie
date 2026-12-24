@@ -240,7 +240,7 @@ jobs:
                 [
                     "git",
                     "for-each-ref",
-                    "--sort=-creatordate",
+                    "--sort=-v:refname",
                     "--format=%(refname:short)",
                     f"refs/tags/release/{tag_kind}/v*",
                 ],

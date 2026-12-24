@@ -100,7 +100,11 @@ jobs:
     name: Notify Downstream Lockset Receiver
     runs-on: ubuntu-latest
     continue-on-error: true
-    needs: build-release
+    needs: [build-release, create-github-release]
+    if: >-
+      always() &&
+      needs.build-release.result == 'success' &&
+      (needs.create-github-release.result == 'success' || needs.create-github-release.result == 'skipped')
     permissions:
       contents: read
     steps:
@@ -148,7 +152,7 @@ jobs:
                 [
                     "git",
                     "for-each-ref",
-                    "--sort=-creatordate",
+                    "--sort=-v:refname",
                     "--format=%(refname:short)",
                     f"refs/tags/release/{tag_kind}/v*",
                 ],

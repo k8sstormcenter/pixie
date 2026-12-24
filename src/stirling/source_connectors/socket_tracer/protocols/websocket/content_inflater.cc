@@ -1,0 +1,116 @@
+/*
+ * Copyright 2018- The Pixie Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/content_inflater.h"
+
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include <absl/strings/match.h>
+
+namespace px {
+namespace stirling {
+namespace protocols {
+namespace websocket {
+
+namespace {
+
+using zlib::StreamInflater;
+
+// A message is not inflated beyond this size, however little of the result is kept.
+constexpr size_t kMaxInflatedSize = 64 * 1024 * 1024;
+
+// How a gzip member starts: two bytes that identify it, and the one method of compression that
+// there is (RFC 1952, section 2.3.1).
+constexpr std::string_view kGzipMagic("\x1f\x8b\x08", 3);
+
+// How a deflate stream ends where it was flushed without being ended.
+constexpr std::string_view kSyncFlushTail("\x00\x00\xff\xff", 4);
+
+// Whether the bytes can be the header of a zlib stream: deflate with a window of up to 32 KiB,
+// no dictionary, and the two bytes a multiple of 31 (RFC 1950, section 2.2).
+bool IsZlibHeader(std::string_view data) {
+  constexpr uint8_t kMethodBits = 0x0f;
+  constexpr uint8_t kDeflate = 8;
+  constexpr uint8_t kMaxWindowBits = 7;
+  constexpr uint8_t kDictionaryBit = 0x20;
+  if (data.size() < 2) {
+    return false;
+  }
+  const uint8_t cmf = data[0];
+  const uint8_t flags = data[1];
+  return (cmf & kMethodBits) == kDeflate && (cmf >> 4) <= kMaxWindowBits &&
+         !(flags & kDictionaryBit) && (cmf * 256 + flags) % 31 == 0;
+}
+
+// The inflater, ready for a new stream.
+StreamInflater* Ready(StreamInflater::Format format, std::unique_ptr<StreamInflater>* inflater) {
+  if (*inflater == nullptr) {
+    *inflater = std::make_unique<StreamInflater>(format);
+  } else {
+    (*inflater)->Reset();
+  }
+  return inflater->get();
+}
+
+}  // namespace
+
+bool ContentInflater::Inflate(size_t payload_limit, Message* msg) {
+  if (msg->opcode != Opcode::kBinary || msg->compressed) {
+    return false;
+  }
+  // A payload that was cut is not all of the compressed bytes.
+  if (msg->payload.size() != msg->payload_size) {
+    in_zlib_stream_ = false;
+    return false;
+  }
+
+  StreamInflater* inflater = nullptr;
+  if (in_zlib_stream_) {
+    inflater = zlib_.get();
+  } else if (absl::StartsWith(msg->payload, kGzipMagic)) {
+    inflater = Ready(StreamInflater::Format::kGzip, &gzip_);
+  } else if (IsZlibHeader(msg->payload)) {
+    inflater = Ready(StreamInflater::Format::kZlib, &zlib_);
+  } else {
+    return false;
+  }
+
+  std::string inflated;
+  StatusOr<size_t> size =
+      inflater->Inflate(msg->payload, kMaxInflatedSize, payload_limit, &inflated);
+  // A message holds a whole stream, or a part of a stream that was flushed at the end of the
+  // message. Other bytes that happen to inflate are not taken for compressed content.
+  const bool flushed = inflater == zlib_.get() && absl::EndsWith(msg->payload, kSyncFlushTail);
+  if (!size.ok() || !(inflater->ended() || flushed)) {
+    in_zlib_stream_ = false;
+    return false;
+  }
+  in_zlib_stream_ = !inflater->ended();
+
+  msg->payload = std::move(inflated);
+  msg->payload_size = size.ValueOrDie();
+  msg->compressed = true;
+  return true;
+}
+
+}  // namespace websocket
+}  // namespace protocols
+}  // namespace stirling
+}  // namespace px

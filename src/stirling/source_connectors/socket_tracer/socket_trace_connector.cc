@@ -1409,13 +1409,15 @@ int64_t AMQPCalculateLatency(const int64_t req_timestamp_ns, const int64_t resp_
 
 constexpr size_t kNoTruncation = std::numeric_limits<size_t>::max();
 
-std::string RedactedBody(std::string_view body) {
-  if (body.size() <= FLAGS_max_body_bytes) {
+std::string RedactedBody(std::string_view body, size_t max_bytes) {
+  if (body.size() <= max_bytes) {
     return protocols::http::RedactCredentialBody(body);
   }
-  return absl::StrCat(protocols::http::RedactCredentialBody(body.substr(0, FLAGS_max_body_bytes)),
+  return absl::StrCat(protocols::http::RedactCredentialBody(body.substr(0, max_bytes)),
                       DataTable::kTruncatedMsg);
 }
+
+std::string RedactedBody(std::string_view body) { return RedactedBody(body, FLAGS_max_body_bytes); }
 
 template <typename TRecordType>
 std::string PXInfoString(const ConnTracker& conn_tracker, const TRecordType& record) {
@@ -1914,14 +1916,21 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   auto printable = [body_limit](std::string_view data) {
     return protocols::websocket::Printable(data.substr(0, body_limit));
   };
-  if (record.kind == protocols::websocket::RecordKind::kFrame &&
-      msg.opcode == protocols::websocket::Opcode::kText) {
-    r.Append<r.ColIndex("payload")>(RedactedBody(msg.payload), kNoTruncation);
+  // The messages of a call are of the same kind.
+  const bool frame = record.kind == protocols::websocket::RecordKind::kFrame;
+  const bool call = record.kind == protocols::websocket::RecordKind::kCall;
+  const bool text = (frame || call) && msg.opcode == protocols::websocket::Opcode::kText;
+  if (text) {
+    r.Append<r.ColIndex("payload")>(RedactedBody(msg.payload, body_limit), kNoTruncation);
   } else {
     r.Append<r.ColIndex("payload")>(printable(msg.payload), body_limit);
   }
   r.Append<r.ColIndex("payload_size")>(msg.payload_size);
-  r.Append<r.ColIndex("output")>(printable(record.output), body_limit);
+  if (text && call) {
+    r.Append<r.ColIndex("output")>(RedactedBody(record.output, body_limit), kNoTruncation);
+  } else {
+    r.Append<r.ColIndex("output")>(printable(record.output), body_limit);
+  }
   r.Append<r.ColIndex("output_size")>(record.output_size);
   r.Append<r.ColIndex("req_path")>(protocols::http::RedactCredentialPath(record.req_path));
 #ifndef NDEBUG

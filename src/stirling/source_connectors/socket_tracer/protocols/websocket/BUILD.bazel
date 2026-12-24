@@ -32,12 +32,31 @@ pl_cc_library(
         "//src/common/zlib:cc_library",
         "//src/stirling/source_connectors/socket_tracer/protocols/common:cc_library",
         "//src/stirling/utils:cc_library",
+        "@com_github_tencent_rapidjson//:rapidjson",
     ],
+)
+
+pl_cc_test(
+    name = "call_decoder_test",
+    srcs = ["call_decoder_test.cc"],
+    deps = [":cc_library"],
+)
+
+pl_cc_test(
+    name = "content_inflater_test",
+    srcs = ["content_inflater_test.cc"],
+    deps = [":cc_library"],
 )
 
 pl_cc_test(
     name = "extensions_test",
     srcs = ["extensions_test.cc"],
+    deps = [":cc_library"],
+)
+
+pl_cc_test(
+    name = "json_call_test",
+    srcs = ["json_call_test.cc"],
     deps = [":cc_library"],
 )
 

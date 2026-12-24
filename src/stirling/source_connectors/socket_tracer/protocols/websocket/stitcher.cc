@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/decoder.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
 
@@ -225,6 +226,15 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
   return error_count;
 }
 
+// The decoder for the messages of a connection, or nullptr.
+Decoder* GetDecoder(State* global) {
+  if (!global->decoder_selected) {
+    global->decoder = MakeDecoder(*global);
+    global->decoder_selected = true;
+  }
+  return global->decoder.get();
+}
+
 }  // namespace
 }  // namespace websocket
 
@@ -250,11 +260,18 @@ RecordsWithErrorCount<websocket::Record> StitchFrames(std::deque<websocket::Fram
                      return a.timestamp_ns < b.timestamp_ns;
                    });
 
+  // What was sent last can arrive after the close of the connection.
+  const bool finished =
+      global->conn_closed && ++global->stitches_since_close >= websocket::kStitchesBeforeCloseFlush;
   if (websocket::IsK8sChannelProtocol(global->subprotocol)) {
     websocket::DecodeK8sExec(global->path, std::move(messages), &global->exec, &result.records);
-    if (global->conn_closed &&
-        ++global->stitches_since_close >= websocket::kStitchesBeforeCloseFlush) {
+    if (finished) {
       websocket::FinishK8sExec(&global->exec, &result.records);
+    }
+  } else if (websocket::Decoder* decoder = websocket::GetDecoder(global); decoder != nullptr) {
+    decoder->Decode(std::move(messages), &result.records);
+    if (finished) {
+      decoder->Finish(&result.records);
     }
   } else {
     for (websocket::Message& msg : messages) {

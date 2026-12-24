@@ -388,6 +388,54 @@ class WebSocketReconstructionTest : public WebSocketStitcherTest {
   }
 };
 
+TEST_F(WebSocketReconstructionTest, RequestAndResponseBecomeOneRecord) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  state_.global.path = "/devtools/browser";
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, R"({"id":1,"method":"m"})", 1));
+  resp_frames_.push_back(MakeFrame(Opcode::kText, true, R"({"method":"event"})", 2));
+  resp_frames_.push_back(MakeFrame(Opcode::kText, false, R"({"id":1,)", 3));
+  resp_frames_.push_back(MakeFrame(Opcode::kContinuation, true, R"("result":true})", 4));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.records[0].kind, RecordKind::kFrame);
+  EXPECT_EQ(result.records[0].msg.payload, R"({"method":"event"})");
+  EXPECT_EQ(result.records[1].kind, RecordKind::kCall);
+  EXPECT_EQ(result.records[1].msg.type, message_type_t::kRequest);
+  EXPECT_EQ(result.records[1].msg.timestamp_ns, 1U);
+  EXPECT_EQ(result.records[1].msg.payload, R"({"id":1,"method":"m"})");
+  EXPECT_EQ(result.records[1].output, R"({"id":1,"result":true})");
+  EXPECT_EQ(result.records[1].output_size, 22U);
+  EXPECT_EQ(result.records[1].req_path, "/devtools/browser");
+}
+
+TEST_F(WebSocketReconstructionTest, RequestThatWaitsIsRecordedAfterTheConnectionClosed) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, R"({"id":1,"method":"m"})", 1));
+  EXPECT_TRUE(Stitch().records.empty());
+
+  state_.global.conn_closed = true;
+  EXPECT_TRUE(Stitch().records.empty());
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].kind, RecordKind::kFrame);
+  EXPECT_EQ(result.records[0].msg.payload, R"({"id":1,"method":"m"})");
+  EXPECT_TRUE(Stitch().records.empty());
+}
+
+TEST_F(WebSocketReconstructionTest, RequestAndResponseStayTwoRecordsByDefault) {
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, R"({"id":1,"method":"m"})", 1));
+  resp_frames_.push_back(MakeFrame(Opcode::kText, true, R"({"id":1,"result":true})", 2));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.records[0].kind, RecordKind::kFrame);
+  EXPECT_EQ(result.records[1].kind, RecordKind::kFrame);
+}
+
 TEST_F(WebSocketReconstructionTest, CompressedMessagesAreInflated) {
   PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
   req_frames_.push_back(Compressed(kHello, 1));

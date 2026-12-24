@@ -102,6 +102,7 @@ enum class RecordKind : uint8_t {
   kExec,
   kInput,
   kExit,
+  kCall,
 };
 
 inline std::string_view RecordKindName(RecordKind kind) {
@@ -114,6 +115,8 @@ inline std::string_view RecordKindName(RecordKind kind) {
       return "input";
     case RecordKind::kExit:
       return "exit";
+    case RecordKind::kCall:
+      return "call";
   }
   return "unknown";
 }
@@ -178,6 +181,8 @@ struct ExecState {
   TarStream stdin_tar;
 };
 
+class Decoder;
+
 struct State {
   std::string path;
   std::string subprotocol;
@@ -186,6 +191,9 @@ struct State {
   bool conn_closed = false;
   uint32_t stitches_since_close = 0;
   ExecState exec;
+  // What decodes the messages of the connection, once it was looked for. There may be none.
+  bool decoder_selected = false;
+  std::shared_ptr<Decoder> decoder;
 };
 
 struct DirectionState {

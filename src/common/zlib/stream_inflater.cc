@@ -1,0 +1,111 @@
+/*
+ * Copyright 2018- The Pixie Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "src/common/zlib/stream_inflater.h"
+
+#include <zlib.h>
+
+#include <algorithm>
+
+namespace px {
+namespace zlib {
+
+namespace {
+
+// The size of the pieces in which the result is taken out of zlib.
+constexpr size_t kBlockSize = 16384;
+
+}  // namespace
+
+StreamInflater::StreamInflater(Format format, std::string_view dictionary)
+    : format_(format), dictionary_(dictionary), stream_(std::make_unique<z_stream_s>()) {
+  // To zlib, a negative number of window bits stands for a raw stream.
+  const int window_bits = format_ == Format::kRaw ? -MAX_WBITS : MAX_WBITS;
+  ok_ = inflateInit2(stream_.get(), window_bits) == Z_OK;
+}
+
+StreamInflater::~StreamInflater() { inflateEnd(stream_.get()); }
+
+void StreamInflater::Reset() { ok_ = inflateReset(stream_.get()) == Z_OK; }
+
+Status StreamInflater::Fail(std::string_view reason) {
+  ok_ = false;
+  return error::Internal("Could not inflate: $0", reason);
+}
+
+StatusOr<size_t> StreamInflater::Inflate(std::string_view in, size_t max_size, size_t room,
+                                         std::string* out) {
+  if (!ok_) {
+    return error::FailedPrecondition("The stream cannot be continued.");
+  }
+
+  z_stream_s* zs = stream_.get();
+  zs->next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data()));
+  zs->avail_in = in.size();
+
+  char block[kBlockSize];
+  size_t size = 0;
+  while (true) {
+    zs->next_out = reinterpret_cast<Bytef*>(block);
+    zs->avail_out = kBlockSize;
+
+    int ret = inflate(zs, Z_NO_FLUSH);
+    if (ret == Z_NEED_DICT && !dictionary_.empty()) {
+      ret = inflateSetDictionary(zs, reinterpret_cast<const Bytef*>(dictionary_.data()),
+                                 dictionary_.size());
+      if (ret == Z_OK) {
+        continue;
+      }
+    }
+    // Z_BUF_ERROR says that there was nothing left to do, which is how the last round ends if
+    // the round before it filled the block.
+    if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) {
+      return Fail(zs->msg == nullptr ? "the stream is not valid" : zs->msg);
+    }
+
+    const size_t produced = kBlockSize - zs->avail_out;
+    size += produced;
+    if (size > max_size) {
+      return Fail("the result is too large");
+    }
+    const size_t kept = std::min(produced, room);
+    out->append(block, kept);
+    room -= kept;
+
+    if (ret == Z_STREAM_END) {
+      // A raw stream can go on after a block that is marked as its last one, with the window
+      // that it had (RFC 7692, section 7.2.3.4).
+      if (format_ != Format::kRaw || inflateResetKeep(zs) != Z_OK) {
+        ok_ = false;
+        break;
+      }
+      if (zs->avail_in == 0) {
+        break;
+      }
+      continue;
+    }
+    // zlib has taken all of the piece once it leaves room in the block.
+    if (zs->avail_out != 0) {
+      break;
+    }
+  }
+  return size;
+}
+
+}  // namespace zlib
+}  // namespace px

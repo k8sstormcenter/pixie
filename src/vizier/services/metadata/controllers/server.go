@@ -546,6 +546,7 @@ func getTracepointStateFromAgentTracepointStates(agentStates []*storepb.AgentTra
 	numPending := 0
 	numRunning := 0
 	statuses := make([]*statuspb.Status, 0)
+	internalStatuses := make([]*statuspb.Status, 0)
 
 	for _, s := range agentStates {
 		switch s.State {
@@ -553,8 +554,11 @@ func getTracepointStateFromAgentTracepointStates(agentStates []*storepb.AgentTra
 			numTerminated++
 		case statuspb.FAILED_STATE:
 			numFailed++
-			if s.Status.ErrCode != statuspb.FAILED_PRECONDITION && s.Status.ErrCode != statuspb.OK {
+			if s.Status != nil && s.Status.ErrCode != statuspb.FAILED_PRECONDITION && s.Status.ErrCode != statuspb.OK {
 				statuses = append(statuses, s.Status)
+				if s.Status.ErrCode == statuspb.INTERNAL {
+					internalStatuses = append(internalStatuses, s.Status)
+				}
 			}
 		case statuspb.PENDING_STATE:
 			numPending++
@@ -565,6 +569,10 @@ func getTracepointStateFromAgentTracepointStates(agentStates []*storepb.AgentTra
 
 	if numTerminated > 0 { // If any agentTracepoints are terminated, then we consider the tracepoint in an terminated state.
 		return statuspb.TERMINATED_STATE, []*statuspb.Status{}
+	}
+
+	if len(internalStatuses) > 0 { // Surface genuine INTERNAL runtime/deploy failures even when other agents are running.
+		return statuspb.FAILED_STATE, internalStatuses
 	}
 
 	if numRunning > 0 { // If a single agentTracepoint is running, then we consider the overall tracepoint as healthy.

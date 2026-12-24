@@ -20,6 +20,7 @@
 
 #include <ast/async_event_types.h>
 
+#include <exception>
 #include <utility>
 #include <vector>
 
@@ -242,19 +243,40 @@ Status DynamicBPFTraceConnector::InitImpl() {
 }
 
 Status DynamicBPFTraceConnector::StopImpl() {
-  bpftrace_->Stop();
+  if (bpftrace_ != nullptr) {
+    bpftrace_->Stop();
+  }
   return Status::OK();
 }
 
+void DynamicBPFTraceConnector::PollPerfBuffers() { bpftrace_->PollPerfBuffers(); }
+
 void DynamicBPFTraceConnector::TransferDataImpl(ConnectorContext* /* ctx */) {
+  if (!runtime_status_.ok()) {
+    return;
+  }
   DCHECK_EQ(data_tables_.size(), 1U) << "Only one table is allowed per DynamicBPFTraceConnector.";
   data_table_ = data_tables_[0];
   if (data_table_ == nullptr) {
     return;
   }
-  // This trigger a callbacks for each BPFTrace printf event in the perf buffers.
+  // This triggers callbacks for each BPFTrace printf event in the perf buffers.
   // Store data_table_ so the Handle function has the appropriate context.
-  bpftrace_->PollPerfBuffers();
+  try {
+    PollPerfBuffers();
+  } catch (const std::exception& e) {
+    data_table_ = nullptr;
+    Status err = error::Internal("Dynamic BPFTrace tap '$0' runtime failure: $1", name_, e.what());
+    runtime_status_ = err;
+    LOG(ERROR) << err.msg();
+    Status stop_status = Stop();
+    LOG_IF(ERROR, !stop_status.ok()) << absl::Substitute(
+        "Failed to stop dynamic BPFTrace tap '$0': $1", name_, stop_status.msg());
+    if (on_runtime_failure_ != nullptr) {
+      on_runtime_failure_(err);
+    }
+    return;
+  }
   data_table_ = nullptr;
 }
 

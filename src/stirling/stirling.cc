@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
@@ -712,6 +713,15 @@ void StirlingImpl::DeployDynamicTraceConnector(
     }
   }
 
+  if (auto* dyn_bpftrace = dynamic_cast<DynamicBPFTraceConnector*>(source.get());
+      dyn_bpftrace != nullptr) {
+    dyn_bpftrace->set_runtime_failure_callback([this, trace_id, gen](const Status& err) {
+      // Lock order: RunCore() holds info_class_mgrs_lock_ and acquires dynamic_trace_state_mutex_.
+      // No path acquires info_class_mgrs_lock_ while holding dynamic_trace_state_mutex_.
+      UpdateDynamicTraceStatusForGen(trace_id, gen, err);
+    });
+  }
+
   timer.Start();
   // Next, try adding the source (this actually tries to deploy BPF code).
   Status add_status = AddSource(std::move(source));
@@ -1054,7 +1064,12 @@ void StirlingImpl::RunCore() {
       for (auto& source : sources_) {
         // Phase 1: Probe each source for its data.
         if (source->sampling_freq_mgr().Expired(now_plus_run_window)) {
-          source->TransferData(ctx.get());
+          try {
+            source->TransferData(ctx.get());
+          } catch (const std::exception& ex) {
+            LOG(ERROR) << absl::Substitute("Unhandled exception in source '$0' TransferData: $1",
+                                           source->name(), ex.what());
+          }
 
           // TransferData() is normally a significant amount of work: update "time now".
           now = std::chrono::steady_clock::now();

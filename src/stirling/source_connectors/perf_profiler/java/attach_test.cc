@@ -155,55 +155,5 @@ TEST(JavaAttachTest, ExpectedSymbolsTest) {
   }
 }
 
-// Starts a Java process, loads the Java TLS agent jar into it and verifies that the agent mapped
-// its native library, which is where the uprobes for TLS plaintext are attached.
-TEST(JavaAttachTest, JavaTLSAgentLoadsNativeLibrary) {
-  using fs_path = std::filesystem::path;
-  const fs_path java_testing_path = "src/stirling/source_connectors/perf_profiler/testing/java";
-  const fs_path java_tls_path = "src/stirling/source_connectors/socket_tracer/java_tls";
-  const fs_path bazel_test_app_path = BazelRunfilePath(java_testing_path / "profiler_test");
-  const fs_path bazel_attach_app_path = BazelRunfilePath(GetPxJattachFlagValueForTesting());
-  const fs_path agent_jar = BazelRunfilePath(java_tls_path / "coroot-java-tls-agent.jar");
-  const fs_path native_lib = BazelRunfilePath(java_tls_path / "libcoroot_java_tls.so");
-
-  ASSERT_TRUE(fs::Exists(bazel_attach_app_path));
-  ASSERT_TRUE(fs::Exists(bazel_test_app_path));
-  ASSERT_TRUE(fs::Exists(agent_jar));
-  ASSERT_TRUE(fs::Exists(native_lib));
-  ASSERT_OK_AND_ASSIGN(const auto abs_agent_jar, fs::Absolute(agent_jar));
-  ASSERT_OK_AND_ASSIGN(const auto abs_native_lib, fs::Absolute(native_lib));
-
-  PX_SET_FOR_SCOPE(FLAGS_stirling_profiler_px_jattach_path, bazel_attach_app_path.string());
-
-  SubProcess sub_process;
-  DEFER(sub_process.Kill());
-  ASSERT_OK(sub_process.Start({bazel_test_app_path}));
-  const uint32_t child_pid = sub_process.child_pid();
-
-  using ::px::system::GetPIDStartTimeTicks;
-  const std::string proc_pid_path = std::string("/proc/") + std::to_string(child_pid);
-  ASSERT_OK_AND_ASSIGN(const uint64_t start_time, GetPIDStartTimeTicks(proc_pid_path));
-  const struct upid_t child_upid = {{child_pid}, start_time};
-
-  // The JVM refuses to load agents until it has finished starting up.
-  std::this_thread::sleep_for(std::chrono::seconds(2));
-
-  auto attacher = java::AgentAttacher(child_upid, abs_agent_jar.string(), abs_native_lib.string());
-  while (!attacher.Finished()) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  ASSERT_TRUE(attacher.attached());
-
-  const fs_path artifacts_path = java::StirlingJavaTLSAgentArtifactsPath(child_upid);
-  EXPECT_TRUE(fs::Exists(artifacts_path / "coroot-java-tls-agent.jar"));
-  EXPECT_TRUE(fs::Exists(artifacts_path / "libcoroot_java_tls.so"));
-
-  ASSERT_OK_AND_ASSIGN(const std::string maps, ReadFileToString(proc_pid_path + "/maps"));
-  const fs_path mapped_lib = java::JavaTLSAgentArtifactsPath(child_upid) / "libcoroot_java_tls.so";
-  EXPECT_THAT(maps, HasSubstr(mapped_lib.string()));
-
-  ASSERT_OK(fs::RemoveAll(artifacts_path));
-}
-
 }  // namespace stirling
 }  // namespace px

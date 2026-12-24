@@ -21,6 +21,8 @@
 #include <sys/wait.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <utility>
@@ -77,11 +79,6 @@ std::filesystem::path JavaTLSAgentArtifactsPath(const struct upid_t& upid) {
   return std::filesystem::path("/tmp") / p;
 }
 
-std::filesystem::path StirlingJavaTLSAgentArtifactsPath(const struct upid_t& upid) {
-  const auto p = absl::Substitute(kJavaTLSSuffix, upid.pid, upid.start_time_ticks);
-  return ProcPidRootPath(upid.pid, "tmp", p);
-}
-
 bool AgentAttacher::Finished() {
   // Only the parent process should call this method.
   DCHECK_NE(child_pid_, 0);
@@ -111,6 +108,11 @@ void AgentAttacher::Launch(std::vector<std::string> args) {
   argv.push_back(nullptr);
 
   child_pid_ = fork();
+  if (child_pid_ < 0) {
+    LOG(ERROR) << "Could not fork to run px_jattach: " << std::strerror(errno);
+    finished_ = true;
+    return;
+  }
   if (child_pid_ != 0) {
     // Parent process: return immediately.
     return;
@@ -132,7 +134,7 @@ AgentAttacher::AgentAttacher(const struct upid_t& upid, const std::string& agent
                              const std::string& native_lib)
     : start_time_(std::chrono::steady_clock::now()) {
   std::vector<std::string> args;
-  args.push_back(kJavaTLSAgentArg);
+  args.push_back(kJavaTLSAgentMode);
   args.push_back(absl::Substitute("$0", upid.pid));
   args.push_back(absl::Substitute("$0", upid.start_time_ticks));
   args.push_back(agent_jar);

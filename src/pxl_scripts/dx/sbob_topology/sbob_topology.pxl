@@ -550,14 +550,20 @@ def edge_table(start_time: str, clickhouse_dsn: str, namespace: str):
 
 def bound_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
     df = _declared_raw(clickhouse_dsn, namespace)
-    df.sbob = px.script_reference(df.src_sbob, 'dx/fragment_detail', {
-        'start_time': start_time,
-        'clickhouse_dsn': clickhouse_dsn,
-        'fragment_name': df.src_sbob,
-        'frag_class': '',
-        'surface': '',
-        'status': '',
-    })
+    df.sbob = px.select(
+        df.src_sbob == '',
+        px.script_reference('', ''),
+        px.script_reference(df.src_sbob, 'dx/fragment_detail', {
+            'start_time': start_time,
+            'clickhouse_dsn': clickhouse_dsn,
+            'fragment_name': df.src_sbob,
+            'exact_match': 'true',
+            'frag_class': '',
+            'surface': '',
+            'status': '',
+            'entry_filter': '',
+        }),
+    )
     df.ns = px.script_reference(df.src_ns, 'dx/shadow_sbob', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,

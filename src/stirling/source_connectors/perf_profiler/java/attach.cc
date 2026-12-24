@@ -91,9 +91,9 @@ bool AgentAttacher::Finished() {
     const int terminated_pid = ::waitpid(child_pid_, &exit_status, WNOHANG);
 
     if (terminated_pid == child_pid_) {
-      const int rc = WEXITSTATUS(exit_status);
+      // A px_jattach that was ended by a signal, e.g. by a failed CHECK, has not attached.
       finished_ = true;
-      attached_ = rc == 0;
+      attached_ = WIFEXITED(exit_status) && WEXITSTATUS(exit_status) == 0;
     }
   }
   return finished_;

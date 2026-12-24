@@ -166,6 +166,8 @@ message TracepointInfoUpdate {
   px.statuspb.Status status = 3;
   // The ID of the agent sending the update.
   uuidpb.UUID agent_id = 4 [ (gogoproto.customname) = "AgentID" ];
+  // Total number of BPF perf ring buffer events lost by this tracepoint on the agent.
+  uint64 events_lost = 5;
 }
 
 message RemoveTracepointRequest {

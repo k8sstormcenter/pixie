@@ -236,6 +236,8 @@ Status DynamicBPFTraceConnector::InitImpl() {
   push_freq_mgr_.set_period(kPushPeriod);
 
   auto callback_fn = absl::bind_front(&DynamicBPFTraceConnector::HandleEvent, this);
+  bpftrace_->SetLostEventsCallback(
+      [this](uint64_t lost) { RecordPerfBufferEventsLost("dynamic_bpftrace", table_name_, lost); });
   output_fields_ = bpftrace_->OutputFields();
   PX_RETURN_IF_ERROR(CheckOutputFields(output_fields_, table_schema_->Get().elements()));
   PX_RETURN_IF_ERROR(bpftrace_->Deploy(callback_fn));

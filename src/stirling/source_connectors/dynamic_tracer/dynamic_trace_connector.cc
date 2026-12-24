@@ -65,6 +65,7 @@ void GenericHandleEvent(void* cb_cookie, void* data, int data_size) {
 void GenericHandleEventLoss(void* cb_cookie, uint64_t lost) {
   DCHECK_NE(cb_cookie, nullptr);
   VLOG(1) << absl::Substitute("Lost $0 events", lost);
+  static_cast<DynamicTraceConnector*>(cb_cookie)->RecordEventLoss(lost);
 }
 
 }  // namespace
@@ -434,6 +435,10 @@ Status FillColumn(StructDecoder* struct_decoder, std::vector<DecodedColumnValue>
 }
 
 }  // namespace
+
+void DynamicTraceConnector::RecordEventLoss(uint64_t lost) {
+  RecordPerfBufferEventsLost("dynamic_tracer", bcc_program_.perf_buffer_specs.front().name, lost);
+}
 
 Status DynamicTraceConnector::AppendRecord(const Struct& st, uint32_t asid, std::string_view buf,
                                            DataTable* data_table) {

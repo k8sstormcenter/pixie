@@ -43,6 +43,8 @@ struct TracepointInfo {
   statuspb::LifeCycleState expected_state = statuspb::UNKNOWN_STATE;
   statuspb::LifeCycleState current_state = statuspb::UNKNOWN_STATE;
   bool ever_running = false;
+  uint64_t events_lost = 0;
+  std::chrono::time_point<std::chrono::steady_clock> last_loss_published_at{};
   Status status = Status::OK();
   std::chrono::time_point<std::chrono::steady_clock> last_updated_at;
   std::optional<std::chrono::time_point<std::chrono::steady_clock>> expires_at;

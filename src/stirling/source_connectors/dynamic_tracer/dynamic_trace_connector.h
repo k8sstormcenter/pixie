@@ -45,6 +45,8 @@ class DynamicTraceConnector : public BCCSourceConnector {
   // Accepts a piece of data from the perf buffer.
   void AcceptDataEvents(std::string data) { data_items_.push_back(std::move(data)); }
 
+  void RecordEventLoss(uint64_t lost);
+
  protected:
   // TODO(oazizi): This constructor only works with a single table,
   //               since the ArrayView creation only works for a single schema.

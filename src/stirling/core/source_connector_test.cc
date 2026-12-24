@@ -20,6 +20,7 @@
 #include <memory>
 #include <vector>
 
+#include "src/common/metrics/metrics.h"
 #include "src/stirling/core/source_connector.h"
 
 namespace px {
@@ -105,6 +106,43 @@ TEST(SourceConnectorTest, DefersPushUntilTableReadyWithoutDroppingRecords) {
   connector.PushData(push_cb, ready_cb);
   EXPECT_EQ(pushed_row_counts, std::vector<size_t>{2U});
   EXPECT_EQ(dynamic_table.Occupancy(), 0U);
+}
+
+TEST(SourceConnectorTest, RecordPerfBufferEventsLostUpdatesAtomicAndMetric) {
+  TestOnlyResetMetricsRegistry();
+  TwoTableConnector connector;
+  EXPECT_EQ(connector.perf_buffer_events_lost(), 0U);
+
+  connector.RecordPerfBufferEventsLost("dynamic_bpftrace", "dentry_cache", 0);
+  EXPECT_EQ(connector.perf_buffer_events_lost(), 0U);
+
+  connector.RecordPerfBufferEventsLost("dynamic_bpftrace", "dentry_cache", 7);
+  connector.RecordPerfBufferEventsLost("dynamic_bpftrace", "dentry_cache", 3);
+  EXPECT_EQ(connector.perf_buffer_events_lost(), 10U);
+  EXPECT_EQ(connector.perf_buffer_events_lost_ptr()->load(std::memory_order_relaxed), 10U);
+
+  bool found = false;
+  for (const auto& family : GetMetricsRegistry().Collect()) {
+    if (family.name != "stirling_perf_buffer_events_lost_total") {
+      continue;
+    }
+    for (const auto& metric : family.metric) {
+      std::string connector_label;
+      std::string buffer_label;
+      for (const auto& label : metric.label) {
+        if (label.name == "connector") {
+          connector_label = label.value;
+        } else if (label.name == "buffer") {
+          buffer_label = label.value;
+        }
+      }
+      if (connector_label == "dynamic_bpftrace" && buffer_label == "dentry_cache") {
+        EXPECT_DOUBLE_EQ(metric.counter.value, 10.0);
+        found = true;
+      }
+    }
+  }
+  EXPECT_TRUE(found);
 }
 
 }  // namespace stirling

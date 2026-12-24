@@ -247,6 +247,7 @@ class StirlingImpl final : public Stirling {
     uint64_t installed_gen = 0;
     bool remove_requested = false;
     uint32_t pending_gen_ops = 0;
+    std::shared_ptr<std::atomic<uint64_t>> events_lost;
   };
 
   // Serializes dynamic trace connector compilation, AddSource, and RemoveSource across workers.
@@ -579,6 +580,7 @@ uint64_t StirlingImpl::InitTraceLifecycleLocked(
   lifecycle.gen = gen;
   lifecycle.remove_requested = false;
   lifecycle.pending_gen_ops = 0;
+  lifecycle.events_lost.reset();
 
   std::string source_connector =
       (program.tracepoints_size() > 0 && program.tracepoints(0).has_bpftrace()) ? "dynamic_bpftrace"
@@ -717,6 +719,8 @@ void StirlingImpl::DeployDynamicTraceConnector(
     UpdateDynamicTraceStatusForGen(trace_id, gen, err);
   });
 
+  std::shared_ptr<std::atomic<uint64_t>> events_lost_ptr = source->perf_buffer_events_lost_ptr();
+
   timer.Start();
   // Next, try adding the source (this actually tries to deploy BPF code).
   Status add_status = AddSource(std::move(source));
@@ -741,6 +745,7 @@ void StirlingImpl::DeployDynamicTraceConnector(
     if (it != dynamic_trace_lifecycle_.end()) {
       it->second.installed_gen = gen;
       if (it->second.gen == gen && !it->second.remove_requested) {
+        it->second.events_lost = std::move(events_lost_ptr);
         UpdateDynamicTraceStatusLocked(trace_id, publication);
       }
     }
@@ -872,8 +877,16 @@ StatusOr<stirlingpb::Publish> StirlingImpl::GetTracepointInfo(sole::uuid trace_i
     return error::NotFound("Tracepoint $0 not found.", trace_id.str());
   }
 
-  StatusOr<stirlingpb::Publish> s = iter->second;
-  return s;
+  if (!iter->second.ok()) {
+    return iter->second;
+  }
+
+  stirlingpb::Publish publish_pb = iter->second.ValueOrDie();
+  auto lc_it = dynamic_trace_lifecycle_.find(trace_id);
+  if (lc_it != dynamic_trace_lifecycle_.end() && lc_it->second.events_lost != nullptr) {
+    publish_pb.set_events_lost(lc_it->second.events_lost->load(std::memory_order_relaxed));
+  }
+  return publish_pb;
 }
 
 Status StirlingImpl::RemoveTracepoint(sole::uuid trace_id) {

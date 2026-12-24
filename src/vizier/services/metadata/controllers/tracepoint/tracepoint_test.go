@@ -753,7 +753,7 @@ func TestUpdateAgentTracepointStatus(t *testing.T) {
 		UpdateTracepointState(expectedTracepointState).
 		Return(nil)
 
-	err := tracepointMgr.UpdateAgentTracepointStatus(utils.ProtoFromUUID(tpID), utils.ProtoFromUUID(agentUUID1), statuspb.RUNNING_STATE, nil)
+	err := tracepointMgr.UpdateAgentTracepointStatus(utils.ProtoFromUUID(tpID), utils.ProtoFromUUID(agentUUID1), statuspb.RUNNING_STATE, nil, 0)
 	require.NoError(t, err)
 }
 
@@ -787,7 +787,42 @@ func TestUpdateAgentTracepointStatus_PreservesEverRunning(t *testing.T) {
 		}).
 		Return(nil)
 
-	err := tracepointMgr.UpdateAgentTracepointStatus(utils.ProtoFromUUID(tpID), utils.ProtoFromUUID(agentUUID), statuspb.FAILED_STATE, failStatus)
+	err := tracepointMgr.UpdateAgentTracepointStatus(utils.ProtoFromUUID(tpID), utils.ProtoFromUUID(agentUUID), statuspb.FAILED_STATE, failStatus, 0)
+	require.NoError(t, err)
+}
+
+func TestUpdateAgentTracepointStatus_PreservesEventsLost(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockAgtMgr := mock_agent.NewMockManager(ctrl)
+	mockTracepointStore := mock_tracepoint.NewMockStore(ctrl)
+
+	tracepointMgr := tracepoint.NewManager(mockTracepointStore, mockAgtMgr, 5*time.Second)
+	defer tracepointMgr.Close()
+
+	agentUUID := uuid.Must(uuid.NewV4())
+	tpID := uuid.Must(uuid.NewV4())
+	failStatus := &statuspb.Status{ErrCode: statuspb.INTERNAL, Msg: "boom"}
+
+	mockTracepointStore.
+		EXPECT().
+		GetTracepointStates(tpID).
+		Return([]*storepb.AgentTracepointStatus{
+			{ID: utils.ProtoFromUUID(tpID), AgentID: utils.ProtoFromUUID(agentUUID), State: statuspb.RUNNING_STATE, EverRunning: true, EventsLost: 42},
+		}, nil)
+	mockTracepointStore.
+		EXPECT().
+		UpdateTracepointState(&storepb.AgentTracepointStatus{
+			ID:          utils.ProtoFromUUID(tpID),
+			AgentID:     utils.ProtoFromUUID(agentUUID),
+			State:       statuspb.FAILED_STATE,
+			Status:      failStatus,
+			EverRunning: true,
+			EventsLost:  42,
+		}).
+		Return(nil)
+
+	err := tracepointMgr.UpdateAgentTracepointStatus(utils.ProtoFromUUID(tpID), utils.ProtoFromUUID(agentUUID), statuspb.FAILED_STATE, failStatus, 0)
 	require.NoError(t, err)
 }
 
@@ -821,7 +856,7 @@ func TestUpdateAgentTracepointStatus_NeverRunningStaysFalse(t *testing.T) {
 		}).
 		Return(nil)
 
-	err := tracepointMgr.UpdateAgentTracepointStatus(utils.ProtoFromUUID(tpID), utils.ProtoFromUUID(agentUUID), statuspb.FAILED_STATE, failStatus)
+	err := tracepointMgr.UpdateAgentTracepointStatus(utils.ProtoFromUUID(tpID), utils.ProtoFromUUID(agentUUID), statuspb.FAILED_STATE, failStatus, 0)
 	require.NoError(t, err)
 }
 
@@ -852,7 +887,7 @@ func TestUpdateAgentTracepointStatus_Terminated(t *testing.T) {
 		DeleteTracepoint(tpID).
 		Return(nil)
 
-	err := tracepointMgr.UpdateAgentTracepointStatus(utils.ProtoFromUUID(tpID), utils.ProtoFromUUID(agentUUID2), statuspb.TERMINATED_STATE, nil)
+	err := tracepointMgr.UpdateAgentTracepointStatus(utils.ProtoFromUUID(tpID), utils.ProtoFromUUID(agentUUID2), statuspb.TERMINATED_STATE, nil, 0)
 	require.NoError(t, err)
 }
 

@@ -18,17 +18,12 @@
 import px
 
 
-def _latest(df):
-    last = df.groupby('shadow_id').agg(updated_at=('updated_at', px.max))
-    return df.merge(last, how='inner', left_on=['shadow_id', 'updated_at'],
-                    right_on=['shadow_id', 'updated_at'], suffixes=['', '_l'])
-
-
 def traces(start_time: str, clickhouse_dsn: str, container: str):
-    df = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
-    df = _latest(df)
+    df = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time,
+                      select=['shadow_id', 't0', 'last_epoch', 'closed_at', 'close_reason',
+                              'rogue_state', 'pod', 'container', 'profile_name', 'workload_kind',
+                              'hostname'])
     df = df[px.contains(df.container, container)]
-    df = df.drop(['event_time'])
     df.opened = px.int64_to_time(df.t0)
     df.last_epoch_at = px.int64_to_time(df.last_epoch)
     df.state = px.select(df.closed_at > 0, df.close_reason, df.rogue_state)
@@ -44,10 +39,13 @@ def traces(start_time: str, clickhouse_dsn: str, container: str):
 
 
 def _activity(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    df = px.DataFrame('dx_shadow__activity', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
-    df = df[px.contains(df.shadow_id, shadow_id)]
-    t = _latest(px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn,
-                             start_time=start_time))
+    df = px.DataFrame('dx_shadow__activity', clickhouse_dsn=clickhouse_dsn, start_time=start_time,
+                      select=['shadow_id', 'epoch_start', 'surface', 'key', 'key_hash', 'n',
+                              'bytes', 'first_ts', 'last_ts'])
+    df = df[(shadow_id == '') or (df.shadow_id == shadow_id)]
+    t = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time,
+                     select=['shadow_id', 'pod', 'container'])
+    t = t[(shadow_id == '') or (t.shadow_id == shadow_id)]
     t = t[px.contains(t.container, container)]
     t = t[['shadow_id', 'pod', 'container']]
     return df.merge(t, how='inner', left_on=['shadow_id'], right_on=['shadow_id'],
@@ -126,9 +124,9 @@ def keys(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str, l
 
 
 def reconciliation(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    df = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
-    df = _latest(df)
-    df = df[px.contains(df.shadow_id, shadow_id)]
+    df = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time,
+                      select=['shadow_id', 'container', 'surfaces'])
+    df = df[(shadow_id != '') and (df.shadow_id == shadow_id)]
     df = df[px.contains(df.container, container)]
     r = px.pluck(df.surfaces, 'reconciliation')
     df.profile = px.pluck(r, 'profile_name')
@@ -153,9 +151,9 @@ def reconciliation(start_time: str, clickhouse_dsn: str, shadow_id: str, contain
 
 
 def processes(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    df = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
-    df = _latest(df)
-    df = df[px.contains(df.shadow_id, shadow_id)]
+    df = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time,
+                      select=['shadow_id', 'container', 'surfaces'])
+    df = df[(shadow_id != '') and (df.shadow_id == shadow_id)]
     df = df[px.contains(df.container, container)]
     r = px.pluck(df.surfaces, 'reconciliation')
     df.processes = px.pluck(r, 'processes')
@@ -163,13 +161,16 @@ def processes(start_time: str, clickhouse_dsn: str, shadow_id: str, container: s
 
 
 def forest(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    t = _latest(px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn,
-                             start_time=start_time))
-    t = t[px.contains(t.shadow_id, shadow_id)]
+    t = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time,
+                     select=['shadow_id', 'pod', 'hostname', 'container'])
+    t = t[(shadow_id != '') and (t.shadow_id == shadow_id)]
     t = t[px.contains(t.container, container)]
     t = t[['shadow_id', 'pod', 'hostname']]
-    f = px.DataFrame('dx_forest__process', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
-    f = f[px.contains(f.container, container)]
+    f = px.DataFrame('dx_forest__process', clickhouse_dsn=clickhouse_dsn, start_time=start_time,
+                     select=['started_at', 'exit_ns', 'pid', 'ppid', 'comm', 'pcomm', 'file',
+                             'execs', 'attribution', 'depth', 'boundary', 'exit_code', 'upid',
+                             'pupid', 'container', 'pod', 'hostname'])
+    f = f[(shadow_id != '') and px.contains(f.container, container)]
     f = f.merge(t, how='inner', left_on=['pod', 'hostname'], right_on=['pod', 'hostname'], suffixes=['', '_t'])
     f.exited = px.select(f.exit_ns > 0, px.int64_to_time(f.exit_ns), px.int64_to_time(f.exit_ns * 0))
     return f[['started_at', 'exited', 'pid', 'ppid', 'comm', 'pcomm', 'file', 'execs', 'attribution', 'depth',
@@ -178,7 +179,7 @@ def forest(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str)
 
 def _rows(start_time: str, clickhouse_dsn: str, view: str, shadow_id: str):
     df = px.DataFrame(view, clickhouse_dsn=clickhouse_dsn, start_time=start_time)
-    df = df[df.shadow_id == shadow_id]
+    df = df[(shadow_id != '') and (df.shadow_id == shadow_id)]
     # A busy trace holds thousands of rows of one surface in half an hour; the table shows the
     # first thousand of the window. Narrow the window to see the rest.
     df = df.head(1000)
@@ -256,9 +257,9 @@ def freshness(start_time: str, clickhouse_dsn: str):
     # Deliberately ignores start_time. Freshness is a property of the store, not
     # of the picker: asked over the picker's window this returned an empty table
     # whenever the window held nothing, which is the exact reading it exists to
-    # rule out. The lookback is the retention period, so an empty result here
-    # means the store holds nothing at all rather than nothing recently.
-    df = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time='-720h')
+    # rule out.
+    df = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time='-720h',
+                      select=['shadow_id', 'updated_at'])
     df.one = 1
     agg = df.groupby(['one']).agg(newest=('updated_at', px.max), traces=('shadow_id', px.count))
     agg.age_seconds = (px.now() - agg.newest) / 1000000000
@@ -293,7 +294,7 @@ def _nsswitch(start_time: str, clickhouse_dsn: str):
 
 def nsswitch(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
     df = _nsswitch(start_time, clickhouse_dsn)
-    df = df[df.shadow_id == shadow_id]
+    df = df[(shadow_id != '') and (df.shadow_id == shadow_id)]
     df = df[px.contains(df.container, container)]
     return df[['when', 'changed_ns', 'comm', 'pid', 'cgroup',
                'mnt_new', 'net_new', 'pid_new', 'uts_new', 'ipc_new', 'cgroupns_new',
@@ -323,9 +324,9 @@ def ns_switches(start_time: str, clickhouse_dsn: str, container: str):
 
 
 def _trace_pod(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    t = _latest(px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn,
-                             start_time=start_time))
-    t = t[px.contains(t.shadow_id, shadow_id)]
+    t = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time,
+                     select=['shadow_id', 'pod', 'hostname', 'container'])
+    t = t[(shadow_id != '') and (t.shadow_id == shadow_id)]
     t = t[px.contains(t.container, container)]
     t = t.groupby(['pod']).agg(n=('pod', px.count))
     t.pod_name = px.pluck_array(px.split(t.pod, '/'), 1)

@@ -61,7 +61,8 @@ class Deflater {
 
   ~Deflater() { deflateEnd(&zs_); }
 
-  std::string Deflate(std::string_view in) {
+  // Deflates a piece of the stream, and ends the stream with it if asked to.
+  std::string Deflate(std::string_view in, int flush = Z_SYNC_FLUSH) {
     zs_.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data()));
     zs_.avail_in = in.size();
 
@@ -70,7 +71,7 @@ class Deflater {
     do {
       zs_.next_out = reinterpret_cast<Bytef*>(block);
       zs_.avail_out = sizeof(block);
-      deflate(&zs_, Z_SYNC_FLUSH);
+      deflate(&zs_, flush);
       out.append(block, sizeof(block) - zs_.avail_out);
     } while (zs_.avail_out == 0);
     return out;
@@ -213,6 +214,47 @@ TEST(StreamInflaterTest, InflatesAZlibStreamWithADictionary) {
 
   StreamInflater without_dictionary(StreamInflater::Format::kZlib);
   EXPECT_NOT_OK(without_dictionary.Inflate(first, kNoLimit, kNoLimit, &out));
+}
+
+TEST(StreamInflaterTest, AStreamInTheZlibFormatEnds) {
+  Deflater deflater(MAX_WBITS);
+  const std::string deflated = deflater.Deflate("Hello", Z_FINISH);
+
+  StreamInflater inflater(StreamInflater::Format::kZlib);
+  std::string out;
+  EXPECT_OK_AND_EQ(inflater.Inflate(deflated, kNoLimit, kNoLimit, &out), 5U);
+  EXPECT_TRUE(inflater.ended());
+  EXPECT_NOT_OK(inflater.Inflate(deflated, kNoLimit, kNoLimit, &out));
+
+  inflater.Reset();
+  EXPECT_FALSE(inflater.ended());
+  EXPECT_OK_AND_EQ(inflater.Inflate(deflated, kNoLimit, kNoLimit, &out), 5U);
+  EXPECT_EQ(out, "HelloHello");
+}
+
+TEST(StreamInflaterTest, AStreamThatIsFlushedDoesNotEnd) {
+  Deflater deflater(MAX_WBITS);
+  const std::string deflated = deflater.Deflate("Hello");
+
+  StreamInflater inflater(StreamInflater::Format::kZlib);
+  std::string out;
+  EXPECT_OK_AND_EQ(inflater.Inflate(deflated, kNoLimit, kNoLimit, &out), 5U);
+  EXPECT_FALSE(inflater.ended());
+}
+
+TEST(StreamInflaterTest, InflatesAStreamInTheGzipFormat) {
+  // To zlib, 16 more than the number of window bits stands for the gzip format.
+  Deflater deflater(MAX_WBITS + 16);
+  const std::string deflated = deflater.Deflate("Hello", Z_FINISH);
+
+  StreamInflater inflater(StreamInflater::Format::kGzip);
+  std::string out;
+  EXPECT_OK_AND_EQ(inflater.Inflate(deflated, kNoLimit, kNoLimit, &out), 5U);
+  EXPECT_EQ(out, "Hello");
+  EXPECT_TRUE(inflater.ended());
+
+  StreamInflater zlib_inflater(StreamInflater::Format::kZlib);
+  EXPECT_NOT_OK(zlib_inflater.Inflate(deflated, kNoLimit, kNoLimit, &out));
 }
 
 }  // namespace zlib

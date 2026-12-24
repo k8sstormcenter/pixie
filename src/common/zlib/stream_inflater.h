@@ -40,6 +40,8 @@ class StreamInflater : public NotCopyMoveable {
     kRaw,
     // A deflate stream in the zlib format (RFC 1950).
     kZlib,
+    // A deflate stream in the gzip format (RFC 1952).
+    kGzip,
   };
 
   /**
@@ -64,6 +66,12 @@ class StreamInflater : public NotCopyMoveable {
   StatusOr<size_t> Inflate(std::string_view in, size_t max_size, size_t room, std::string* out);
 
   /**
+   * Whether the stream came to its end. A stream in the zlib or in the gzip format says where it
+   * ends, and no piece is inflated after that until Reset() is called. A raw stream has no end.
+   */
+  bool ended() const { return ended_; }
+
+  /**
    * Starts a new stream.
    */
   void Reset();
@@ -76,6 +84,7 @@ class StreamInflater : public NotCopyMoveable {
   std::unique_ptr<z_stream_s> stream_;
   // Whether the next piece can be inflated.
   bool ok_ = false;
+  bool ended_ = false;
 };
 
 }  // namespace zlib

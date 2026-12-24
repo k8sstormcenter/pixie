@@ -30,18 +30,33 @@ namespace {
 // The size of the pieces in which the result is taken out of zlib.
 constexpr size_t kBlockSize = 16384;
 
+// How zlib is told the format of a stream: a negative number of window bits stands for a raw
+// stream, and 16 more than the number for a stream in the gzip format.
+int WindowBits(StreamInflater::Format format) {
+  switch (format) {
+    case StreamInflater::Format::kRaw:
+      return -MAX_WBITS;
+    case StreamInflater::Format::kGzip:
+      return MAX_WBITS + 16;
+    case StreamInflater::Format::kZlib:
+      break;
+  }
+  return MAX_WBITS;
+}
+
 }  // namespace
 
 StreamInflater::StreamInflater(Format format, std::string_view dictionary)
     : format_(format), dictionary_(dictionary), stream_(std::make_unique<z_stream_s>()) {
-  // To zlib, a negative number of window bits stands for a raw stream.
-  const int window_bits = format_ == Format::kRaw ? -MAX_WBITS : MAX_WBITS;
-  ok_ = inflateInit2(stream_.get(), window_bits) == Z_OK;
+  ok_ = inflateInit2(stream_.get(), WindowBits(format_)) == Z_OK;
 }
 
 StreamInflater::~StreamInflater() { inflateEnd(stream_.get()); }
 
-void StreamInflater::Reset() { ok_ = inflateReset(stream_.get()) == Z_OK; }
+void StreamInflater::Reset() {
+  ok_ = inflateReset(stream_.get()) == Z_OK;
+  ended_ = false;
+}
 
 Status StreamInflater::Fail(std::string_view reason) {
   ok_ = false;
@@ -90,7 +105,12 @@ StatusOr<size_t> StreamInflater::Inflate(std::string_view in, size_t max_size, s
     if (ret == Z_STREAM_END) {
       // A raw stream can go on after a block that is marked as its last one, with the window
       // that it had (RFC 7692, section 7.2.3.4).
-      if (format_ != Format::kRaw || inflateResetKeep(zs) != Z_OK) {
+      if (format_ != Format::kRaw) {
+        ended_ = true;
+        ok_ = false;
+        break;
+      }
+      if (inflateResetKeep(zs) != Z_OK) {
         ok_ = false;
         break;
       }

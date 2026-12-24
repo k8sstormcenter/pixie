@@ -113,6 +113,16 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, TFrameType* fr
                       TStateType* state = nullptr);
 
 /**
+ * Tells a protocol that bytes of a stream were lost, so that the bytes that come next do not
+ * continue the bytes that came before. A protocol whose state depends on the bytes that came
+ * before overloads this for its state, in the namespace and in the header of that state.
+ *
+ * @param type Whether the stream carries requests or responses.
+ * @param state The state of the protocol for the connection.
+ */
+inline void HandleStreamGap(message_type_t /*type*/, void* /*state*/) {}
+
+/**
  * Returns the stream ID of the given frame.
  *
  * @tparam TFrameType Type of frame to parse.

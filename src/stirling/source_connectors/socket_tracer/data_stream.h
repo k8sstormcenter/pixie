@@ -305,6 +305,10 @@ class DataStream : NotCopyMoveable {
   // Raw data events from BPF.
   protocols::DataStreamBuffer data_buffer_;
 
+  // The position in the stream at which the parser stopped, and at which it goes on if no bytes
+  // are dropped in the meantime.
+  size_t next_parse_pos_ = 0;
+
   // Vector of parsed HTTP/MySQL messages.
   // Once parsed, the raw data events should be discarded.
   // std::variant adds 8 bytes of overhead (to 80->88 for deque)

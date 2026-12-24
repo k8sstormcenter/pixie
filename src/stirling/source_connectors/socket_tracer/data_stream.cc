@@ -113,9 +113,19 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
   while (keep_processing && !data_buffer_.empty()) {
     size_t contiguous_bytes = data_buffer_.Head().size();
 
+    // The parser stopped at next_parse_pos_. If the data no longer starts there, then bytes were
+    // dropped in between, whatever the reason was.
+    const size_t parse_pos = data_buffer_.position();
+    if (parse_pos != next_parse_pos_) {
+      // Not qualified, so that the overload of the protocol is found.
+      using protocols::HandleStreamGap;
+      HandleStreamGap(type, state);
+    }
+
     // Now parse the raw data.
     parse_result =
         protocols::ParseFrames(type, &data_buffer_, &typed_messages, IsSyncRequired(), state);
+    next_parse_pos_ = parse_pos + parse_result.end_position;
     if (std::string reason = protocols::TakeParserBreakerReason(); !reason.empty()) {
       breaker_reason_ = std::move(reason);
     }

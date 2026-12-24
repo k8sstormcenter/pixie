@@ -53,6 +53,7 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/grpc.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
 #include "src/stirling/utils/linux_headers.h"
+#include "src/stirling/utils/monitor.h"
 #include "src/stirling/utils/proc_path_tools.h"
 
 // 50 X less often than the normal sampling frequency. Based on the conn_stats_table.h's
@@ -528,50 +529,127 @@ std::vector<bpf_tools::PerfBufferSpec> SocketTraceConnector::InitPerfBufferSpecs
   return specs;
 }
 
-Status SocketTraceConnector::InitBPF() {
-  // set BPF loop limit and chunk limit based on kernel version
-  auto kernel = system::GetCachedKernelVersion();
-  auto loop_limit_is_default =
-      gflags::GetCommandLineFlagInfoOrDie("stirling_bpf_loop_limit").is_default;
-  auto chunk_limit_is_default =
-      gflags::GetCommandLineFlagInfoOrDie("stirling_bpf_chunk_limit").is_default;
-
-  // Do not automatically raise loop and chunk limits for non-default values.
-  if (loop_limit_is_default && chunk_limit_is_default &&
-      (kernel.version > 5 || (kernel.version == 5 && kernel.major_rev >= 1))) {
-    // Kernels >= 5.1 have higher BPF instruction limits (1 million for verifier).
-    // This enables a 21x increase to our loop and chunk limits
-    FLAGS_stirling_bpf_loop_limit = 882;
-    FLAGS_stirling_bpf_chunk_limit = 84;
-    LOG(INFO) << absl::Substitute(
-        "Kernel version greater than V5.1 detected ($0), raised loop limit to $1 and chunk limit "
-        "to $2",
-        kernel.ToString(), FLAGS_stirling_bpf_loop_limit, FLAGS_stirling_bpf_chunk_limit);
+std::vector<BPFLoopLimitTier> SocketTraceConnector::SelectBPFLoopLimitTiers(
+    const system::KernelVersion& kernel, bool loop_limit_is_default, bool chunk_limit_is_default,
+    uint32_t current_loop_limit, uint32_t current_chunk_limit) {
+  // Do not automatically override loop and chunk limits when either flag is explicitly set.
+  if (!loop_limit_is_default || !chunk_limit_is_default) {
+    return {{current_loop_limit, current_chunk_limit}};
   }
-  // PROTOCOL_LIST: Requires update on new protocols.
-  std::vector<std::string> defines = {
-      absl::StrCat("-DENABLE_TLS_DEBUG_SOURCES=", FLAGS_stirling_debug_tls_sources),
-      absl::StrCat("-DENABLE_HTTP_TRACING=", protocol_transfer_specs_[kProtocolHTTP].enabled),
-      absl::StrCat("-DENABLE_CQL_TRACING=", protocol_transfer_specs_[kProtocolCQL].enabled),
-      absl::StrCat("-DENABLE_MUX_TRACING=", protocol_transfer_specs_[kProtocolMux].enabled),
-      absl::StrCat("-DENABLE_PGSQL_TRACING=", protocol_transfer_specs_[kProtocolPGSQL].enabled),
-      absl::StrCat("-DENABLE_MYSQL_TRACING=", protocol_transfer_specs_[kProtocolMySQL].enabled),
-      absl::StrCat("-DENABLE_KAFKA_TRACING=", protocol_transfer_specs_[kProtocolKafka].enabled),
-      absl::StrCat("-DENABLE_DNS_TRACING=", protocol_transfer_specs_[kProtocolDNS].enabled),
-      absl::StrCat("-DENABLE_REDIS_TRACING=", protocol_transfer_specs_[kProtocolRedis].enabled),
-      absl::StrCat("-DENABLE_NATS_TRACING=", protocol_transfer_specs_[kProtocolNATS].enabled),
-      absl::StrCat("-DENABLE_AMQP_TRACING=", protocol_transfer_specs_[kProtocolAMQP].enabled),
-      absl::StrCat("-DENABLE_MONGO_TRACING=", protocol_transfer_specs_[kProtocolMongo].enabled),
-      absl::StrCat("-DENABLE_TLS_TRACING=", protocol_transfer_specs_[kProtocolTLS].enabled),
-      absl::StrCat("-DBPF_LOOP_LIMIT=", FLAGS_stirling_bpf_loop_limit),
-      absl::StrCat("-DBPF_CHUNK_LIMIT=", FLAGS_stirling_bpf_chunk_limit),
-  };
-  PX_RETURN_IF_ERROR(bcc_->InitBPFProgram(socket_trace_bcc_script, defines));
+  if (kernel.version < 5 || (kernel.version == 5 && kernel.major_rev < 1)) {
+    return {{current_loop_limit, current_chunk_limit}};
+  }
+  if (kernel.version == 5 || (kernel.version == 6 && kernel.major_rev < 10)) {
+    // Kernels 5.1 through 6.9 support higher BPF verifier limits, allowing up to 882/84
+    // with automatic step-down fallback if loading fails.
+    return {{882, 84}, {100, 10}, {41, 12}};
+  }
+  if (kernel.version == 6 && kernel.major_rev < 16) {
+    // Kernels 6.10 through 6.15 have tighter verifier complexity ceilings (~110/11); start
+    // at 100/10 to avoid a slow failing compile at 882/84 while preserving full TLS record
+    // byte scanning (BPF_LOOP_LIMIT > 41), with fallback to 41/12.
+    return {{100, 10}, {41, 12}};
+  }
+  // Kernels 6.16+ (including 7.x) enforce a verifier ceiling around 41 (360 KiB at 41/12).
+  return {{41, 12}};
+}
 
+void SocketTraceConnector::RecordBPFLoopLimitStatus(const system::KernelVersion& kernel,
+                                                    const std::vector<BPFLoopLimitTier>& tiers,
+                                                    size_t selected_index,
+                                                    bool loop_limit_is_default,
+                                                    bool chunk_limit_is_default) {
+  if (selected_index >= tiers.size()) {
+    return;
+  }
+  const auto& tier = tiers[selected_index];
+  const bool is_modern_kernel =
+      kernel.version > 5 || (kernel.version == 5 && kernel.major_rev >= 1);
+  if (selected_index > 0) {
+    StirlingMonitor::GetInstance()->AppendSourceStatusRecord(
+        std::string(kName), Status::OK(),
+        absl::Substitute(
+            "INFO: BPF loop/chunk limits stepped down from $0/$1 to $2/$3 on kernel $4",
+            tiers.front().loop_limit, tiers.front().chunk_limit, tier.loop_limit, tier.chunk_limit,
+            kernel.ToString()));
+  } else if (loop_limit_is_default && chunk_limit_is_default && is_modern_kernel &&
+             tier.loop_limit < 882) {
+    StirlingMonitor::GetInstance()->AppendSourceStatusRecord(
+        std::string(kName), Status::OK(),
+        absl::Substitute(
+            "INFO: BPF loop/chunk limits configured to $0/$1 on kernel $2 (max 882/84)",
+            tier.loop_limit, tier.chunk_limit, kernel.ToString()));
+  }
+}
+
+Status SocketTraceConnector::InitBPF() {
+  // Select BPF loop limit and chunk limit tiers based on kernel version.
+  const auto kernel = system::GetCachedKernelVersion();
+  const bool loop_limit_is_default =
+      gflags::GetCommandLineFlagInfoOrDie("stirling_bpf_loop_limit").is_default;
+  const bool chunk_limit_is_default =
+      gflags::GetCommandLineFlagInfoOrDie("stirling_bpf_chunk_limit").is_default;
+  const auto tiers =
+      SelectBPFLoopLimitTiers(kernel, loop_limit_is_default, chunk_limit_is_default,
+                              FLAGS_stirling_bpf_loop_limit, FLAGS_stirling_bpf_chunk_limit);
   const auto kprobe_specs = InitKProbeSpecs();
-  PX_RETURN_IF_ERROR(bcc_->AttachKProbes(ToArrayView(kprobe_specs)));
-  LOG(INFO) << absl::Substitute("Number of kprobes deployed = $0", kprobe_specs.size());
-  LOG(INFO) << "Probes successfully deployed.";
+
+  for (size_t i = 0; i < tiers.size(); ++i) {
+    const auto& tier = tiers[i];
+    if (loop_limit_is_default && chunk_limit_is_default) {
+      FLAGS_stirling_bpf_loop_limit = tier.loop_limit;
+      FLAGS_stirling_bpf_chunk_limit = tier.chunk_limit;
+    }
+
+    // PROTOCOL_LIST: Requires update on new protocols.
+    std::vector<std::string> defines = {
+        absl::StrCat("-DENABLE_TLS_DEBUG_SOURCES=", FLAGS_stirling_debug_tls_sources),
+        absl::StrCat("-DENABLE_HTTP_TRACING=", protocol_transfer_specs_[kProtocolHTTP].enabled),
+        absl::StrCat("-DENABLE_CQL_TRACING=", protocol_transfer_specs_[kProtocolCQL].enabled),
+        absl::StrCat("-DENABLE_MUX_TRACING=", protocol_transfer_specs_[kProtocolMux].enabled),
+        absl::StrCat("-DENABLE_PGSQL_TRACING=", protocol_transfer_specs_[kProtocolPGSQL].enabled),
+        absl::StrCat("-DENABLE_MYSQL_TRACING=", protocol_transfer_specs_[kProtocolMySQL].enabled),
+        absl::StrCat("-DENABLE_KAFKA_TRACING=", protocol_transfer_specs_[kProtocolKafka].enabled),
+        absl::StrCat("-DENABLE_DNS_TRACING=", protocol_transfer_specs_[kProtocolDNS].enabled),
+        absl::StrCat("-DENABLE_REDIS_TRACING=", protocol_transfer_specs_[kProtocolRedis].enabled),
+        absl::StrCat("-DENABLE_NATS_TRACING=", protocol_transfer_specs_[kProtocolNATS].enabled),
+        absl::StrCat("-DENABLE_AMQP_TRACING=", protocol_transfer_specs_[kProtocolAMQP].enabled),
+        absl::StrCat("-DENABLE_MONGO_TRACING=", protocol_transfer_specs_[kProtocolMongo].enabled),
+        absl::StrCat("-DENABLE_TLS_TRACING=", protocol_transfer_specs_[kProtocolTLS].enabled),
+        absl::StrCat("-DBPF_LOOP_LIMIT=", tier.loop_limit),
+        absl::StrCat("-DBPF_CHUNK_LIMIT=", tier.chunk_limit),
+    };
+
+    Status s = bcc_->InitBPFProgram(socket_trace_bcc_script, defines);
+    if (s.ok()) {
+      s = bcc_->AttachKProbes(ToArrayView(kprobe_specs));
+    }
+    if (s.ok()) {
+      LOG(INFO) << absl::Substitute(
+          "Kernel version $0: deployed $1 kprobes with loop_limit=$2 chunk_limit=$3",
+          kernel.ToString(), kprobe_specs.size(), tier.loop_limit, tier.chunk_limit);
+      LOG(INFO) << "Probes successfully deployed.";
+      BuildGauge("stirling_socket_tracer_bpf_loop_limit",
+                 "Active BPF_LOOP_LIMIT configured for SocketTraceConnector")
+          .Set(tier.loop_limit);
+      BuildGauge("stirling_socket_tracer_bpf_chunk_limit",
+                 "Active BPF_CHUNK_LIMIT configured for SocketTraceConnector")
+          .Set(tier.chunk_limit);
+      RecordBPFLoopLimitStatus(kernel, tiers, i, loop_limit_is_default, chunk_limit_is_default);
+      break;
+    }
+
+    if (i + 1 < tiers.size()) {
+      LOG(WARNING) << absl::Substitute(
+          "SocketTraceConnector BPF load failed at loop_limit=$0 chunk_limit=$1 ($2); "
+          "stepping down to $3/$4",
+          tier.loop_limit, tier.chunk_limit, s.msg(), tiers[i + 1].loop_limit,
+          tiers[i + 1].chunk_limit);
+      bcc_->Reset();
+      continue;
+    }
+    return s;
+  }
 
   const auto perf_buffer_specs = InitPerfBufferSpecs();
   PX_RETURN_IF_ERROR(bcc_->OpenPerfBuffers(ToArrayView(perf_buffer_specs)));

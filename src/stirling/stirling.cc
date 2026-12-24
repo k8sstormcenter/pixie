@@ -37,6 +37,7 @@
 
 #include "src/common/base/base.h"
 #include "src/common/json/json.h"
+#include "src/common/metrics/metrics.h"
 #include "src/common/perf/elapsed_timer.h"
 #include "src/stirling/utils/run_core_stats.h"
 #include "src/stirling/utils/system_info.h"
@@ -470,6 +471,18 @@ Status StirlingImpl::Init() {
 
     Status s = AddSource(std::move(source_ptr));
     monitor_.AppendSourceStatusRecord(name, s, "Init");
+    BuildGaugeFamily(
+        "stirling_source_connector_status",
+        "Initialization status of each Stirling source connector (1 = active, 0 = failed)")
+        .Add({{"connector", std::string(name)}})
+        .Set(s.ok() ? 1.0 : 0.0);
+    auto& init_failures =
+        BuildCounterFamily("stirling_source_connector_init_failures_total",
+                           "Total number of Stirling source connector initialization failures")
+            .Add({{"connector", std::string(name)}});
+    if (!s.ok()) {
+      init_failures.Increment(1.0);
+    }
 
     LOG_IF(WARNING, !s.ok()) << absl::Substitute(
         "Source Connector (registry name=$0) not instantiated, error: $1", name, s.ToString());

@@ -1,0 +1,81 @@
+diff --git a/src/bpftrace.cpp b/src/bpftrace.cpp
+--- a/src/bpftrace.cpp
++++ b/src/bpftrace.cpp
+@@ -1,5 +1,6 @@
+ #include <arpa/inet.h>
+ #include <cassert>
++#include <cerrno>
+ #include <cstdio>
+ #include <cstring>
+ #include <ctime>
+@@ -1423,7 +1424,7 @@
+     value_size *= nvalues;
+     auto value = std::vector<uint8_t>(value_size);
+     int err = bpf_lookup_elem(map.mapfd_, key.data(), value.data());
+-    if (err == -1)
++    if (err == -ENOENT || err == -1)
+     {
+       // key was removed by the eBPF program during bpf_get_next_key() and bpf_lookup_elem(),
+       // let's skip this key
+@@ -1522,9 +1523,15 @@
+   for (auto &key : keys)
+   {
+     int err = bpf_delete_elem(map.mapfd_, key.data());
++    if (err == -ENOENT || (err == -1 && errno == ENOENT))
++    {
++      // Key is already absent (e.g., deleted concurrently or yielded twice
++      // during bpf_get_next_key traversal under concurrent updates).
++      continue;
++    }
+     if (err)
+     {
+-      LOG(ERROR) << "failed to look up elem: " << err;
++      LOG(ERROR) << "failed to delete elem: " << err;
+       return -1;
+     }
+   }
+@@ -1567,10 +1574,15 @@
+   for (auto &key : keys)
+   {
+     int err = bpf_update_elem(map.mapfd_, key.data(), zero.data(), BPF_EXIST);
+-
++    if (err == -ENOENT || (err == -1 && errno == ENOENT))
++    {
++      // Key is already absent (e.g., deleted concurrently or yielded twice
++      // during bpf_get_next_key traversal under concurrent updates).
++      continue;
++    }
+     if (err)
+     {
+-      LOG(ERROR) << "failed to look up elem: " << err;
++      LOG(ERROR) << "failed to zero elem: " << err;
+       return -1;
+     }
+   }
+@@ -1607,7 +1619,7 @@
+     value_size *= nvalues;
+     auto value = std::vector<uint8_t>(value_size);
+     int err = bpf_lookup_elem(map.mapfd_, key.data(), value.data());
+-    if (err == -1)
++    if (err == -ENOENT || err == -1)
+     {
+       // key was removed by the eBPF program during bpf_get_next_key() and bpf_lookup_elem(),
+       // let's skip this key
+@@ -1693,7 +1705,7 @@
+     int value_size = map.type_.GetSize() * nvalues;
+     auto value = std::vector<uint8_t>(value_size);
+     int err = bpf_lookup_elem(map.mapfd_, key.data(), value.data());
+-    if (err == -1)
++    if (err == -ENOENT || err == -1)
+     {
+       // key was removed by the eBPF program during bpf_get_next_key() and bpf_lookup_elem(),
+       // let's skip this key
+@@ -1772,7 +1784,7 @@
+     int value_size = map.type_.GetSize() * nvalues;
+     auto value = std::vector<uint8_t>(value_size);
+     int err = bpf_lookup_elem(map.mapfd_, key.data(), value.data());
+-    if (err == -1)
++    if (err == -ENOENT || err == -1)
+     {
+       // key was removed by the eBPF program during bpf_get_next_key() and bpf_lookup_elem(),
+       // let's skip this key

@@ -17,59 +17,112 @@
 ''' Kubernetes API Traffic
 
 This script shows the requests served by the Kubernetes API server and the kubelets.
+When server-side capture (trace_role == 2) is absent for a component (such as a managed
+control plane running off-cluster), it falls back to client-side rows (trace_role == 1)
+without double-counting components that already have server-side rows.
 Headers and bodies are shown as captured.
 '''
 import px
 
 
+def _component_zero_seed():
+    z1 = px.DataFrame(table='process_stats', start_time='-5m').head(1)
+    z1.component = 'apiserver'
+    z1.srv_count = 0
+    z2 = px.DataFrame(table='process_stats', start_time='-5m').head(1)
+    z2.component = 'kubelet'
+    z2.srv_count = 0
+    return z1[['component', 'srv_count']].append(z2[['component', 'srv_count']])
+
+
+def _merge_server_with_client_fallback(srv, cli, cols):
+    srv.srv_count = 1
+    srv_counts = _component_zero_seed().append(srv[['component', 'srv_count']]).groupby(
+        'component').agg(server_count=('srv_count', px.sum))
+    cli = cli.merge(srv_counts, how='inner', left_on=['component'], right_on=['component'],
+                    suffixes=['', '_srv'])
+    cli = cli[cli.server_count == 0]
+    return srv[cols].append(cli[cols])
+
+
+def _select_server_rows(raw, apiserver_port: int, kubelet_port: int):
+    srv = raw[raw.trace_role == 2]
+    srv = srv[srv.local_port == apiserver_port or srv.local_port == kubelet_port]
+    srv.node = px._exec_hostname()
+    srv.pod = srv.ctx['pod']
+    srv.component = px.select(srv.local_port == apiserver_port, 'apiserver', 'kubelet')
+    srv.served_by = px.select(srv.pod != '', srv.pod, srv.node)
+    srv.side = 'server'
+    srv.client_match = srv.remote_addr
+    srv.ua_h1 = px.pluck(srv.req_headers, 'User-Agent')
+    srv.user_agent = px.select(srv.ua_h1 != '', srv.ua_h1, px.pluck(srv.req_headers, 'user-agent'))
+    return srv
+
+
+def _select_client_rows(raw, apiserver_port: int, kubelet_port: int):
+    k8s_path_re = r'^/(api|apis|version|readyz|livez|healthz|openapi)(/|$|\?)'
+    cli = raw[raw.trace_role == 1]
+    cli.is_k8s_path = px.regex_match(k8s_path_re, cli.req_path)
+    cli.is_apiserver_443 = (cli.remote_port == 443) and cli.is_k8s_path
+    cli = cli[((cli.remote_port == apiserver_port) or (cli.remote_port == kubelet_port))
+              or cli.is_apiserver_443]
+    cli.node = px._exec_hostname()
+    cli.pod = cli.ctx['pod']
+    cli.component = px.select(cli.remote_port == kubelet_port, 'kubelet', 'apiserver')
+    cli.served_by = cli.remote_addr + ':' + px.itoa(cli.remote_port)
+    cli.side = 'client'
+    cli.client_match = px.select(cli.pod != '', cli.pod, cli.node)
+    cli.ua_h1 = px.pluck(cli.req_headers, 'User-Agent')
+    cli.user_agent = px.select(cli.ua_h1 != '', cli.ua_h1, px.pluck(cli.req_headers, 'user-agent'))
+    return cli
+
+
 def api_requests(start_time: str, apiserver_port: int, kubelet_port: int):
-    df = px.DataFrame(table='http_events', start_time=start_time)
-    df = df[df.trace_role == 2]
-    df = df[df.local_port == apiserver_port or df.local_port == kubelet_port]
-    df.node = px._exec_hostname()
-    df.pod = df.ctx['pod']
-    df.component = px.select(df.local_port == apiserver_port, 'apiserver', 'kubelet')
-    df.served_by = px.select(df.pod != '', df.pod, df.node)
-    df.ua_h1 = px.pluck(df.req_headers, 'User-Agent')
-    df.user_agent = px.select(df.ua_h1 != '', df.ua_h1, px.pluck(df.req_headers, 'user-agent'))
-    return df
+    raw = px.DataFrame(table='http_events', start_time=start_time)
+    srv = _select_server_rows(raw, apiserver_port, kubelet_port)
+    cli = _select_client_rows(raw, apiserver_port, kubelet_port)
+    cols = ['time_', 'component', 'side', 'served_by', 'pod', 'node', 'remote_addr',
+            'client_match', 'user_agent', 'req_method', 'req_path', 'resp_status',
+            'latency', 'encrypted', 'req_body_size', 'req_body', 'resp_body_size',
+            'resp_body', 'req_headers', 'resp_headers']
+    return _merge_server_with_client_fallback(srv, cli, cols)
 
 
 def kube_api(start_time: str, apiserver_port: int, kubelet_port: int, path_filter: str,
              client_filter: str, num_head: int):
     df = api_requests(start_time, apiserver_port, kubelet_port)
     df = df[px.contains(df.req_path, path_filter)]
-    df = df[px.contains(df.user_agent, client_filter) or px.contains(df.remote_addr, client_filter)]
+    df = df[px.contains(df.user_agent, client_filter) or px.contains(df.client_match,
+                                                                     client_filter)]
     df = df.head(num_head)
 
     df.audit_h1 = px.pluck(df.resp_headers, 'Audit-Id')
     df.audit_id = px.select(df.audit_h1 != '', df.audit_h1, px.pluck(df.resp_headers, 'audit-id'))
     df.client_pod = px.pod_id_to_pod_name(px.ip_to_pod_id(df.remote_addr))
-    df.client = px.select(df.client_pod != '', df.client_pod, df.remote_addr)
-    df = df['time_', 'component', 'served_by', 'client', 'user_agent', 'req_method', 'req_path',
-            'resp_status', 'latency', 'encrypted', 'audit_id', 'req_body_size', 'req_body',
-            'resp_body_size', 'resp_body', 'req_headers', 'resp_headers']
+    df.srv_client = px.select(df.client_pod != '', df.client_pod, df.remote_addr)
+    df.cli_client = px.select(df.pod != '', df.pod, df.node)
+    df.client = px.select(df.side == 'server', df.srv_client, df.cli_client)
+    df = df['time_', 'component', 'side', 'served_by', 'client', 'user_agent', 'req_method',
+            'req_path', 'resp_status', 'latency', 'encrypted', 'audit_id', 'req_body_size',
+            'req_body', 'resp_body_size', 'resp_body', 'req_headers', 'resp_headers']
     return df
 
 
 def kube_api_summary(start_time: str, apiserver_port: int, kubelet_port: int, path_filter: str,
                      client_filter: str):
-    df = px.DataFrame(table='http_events', start_time=start_time)
-    df = df[['time_', 'upid', 'local_port', 'trace_role', 'remote_addr', 'req_headers',
-             'req_method', 'req_path', 'resp_status', 'resp_body_size']]
-    df = df[df.trace_role == 2]
-    df = df[df.local_port == apiserver_port or df.local_port == kubelet_port]
-    df.node = px._exec_hostname()
-    df.pod = df.ctx['pod']
-    df.component = px.select(df.local_port == apiserver_port, 'apiserver', 'kubelet')
-    df.served_by = px.select(df.pod != '', df.pod, df.node)
-    df.ua_h1 = px.pluck(df.req_headers, 'User-Agent')
-    df.user_agent = px.select(df.ua_h1 != '', df.ua_h1, px.pluck(df.req_headers, 'user-agent'))
-    df = df[['time_', 'component', 'served_by', 'user_agent', 'remote_addr', 'req_path',
-             'req_method', 'resp_status', 'resp_body_size']]
+    raw = px.DataFrame(table='http_events', start_time=start_time)
+    raw = raw[['time_', 'upid', 'local_port', 'remote_port', 'trace_role', 'remote_addr',
+               'req_headers', 'req_method', 'req_path', 'resp_status', 'resp_body_size']]
+    srv = _select_server_rows(raw, apiserver_port, kubelet_port)
+    cli = _select_client_rows(raw, apiserver_port, kubelet_port)
+    cols = ['time_', 'component', 'side', 'served_by', 'user_agent', 'client_match',
+            'req_path', 'req_method', 'resp_status', 'resp_body_size']
+    df = _merge_server_with_client_fallback(srv, cli, cols)
     df = df[px.contains(df.req_path, path_filter)]
-    df = df[px.contains(df.user_agent, client_filter) or px.contains(df.remote_addr, client_filter)]
-    df = df.groupby(['component', 'served_by', 'user_agent', 'req_method', 'resp_status']).agg(
+    df = df[px.contains(df.user_agent, client_filter) or px.contains(df.client_match,
+                                                                     client_filter)]
+    df = df.groupby(['component', 'side', 'served_by', 'user_agent', 'req_method',
+                     'resp_status']).agg(
         requests=('time_', px.count),
         resp_bytes=('resp_body_size', px.sum),
         last_seen=('time_', px.max),

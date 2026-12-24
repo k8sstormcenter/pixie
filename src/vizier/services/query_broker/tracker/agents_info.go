@@ -41,33 +41,41 @@ type AgentsInfo interface {
 	ClearPendingState()
 	UpdateAgentsInfo(update *metadatapb.AgentUpdatesResponse) error
 	DistributedState() distributedpb.DistributedState
+	AgentHostname(agentID uuid.UUID) (string, bool)
 }
 
 // AgentsInfoImpl implements AgentsInfo to track information about the distributed state of the system.
 type AgentsInfoImpl struct {
 	ds distributedpb.DistributedState
-	// Controls access to ds.
+	// Maps agent UUID to its last reported hostname.
+	agentHostnames map[uuid.UUID]string
+	// Controls access to ds and agentHostnames.
 	dsMutex sync.Mutex
 
-	pendingDs *distributedpb.DistributedState
+	pendingDs             *distributedpb.DistributedState
+	pendingAgentHostnames map[uuid.UUID]string
 }
 
 // NewAgentsInfo creates an empty agents info.
 func NewAgentsInfo() AgentsInfo {
 	return &AgentsInfoImpl{
-		ds: distributedpb.DistributedState{},
+		ds:             distributedpb.DistributedState{},
+		agentHostnames: make(map[uuid.UUID]string),
 		pendingDs: &distributedpb.DistributedState{
 			SchemaInfo: []*distributedpb.SchemaInfo{},
 			CarnotInfo: []*distributedpb.CarnotInfo{},
 		},
+		pendingAgentHostnames: make(map[uuid.UUID]string),
 	}
 }
 
 // NewTestAgentsInfo creates an agents info from a passed in distributed state.
 func NewTestAgentsInfo(ds *distributedpb.DistributedState) AgentsInfo {
 	return &AgentsInfoImpl{
-		ds:        *(ds),
-		pendingDs: nil,
+		ds:                    *(ds),
+		agentHostnames:        make(map[uuid.UUID]string),
+		pendingDs:             nil,
+		pendingAgentHostnames: nil,
 	}
 }
 
@@ -78,6 +86,7 @@ func (a *AgentsInfoImpl) ClearPendingState() {
 		SchemaInfo: []*distributedpb.SchemaInfo{},
 		CarnotInfo: []*distributedpb.CarnotInfo{},
 	}
+	a.pendingAgentHostnames = make(map[uuid.UUID]string)
 }
 
 // UpdateAgentsInfo creates a new agent info.
@@ -118,6 +127,10 @@ func (a *AgentsInfoImpl) UpdateAgentsInfo(update *metadatapb.AgentUpdatesRespons
 				createdAgents++
 			}
 
+			if agent.Info != nil && agent.Info.HostInfo != nil && agent.Info.HostInfo.Hostname != "" {
+				a.pendingAgentHostnames[agentUUID] = agent.Info.HostInfo.Hostname
+			}
+
 			if agent.Info.Capabilities == nil || agent.Info.Capabilities.CollectsData {
 				var metadataInfo *distributedpb.MetadataInfo
 				if carnotInfo, present := carnotInfoMap[agentUUID]; present {
@@ -151,6 +164,7 @@ func (a *AgentsInfoImpl) UpdateAgentsInfo(update *metadatapb.AgentUpdatesRespons
 		if agentUpdate.GetDeleted() {
 			deletedAgents++
 			delete(carnotInfoMap, agentUUID)
+			delete(a.pendingAgentHostnames, agentUUID)
 		}
 	}
 
@@ -167,8 +181,13 @@ func (a *AgentsInfoImpl) UpdateAgentsInfo(update *metadatapb.AgentUpdatesRespons
 	// If we have reached the end of version, promote the pending DistributedState to the current external-facing
 	// distributed state accessible by clients of `Agents`.
 	if update.EndOfVersion {
+		hostnamesCopy := make(map[uuid.UUID]string, len(a.pendingAgentHostnames))
+		for id, hostname := range a.pendingAgentHostnames {
+			hostnamesCopy[id] = hostname
+		}
 		a.dsMutex.Lock()
 		a.ds = *(a.pendingDs)
+		a.agentHostnames = hostnamesCopy
 		a.dsMutex.Unlock()
 	}
 
@@ -182,6 +201,14 @@ func (a *AgentsInfoImpl) DistributedState() distributedpb.DistributedState {
 	a.dsMutex.Lock()
 	defer a.dsMutex.Unlock()
 	return a.ds
+}
+
+// AgentHostname returns the last reported hostname for the given agent ID, if known.
+func (a *AgentsInfoImpl) AgentHostname(agentID uuid.UUID) (string, bool) {
+	a.dsMutex.Lock()
+	defer a.dsMutex.Unlock()
+	hostname, ok := a.agentHostnames[agentID]
+	return hostname, ok
 }
 
 func makeAgentCarnotInfo(agentID uuid.UUID, asid uint32, agentMetadata *distributedpb.MetadataInfo) *distributedpb.CarnotInfo {

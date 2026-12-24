@@ -115,8 +115,8 @@ Status ExecutionGraph::Init(table_store::schema::Schema* schema, plan::PlanState
                                                                                     &descriptors);
       })
       .OnClickHouseExportSink([&](auto& node) {
-        return OnOperatorImpl<plan::ClickHouseExportSinkOperator, ClickHouseExportSinkNode>(node,
-                                                                                             &descriptors);
+        return OnOperatorImpl<plan::ClickHouseExportSinkOperator, ClickHouseExportSinkNode>(
+            node, &descriptors);
       })
       .Walk(pf_);
 }
@@ -140,6 +140,12 @@ void ExecutionGraph::Continue() {
 }
 
 Status ExecutionGraph::CheckUpstreamGRPCConnectionHealth(GRPCSourceNode* source_node) {
+  std::string source_label =
+      source_node->source_agent_id().empty()
+          ? source_node->DebugString()
+          : absl::Substitute("agent_id=$0 ($1)", source_node->source_agent_id(),
+                             source_node->DebugString());
+
   // Note: for the following logic, HasBatchesRemaining is equivalent to whether or not
   // the source node has sent a final end of stream row batch already or not.
   // It's ok if the connection is closed if the GRPC source sent EOS, but if the EOS
@@ -148,9 +154,10 @@ Status ExecutionGraph::CheckUpstreamGRPCConnectionHealth(GRPCSourceNode* source_
   // so don't produce an error if the GRPC source has batches ready.
   if (!source_node->NextBatchReady() && source_node->HasBatchesRemaining() &&
       source_node->upstream_closed_connection()) {
-    return error::Internal(
-        "Error executing query $0: GRPC connection to source node closed its connection",
-        exec_state_->query_id().str());
+    return error::ResourceUnavailable(
+        "Incomplete query result: remote source $0 closed connection before end-of-stream "
+        "(query $1)",
+        source_label, exec_state_->query_id().str());
   }
 
   if (source_node->upstream_initiated_connection()) {
@@ -165,11 +172,10 @@ Status ExecutionGraph::CheckUpstreamGRPCConnectionHealth(GRPCSourceNode* source_
     return Status::OK();
   }
 
-  return error::DeadlineExceeded(
-      "Error executing query $0: GRPC connection for source node $1 took longer than $2 ms to "
-      "establish a connection",
-      exec_state_->query_id().str(), source_node->DebugString(),
-      upstream_result_connection_timeout_ms_.count());
+  return error::ResourceUnavailable(
+      "Incomplete query result: remote source $0 timed out after $1 ms waiting for connection "
+      "(query $2)",
+      source_label, upstream_result_connection_timeout_ms_.count(), exec_state_->query_id().str());
 }
 
 Status ExecutionGraph::CheckDownstreamGRPCConnectionsHealth() {
@@ -203,16 +209,14 @@ Status ExecutionGraph::ExecuteSources() {
     absl::flat_hash_set<SourceNode*> completed_sources_execute_loop;
 
     for (SourceNode* source : running_sources) {
-      if (grpc_sources_.contains(source_to_id.at(source))) {
+      if (exec_state_->keep_running() && grpc_sources_.contains(source_to_id.at(source))) {
         auto s = CheckUpstreamGRPCConnectionHealth(static_cast<GRPCSourceNode*>(source));
         if (!s.ok()) {
           LOG(ERROR) << absl::Substitute(
-              "GRPCSourceNode connection to remote sink not healthy, terminating that source and "
-              "proceeding with the rest of the query. Message: $0",
+              "GRPCSourceNode connection to remote sink not healthy, aborting query to avoid "
+              "incomplete results. Message: $0",
               s.msg());
-          PX_RETURN_IF_ERROR(source->SendEndOfStream(exec_state_));
-          completed_sources_execute_loop.insert(source);
-          continue;
+          return s;
         }
       }
 
@@ -239,8 +243,8 @@ Status ExecutionGraph::ExecuteSources() {
       running_sources.erase(source);
     }
 
-    // If all sources are complete, the query is done executing.
-    if (!running_sources.size()) {
+    // If all sources are complete or a downstream limit stopped execution, the query is done.
+    if (!running_sources.size() || !exec_state_->keep_running()) {
       break;
     }
 
@@ -270,16 +274,14 @@ Status ExecutionGraph::ExecuteSources() {
           wait_for_more_data = false;
         }
         // Check the upstream connection health of all running GRPC sources after each yield.
-        if (grpc_sources_.contains(source_to_id.at(source))) {
+        if (exec_state_->keep_running() && grpc_sources_.contains(source_to_id.at(source))) {
           auto s = CheckUpstreamGRPCConnectionHealth(static_cast<GRPCSourceNode*>(source));
           if (!s.ok()) {
             LOG(ERROR) << absl::Substitute(
-                "GRPCSourceNode connection to remote sink not healthy, terminating that source and "
-                "proceeding with the rest of the query. Message: $0",
+                "GRPCSourceNode connection to remote sink not healthy, aborting query to avoid "
+                "incomplete results. Message: $0",
                 s.msg());
-            PX_RETURN_IF_ERROR(source->SendEndOfStream(exec_state_));
-            completed_sources_wait_loop.insert(source);
-            continue;
+            return s;
           }
         }
       }

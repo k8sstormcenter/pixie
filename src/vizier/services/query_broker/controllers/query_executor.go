@@ -433,6 +433,22 @@ func (q *QueryExecutorImpl) buildTableMap(planMap map[uuid.UUID]*planpb.Plan) (m
 	return tableNameToIDMap, nil
 }
 
+func buildGRPCSourceAgentMap(planMap map[uuid.UUID]*planpb.Plan) map[uint64]uuid.UUID {
+	sourceAgents := make(map[uint64]uuid.UUID)
+	for agentID, plan := range planMap {
+		for _, fragment := range plan.Nodes {
+			for _, node := range fragment.Nodes {
+				if node.Op.OpType == planpb.GRPC_SINK_OPERATOR {
+					if dest, ok := node.Op.GetGRPCSinkOp().GetDestination().(*planpb.GRPCSinkOperator_GRPCSourceID); ok {
+						sourceAgents[dest.GRPCSourceID] = agentID
+					}
+				}
+			}
+		}
+	}
+	return sourceAgents
+}
+
 func (q *QueryExecutorImpl) sendTableRelationResponses(ctx context.Context, resultCh chan<- *vizierpb.ExecuteScriptResponse, tableNameToIDMap map[string]string, planMap map[uuid.UUID]*planpb.Plan) error {
 	tableRelationResponses, err := TableRelationResponses(q.queryID, tableNameToIDMap, planMap)
 	if err != nil {
@@ -514,6 +530,11 @@ func (q *QueryExecutorImpl) prepareScript(ctx context.Context, resultCh chan<- *
 	err = q.resultForwarder.RegisterQuery(q.queryID, tableNameToIDMap, q.compilationTimeNs, queryPlanOpts, q.queryName)
 	if err != nil {
 		return err
+	}
+	if setter, ok := q.resultForwarder.(interface {
+		SetQuerySourceAgents(uuid.UUID, map[uint64]uuid.UUID)
+	}); ok {
+		setter.SetQuerySourceAgents(q.queryID, buildGRPCSourceAgentMap(planMap))
 	}
 	err = LaunchQuery(q.queryID, q.natsConn, planMap, planOpts.Analyze)
 	if err != nil {

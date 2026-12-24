@@ -63,7 +63,8 @@ class ExecutionGraph {
    * @param yield_duration When no data is available, but the query is still running, how long to
    * yield before checking for new data points.
    * @param upstream_result_connection_timeout How long to wait for upstream GRPCSources to
-   * establish a connection to this node. If this time is surpassed, the query will be cancelled.
+   * establish a connection to this node. If this time is surpassed, the query fails with
+   * UNAVAILABLE rather than returning incomplete results.
    * @return The execution graph.
    */
   ExecutionGraph(const std::chrono::milliseconds& yield_duration,
@@ -152,8 +153,8 @@ class ExecutionGraph {
   void testing_set_exec_state(ExecState* exec_state) { exec_state_ = exec_state; }
 
   // Check the upstream connection health for a given GRPC source.
-  // If it is not healthy, then we will just omit this particular source from the query,
-  // since an input agent may have just been deleted or some other legitimate reason.
+  // If it is not healthy, ExecuteSources() aborts the query with UNAVAILABLE so that
+  // callers never receive silently incomplete results.
   Status CheckUpstreamGRPCConnectionHealth(GRPCSourceNode* source_node);
   // Check the downstream GRPC connections for the query.
   // If it is not healthy, we will cancel the query.

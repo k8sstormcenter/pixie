@@ -22,6 +22,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/gofrs/uuid"
 	"github.com/golang/mock/gomock"
 
 	"px.dev/pixie/src/carnot/planner/distributedpb"
@@ -43,6 +44,11 @@ func (a *fakeAgentsInfo) ClearPendingState() {
 // DistributedState implementation for fake agents info.
 func (a *fakeAgentsInfo) DistributedState() distributedpb.DistributedState {
 	return distributedpb.DistributedState{}
+}
+
+// AgentHostname implementation for fake agents info.
+func (a *fakeAgentsInfo) AgentHostname(agentID uuid.UUID) (string, bool) {
+	return "", false
 }
 
 func (a *fakeAgentsInfo) UpdateAgentsInfo(update *metadatapb.AgentUpdatesResponse) error {

@@ -1,3 +1,21 @@
+/*
+ * Copyright 2018- The Pixie Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 export type EntityKind = 'workload' | 'job' | 'node' | 'external' | 'sbob';
 
 export type CoverageState = 'bound' | 'uncovered' | 'declared_only';
@@ -243,7 +261,13 @@ function deriveWorkloadKey(
   if (hostOverlayMatch) {
     return { ns, key: `node:${hostOverlayMatch[1]}`, isHostBase: false };
   }
-  if (ns === 'honey' && (explicitWorkload.startsWith('host-') || /^k[03]s-(custom|kernel|packages|runtime)(-admission)?$/.test(lowerName))) {
+  if (
+    ns === 'honey'
+    && (
+      explicitWorkload.startsWith('host-')
+      || /^k[03]s-(custom|kernel|packages|runtime)(-admission)?$/.test(lowerName)
+    )
+  ) {
     return { ns, key: 'node:__host_base__', isHostBase: true };
   }
   if (explicitWorkload && !explicitWorkload.startsWith('host-')) {
@@ -512,12 +536,19 @@ function rulePeerDisplay(rule: AdmissionRule): { id: string; kind: EntityKind; n
   if (rule.peerKind === 'dns') {
     const h = normalizeHost(rule.hosts[0]);
     const hParts = h.split('.');
-    if (hParts.length === 2 && !h.includes('docker.io') && !h.includes('githubusercontent') && !h.includes('pypi.org')) {
+    if (
+      hParts.length === 2
+      && !h.includes('docker.io')
+      && !h.includes('githubusercontent')
+      && !h.includes('pypi.org')
+    ) {
       return { id: `${hParts[1]}/${hParts[0]}`, kind: 'workload', ns: hParts[1] };
     }
     return { id: h, kind: 'external', ns: '' };
   }
-  const nsPrefix = rule.targetNamespace && rule.targetNamespace !== rule.ownerNamespace ? `${rule.targetNamespace}/` : '';
+  const nsPrefix = rule.targetNamespace && rule.targetNamespace !== rule.ownerNamespace
+    ? `${rule.targetNamespace}/`
+    : '';
   const sel = Object.entries(rule.selectors).map(([k, v]) => `${k}=${v}`).join(',');
   return { id: `sel:${nsPrefix}${sel}`, kind: 'sbob', ns: rule.targetNamespace || rule.ownerNamespace };
 }
@@ -560,7 +591,13 @@ function computeLayout(nodes: TopologyNode[], edges: TopologyEdge[]): void {
   };
   const groups = new Map<string, TopologyNode[]>();
   for (const nd of nodes) {
-    const gKey = nd.kind === 'external' ? 'ext' : nd.kind === 'node' ? 'node' : nd.kind === 'sbob' ? 'sbob' : (nd.namespace || 'default');
+    const gKey = nd.kind === 'external'
+      ? 'ext'
+      : nd.kind === 'node'
+        ? 'node'
+        : nd.kind === 'sbob'
+          ? 'sbob'
+          : (nd.namespace || 'default');
     const arr = groups.get(gKey) || [];
     arr.push(nd);
     groups.set(gKey, arr);
@@ -643,15 +680,6 @@ function computeLayout(nodes: TopologyNode[], edges: TopologyEdge[]): void {
 
 export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyModel {
   const nodeMap = new Map<string, TopologyNode>();
-  const sbobRules = new Map<string, {
-    name: string;
-    ns: string;
-    container: string;
-    signed: boolean;
-    egress: AdmissionRule[];
-    ingress: AdmissionRule[];
-  }>();
-  const sbobByContainer = new Map<string, string[]>();
   const upsertNode = (
     id: string,
     kind: EntityKind,
@@ -811,8 +839,26 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
     const pqReady = r.pq_ready === undefined || r.pq_ready === null || r.pq_ready === '' ? -1 : asNum(r.pq_ready);
     protoSet.add(protocol);
 
-    upsertNode(src, srcKind, srcNs, srcCont, srcFrag, srcSbobRec ? srcSbobRec.name : asStr(r.src_sbob), asStr(r.src_workload_kind), srcSbobRec ? srcSbobRec.signed : false);
-    upsertNode(dst, dstKind, dstNs, dstCont, dstFrag, dstSbobRec ? dstSbobRec.name : asStr(r.dst_sbob), asStr(r.dst_workload_kind), dstSbobRec ? dstSbobRec.signed : false);
+    upsertNode(
+      src,
+      srcKind,
+      srcNs,
+      srcCont,
+      srcFrag,
+      srcSbobRec ? srcSbobRec.name : asStr(r.src_sbob),
+      asStr(r.src_workload_kind),
+      srcSbobRec ? srcSbobRec.signed : false,
+    );
+    upsertNode(
+      dst,
+      dstKind,
+      dstNs,
+      dstCont,
+      dstFrag,
+      dstSbobRec ? dstSbobRec.name : asStr(r.dst_sbob),
+      asStr(r.dst_workload_kind),
+      dstSbobRec ? dstSbobRec.signed : false,
+    );
 
     const eMatch = srcSbobRec ? matchRuleAgainstPeer(srcSbobRec.egress, dst, dstNs, port, 'egress', protocol) : null;
     const iMatch = dstSbobRec ? matchRuleAgainstPeer(dstSbobRec.ingress, src, srcNs, port, 'ingress', protocol) : null;
@@ -861,7 +907,13 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
         existing.matchReason = matchReason;
       }
     } else {
-      const pqState: PqState = incPq > 0 && incClassic > 0 ? 'mixed' : incPq > 0 ? 'pq' : incClassic > 0 ? 'classic' : 'none';
+      const pqState: PqState = incPq > 0 && incClassic > 0
+        ? 'mixed'
+        : incPq > 0
+          ? 'pq'
+          : incClassic > 0
+            ? 'classic'
+            : 'none';
       edgeMap.set(eKey, {
         id: eKey,
         src,
@@ -898,7 +950,11 @@ export function buildTopologyModel(rows: Array<Record<string, any>>): TopologyMo
     const exactId = `${rec.ns}/${rec.workloadKey}`;
     if (nodeMap.has(exactId)) return exactId;
     for (const nd of nodeMap.values()) {
-      if (nd.namespace === rec.ns && nd.kind === 'workload' && localMatchesWorkload(splitPeerEntity(nd.id).local, rec.workloadKey)) {
+      if (
+        nd.namespace === rec.ns
+        && nd.kind === 'workload'
+        && localMatchesWorkload(splitPeerEntity(nd.id).local, rec.workloadKey)
+      ) {
         return nd.id;
       }
     }

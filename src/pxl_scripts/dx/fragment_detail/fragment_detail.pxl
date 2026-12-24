@@ -334,7 +334,7 @@ def _meta(clickhouse_dsn: str, fragment_name: str, frag_class: str):
 
 
 def _kpi_zero_seed():
-    z = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW).head(1)
+    z = px.DataFrame(table='process_stats', start_time='-5m').head(1)
     z.one = 'all'
     z.val = 0
     return z[['one', 'val']]

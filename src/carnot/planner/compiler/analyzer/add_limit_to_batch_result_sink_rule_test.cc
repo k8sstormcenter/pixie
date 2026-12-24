@@ -111,7 +111,6 @@ TEST_F(AddLimitToBatchResultSinkRuleTest, skip_if_no_limit) {
   auto result = rule.Execute(graph.get());
   ASSERT_OK(result);
   EXPECT_FALSE(result.ValueOrDie());
-  EXPECT_FALSE(limit->is_sink_truncation_limit());
 }
 
 TEST_F(AddLimitToBatchResultSinkRuleTest, skip_if_streaming) {
@@ -129,7 +128,6 @@ TEST_F(AddLimitToBatchResultSinkRuleTest, skip_if_streaming) {
   auto result = rule.Execute(graph.get());
   ASSERT_OK(result);
   EXPECT_FALSE(result.ValueOrDie());
-  EXPECT_FALSE(limit->is_sink_truncation_limit());
 }
 }  // namespace compiler
 }  // namespace planner

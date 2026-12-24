@@ -290,9 +290,10 @@ TEST_F(LimitNodeTest, sink_truncation_overflow_single_batch) {
   RowDescriptor input_rd({types::DataType::INT64, types::DataType::INT64});
   RowDescriptor output_rd({types::DataType::INT64, types::DataType::INT64});
 
-  exec_state_->SetCurrentSource(7);
   auto tester = exec::ExecNodeTester<LimitNode, plan::LimitOperator>(*plan_node_, output_rd,
                                                                      {input_rd}, exec_state_.get());
+  // ExecNodeTester's constructor resets the current source to 1; switch to 7 afterward.
+  exec_state_->SetCurrentSource(7);
   tester
       .ConsumeNext(RowBatchBuilder(input_rd, 11, /*eow*/ true, /*eos*/ true)
                        .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})
@@ -341,9 +342,10 @@ TEST_F(LimitNodeTest, sink_truncation_exact_boundary_then_empty_eos) {
   RowDescriptor input_rd({types::DataType::INT64, types::DataType::INT64});
   RowDescriptor output_rd({types::DataType::INT64, types::DataType::INT64});
 
-  exec_state_->SetCurrentSource(7);
   auto tester = exec::ExecNodeTester<LimitNode, plan::LimitOperator>(*plan_node_, output_rd,
                                                                      {input_rd}, exec_state_.get());
+  // ExecNodeTester's constructor resets the current source to 1; switch to 7 afterward.
+  exec_state_->SetCurrentSource(7);
   tester
       .ConsumeNext(RowBatchBuilder(input_rd, 10, /*eow*/ false, /*eos*/ false)
                        .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
@@ -377,9 +379,10 @@ TEST_F(LimitNodeTest, sink_truncation_exact_boundary_then_extra_row) {
   RowDescriptor input_rd({types::DataType::INT64, types::DataType::INT64});
   RowDescriptor output_rd({types::DataType::INT64, types::DataType::INT64});
 
-  exec_state_->SetCurrentSource(7);
   auto tester = exec::ExecNodeTester<LimitNode, plan::LimitOperator>(*plan_node_, output_rd,
                                                                      {input_rd}, exec_state_.get());
+  // ExecNodeTester's constructor resets the current source to 1; switch to 7 afterward.
+  exec_state_->SetCurrentSource(7);
   tester
       .ConsumeNext(RowBatchBuilder(input_rd, 10, /*eow*/ false, /*eos*/ false)
                        .AddColumn<types::Int64Value>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})

@@ -35,11 +35,6 @@ namespace java {
 // process. Because different Java processes in the wild may use different libcs, it will
 // test a list of possible agent .so files in the namespace of the target process to find one
 // that will dynamically link against the existing libc in that namespace.
-// Copies the Java TLS agent jar and its native library into the target's file system and loads
-// the jar into the target JVM. Exits the process on failure.
-void AttachJavaTLSAgentOrDie(const struct upid_t& upid, const std::filesystem::path& agent_jar,
-                             const std::filesystem::path& native_lib);
-
 class AgentAttachApp {
  public:
   AgentAttachApp(const struct upid_t& upid, const std::vector<std::filesystem::path>& agent_libs);

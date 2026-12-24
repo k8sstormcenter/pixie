@@ -27,6 +27,11 @@ REPOSITORY_LOCATIONS = dict(
             "https://github.com/bazelbuild/bazel-gazelle/releases/download/v0.37.0/bazel-gazelle-v0.37.0.tar.gz",
         ],
     ),
+    bazel_jar_jar = dict(
+        urls = ["https://github.com/bazeltools/bazel_jar_jar/archive/refs/tags/v0.1.15.tar.gz"],
+        sha256 = "ac11a42b7e3de37dae6ebd54ea5c1e306a17af12004b7f48fc7a46c451fd94b9",
+        strip_prefix = "bazel_jar_jar-0.1.15",
+    ),
     bazel_skylib = dict(
         sha256 = "51b5105a760b353773f904d2bbc5e664d0987fbaf22265164de65d43e910d8ac",
         urls = [

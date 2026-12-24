@@ -67,6 +67,9 @@ std::string Response(std::string_view mode) {
   return absl::Substitute("$0Content-Length: $1\r\n\r\n$2", head, body.size(), body);
 }
 
+// The length of the write that the test app attempts with a range outside of its array.
+constexpr uint64_t kInvalidWriteBytes = 8;
+
 // One call of a hand-off function of the agent's native library, as the hand-off recorder
 // prints it.
 struct Handoff {
@@ -219,11 +222,17 @@ TEST_F(JavaTLSAgentTest, HandsOffThePlaintextOfEveryAPI) {
   ASSERT_TRUE(Attach()) << output_;
   EXPECT_TRUE(NativeLibIsMapped());
 
-  // The app works as before.
+  // The app works as before, and the agent adds nothing to its output.
   ASSERT_TRUE(WaitForRounds(3)) << output_;
   EXPECT_THAT(output_, Not(HasSubstr("FAILED")));
+  EXPECT_THAT(output_, Not(HasSubstr("[coroot]")));
 
   const std::vector<Handoff> handoffs = ParseHandoffs(output_);
+
+  // In every round, the app also writes with arguments that the JDK rejects. Those writes fail
+  // as they do without the agent, or the round would have failed, and nothing is handed off.
+  EXPECT_THAT(handoffs, Not(Contains(AllOf(Field(&Handoff::fn, "write_enter"),
+                                           Field(&Handoff::len, kInvalidWriteBytes)))));
 
   // The client of the app uses SSLSocket, whatever the API of the server.
   for (const std::string_view mode : {"socket", "engine_heap", "engine_direct"}) {

@@ -217,7 +217,12 @@ func ApplyResources(clientset kubernetes.Interface, config *rest.Config, resourc
 			}
 		}
 
-		restconfig := config
+		var restconfig *rest.Config
+		if config == nil {
+			restconfig = &rest.Config{}
+		} else {
+			restconfig = rest.CopyConfig(config)
+		}
 		restconfig.GroupVersion = &schema.GroupVersion{
 			Group:   mapping.GroupVersionKind.Group,
 			Version: mapping.GroupVersionKind.Version,
@@ -253,16 +258,70 @@ func ApplyResources(clientset kubernetes.Interface, config *rest.Config, resourc
 			if !k8serrors.IsAlreadyExists(err) {
 				return err
 			} else if (k8sRes == "clusterroles" || k8sRes == "cronjobs") || allowUpdate {
-				// TODO(michelle,vihang,philkuz) Update() fails on services and PVCs that are already running on the
-				// cluster. We will need to fix this before we can successfully update those resources. K8s is unhappy
-				// that we don't specify resourceVersion and clusterIP for services.
-				_, err = createRes.Update(context.Background(), resource.Object, metav1.UpdateOptions{})
+				err = updateExistingResource(context.Background(), createRes, k8sRes, resource.Object)
 				if err != nil {
-					log.WithError(err).Info("Could not update K8s resource")
+					log.WithError(err).WithFields(log.Fields{"resource": k8sRes, "name": resource.Object.GetName()}).Error("Could not update K8s resource")
+					return fmt.Errorf("failed to update %s %q: %w", k8sRes, resource.Object.GetName(), err)
 				}
 			}
 		}
 	}
 
 	return nil
+}
+
+func updateExistingResource(ctx context.Context, res dynamic.ResourceInterface, k8sRes string, desired *unstructured.Unstructured) error {
+	if k8sRes == "persistentvolumeclaims" || k8sRes == "jobs" {
+		log.WithFields(log.Fields{"resource": k8sRes, "name": desired.GetName()}).Debug("Skipping update for immutable K8s resource")
+		return nil
+	}
+
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		existing, getErr := res.Get(ctx, desired.GetName(), metav1.GetOptions{})
+		if getErr != nil {
+			return getErr
+		}
+
+		obj := desired.DeepCopy()
+		obj.SetResourceVersion(existing.GetResourceVersion())
+
+		if k8sRes == "services" {
+			preserveServiceImmutableFields(existing, obj)
+		}
+
+		_, err = res.Update(ctx, obj, metav1.UpdateOptions{})
+		if err == nil || !k8serrors.IsConflict(err) {
+			return err
+		}
+	}
+	return err
+}
+
+func preserveServiceImmutableFields(existing, desired *unstructured.Unstructured) {
+	existingSpec, ok := existing.Object["spec"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	desiredSpec, ok := desired.Object["spec"].(map[string]interface{})
+	if !ok || desiredSpec == nil {
+		desiredSpec = make(map[string]interface{})
+		desired.Object["spec"] = desiredSpec
+	}
+
+	immutableFields := []string{"clusterIP", "clusterIPs", "ipFamilies", "ipFamilyPolicy", "healthCheckNodePort"}
+	for _, field := range immutableFields {
+		existingVal, exists := existingSpec[field]
+		if !exists || existingVal == nil {
+			continue
+		}
+		desiredVal, hasDesired := desiredSpec[field]
+		if !hasDesired || desiredVal == nil {
+			desiredSpec[field] = existingVal
+			continue
+		}
+		if s, isStr := desiredVal.(string); isStr && s == "" {
+			desiredSpec[field] = existingVal
+		}
+	}
 }

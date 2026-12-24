@@ -33,10 +33,10 @@ java_binary(
         "Can-Redefine-Classes: true",
         "Boot-Class-Path: coroot-java-tls-agent.jar",
     ],
-    # Upstream builds for Java 8. Unlike -source and -target, --release also compiles against the
-    # API of Java 8, so that the classes link on a Java 8 JVM.
     javacopts = [
-        "--release",
+        "-source",
+        "8",
+        "-target",
         "8",
     ],
     deps = ["@px_deps//:org_ow2_asm_asm"],
@@ -55,10 +55,6 @@ cc_binary(
     copts = [
         "-O2",
         "-fno-inline",
-        # The hand-off functions ignore their arguments, which are there for uprobes to read.
-        # Without this option, clang infers from the function bodies that callers need not pass
-        # the arguments.
-        "-fsemantic-interposition",
     ],
     # The JVMs that load this library are not built with a sanitizer.
     features = [

@@ -207,6 +207,8 @@ message GetTracepointInfoResponse {
     // the tracepoint is just starting up or in the process of terminating.
     px.statuspb.LifeCycleState expected_state = 5;
     repeated string schema_names = 6;
+    // True if the tracepoint failed at runtime after reaching RUNNING_STATE on at least one agent.
+    bool ever_running = 7;
   }
   // List of tracepoint states.
   repeated TracepointState tracepoints = 1;

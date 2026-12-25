@@ -204,7 +204,8 @@ void ParseTarHeader(std::string_view header, TarStream* tar) {
   tar->capture_left = 0;
   const char type = header[kTarTypeOffset];
   if (type == kTarLongNameType) {
-    tar->long_name = true;
+    // Without bytes, there is no name to read, and what comes next is another header.
+    tar->long_name = size > 0;
     tar->next_name.clear();
     tar->capture_left = std::min<uint64_t>(size, kTarMaxLongName);
     return;

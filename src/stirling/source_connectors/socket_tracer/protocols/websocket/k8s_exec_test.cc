@@ -346,6 +346,23 @@ TEST(K8sExecTest, TarLongNameIsResolved) {
   EXPECT_EQ(records[1].output, absl::StrCat(long_name, " mode=0600 size=1 head=\"v\"\n"));
 }
 
+TEST(K8sExecTest, TarLongNameWithoutBytesIsNoName) {
+  constexpr std::string_view kPath = "/exec/ns/pod/ctr?command=tar&command=cf&command=-&output=1";
+  const std::string archive =
+      TarArchive({TarHeader("././@LongLink", 0, 0, 'L'), TarEntry("first", 0600, "1"),
+                  TarEntry("second", 0600, "2")});
+  ExecState state;
+  std::vector<Record> records;
+
+  DecodeK8sExec(
+      kPath, {Out(1, absl::StrCat("\x01", archive)), Out(2, absl::StrCat("\x03", kStatusSuccess))},
+      &state, &records);
+
+  ASSERT_EQ(records.size(), 2U);
+  EXPECT_EQ(records[1].output,
+            "first mode=0600 size=1 head=\"1\"\nsecond mode=0600 size=1 head=\"2\"\n");
+}
+
 TEST(K8sExecTest, NonTTYStdinIsOneInputRow) {
   constexpr std::string_view kPath = "/exec/ns/pod/ctr?command=sh&input=1&output=1";
   ExecState state;

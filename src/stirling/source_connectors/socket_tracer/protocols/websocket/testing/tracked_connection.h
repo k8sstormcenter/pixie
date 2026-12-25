@@ -60,7 +60,8 @@ class TrackedConnection : public NotCopyMoveable {
   std::vector<Record> Close();
 
   // Gives the tracer the events with an iteration after an event once in the given number of
-  // times, closes the connection, and returns all the records.
+  // times, closes the connection, with an iteration before that or without one, and returns all
+  // the records.
   std::vector<Record> Run(const std::vector<Chunk>& chunks, uint64_t times, Rng* rng);
 
   // How many HTTP requests were recorded.

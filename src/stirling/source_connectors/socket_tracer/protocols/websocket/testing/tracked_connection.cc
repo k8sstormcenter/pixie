@@ -198,7 +198,10 @@ std::vector<Record> TrackedConnection::Run(const std::vector<Chunk>& chunks, uin
       Append(Iterate(), &records);
     }
   }
-  Append(Iterate(), &records);
+  // The connection can be closed before the tracer looks at it again, or at all.
+  if (rng->OneIn(2)) {
+    Append(Iterate(), &records);
+  }
   Append(Close(), &records);
   return records;
 }

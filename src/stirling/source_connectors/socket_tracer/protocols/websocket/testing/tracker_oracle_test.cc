@@ -77,6 +77,12 @@ class TrackerOracleTest
   ::testing::AssertionResult Followed(const TrackedConnection& connection,
                                       const std::vector<Record>& records,
                                       bool joined = false) const {
+    return Followed(connection, records, expected_, joined);
+  }
+
+  static ::testing::AssertionResult Followed(const TrackedConnection& connection,
+                                             const std::vector<Record>& records,
+                                             const std::vector<Record>& expected, bool joined) {
     if (connection.http_records() != 1) {
       return ::testing::AssertionFailure() << connection.http_records() << " HTTP records";
     }
@@ -90,8 +96,8 @@ class TrackerOracleTest
              << connection.invalid_frames() << " times, bytes were not taken for a frame";
     }
     return joined ? SameRecordsBesideControlFrames(WithoutTimestamps(records),
-                                                   WithoutTimestamps(expected_))
-                  : SameRecords(records, expected_);
+                                                   WithoutTimestamps(expected))
+                  : SameRecords(records, expected);
   }
 
   const Scenario& scenario_;
@@ -106,6 +112,57 @@ TEST_P(TrackerOracleTest, InAnyNumberOfIterations) {
     TrackedConnection connection(role_);
     const std::vector<Record> records = connection.Run(chunks_, times, &rng);
     ASSERT_TRUE(Followed(connection, records)) << "an iteration after one event in " << times;
+  }
+}
+
+// The connection is closed before the tracer looked at it for the first time, or after it looked at
+// the first events: at the request, at the response, and at some of the messages.
+TEST_P(TrackerOracleTest, ClosedAfterAnyNumberOfIterations) {
+  for (size_t seen = 0; seen <= std::min<size_t>(chunks_.size(), 10); ++seen) {
+    TrackedConnection connection(role_);
+    std::vector<Record> records;
+    for (size_t i = 0; i < chunks_.size(); ++i) {
+      connection.Add(chunks_[i]);
+      if (i < seen) {
+        Append(connection.Iterate(), &records);
+      }
+    }
+    Append(connection.Close(), &records);
+    ASSERT_TRUE(Followed(connection, records)) << "closed after " << seen << " iterations";
+  }
+}
+
+// What one side sent is recorded also if the other side never sent anything, or only accepted the
+// connection.
+TEST_P(TrackerOracleTest, OnlyOneSideSends) {
+  for (const message_type_t type : kSides) {
+    const auto of_side = [&](std::vector<Sent> sent) {
+      sent.erase(std::remove_if(sent.begin(), sent.end(),
+                                [&](const Sent& message) { return message.type != type; }),
+                 sent.end());
+      return sent;
+    };
+    const std::vector<Chunk> chunks =
+        WithHandshake(scenario_.conn, WholeWrites(of_side(scenario_.writes)));
+    const std::vector<Record> expected =
+        FrameRecords(of_side(scenario_.messages), scenario_.conn, CurrentLimits());
+    for (const size_t max_size : {1, 30720}) {
+      const std::vector<Chunk> events = Join(chunks, max_size);
+      for (size_t seen = 0; seen <= std::min<size_t>(events.size(), 5); ++seen) {
+        TrackedConnection connection(role_);
+        std::vector<Record> records;
+        for (size_t i = 0; i < events.size(); ++i) {
+          connection.Add(events[i]);
+          if (i < seen) {
+            Append(connection.Iterate(), &records);
+          }
+        }
+        Append(connection.Close(), &records);
+        ASSERT_TRUE(Followed(connection, records, expected, /*joined=*/true))
+            << magic_enum::enum_name(type) << " side, events of up to " << max_size
+            << " bytes, closed after " << seen << " iterations";
+      }
+    }
   }
 }
 

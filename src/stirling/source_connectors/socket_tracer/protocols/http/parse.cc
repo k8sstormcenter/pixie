@@ -142,7 +142,40 @@ ParseState ParseRequestBody(std::string_view* buf, Message* result) {
   return ParseState::kSuccess;
 }
 
+// Handles a response with status 101, after which the connection carries another protocol.
+ParseState HandleSwitchingProtocols(const Message& response, State* state) {
+  if (!IsWebSocketUpgrade(response.headers)) {
+    LOG_IF(WARNING, response.headers.find(kUpgrade) == response.headers.end())
+        << "Expected an Upgrade header with HTTP status 101";
+    LOG(WARNING) << "HTTP upgrades are not yet supported";
+    return ParseState::kEOS;
+  }
+
+  state->websocket_upgrade_accepted = true;
+  const auto subprotocol_iter = response.headers.find(kSecWebSocketProtocol);
+  if (subprotocol_iter != response.headers.end()) {
+    state->websocket_subprotocol = subprotocol_iter->second;
+  }
+  // The list of extensions can be spread over several headers (RFC 6455, section 9.1).
+  state->websocket_extensions.clear();
+  const auto extensions = response.headers.equal_range(kSecWebSocketExtensions);
+  for (auto iter = extensions.first; iter != extensions.second; ++iter) {
+    if (!state->websocket_extensions.empty()) {
+      state->websocket_extensions.append(", ");
+    }
+    state->websocket_extensions.append(iter->second);
+  }
+  return ParseState::kEOS;
+}
+
 ParseState ParseResponseBody(std::string_view* buf, Message* result, State* state) {
+  // Status 101 comes before all the cases below: whatever the headers say about a body, and also
+  // if the connection was closed right after the response, what follows is not HTTP.
+  if (result->resp_status == 101) {
+    result->body = "";
+    return HandleSwitchingProtocols(*result, state);
+  }
+
   // Case 0: Check for a HEAD response with no body.
   // Responses to HEAD requests are special, because they may include Content-Length
   // or Transfer-Encoding, but the body will still be empty.
@@ -187,35 +220,6 @@ ParseState ParseResponseBody(std::string_view* buf, Message* result, State* stat
   if ((result->resp_status >= 100 && result->resp_status < 200) || result->resp_status == 204 ||
       result->resp_status == 304) {
     result->body = "";
-
-    // Status 101 is an even more special case.
-    if (result->resp_status == 101) {
-      const auto upgrade_iter = result->headers.find(kUpgrade);
-      if (upgrade_iter == result->headers.end()) {
-        LOG(WARNING) << "Expected an Upgrade header with HTTP status 101";
-      }
-      if (IsWebSocketUpgrade(result->headers)) {
-        state->websocket_upgrade_accepted = true;
-        const auto subprotocol_iter = result->headers.find(kSecWebSocketProtocol);
-        if (subprotocol_iter != result->headers.end()) {
-          state->websocket_subprotocol = subprotocol_iter->second;
-        }
-        // The list of extensions can be spread over several headers (RFC 6455, section 9.1).
-        state->websocket_extensions.clear();
-        const auto extensions = result->headers.equal_range(kSecWebSocketExtensions);
-        for (auto iter = extensions.first; iter != extensions.second; ++iter) {
-          if (!state->websocket_extensions.empty()) {
-            state->websocket_extensions.append(", ");
-          }
-          state->websocket_extensions.append(iter->second);
-        }
-        return ParseState::kEOS;
-      }
-
-      LOG(WARNING) << "HTTP upgrades are not yet supported";
-      return ParseState::kEOS;
-    }
-
     return ParseState::kSuccess;
   }
 

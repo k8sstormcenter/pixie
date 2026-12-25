@@ -336,7 +336,12 @@ class ScopedUProbeBatch {
     attached_.clear();
   }
 
-  void Commit() { committed_ = true; }
+  void Commit(std::vector<bpf_tools::UProbeSpec>* out = nullptr) {
+    committed_ = true;
+    if (out != nullptr) {
+      out->insert(out->end(), attached_.begin(), attached_.end());
+    }
+  }
   int count() const { return static_cast<int>(attached_.size()); }
 
  private:
@@ -345,6 +350,17 @@ class ScopedUProbeBatch {
   std::vector<bpf_tools::UProbeSpec> attached_;
   bool committed_ = false;
 };
+
+uint64_t ResolvePIDMntNsInum(pid_t pid) {
+  if (pid <= 0) {
+    return 0;
+  }
+  auto st_or = fs::Stat(system::ProcPidPath(pid, "ns", "mnt"));
+  if (!st_or.ok()) {
+    return 0;
+  }
+  return static_cast<uint64_t>(st_or.ValueOrDie().st_ino);
+}
 
 }  // namespace
 
@@ -442,6 +458,7 @@ UProbeManager::UProbeManager(bpf_tools::BCCWrapper* bcc) : bcc_(bcc) {
   proc_parser_ = std::make_unique<system::ProcParser>();
   auto opt_out_list = absl::StrSplit(FLAGS_stirling_uprobe_opt_out, ",", absl::SkipWhitespace());
   uprobe_opt_out_ = absl::flat_hash_set<std::string>(opt_out_list.begin(), opt_out_list.end());
+  host_mnt_ns_inum_ = ResolvePIDMntNsInum(1);
   InitSymaddrsOnce();
 }
 
@@ -450,6 +467,7 @@ void UProbeManager::Init(bool disable_go_tls_tracing, bool enable_http2_tracing,
   cfg_disable_go_tls_tracing_ = disable_go_tls_tracing;
   cfg_enable_http2_tracing_ = enable_http2_tracing;
   cfg_disable_self_probing_ = disable_self_probing;
+  host_mnt_ns_inum_ = ResolvePIDMntNsInum(1);
 
   openssl_source_map_ = MapT<ssl_source_t>::Create(bcc_, "openssl_source_map");
   openssl_symaddrs_map_ = MapT<struct openssl_symaddrs_t>::Create(bcc_, "openssl_symaddrs_map");
@@ -482,7 +500,8 @@ Status UProbeManager::LogAndAttachUProbe(const bpf_tools::UProbeSpec& spec) {
 
 StatusOr<int> UProbeManager::AttachUProbeTmpl(const ArrayView<UProbeTmpl>& probe_tmpls,
                                               const std::string& binary,
-                                              obj_tools::ElfReader* elf_reader) {
+                                              obj_tools::ElfReader* elf_reader,
+                                              std::vector<bpf_tools::UProbeSpec>* attached_specs) {
   using bpf_tools::BPFProbeAttachType;
 
   const bool attach_by_address = elf_reader->UsesFallbackSymbols();
@@ -546,7 +565,7 @@ StatusOr<int> UProbeManager::AttachUProbeTmpl(const ArrayView<UProbeTmpl>& probe
       }
     }
   }
-  batch.Commit();
+  batch.Commit(attached_specs);
   return batch.count();
 }
 
@@ -752,8 +771,9 @@ std::string ProbeFuncForSocketAccessMethod(std::string_view probe_fn,
 // Return error if something unexpected occurs.
 // Return 0 if nothing unexpected, but there is nothing to deploy (e.g. no OpenSSL detected).
 StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(
-    uint32_t pid, const std::vector<system::ProcParser::MapEntry>& map_entries,
+    const md::UPID& upid, const std::vector<system::ProcParser::MapEntry>& map_entries,
     bool* matched_dynamic_lib) {
+  const uint32_t pid = upid.pid();
   int uprobe_count = 0;
   for (auto ssl_library_match : kLibSSLMatchers) {
     const auto libssl = ssl_library_match.libssl;
@@ -803,6 +823,7 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(
     const std::string binary_key =
         ResolveBackingBinaryKey(container_libssl, &resolved_libs[0].map_entry);
     if (openssl_probed_binaries_.contains(binary_key)) {
+      RecordBinaryForUPID(binary_key, upid);
       continue;
     }
 
@@ -821,16 +842,18 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(
         PX_RETURN_IF_ERROR(batch.Attach(spec));
       }
     }
-    batch.Commit();
+    batch.Commit(&binary_uprobes_[binary_key]);
     uprobe_count += batch.count();
     openssl_probed_binaries_.insert(binary_key);
+    RecordBinaryForUPID(binary_key, upid);
   }
   return uprobe_count;
 }
 
 StatusOr<int> UProbeManager::AttachWolfSSLUProbesOnDynamicLib(
-    uint32_t pid, const std::vector<system::ProcParser::MapEntry>& map_entries,
+    const md::UPID& upid, const std::vector<system::ProcParser::MapEntry>& map_entries,
     bool* matched_dynamic_lib) {
+  const uint32_t pid = upid.pid();
   const std::vector<ResolvedPIDLib> resolved_libs = MatchPIDLibsFromMaps(
       {kLibWolfSSL}, pid, map_entries, HostPathForPIDPathSearchType::kSearchTypeContains);
 
@@ -852,6 +875,7 @@ StatusOr<int> UProbeManager::AttachWolfSSLUProbesOnDynamicLib(
   const std::string binary_key =
       ResolveBackingBinaryKey(container_libwolfssl, &resolved_libs[0].map_entry);
   if (wolfssl_probed_binaries_.contains(binary_key)) {
+    RecordBinaryForUPID(binary_key, upid);
     return 0;
   }
 
@@ -861,8 +885,9 @@ StatusOr<int> UProbeManager::AttachWolfSSLUProbesOnDynamicLib(
     spec.binary_path = container_libwolfssl.string();
     PX_RETURN_IF_ERROR(batch.Attach(spec));
   }
-  batch.Commit();
+  batch.Commit(&binary_uprobes_[binary_key]);
   wolfssl_probed_binaries_.insert(binary_key);
+  RecordBinaryForUPID(binary_key, upid);
   return batch.count();
 }
 
@@ -897,7 +922,8 @@ StatusOr<std::array<UProbeTmpl, 6>> UProbeManager::GetNodeOpensslUProbeTmpls(con
 }
 
 StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
-    const uint32_t pid, const std::filesystem::path& proc_exe) {
+    const md::UPID& upid, const std::filesystem::path& proc_exe) {
+  const uint32_t pid = upid.pid();
   const auto host_proc_exe = ProcPidRootPath(pid, proc_exe);
   if (!fs::Exists(host_proc_exe)) {
     return 0;
@@ -909,6 +935,7 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
     if (cached_it->second) {
       PX_UNUSED(openssl_source_map_->SetValue(pid, kStaticallyLinkedSource));
     }
+    RecordBinaryForUPID(binary_key, upid);
     return 0;
   }
 
@@ -934,11 +961,12 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
         spec.binary_path = host_proc_exe.string();
         PX_RETURN_IF_ERROR(batch.Attach(spec));
       }
-      batch.Commit();
+      batch.Commit(&binary_uprobes_[binary_key]);
       wolfssl_probed_binaries_.insert(binary_key);
       attached = batch.count();
     }
     static_tls_binaries_.emplace(binary_key, true);
+    RecordBinaryForUPID(binary_key, upid);
     PX_UNUSED(openssl_source_map_->SetValue(pid, kStaticallyLinkedSource));
     return attached;
   }
@@ -946,6 +974,7 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
   auto syms_or = elf_reader->ListFuncSymbols("SSL_write", obj_tools::SymbolMatchType::kExact);
   if (error::IsNotFound(syms_or.status())) {
     static_tls_binaries_.emplace(binary_key, false);
+    RecordBinaryForUPID(binary_key, upid);
     return 0;
   }
   PX_RETURN_IF_ERROR(syms_or);
@@ -957,6 +986,7 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
       [](const ElfReader::SymbolInfo& sym) { return sym.address != 0 && sym.size > 0; });
   if (!has_defined_ssl_write) {
     static_tls_binaries_.emplace(binary_key, false);
+    RecordBinaryForUPID(binary_key, upid);
     return 0;
   }
 
@@ -971,15 +1001,17 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
     spec.binary_path = host_proc_exe.string();
     PX_RETURN_IF_ERROR(batch.Attach(spec));
   }
-  batch.Commit();
+  batch.Commit(&binary_uprobes_[binary_key]);
   static_tls_binaries_.emplace(binary_key, true);
+  RecordBinaryForUPID(binary_key, upid);
   PX_UNUSED(openssl_source_map_->SetValue(pid, kStaticallyLinkedSource));
   return batch.count();
 }
 
-StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const uint32_t pid,
+StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const md::UPID& upid,
                                                         const std::filesystem::path& proc_exe,
                                                         bool* matched_node) {
+  const uint32_t pid = upid.pid();
   if (DetectApplication(proc_exe) != Application::kNode) {
     return 0;
   }
@@ -1004,6 +1036,7 @@ StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const uint32_t pid,
   if (cached_it != nodejs_binaries_.end()) {
     PX_RETURN_IF_ERROR(node_tlswrap_symaddrs_map_->SetValue(pid, cached_it->second));
     PX_UNUSED(openssl_source_map_->SetValue(pid, kNodeJSSource));
+    RecordBinaryForUPID(binary_key, upid);
     return 0;
   }
 
@@ -1032,10 +1065,15 @@ StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const uint32_t pid,
   PX_RETURN_IF_ERROR(openssl_batch.Attach(ssl_new_spec));
   PX_ASSIGN_OR_RETURN(auto uprobe_tmpls, GetNodeOpensslUProbeTmpls(ver));
   PX_ASSIGN_OR_RETURN(auto elf_reader, ElfReader::Create(host_proc_exe));
-  PX_ASSIGN_OR_RETURN(int count, AttachUProbeTmpl(uprobe_tmpls, host_proc_exe, elf_reader.get()));
-  openssl_batch.Commit();
+  std::vector<bpf_tools::UProbeSpec> node_tmpl_specs;
+  PX_ASSIGN_OR_RETURN(
+      int count, AttachUProbeTmpl(uprobe_tmpls, host_proc_exe, elf_reader.get(), &node_tmpl_specs));
+  auto& dst_specs = binary_uprobes_[binary_key];
+  openssl_batch.Commit(&dst_specs);
+  dst_specs.insert(dst_specs.end(), node_tmpl_specs.begin(), node_tmpl_specs.end());
 
   nodejs_binaries_.emplace(binary_key, symbol_offsets);
+  RecordBinaryForUPID(binary_key, upid);
   return openssl_batch.count() + count;
 }
 
@@ -1045,7 +1083,10 @@ StatusOr<int> UProbeManager::AttachGoTLSUProbes(const std::string& binary,
   if (go_tls_probed_binaries_.contains(binary_key) || !fs::Exists(binary)) {
     return 0;
   }
-  PX_ASSIGN_OR_RETURN(int count, AttachUProbeTmpl(kGoTLSUProbeTmpls, binary, elf_reader));
+  std::vector<bpf_tools::UProbeSpec> specs;
+  PX_ASSIGN_OR_RETURN(int count, AttachUProbeTmpl(kGoTLSUProbeTmpls, binary, elf_reader, &specs));
+  auto& dst = binary_uprobes_[binary_key];
+  dst.insert(dst.end(), specs.begin(), specs.end());
   go_tls_probed_binaries_.insert(binary_key);
   return count;
 }
@@ -1056,7 +1097,10 @@ StatusOr<int> UProbeManager::AttachGoHTTP2UProbes(const std::string& binary,
   if (go_http2_probed_binaries_.contains(binary_key) || !fs::Exists(binary)) {
     return 0;
   }
-  PX_ASSIGN_OR_RETURN(int count, AttachUProbeTmpl(kHTTP2ProbeTmpls, binary, elf_reader));
+  std::vector<bpf_tools::UProbeSpec> specs;
+  PX_ASSIGN_OR_RETURN(int count, AttachUProbeTmpl(kHTTP2ProbeTmpls, binary, elf_reader, &specs));
+  auto& dst = binary_uprobes_[binary_key];
+  dst.insert(dst.end(), specs.begin(), specs.end());
   go_http2_probed_binaries_.insert(binary_key);
   return count;
 }
@@ -1102,28 +1146,26 @@ int UProbeManager::AttachGoUProbesForBinary(const std::string& binary,
 
 namespace {
 
-// Convert PID list from list of UPIDs to a map with key=binary name, value=PIDs
-std::map<std::string, std::vector<int32_t>> ConvertPIDsListToMap(
+// Convert UPID list to a map with key=host binary path, value=UPIDs.
+std::map<std::string, std::vector<md::UPID>> ConvertUPIDsListToMap(
     const absl::flat_hash_set<md::UPID>& upids) {
   const system::ProcParser proc_parser;
 
-  // Convert to a map of binaries, with the upids that are instances of that binary.
-  std::map<std::string, std::vector<int32_t>> pids;
+  std::map<std::string, std::vector<md::UPID>> grouped;
 
   for (const auto& upid : upids) {
-    // TODO(yzhao): Might need to check the start time.
     PX_ASSIGN_OR(const auto exe_path, proc_parser.GetExePath(upid.pid()), continue);
     const auto host_exe_path = ProcPidRootPath(upid.pid(), exe_path);
 
     if (!fs::Exists(host_exe_path)) {
       continue;
     }
-    pids[host_exe_path.string()].push_back(upid.pid());
+    grouped[host_exe_path.string()].push_back(upid);
   }
 
-  VLOG(1) << absl::Substitute("New PIDs count = $0", pids.size());
+  VLOG(1) << absl::Substitute("New PIDs count = $0", grouped.size());
 
-  return pids;
+  return grouped;
 }
 
 }  // namespace
@@ -1138,6 +1180,184 @@ std::thread UProbeManager::RunDeployUProbesThread(const absl::flat_hash_set<md::
     --num_deploy_uprobes_threads_;
   });
   return {};
+}
+
+void UProbeManager::PruneEmptyMountNamespace(uint64_t mnt_ns_inum,
+                                             absl::flat_hash_set<std::string>* candidate_binaries) {
+  if (mnt_ns_inum == 0) {
+    return;
+  }
+  auto live_it = mnt_ns_live_upids_.find(mnt_ns_inum);
+  if (live_it != mnt_ns_live_upids_.end() && !live_it->second.empty()) {
+    return;
+  }
+  if (live_it != mnt_ns_live_upids_.end()) {
+    mnt_ns_live_upids_.erase(live_it);
+  }
+  if (host_mnt_ns_inum_ != 0 && mnt_ns_inum == host_mnt_ns_inum_) {
+    return;
+  }
+  auto ns_bins_it = mnt_ns_binaries_.find(mnt_ns_inum);
+  if (ns_bins_it == mnt_ns_binaries_.end()) {
+    return;
+  }
+  for (const std::string& bin_key : ns_bins_it->second) {
+    auto bin_ns_it = binary_mnt_namespaces_.find(bin_key);
+    if (bin_ns_it != binary_mnt_namespaces_.end()) {
+      bin_ns_it->second.erase(mnt_ns_inum);
+    }
+    if (candidate_binaries != nullptr) {
+      candidate_binaries->insert(bin_key);
+    }
+  }
+  mnt_ns_binaries_.erase(ns_bins_it);
+}
+
+void UProbeManager::RefreshLiveUPIDMountNamespaces() {
+  absl::flat_hash_set<std::string> candidate_binaries;
+  for (const auto& upid : proc_tracker_.upids()) {
+    auto it = upid_mnt_ns_.find(upid);
+    if (it == upid_mnt_ns_.end()) {
+      const uint64_t mnt_ns = ResolvePIDMntNsInum(upid.pid());
+      upid_mnt_ns_.emplace(upid, mnt_ns);
+      if (mnt_ns != 0) {
+        mnt_ns_live_upids_[mnt_ns].insert(upid);
+      }
+      continue;
+    }
+    if (proc_tracker_.new_upids().contains(upid)) {
+      const uint64_t new_ns = ResolvePIDMntNsInum(upid.pid());
+      if (new_ns != 0 && new_ns != it->second) {
+        const uint64_t old_ns = it->second;
+        it->second = new_ns;
+        mnt_ns_live_upids_[new_ns].insert(upid);
+        if (old_ns != 0) {
+          auto old_live_it = mnt_ns_live_upids_.find(old_ns);
+          if (old_live_it != mnt_ns_live_upids_.end()) {
+            old_live_it->second.erase(upid);
+          }
+          PruneEmptyMountNamespace(old_ns, &candidate_binaries);
+        }
+      }
+    }
+  }
+  for (const std::string& bin_key : candidate_binaries) {
+    if (CanReclaimBinary(bin_key)) {
+      ReclaimBinaryUProbes(bin_key);
+    }
+  }
+}
+
+void UProbeManager::ReleaseExecedUPIDBinaries(const absl::flat_hash_set<md::UPID>& new_upids) {
+  absl::flat_hash_set<std::string> candidate_binaries;
+  for (const auto& upid : new_upids) {
+    backoff_map_.erase(upid);
+    auto bin_it = upid_binaries_.find(upid);
+    if (bin_it == upid_binaries_.end()) {
+      continue;
+    }
+    for (const std::string& bin_key : bin_it->second) {
+      auto upids_it = binary_upids_.find(bin_key);
+      if (upids_it != binary_upids_.end()) {
+        upids_it->second.erase(upid);
+      }
+      candidate_binaries.insert(bin_key);
+    }
+    upid_binaries_.erase(bin_it);
+  }
+  for (const std::string& bin_key : candidate_binaries) {
+    if (CanReclaimBinary(bin_key)) {
+      ReclaimBinaryUProbes(bin_key);
+    }
+  }
+}
+
+uint64_t UProbeManager::LookupOrResolveUPIDMntNs(const md::UPID& upid) {
+  auto it = upid_mnt_ns_.find(upid);
+  if (it != upid_mnt_ns_.end()) {
+    return it->second;
+  }
+  const uint64_t mnt_ns = ResolvePIDMntNsInum(upid.pid());
+  upid_mnt_ns_.emplace(upid, mnt_ns);
+  if (mnt_ns != 0 && proc_tracker_.upids().contains(upid)) {
+    mnt_ns_live_upids_[mnt_ns].insert(upid);
+  }
+  return mnt_ns;
+}
+
+void UProbeManager::RecordBinaryForUPID(const std::string& binary_key, const md::UPID& upid) {
+  binary_upids_[binary_key].insert(upid);
+  upid_binaries_[upid].insert(binary_key);
+  const uint64_t mnt_ns = LookupOrResolveUPIDMntNs(upid);
+  binary_mnt_namespaces_[binary_key].insert(mnt_ns);
+  if (mnt_ns != 0 && (host_mnt_ns_inum_ == 0 || mnt_ns != host_mnt_ns_inum_)) {
+    mnt_ns_binaries_[mnt_ns].insert(binary_key);
+  }
+}
+
+bool UProbeManager::CanReclaimBinary(const std::string& binary_key) {
+  auto upids_it = binary_upids_.find(binary_key);
+  if (upids_it != binary_upids_.end() && !upids_it->second.empty()) {
+    return false;
+  }
+  auto ns_it = binary_mnt_namespaces_.find(binary_key);
+  if (ns_it != binary_mnt_namespaces_.end()) {
+    std::vector<uint64_t> dead_namespaces;
+    for (const uint64_t mnt_ns : ns_it->second) {
+      if (mnt_ns == 0 || (host_mnt_ns_inum_ != 0 && mnt_ns == host_mnt_ns_inum_)) {
+        continue;
+      }
+      auto live_it = mnt_ns_live_upids_.find(mnt_ns);
+      if (live_it == mnt_ns_live_upids_.end() || live_it->second.empty()) {
+        dead_namespaces.push_back(mnt_ns);
+      }
+    }
+    for (const uint64_t mnt_ns : dead_namespaces) {
+      ns_it->second.erase(mnt_ns);
+      auto ns_bins_it = mnt_ns_binaries_.find(mnt_ns);
+      if (ns_bins_it != mnt_ns_binaries_.end()) {
+        ns_bins_it->second.erase(binary_key);
+        if (ns_bins_it->second.empty()) {
+          mnt_ns_binaries_.erase(ns_bins_it);
+        }
+      }
+    }
+    if (!ns_it->second.empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void UProbeManager::ReclaimBinaryUProbes(const std::string& binary_key) {
+  auto specs_it = binary_uprobes_.find(binary_key);
+  if (specs_it != binary_uprobes_.end()) {
+    const auto& specs = specs_it->second;
+    int detached_count = 0;
+    for (auto it = specs.rbegin(); it != specs.rend(); ++it) {
+      Status s = bcc_->DetachUProbe(*it);
+      if (s.ok()) {
+        ++detached_count;
+      } else {
+        LOG(WARNING) << absl::Substitute("Failed to detach uprobe $0 for reclaimed binary $1: $2",
+                                         it->ToString(), binary_key, s.msg());
+      }
+    }
+    VLOG(1) << absl::Substitute("Detached $0/$1 uprobes for exited container binary $2",
+                                detached_count, specs.size(), binary_key);
+    binary_uprobes_.erase(specs_it);
+  }
+
+  binary_upids_.erase(binary_key);
+  binary_mnt_namespaces_.erase(binary_key);
+  openssl_probed_binaries_.erase(binary_key);
+  wolfssl_probed_binaries_.erase(binary_key);
+  static_tls_binaries_.erase(binary_key);
+  go_probed_binaries_.erase(binary_key);
+  go_http2_probed_binaries_.erase(binary_key);
+  go_tls_probed_binaries_.erase(binary_key);
+  nodejs_binaries_.erase(binary_key);
+  grpc_c_probed_binaries_.erase(binary_key);
 }
 
 void UProbeManager::CleanupPIDMaps(const absl::flat_hash_set<md::UPID>& deleted_upids) {
@@ -1162,6 +1382,48 @@ void UProbeManager::CleanupPIDMaps(const absl::flat_hash_set<md::UPID>& deleted_
       if (deleted_tgids.contains(key.tgid)) {
         PX_UNUSED(wolfssl_fd_map_->RemoveValue(key));
       }
+    }
+  }
+
+  absl::flat_hash_set<std::string> candidate_binaries;
+  absl::flat_hash_set<uint64_t> affected_mnt_namespaces;
+
+  for (const auto& upid : deleted_upids) {
+    backoff_map_.erase(upid);
+
+    auto bin_it = upid_binaries_.find(upid);
+    if (bin_it != upid_binaries_.end()) {
+      for (const std::string& bin_key : bin_it->second) {
+        auto upids_it = binary_upids_.find(bin_key);
+        if (upids_it != binary_upids_.end()) {
+          upids_it->second.erase(upid);
+        }
+        candidate_binaries.insert(bin_key);
+      }
+      upid_binaries_.erase(bin_it);
+    }
+
+    auto ns_it = upid_mnt_ns_.find(upid);
+    if (ns_it != upid_mnt_ns_.end()) {
+      const uint64_t mnt_ns = ns_it->second;
+      upid_mnt_ns_.erase(ns_it);
+      if (mnt_ns != 0) {
+        auto live_it = mnt_ns_live_upids_.find(mnt_ns);
+        if (live_it != mnt_ns_live_upids_.end()) {
+          live_it->second.erase(upid);
+        }
+        affected_mnt_namespaces.insert(mnt_ns);
+      }
+    }
+  }
+
+  for (const uint64_t mnt_ns : affected_mnt_namespaces) {
+    PruneEmptyMountNamespace(mnt_ns, &candidate_binaries);
+  }
+
+  for (const std::string& bin_key : candidate_binaries) {
+    if (CanReclaimBinary(bin_key)) {
+      ReclaimBinaryUProbes(bin_key);
     }
   }
 }
@@ -1195,7 +1457,7 @@ int UProbeManager::DeployOpenSSLUProbes(const absl::flat_hash_set<md::UPID>& pid
       VLOG(1) << absl::Substitute("Reading /proc/$0/maps failed: $1", pid.pid(),
                                   maps_status.ToString());
     } else {
-      dyn_count_or = AttachOpenSSLUProbesOnDynamicLib(pid.pid(), map_entries, &matched_dynamic_lib);
+      dyn_count_or = AttachOpenSSLUProbesOnDynamicLib(pid, map_entries, &matched_dynamic_lib);
       if (dyn_count_or.ok()) {
         uprobe_count += dyn_count_or.ValueOrDie();
         VLOG(1) << absl::Substitute(
@@ -1209,8 +1471,7 @@ int UProbeManager::DeployOpenSSLUProbes(const absl::flat_hash_set<md::UPID>& pid
             dyn_count_or.ToString());
       }
 
-      wolfssl_count_or =
-          AttachWolfSSLUProbesOnDynamicLib(pid.pid(), map_entries, &matched_dynamic_lib);
+      wolfssl_count_or = AttachWolfSSLUProbesOnDynamicLib(pid, map_entries, &matched_dynamic_lib);
       if (wolfssl_count_or.ok()) {
         uprobe_count += wolfssl_count_or.ValueOrDie();
         VLOG(1) << absl::Substitute(
@@ -1225,7 +1486,7 @@ int UProbeManager::DeployOpenSSLUProbes(const absl::flat_hash_set<md::UPID>& pid
       }
     }
     bool matched_nodejs = false;
-    auto node_count_or = AttachNodeJsOpenSSLUprobes(pid.pid(), exe_path, &matched_nodejs);
+    auto node_count_or = AttachNodeJsOpenSSLUprobes(pid, exe_path, &matched_nodejs);
     if (node_count_or.ok()) {
       uprobe_count += node_count_or.ValueOrDie();
       VLOG(1) << absl::Substitute(
@@ -1244,7 +1505,7 @@ int UProbeManager::DeployOpenSSLUProbes(const absl::flat_hash_set<md::UPID>& pid
     // Attach uprobes to statically linked applications only if no dynamic or NodeJS TLS matched.
     if (FLAGS_stirling_trace_static_tls_binaries && !matched_dynamic_lib && !matched_nodejs &&
         dyn_count_or.ok() && wolfssl_count_or.ok() && node_count_or.ok()) {
-      auto static_count_or = AttachOpenSSLUProbesOnStaticBinary(pid.pid(), exe_path);
+      auto static_count_or = AttachOpenSSLUProbesOnStaticBinary(pid, exe_path);
 
       if (static_count_or.ok()) {
         uprobe_count += static_count_or.ValueOrDie();
@@ -1273,7 +1534,7 @@ StatusOr<std::string> UProbeManager::MD5onFile(const std::string& file) {
   // https://stackoverflow.com/questions/1220046/how-to-get-the-md5-hash-of-a-file-in-c
   unsigned char md5_hash[MD5_DIGEST_LENGTH] = {0};
   int file_descript = open(file.c_str(), O_RDONLY);
-  if (-1 == file_descript) {
+  if (file_descript < 0) {
     return error::Internal(absl::Substitute(
         "Failed to get the MD5 hash of file $0 because of open failure. errno $1.", file, errno));
   }
@@ -1309,7 +1570,8 @@ StatusOr<std::string> UProbeManager::MD5onFile(const std::string& file) {
   return hash_str;
 }
 
-StatusOr<int> UProbeManager::AttachGrpcCUProbesOnDynamicPythonLib(uint32_t pid) {
+StatusOr<int> UProbeManager::AttachGrpcCUProbesOnDynamicPythonLib(const md::UPID& upid) {
+  const uint32_t pid = upid.pid();
   // grpc-c libraries that are used by python normally have this prefix,
   // I have not seen a case where it's not used.
   static constexpr std::string_view kGrpcCPythonLibPrefix = "cygrpc.cpython";
@@ -1338,6 +1600,7 @@ StatusOr<int> UProbeManager::AttachGrpcCUProbesOnDynamicPythonLib(uint32_t pid) 
   auto cached_it = grpc_c_probed_binaries_.find(binary_key);
   if (cached_it != grpc_c_probed_binaries_.end()) {
     PX_RETURN_IF_ERROR(grpc_c_versions_map_->SetValue(pid, cached_it->second));
+    RecordBinaryForUPID(binary_key, upid);
     return 0;
   }
 
@@ -1388,9 +1651,10 @@ StatusOr<int> UProbeManager::AttachGrpcCUProbesOnDynamicPythonLib(uint32_t pid) 
     PX_UNUSED(grpc_c_versions_map_->RemoveValue(pid));
     return error::Internal("Failed to attach a data parser parse probe, pid=$0.", pid);
   }
-  batch.Commit();
+  batch.Commit(&binary_uprobes_[binary_key]);
 
   grpc_c_probed_binaries_.emplace(binary_key, version);
+  RecordBinaryForUPID(binary_key, upid);
   VLOG(1) << absl::Substitute("Successfully attached $0 gRPC-C probes to pid $1",
                               kGrpcCUProbes.size(), pid);
 
@@ -1404,7 +1668,7 @@ int UProbeManager::DeployGrpcCUProbes(const absl::flat_hash_set<md::UPID>& pids)
       continue;
     }
 
-    auto count_or = AttachGrpcCUProbesOnDynamicPythonLib(pid.pid());
+    auto count_or = AttachGrpcCUProbesOnDynamicPythonLib(pid);
     if (!count_or.ok()) {
       VLOG(1) << absl::Substitute(
           "Attaching gRPC-C uprobes on dynamic python library failed for PID $0: $1", pid.pid(),
@@ -1426,12 +1690,17 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
 
   static int32_t kPID = getpid();
 
-  for (const auto& [binary, pid_vec] : ConvertPIDsListToMap(pids)) {
+  for (const auto& [binary, upid_vec] : ConvertUPIDsListToMap(pids)) {
     std::filesystem::path binary_path(binary);
     auto binary_filepath = binary_path.filename().string();
     if (uprobe_opt_out_.contains(binary_filepath)) {
       VLOG(1) << absl::Substitute(kUprobeSkippedMessage, binary_filepath);
       continue;
+    }
+    std::vector<int32_t> pid_vec;
+    pid_vec.reserve(upid_vec.size());
+    for (const auto& upid : upid_vec) {
+      pid_vec.push_back(static_cast<int32_t>(upid.pid()));
     }
     if (cfg_disable_self_probing_) {
       // Don't try to attach uprobes to self.
@@ -1457,6 +1726,12 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
               obj_tools::PopulateGoPclntabSymbols(cached_elf_or.ValueOrDie().get()).ok()) {
             uprobe_count += AttachGoUProbesForBinary(binary, binary_key, *cached,
                                                      cached_elf_or.ValueOrDie().get());
+          }
+        }
+        if (go_tls_probed_binaries_.contains(binary_key) ||
+            go_http2_probed_binaries_.contains(binary_key)) {
+          for (const auto& upid : upid_vec) {
+            RecordBinaryForUPID(binary_key, upid);
           }
         }
       }
@@ -1490,6 +1765,12 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
     }
     UpdateGoSymAddrs(symaddrs, pid_vec);
     uprobe_count += AttachGoUProbesForBinary(binary, binary_key, symaddrs, elf_reader.get());
+    if (go_tls_probed_binaries_.contains(binary_key) ||
+        go_http2_probed_binaries_.contains(binary_key)) {
+      for (const auto& upid : upid_vec) {
+        RecordBinaryForUPID(binary_key, upid);
+      }
+    }
   }
 
   return uprobe_count;
@@ -1585,6 +1866,8 @@ void UProbeManager::DeployUProbes(const absl::flat_hash_set<md::UPID>& pids) {
   const std::lock_guard<std::mutex> lock(deploy_uprobes_mutex_);
 
   proc_tracker_.Update(pids);
+  RefreshLiveUPIDMountNamespaces();
+  ReleaseExecedUPIDBinaries(proc_tracker_.new_upids());
 
   // Before deploying new probes, clean-up map entries for old processes that are now dead.
   CleanupPIDMaps(proc_tracker_.deleted_upids());

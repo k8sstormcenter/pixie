@@ -89,7 +89,8 @@ class TrackerOracleTest
       return ::testing::AssertionFailure()
              << connection.invalid_frames() << " times, bytes were not taken for a frame";
     }
-    return joined ? SameRecords(WithoutTimestamps(records), WithoutTimestamps(expected_))
+    return joined ? SameRecordsBesideControlFrames(WithoutTimestamps(records),
+                                                   WithoutTimestamps(expected_))
                   : SameRecords(records, expected_);
   }
 

@@ -82,6 +82,12 @@ std::vector<std::string> DescribeSide(const std::vector<Record>& records, messag
 ::testing::AssertionResult SameRecords(const std::vector<Record>& actual,
                                        const std::vector<Record>& expected);
 
+// As SameRecords(), but the control frames of a side and its other messages are compared apart
+// from one another. A control frame can be sent inside a message: which of the two is the first
+// record depends on whether they arrive in the same iteration.
+::testing::AssertionResult SameRecordsBesideControlFrames(const std::vector<Record>& actual,
+                                                          const std::vector<Record>& expected);
+
 // Whether the records hold nothing that was not sent: each record of a side that shows a payload
 // is the record of a message of that side, and these come in the order in which the messages
 // were sent. A record whose payload was removed says nothing about the bytes of its message, and

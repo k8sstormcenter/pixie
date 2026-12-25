@@ -178,7 +178,7 @@ TEST_P(LibraryOracleTest, Messages) {
     for (const std::vector<Chunk>& chunks : Deliveries(session, &rng)) {
       std::vector<Record> records;
       Trace(chunks, &rng, &records);
-      ASSERT_TRUE(SameRecords(WithoutFraming(std::move(records)), expected))
+      ASSERT_TRUE(SameRecordsBesideControlFrames(WithoutFraming(std::move(records)), expected))
           << "session " << i << " of seed " << seed();
     }
     messages += session.messages.size();

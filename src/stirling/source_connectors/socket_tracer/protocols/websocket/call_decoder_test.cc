@@ -327,6 +327,9 @@ TEST_F(CallDecoderTest, ContentThatIsCompressedIsInflatedFirst) {
 }
 
 TEST_F(CallDecoderTest, ContentIsInflatedUpToTheLimit) {
+  // The larger one of the two limits counts.
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, 5);
   PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, 7);
   Message msg = Response(std::string(kGzipResponse), 20);
   msg.opcode = Opcode::kBinary;

@@ -19,6 +19,7 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/testing/expect.h"
 
 #include <algorithm>
+#include <iterator>
 #include <utility>
 
 #include <absl/strings/ascii.h>
@@ -203,6 +204,21 @@ std::vector<std::string> DescribeSide(const std::vector<Record>& records, messag
     return requests;
   }
   return SameSide(actual, expected, message_type_t::kResponse);
+}
+
+::testing::AssertionResult SameRecordsBesideControlFrames(const std::vector<Record>& actual,
+                                                          const std::vector<Record>& expected) {
+  const auto select = [](const std::vector<Record>& records, bool control) {
+    std::vector<Record> selected;
+    std::copy_if(records.begin(), records.end(), std::back_inserter(selected),
+                 [control](const Record& r) { return IsControl(r.msg.opcode) == control; });
+    return selected;
+  };
+  ::testing::AssertionResult control = SameRecords(select(actual, true), select(expected, true));
+  if (!control) {
+    return control;
+  }
+  return SameRecords(select(actual, false), select(expected, false));
 }
 
 ::testing::AssertionResult SoundRecords(const std::vector<Record>& actual,

@@ -29,6 +29,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -681,4 +682,75 @@ spec:
 	assert.True(t, putCalled.Load(), "PUT must be called when mutable image also differs alongside immutable volumeClaimTemplates")
 	require.Error(t, err)
 	assert.True(t, k8serrors.IsInvalid(err), "expected IsInvalid error, got: %v", err)
+}
+
+func TestApplyResources_UpdateWithTypedSliceDoesNotPanic(t *testing.T) {
+	var putCalled atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/daemonsets", func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		writeK8sStatus(w, http.StatusConflict, metav1.StatusReasonAlreadyExists, `daemonsets.apps "vizier-pem" already exists`)
+	})
+	mux.HandleFunc("/apis/apps/v1/namespaces/pl/daemonsets/vizier-pem", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"apiVersion": "apps/v1",
+				"kind":       "DaemonSet",
+				"metadata": map[string]interface{}{
+					"name":            "vizier-pem",
+					"namespace":       "pl",
+					"resourceVersion": "9",
+				},
+			})
+		case http.MethodPut:
+			putCalled.Store(true)
+			var body map[string]interface{}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			meta, _ := body["metadata"].(map[string]interface{})
+			assert.Equal(t, "9", meta["resourceVersion"])
+			writeJSON(w, http.StatusOK, body)
+		default:
+			t.Fatalf("unexpected method %s", r.Method)
+		}
+	})
+
+	cs, cfg := newFakeK8sClient(t, mux)
+	yamlDoc := `
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vizier-pem
+  namespace: pl
+spec:
+  template:
+    spec:
+      containers:
+        - name: pem
+          image: pem:test
+`
+	resources, err := k8s.GetResourcesFromYAML(strings.NewReader(yamlDoc))
+	require.NoError(t, err)
+	require.Len(t, resources, 1)
+
+	// Inject a typed []corev1.Toleration slice that panics unstructured.DeepCopy.
+	tolerationSeconds := int64(60)
+	spec := resources[0].Object.Object["spec"].(map[string]interface{})
+	tmpl := spec["template"].(map[string]interface{})
+	podSpec := tmpl["spec"].(map[string]interface{})
+	podSpec["tolerations"] = []corev1.Toleration{
+		{
+			Key:               "dedicated",
+			Operator:          corev1.TolerationOpEqual,
+			Value:             "pixie",
+			Effect:            corev1.TaintEffectNoSchedule,
+			TolerationSeconds: &tolerationSeconds,
+		},
+	}
+
+	require.NotPanics(t, func() {
+		err = k8s.ApplyResources(cs, cfg, resources, "pl", nil, true)
+	})
+	require.NoError(t, err)
+	assert.True(t, putCalled.Load())
 }

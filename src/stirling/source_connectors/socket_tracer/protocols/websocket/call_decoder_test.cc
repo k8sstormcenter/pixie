@@ -39,6 +39,7 @@ constexpr uint64_t kSecond = 1000ULL * 1000 * 1000;
 Message Text(message_type_t type, std::string payload, uint64_t timestamp_ns) {
   Message msg;
   msg.timestamp_ns = timestamp_ns;
+  msg.end_timestamp_ns = timestamp_ns;
   msg.type = type;
   msg.opcode = Opcode::kText;
   msg.fragments = 1;
@@ -86,6 +87,7 @@ TEST_F(CallDecoderTest, RequestAndResponseBecomeOneRecord) {
   EXPECT_EQ(records_[0].msg.type, message_type_t::kRequest);
   EXPECT_EQ(records_[0].msg.opcode, Opcode::kText);
   EXPECT_EQ(records_[0].msg.timestamp_ns, 10U);
+  EXPECT_EQ(records_[0].msg.end_timestamp_ns, 20U);
   EXPECT_EQ(records_[0].msg.payload, R"({"id":1,"method":"Target.getTargets"})");
   EXPECT_EQ(records_[0].msg.payload_size, 37U);
   EXPECT_EQ(records_[0].output, R"({"id":1,"result":{"targetInfos":[]}})");
@@ -206,6 +208,30 @@ TEST_F(CallDecoderTest, RequestDoesNotWaitForLong) {
   EXPECT_EQ(records_[3].output, R"({"id":2,"result":0})");
   EXPECT_EQ(records_[4].kind, RecordKind::kFrame);
   EXPECT_EQ(records_[4].msg.payload, R"({"id":1,"result":0})");
+}
+
+// A response can arrive while the request is still on its way.
+TEST_F(CallDecoderTest, CallEndsWithTheLastOfItsMessages) {
+  Message request = Request(R"({"id":1,"method":"m"})", 10);
+  request.end_timestamp_ns = 30;
+  Decode(std::move(request));
+  Decode(Response(R"({"id":1,"result":0})", 20));
+
+  ASSERT_EQ(records_.size(), 1U);
+  EXPECT_EQ(records_[0].msg.timestamp_ns, 10U);
+  EXPECT_EQ(records_[0].msg.end_timestamp_ns, 30U);
+}
+
+TEST_F(CallDecoderTest, RequestWithoutAResponseEndsWhenItArrived) {
+  Message request = Request(R"({"id":1,"method":"m"})", 10);
+  request.end_timestamp_ns = 12;
+  Decode(std::move(request));
+  decoder_.Finish(&records_);
+
+  ASSERT_EQ(records_.size(), 1U);
+  EXPECT_EQ(records_[0].kind, RecordKind::kFrame);
+  EXPECT_EQ(records_[0].msg.timestamp_ns, 10U);
+  EXPECT_EQ(records_[0].msg.end_timestamp_ns, 12U);
 }
 
 TEST_F(CallDecoderTest, ResponseCanArriveOneRoundBeforeItsRequest) {

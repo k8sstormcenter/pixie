@@ -126,6 +126,7 @@ bool CallDecoder::AddResponse(const std::string& id, Message* response,
   record.kind = RecordKind::kCall;
   pending_bytes_ -= call->request.payload.size();
   record.msg = std::move(call->request);
+  record.msg.end_timestamp_ns = std::max(record.msg.end_timestamp_ns, response->end_timestamp_ns);
   record.output = std::move(response->payload);
   record.output_size = response->payload_size;
   records->push_back(std::move(record));

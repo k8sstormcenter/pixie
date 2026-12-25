@@ -48,8 +48,9 @@ class SpdyDecoder : public Decoder {
  private:
   // What the sides of a stream sent since the last record of the stream.
   struct Exchange {
-    // When the exchange began, and with which side.
+    // When the exchange began, when its last bytes arrived, and which side began.
     uint64_t timestamp_ns = 0;
+    uint64_t end_timestamp_ns = 0;
     message_type_t first = message_type_t::kUnknown;
     // The data frames of the side that began.
     size_t frames = 0;

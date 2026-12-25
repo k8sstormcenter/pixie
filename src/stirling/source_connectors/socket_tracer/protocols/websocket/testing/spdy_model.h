@@ -460,6 +460,7 @@ class Model {
     bool begun = false;
     message_type_t first_side = message_type_t::kRequest;
     uint64_t timestamp_ns = 0;
+    uint64_t end_timestamp_ns = 0;
     size_t frames = 0;
     std::string sent;
     size_t sent_size = 0;
@@ -711,6 +712,7 @@ class Model {
         exchange.first_side = frame.side;
         exchange.timestamp_ns = sent.timestamp_ns;
       }
+      exchange.end_timestamp_ns = sent.timestamp_ns;
       if (first && frame.side == exchange.first_side) {
         ++exchange.frames;
       }
@@ -758,6 +760,7 @@ class Model {
       return;
     }
     Record record = NewRecord(RecordKind::kData, exchange.timestamp_ns, exchange.first_side);
+    record.msg.end_timestamp_ns = exchange.end_timestamp_ns;
     record.msg.fragments = exchange.frames;
     record.msg.payload = std::move(exchange.sent);
     record.msg.payload_size = exchange.sent_size;
@@ -798,6 +801,7 @@ class Model {
     record.subprotocol = tunnel_.conn().subprotocol;
     record.req_path = tunnel_.conn().path;
     record.msg.timestamp_ns = timestamp_ns;
+    record.msg.end_timestamp_ns = timestamp_ns;
     record.msg.type = type;
     record.msg.opcode = Opcode::kBinary;
     return record;

@@ -132,6 +132,7 @@ Record FrameRecord(const Sent& sent, const Connection& conn, const Limits& limit
 
   Message& msg = record.msg;
   msg.timestamp_ns = sent.timestamp_ns;
+  msg.end_timestamp_ns = sent.timestamp_ns;
   msg.type = sent.type;
   msg.opcode = static_cast<Opcode>(sent.opcode);
   msg.fragments = sent.frames;
@@ -167,10 +168,10 @@ std::vector<Record> FrameRecords(const std::vector<Sent>& sent, const Connection
 
 std::string Describe(const Record& record) {
   const Message& msg = record.msg;
-  const std::string what =
-      absl::StrCat(RecordKindName(record.kind), " ", magic_enum::enum_name(msg.type),
-                   " t=", msg.timestamp_ns, " opcode=", static_cast<int>(msg.opcode),
-                   " compressed=", static_cast<int>(msg.compressed), " frames=", msg.fragments);
+  const std::string what = absl::StrCat(
+      RecordKindName(record.kind), " ", magic_enum::enum_name(msg.type), " t=", msg.timestamp_ns,
+      " to ", msg.end_timestamp_ns, " opcode=", static_cast<int>(msg.opcode),
+      " compressed=", static_cast<int>(msg.compressed), " frames=", msg.fragments);
   const std::string payload =
       absl::StrCat(" size=", msg.payload_size, " removed=", static_cast<int>(msg.removed),
                    " payload=", DescribeBytes(msg.payload));
@@ -183,6 +184,7 @@ std::string Describe(const Record& record) {
 std::vector<Record> WithoutTimestamps(std::vector<Record> records) {
   for (Record& record : records) {
     record.msg.timestamp_ns = 0;
+    record.msg.end_timestamp_ns = 0;
   }
   return records;
 }

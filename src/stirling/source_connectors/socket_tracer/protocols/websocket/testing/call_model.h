@@ -763,6 +763,7 @@ class CallModel {
       if (waiting_[i].id == scan.id && waiting_[i].request.msg.type != side) {
         Record call = std::move(waiting_[i].request);
         call.kind = RecordKind::kCall;
+        call.msg.end_timestamp_ns = record.msg.end_timestamp_ns;
         call.output = std::move(record.msg.payload);
         call.output_size = record.msg.payload_size;
         records_.push_back(std::move(call));

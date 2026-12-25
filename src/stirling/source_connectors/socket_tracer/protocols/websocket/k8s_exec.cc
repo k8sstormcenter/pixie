@@ -335,6 +335,7 @@ Record MakeRecord(RecordKind kind, message_type_t type, uint64_t timestamp_ns,
   Record record;
   record.kind = kind;
   record.msg.timestamp_ns = timestamp_ns;
+  record.msg.end_timestamp_ns = timestamp_ns;
   record.msg.type = type;
   record.msg.opcode = Opcode::kBinary;
   record.msg.fragments = 1;

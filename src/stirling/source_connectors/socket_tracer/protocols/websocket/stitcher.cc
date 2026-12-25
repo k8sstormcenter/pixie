@@ -124,6 +124,7 @@ void AddPayload(Frame* frame, size_t payload_limit, DirectionState* direction) {
   std::string* payload = &frame->payload;
   PartialMessage& partial = direction->partial.value();
   Message& msg = partial.msg;
+  msg.end_timestamp_ns = frame->timestamp_ns;
   partial.frame_size += payload->size();
   if (partial.incomplete) {
     return;
@@ -179,6 +180,7 @@ Message FinishMessage(size_t payload_limit, DirectionState* direction) {
 Message ControlMessage(message_type_t type, Frame* frame) {
   Message msg;
   msg.timestamp_ns = frame->timestamp_ns;
+  msg.end_timestamp_ns = frame->timestamp_ns;
   msg.type = type;
   msg.opcode = frame->opcode;
   msg.fragments = 1;
@@ -196,6 +198,7 @@ void AddControlFrame(message_type_t type, Frame* frame, DirectionState* directio
     direction->control_incomplete = false;
   } else if (direction->control.has_value()) {
     direction->control->payload.append(frame->payload);
+    direction->control->end_timestamp_ns = frame->timestamp_ns;
   } else {
     return;
   }

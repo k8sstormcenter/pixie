@@ -72,6 +72,39 @@ TEST_F(DataTableTest, ResultIsSorted) {
   }
 }
 
+// A record that is appended with the start time is returned, and one that is older is dropped.
+TEST_F(DataTableTest, StartTime) {
+  auto append = [&](uint64_t time, int x) {
+    DataTable::RecordBuilder<&kSchema> r(data_table_.get(), time);
+    r.Append<r.ColIndex("time_")>(time);
+    r.Append<r.ColIndex("x")>(x);
+    r.Append<r.ColIndex("s")>("");
+  };
+  EXPECT_EQ(data_table_->start_time(), 0U);
+
+  append(30, 0);
+  append(20, 1);
+  append(50, 2);
+  EXPECT_EQ(data_table_->start_time(), 0U);
+
+  // The last record is still to come.
+  data_table_->SetConsumeRecordsCutoffTime(40);
+  std::vector<TaggedRecordBatch> tablets = data_table_->ConsumeRecords();
+  ASSERT_EQ(tablets.size(), 1);
+  ASSERT_EQ(tablets[0].records[0]->Size(), 2);
+  EXPECT_EQ(data_table_->start_time(), 30U);
+
+  append(29, 3);
+  append(data_table_->start_time(), 4);
+  data_table_->SetConsumeRecordsCutoffTime(40);
+  tablets = data_table_->ConsumeRecords();
+  ASSERT_EQ(tablets.size(), 1);
+  ASSERT_EQ(tablets[0].records[0]->Size(), 1);
+  EXPECT_EQ(tablets[0].records[0]->Get<types::Time64NSValue>(0), 30);
+  EXPECT_EQ(tablets[0].records[1]->Get<types::Int64Value>(0), 4);
+  EXPECT_EQ(data_table_->start_time(), 30U);
+}
+
 // Records that are dropped do not change which ones are held back for the next time.
 TEST_F(DataTableTest, ExpiredAndCarryover) {
   auto append = [&](uint64_t time) {

@@ -48,13 +48,19 @@ constexpr size_t kBufferSizeLimitBytes = 1024 * 1024;
 constexpr std::chrono::seconds kFrameExpiry{60};
 constexpr std::chrono::seconds kBufferExpiry{10};
 
+conn_id_t ConnID() {
+  conn_id_t conn_id{};
+  conn_id.upid.pid = kPID;
+  conn_id.fd = kFD;
+  conn_id.tsid = 1;
+  return conn_id;
+}
+
 socket_control_event_t ControlEvent(control_event_type_t type, uint64_t timestamp_ns) {
   socket_control_event_t event{};
   event.type = type;
   event.timestamp_ns = timestamp_ns;
-  event.conn_id.upid.pid = kPID;
-  event.conn_id.fd = kFD;
-  event.conn_id.tsid = 1;
+  event.conn_id = ConnID();
   return event;
 }
 
@@ -116,6 +122,24 @@ std::vector<Chunk> WithHandshake(const Connection& conn, const std::vector<Chunk
   return all;
 }
 
+std::unique_ptr<SocketDataEvent> DataEvent(const Chunk& chunk, const conn_id_t& conn_id,
+                                           endpoint_role_t role, uint64_t timestamp_ns) {
+  auto event = std::make_unique<SocketDataEvent>();
+  event->attr.timestamp_ns = timestamp_ns;
+  // The probes go by the first bytes of the connection. They do not learn of its upgrade.
+  event->attr.protocol = kProtocolHTTP;
+  event->attr.role = role;
+  event->attr.conn_id = conn_id;
+  const bool sent = (chunk.type == message_type_t::kRequest) == (role == kRoleClient);
+  event->attr.direction = sent ? kEgress : kIngress;
+  event->attr.pos = chunk.pos;
+  event->attr.msg_size = chunk.bytes.size();
+  event->attr.msg_buf_size = chunk.bytes.size();
+  event->msg = chunk.bytes;
+  event->filler = chunk.filler;
+  return event;
+}
+
 TrackedConnection::TrackedConnection(endpoint_role_t role) : role_(role) {
   tracker_.set_current_time(time_);
   socket_control_event_t open = ControlEvent(kConnOpen, EventTime(0));
@@ -129,25 +153,11 @@ uint64_t TrackedConnection::EventTime(uint64_t sent_at) const {
 }
 
 void TrackedConnection::Add(const Chunk& chunk) {
-  auto event = std::make_unique<SocketDataEvent>();
-  event->attr.timestamp_ns = EventTime(chunk.timestamp_ns);
-  sent_at_[event->attr.timestamp_ns] = chunk.timestamp_ns;
-  // The probes go by the first bytes of the connection. They do not learn of its upgrade.
-  event->attr.protocol = kProtocolHTTP;
-  event->attr.role = role_;
-  event->attr.conn_id.upid.pid = kPID;
-  event->attr.conn_id.fd = kFD;
-  event->attr.conn_id.tsid = 1;
-  const bool sent = (chunk.type == message_type_t::kRequest) == (role_ == kRoleClient);
-  event->attr.direction = sent ? kEgress : kIngress;
-  event->attr.pos = chunk.pos;
-  event->attr.msg_size = chunk.bytes.size();
-  event->attr.msg_buf_size = chunk.bytes.size();
-  // The stream copies the bytes.
-  event->msg = chunk.bytes;
-  event->filler = chunk.filler;
+  const uint64_t timestamp_ns = EventTime(chunk.timestamp_ns);
+  sent_at_[timestamp_ns] = chunk.timestamp_ns;
   last_sent_at_ = std::max(last_sent_at_, chunk.timestamp_ns);
-  tracker_.AddDataEvent(std::move(event));
+  // The stream copies the bytes.
+  tracker_.AddDataEvent(DataEvent(chunk, ConnID(), role_, timestamp_ns));
 }
 
 template <typename TProtocolTraits>
@@ -174,6 +184,7 @@ std::vector<Record> TrackedConnection::Iterate(std::chrono::milliseconds passed)
     records = Transfer<ProtocolTraits>();
     for (Record& record : records) {
       record.msg.timestamp_ns = sent_at_.at(record.msg.timestamp_ns);
+      record.msg.end_timestamp_ns = sent_at_.at(record.msg.end_timestamp_ns);
     }
   }
   tracker_.IterationPostTick();

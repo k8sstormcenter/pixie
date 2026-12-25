@@ -124,6 +124,7 @@ void SpdyDecoder::Handle(const Message& msg, const SpdyEvent& event, std::vector
       Record record;
       record.kind = RecordKind::kStream;
       record.msg.timestamp_ns = msg.timestamp_ns;
+      record.msg.end_timestamp_ns = msg.end_timestamp_ns;
       record.msg.type = msg.type;
       record.msg.opcode = Opcode::kBinary;
       record.msg.fragments = 1;
@@ -184,6 +185,7 @@ void SpdyDecoder::AddData(const Message& msg, const SpdyEvent& event, Stream* st
     exchange.first = msg.type;
     exchange.timestamp_ns = msg.timestamp_ns;
   }
+  exchange.end_timestamp_ns = std::max(exchange.end_timestamp_ns, msg.end_timestamp_ns);
   if (event.first && msg.type == exchange.first) {
     ++exchange.frames;
   }
@@ -213,6 +215,7 @@ void SpdyDecoder::Flush(Stream* stream, std::vector<Record>* records) {
   Record record;
   record.kind = RecordKind::kData;
   record.msg.timestamp_ns = exchange.timestamp_ns;
+  record.msg.end_timestamp_ns = exchange.end_timestamp_ns;
   record.msg.type = exchange.first;
   record.msg.opcode = Opcode::kBinary;
   record.msg.fragments = exchange.frames;

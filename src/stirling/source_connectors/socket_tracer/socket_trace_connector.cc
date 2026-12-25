@@ -1499,15 +1499,13 @@ int64_t AMQPCalculateLatency(const int64_t req_timestamp_ns, const int64_t resp_
 
 constexpr size_t kNoTruncation = std::numeric_limits<size_t>::max();
 
-std::string RedactedBody(std::string_view body, size_t max_bytes) {
-  if (body.size() <= max_bytes) {
+std::string RedactedBody(std::string_view body) {
+  if (body.size() <= FLAGS_max_body_bytes) {
     return protocols::http::RedactCredentialBody(body);
   }
-  return absl::StrCat(protocols::http::RedactCredentialBody(body.substr(0, max_bytes)),
+  return absl::StrCat(protocols::http::RedactCredentialBody(body.substr(0, FLAGS_max_body_bytes)),
                       DataTable::kTruncatedMsg);
 }
-
-std::string RedactedBody(std::string_view body) { return RedactedBody(body, FLAGS_max_body_bytes); }
 
 template <typename TRecordType>
 std::string PXInfoString(const ConnTracker& conn_tracker, const TRecordType& record) {
@@ -1983,8 +1981,12 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   md::UPID upid(ctx->GetASID(), conn_tracker.conn_id().upid.pid,
                 conn_tracker.conn_id().upid.start_time_ticks);
 
-  DataTable::RecordBuilder<&kWebSocketTable> r(data_table, msg.timestamp_ns);
-  r.Append<r.ColIndex("time_")>(msg.timestamp_ns);
+  // A row has the time at which all of it had arrived, as the rows of the other protocols do. Some
+  // come even later, such as a request that got no response: they get the time of the last row
+  // that the table gave out, because the table drops what is older than that.
+  const uint64_t time = std::max(msg.end_timestamp_ns, data_table->start_time());
+  DataTable::RecordBuilder<&kWebSocketTable> r(data_table, time);
+  r.Append<r.ColIndex("time_")>(time);
   r.Append<r.ColIndex("upid")>(upid.value());
   r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
@@ -2004,23 +2006,32 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
                                 ? FLAGS_websocket_reconstruction_limit_bytes
                                 : FLAGS_max_body_bytes;
   // The messages of a call are of the same kind.
-  const bool message = record.kind == protocols::websocket::RecordKind::kFrame ||
-                       record.kind == protocols::websocket::RecordKind::kCall;
+  using protocols::websocket::RecordKind;
+  const bool message = record.kind == RecordKind::kFrame || record.kind == RecordKind::kCall;
+  const bool exec = record.kind == RecordKind::kExec || record.kind == RecordKind::kInput ||
+                    record.kind == RecordKind::kExit;
   const bool text = message && msg.opcode == protocols::websocket::Opcode::kText;
   // A binary message that was reconstructed can be text that an application compressed, or JSON.
-  const bool redacted = message && FLAGS_stirling_websocket_reconstruct_messages;
-  auto shown = [&](std::string_view data) {
-    if (text) {
-      return RedactedBody(data, body_limit);
-    }
+  const bool redacted = text || (message && FLAGS_stirling_websocket_reconstruct_messages);
+  auto shown = [&](std::string_view data, size_t size) {
+    // The parser can have cut the data before. The size that an exec session gives is the one of
+    // what its terminal got, of which only the text is shown.
+    bool cut = data.size() > body_limit || (!exec && !msg.removed && size > data.size());
     data = data.substr(0, body_limit);
-    return protocols::websocket::Printable(redacted ? protocols::http::RedactCredentialBody(data)
-                                                    : std::string(data));
+    std::string body = redacted ? protocols::http::RedactCredentialBody(data) : std::string(data);
+    if (!text) {
+      body = protocols::websocket::Printable(body);
+      cut = cut || body.size() > body_limit;
+      body.resize(std::min(body.size(), body_limit));
+    }
+    if (cut) {
+      body.append(DataTable::kTruncatedMsg);
+    }
+    return body;
   };
-  const size_t shown_limit = text ? kNoTruncation : body_limit;
-  r.Append<r.ColIndex("payload")>(shown(msg.payload), shown_limit);
+  r.Append<r.ColIndex("payload")>(shown(msg.payload, msg.payload_size), kNoTruncation);
   r.Append<r.ColIndex("payload_size")>(msg.payload_size);
-  r.Append<r.ColIndex("output")>(shown(record.output), shown_limit);
+  r.Append<r.ColIndex("output")>(shown(record.output, record.output_size), kNoTruncation);
   r.Append<r.ColIndex("output_size")>(record.output_size);
   r.Append<r.ColIndex("req_path")>(protocols::http::RedactCredentialPath(record.req_path));
 #ifndef NDEBUG

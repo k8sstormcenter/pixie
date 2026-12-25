@@ -77,7 +77,10 @@ struct Frame : public FrameBase {
 };
 
 struct Message {
+  // When the message began, and when all of it had arrived. In a record that is about several
+  // messages: when the first of them began, and when all of the last one had arrived.
   uint64_t timestamp_ns = 0;
+  uint64_t end_timestamp_ns = 0;
   message_type_t type = message_type_t::kUnknown;
   Opcode opcode = Opcode::kContinuation;
   bool compressed = false;
@@ -277,6 +280,7 @@ struct ProtocolTraits : public BaseProtocolTraits<Record> {
 
   static void ConvertTimestamps(Record* record, ConvertTimestampsFuncType func) {
     record->msg.timestamp_ns = func(record->msg.timestamp_ns);
+    record->msg.end_timestamp_ns = func(record->msg.end_timestamp_ns);
   }
 };
 

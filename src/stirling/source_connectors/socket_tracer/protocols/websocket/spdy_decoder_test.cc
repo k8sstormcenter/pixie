@@ -53,6 +53,7 @@ constexpr std::string_view kErrorStreamHeaderLines = "port: 80\nrequestid: 0\nst
 Message Binary(message_type_t type, std::string payload, uint64_t timestamp_ns) {
   Message msg;
   msg.timestamp_ns = timestamp_ns;
+  msg.end_timestamp_ns = timestamp_ns;
   msg.type = type;
   msg.opcode = Opcode::kBinary;
   msg.fragments = 1;
@@ -112,6 +113,7 @@ TEST_F(SpdyDecoderTest, StreamBecomesARecordWithItsHeaders) {
   EXPECT_EQ(records_[0].msg.payload_size, kErrorStreamHeaderLines.size());
   EXPECT_EQ(records_[1].kind, RecordKind::kStream);
   EXPECT_EQ(records_[1].msg.timestamp_ns, 2U);
+  EXPECT_EQ(records_[1].msg.end_timestamp_ns, 2U);
   EXPECT_EQ(records_[1].msg.payload, kDataStreamHeaderLines);
 }
 
@@ -137,6 +139,7 @@ TEST_F(SpdyDecoderTest, ExchangeBecomesOneRecord) {
   ASSERT_EQ(records_.size(), 1U);
   EXPECT_EQ(records_[0].kind, RecordKind::kData);
   EXPECT_EQ(records_[0].msg.timestamp_ns, 10U);
+  EXPECT_EQ(records_[0].msg.end_timestamp_ns, 11U);
   EXPECT_EQ(records_[0].msg.type, message_type_t::kRequest);
   EXPECT_EQ(records_[0].msg.opcode, Opcode::kBinary);
   EXPECT_EQ(records_[0].msg.fragments, 1U);
@@ -149,6 +152,7 @@ TEST_F(SpdyDecoderTest, ExchangeBecomesOneRecord) {
   ASSERT_EQ(records_.size(), 2U);
   EXPECT_EQ(records_[1].kind, RecordKind::kData);
   EXPECT_EQ(records_[1].msg.timestamp_ns, 12U);
+  EXPECT_EQ(records_[1].msg.end_timestamp_ns, 12U);
   EXPECT_EQ(records_[1].msg.payload, "GET /next");
   EXPECT_EQ(records_[1].output, "");
   EXPECT_EQ(records_[1].output_size, 0U);
@@ -167,6 +171,22 @@ TEST_F(SpdyDecoderTest, DataFramesOfOneSideAreJoined) {
   EXPECT_EQ(records_[0].msg.fragments, 2U);
   EXPECT_EQ(records_[0].output, "World");
   EXPECT_EQ(records_[0].output_size, 5U);
+}
+
+// The messages of the two sides can overlap: the one that began last is not always the last to end.
+TEST_F(SpdyDecoderTest, ExchangeEndsWithTheLastOfItsMessages) {
+  OpenStreams();
+  Message request = Client(SpdyDataFrame(3, "ping"), 10);
+  request.end_timestamp_ns = 30;
+  Message response = Server(SpdyDataFrame(3, "pong"), 11);
+  response.end_timestamp_ns = 20;
+
+  Decode({std::move(request), std::move(response)});
+  decoder_.Finish(&records_);
+
+  ASSERT_EQ(records_.size(), 1U);
+  EXPECT_EQ(records_[0].msg.timestamp_ns, 10U);
+  EXPECT_EQ(records_[0].msg.end_timestamp_ns, 30U);
 }
 
 TEST_F(SpdyDecoderTest, FrameCanComeInSeveralMessages) {

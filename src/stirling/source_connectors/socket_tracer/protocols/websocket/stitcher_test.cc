@@ -87,6 +87,7 @@ TEST_F(WebSocketStitcherTest, OneRecordPerMessageInEachDirection) {
   EXPECT_EQ(result.records[0].msg.opcode, Opcode::kText);
   EXPECT_EQ(result.records[0].msg.payload, "hi");
   EXPECT_EQ(result.records[0].msg.timestamp_ns, 1U);
+  EXPECT_EQ(result.records[0].msg.end_timestamp_ns, 1U);
   EXPECT_EQ(result.records[0].msg.fragments, 1U);
   EXPECT_EQ(result.records[1].msg.type, message_type_t::kResponse);
   EXPECT_EQ(result.records[1].msg.opcode, Opcode::kBinary);
@@ -106,6 +107,7 @@ TEST_F(WebSocketStitcherTest, FragmentsAreReassembled) {
   EXPECT_EQ(result.records[0].msg.payload, "Hello");
   EXPECT_EQ(result.records[0].msg.payload_size, 5U);
   EXPECT_EQ(result.records[0].msg.timestamp_ns, 1U);
+  EXPECT_EQ(result.records[0].msg.end_timestamp_ns, 3U);
   EXPECT_EQ(result.records[0].msg.fragments, 2U);
   EXPECT_FALSE(result.records[0].msg.compressed);
   EXPECT_TRUE(req_frames_.empty());
@@ -420,6 +422,7 @@ TEST_F(WebSocketStitcherTest, ControlFrameThatComesInPiecesIsOneMessage) {
   EXPECT_EQ(result.records[0].msg.payload_size, 13U);
   EXPECT_EQ(result.records[0].msg.fragments, 1U);
   EXPECT_EQ(result.records[0].msg.timestamp_ns, 7U);
+  EXPECT_EQ(result.records[0].msg.end_timestamp_ns, 9U);
   EXPECT_FALSE(result.records[0].msg.removed);
 }
 
@@ -614,6 +617,7 @@ TEST_F(WebSocketStitcherTest, FrameThatComesInPiecesIsOneFragment) {
   EXPECT_EQ(result.records[0].msg.payload_size, 5U);
   EXPECT_EQ(result.records[0].msg.fragments, 2U);
   EXPECT_EQ(result.records[0].msg.timestamp_ns, 1U);
+  EXPECT_EQ(result.records[0].msg.end_timestamp_ns, 9U);
   EXPECT_EQ(result.error_count, 0);
 }
 

@@ -20,6 +20,7 @@
 
 #include <chrono>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,11 @@ std::string UpgradeResponse(const Connection& conn);
 // The events of a connection from its first byte on: the ones of its messages, after one event for
 // the request that opens it, and one for the response.
 std::vector<Chunk> WithHandshake(const Connection& conn, const std::vector<Chunk>& chunks);
+
+// The data event that the probes send for a chunk of a connection of which the traced process is
+// the given side. The event refers to the bytes of the chunk.
+std::unique_ptr<SocketDataEvent> DataEvent(const Chunk& chunk, const conn_id_t& conn_id,
+                                           endpoint_role_t role, uint64_t timestamp_ns);
 
 // The tracer as far as it deals with one connection: from the events of an HTTP connection, which
 // becomes a WebSocket connection, to records. Time passes from one iteration to the next.
@@ -72,7 +78,7 @@ class TrackedConnection : public NotCopyMoveable {
   bool upgraded() const { return tracker_.protocol() == kProtocolWebSocket; }
   // Whether the tracer gave up on the connection.
   bool disabled() const { return tracker_.state() == ConnTracker::State::kDisabled; }
-  // How many times a parser found bytes that are not a frame.
+  // How many times a parser found bytes that are not a frame, since the upgrade if there was one.
   int invalid_frames() const {
     return tracker_.send_data().stat_invalid_frames() + tracker_.recv_data().stat_invalid_frames();
   }

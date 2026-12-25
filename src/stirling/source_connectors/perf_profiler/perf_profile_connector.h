@@ -39,6 +39,7 @@
 #include "src/stirling/upid/upid.h"
 #include "src/stirling/utils/stat_counter.h"
 
+DECLARE_bool(stirling_enable_perf_profiler);
 DECLARE_uint32(stirling_profiler_max_stack_traces);
 
 namespace px {
@@ -141,6 +142,9 @@ class PerfProfileConnector : public BCCSourceConnector {
 
   // The raw histogram from BPF; it is populated on each iteration by a call to PollPerfBuffer().
   RawHistoData raw_histo_data_;
+  size_t last_raw_keys_count_ = 0;
+  size_t last_symbolic_histo_count_ = 0;
+  bool bpf_initialized_ = false;
 
   // For converting stack trace addresses to symbols.
   std::unique_ptr<Symbolizer> k_symbolizer_;

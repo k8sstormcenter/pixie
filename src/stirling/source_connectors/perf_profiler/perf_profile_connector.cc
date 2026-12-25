@@ -31,6 +31,11 @@
 
 OBJ_STRVIEW(profiler_bcc_script, profiler);
 
+DEFINE_bool(stirling_enable_perf_profiler,
+            gflags::BoolFromEnv("PL_STIRLING_ENABLE_PERF_PROFILER", true),
+            "Whether to attach continuous CPU stack-trace profiling probes and run "
+            "symbolization sweeps in PerfProfileConnector (when false, the stack_traces "
+            "table remains registered and empty without BPF attachment or symbolization).");
 DEFINE_string(stirling_profiler_symbolizer, "bcc",
               "Choice of which symbolizer to use. Options: bcc, elf");
 DEFINE_bool(stirling_profiler_cache_symbols, true, "Whether to cache symbols");
@@ -115,6 +120,12 @@ PerfProfileConnector::StackTraceMapParams PerfProfileConnector::ComputeStackTrac
 Status PerfProfileConnector::InitImpl() {
   sampling_freq_mgr_.set_period(sampling_period_);
   push_freq_mgr_.set_period(push_period_);
+
+  if (!FLAGS_stirling_enable_perf_profiler) {
+    LOG(INFO) << "PerfProfileConnector disabled via PL_STIRLING_ENABLE_PERF_PROFILER=false; "
+                 "keeping stack_traces table empty.";
+    return Status::OK();
+  }
 
   const size_t ncpus = get_nprocs_conf();
 
@@ -205,14 +216,19 @@ Status PerfProfileConnector::InitImpl() {
     PX_ASSIGN_OR_RETURN(k_symbolizer_, CachingSymbolizer::Create(std::move(k_symbolizer_)));
   }
 
+  bpf_initialized_ = true;
   return Status::OK();
 }
 
 Status PerfProfileConnector::StopImpl() {
+  if (!bpf_initialized_ || bcc_ == nullptr) {
+    return Status::OK();
+  }
   // Must call Close() after attach_uprobes_thread_ has joined,
   // otherwise the two threads will cause concurrent accesses to BCC,
   // that will cause races and undefined behavior.
   bcc_->Close();
+  bpf_initialized_ = false;
   return Status::OK();
 }
 
@@ -287,6 +303,8 @@ PerfProfileConnector::StackTraceHisto PerfProfileConnector::AggregateStackTraces
 
   absl::flat_hash_set<int> k_stack_ids_to_remove;
 
+  last_raw_keys_count_ = raw_histo_data_.size();
+
   for (const auto& stack_trace_key : raw_histo_data_) {
     std::string stack_trace_str;
 
@@ -347,6 +365,7 @@ PerfProfileConnector::StackTraceHisto PerfProfileConnector::AggregateStackTraces
   }
 
   raw_histo_data_.clear();
+  last_symbolic_histo_count_ = symbolic_histogram.size();
 
   VLOG(1) << "PerfProfileConnector::AggregateStackTraces(): cum_sum_count: " << cum_sum_count;
   stats_.Increment(StatKey::kCumulativeSumOfAllStackTraces, cum_sum_count);
@@ -458,6 +477,10 @@ void PerfProfileConnector::CheckProfilerState(const uint64_t num_stack_traces) {
 }
 
 void PerfProfileConnector::TransferDataImpl(ConnectorContext* ctx) {
+  if (!FLAGS_stirling_enable_perf_profiler || !bpf_initialized_) {
+    return;
+  }
+
   DCHECK_EQ(data_tables_.size(), 1U);
 
   auto* data_table = data_tables_[0];
@@ -465,6 +488,10 @@ void PerfProfileConnector::TransferDataImpl(ConnectorContext* ctx) {
   if (data_table == nullptr) {
     return;
   }
+
+  const auto sweep_start = std::chrono::steady_clock::now();
+  last_raw_keys_count_ = 0;
+  last_symbolic_histo_count_ = 0;
 
   ProcessBPFStackTraces(ctx, data_table);
 
@@ -480,6 +507,15 @@ void PerfProfileConnector::TransferDataImpl(ConnectorContext* ctx) {
   }
 
   stats_.Increment(StatKey::kBPFMapSwitchoverEvent, 1);
+
+  const auto sweep_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - sweep_start)
+                            .count();
+  LOG(INFO) << absl::Substitute(
+      "PerfProfileConnector sweep finished in $0 ms (raw_keys=$1, symbolic_stacks=$2, "
+      "release_user_symcaches=$3)",
+      sweep_ms, last_raw_keys_count_, last_symbolic_histo_count_,
+      FLAGS_stirling_profiler_release_user_symcaches_after_iter);
 
   if (sampling_freq_mgr_.count() % stats_log_interval_ == 0) {
     PrintStats();

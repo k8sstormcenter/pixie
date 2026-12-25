@@ -22,6 +22,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "src/common/base/base.h"
 #include "src/common/zlib/stream_inflater.h"
@@ -219,6 +221,10 @@ struct DirectionState {
   uint64_t skip = 0;
   // Whether bytes of the stream were lost since the last frame was parsed.
   bool gap = false;
+  // How many bytes the parser was last given, and where they have zeros in the place of bytes
+  // that were not captured: the offsets from the first of the bytes at which these begin and end.
+  size_t parse_size = 0;
+  std::vector<std::pair<size_t, size_t>> uncaptured;
   // Whether the message that the last data frame is a part of is compressed.
   bool compressed = false;
   // The message that the direction is in the middle of.
@@ -249,9 +255,12 @@ struct ProtocolTraits : public BaseProtocolTraits<Record> {
   }
 };
 
-// Overload protocols::HandleStreamGap() and protocols::HandleUncapturedBytes().
+// Overload protocols::HandleStreamGap(), protocols::HandleUncapturedBytes() and
+// protocols::HandleUncapturedRanges().
 void HandleStreamGap(message_type_t type, StateWrapper* state);
 void HandleUncapturedBytes(Frame* frame, size_t offset);
+void HandleUncapturedRanges(message_type_t type, StateWrapper* state, size_t size,
+                            const std::vector<std::pair<size_t, size_t>>& ranges);
 
 }  // namespace websocket
 }  // namespace protocols

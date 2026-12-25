@@ -21,8 +21,8 @@
 #include <algorithm>
 #include <optional>
 #include <string>
-
-#include <absl/strings/match.h>
+#include <utility>
+#include <vector>
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/extensions.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
@@ -161,14 +161,20 @@ void Unmask(std::string_view masking_key, uint64_t payload_pos, std::string* pay
 }
 
 // Bytes that were not captured are zeros in the stream (see
-// SocketDataEvent::ExtractFillerEvent()). Where a frame begins, two of them read as the header of
-// a frame that continues a message, and that neither adds to the message nor ends it.
-constexpr std::string_view kZeroHeader("\0\0", 2);
-
-// How many of the given bytes come before the first one that is not zero.
-size_t LeadingZeros(std::string_view buf) {
-  const size_t pos = buf.find_first_not_of('\0');
-  return pos == std::string_view::npos ? buf.size() : pos;
+// SocketDataEvent::ExtractFillerEvent()), and a direction is told where they are among the bytes
+// that it parses. This is how many bytes there are from the first of the given bytes to the end
+// of the first such zeros that begin among the first `size` of them, or zero if there are none.
+size_t ThroughUncaptured(const DirectionState& direction, std::string_view buf, size_t size) {
+  if (direction.parse_size < buf.size()) {
+    return 0;
+  }
+  const size_t offset = direction.parse_size - buf.size();
+  for (const auto& [begin, end] : direction.uncaptured) {
+    if (begin < offset + size && offset < end) {
+      return std::min(end - offset, buf.size());
+    }
+  }
+  return 0;
 }
 
 // Drops what a direction knows about the frame that it is in the middle of.
@@ -272,6 +278,15 @@ void HandleStreamGap(message_type_t type, StateWrapper* state) {
   }
 }
 
+void HandleUncapturedRanges(message_type_t type, StateWrapper* state, size_t size,
+                            const std::vector<std::pair<size_t, size_t>>& ranges) {
+  DirectionState* direction = Direction(type, state);
+  if (direction != nullptr) {
+    direction->parse_size = size;
+    direction->uncaptured = ranges;
+  }
+}
+
 }  // namespace websocket
 
 template <>
@@ -282,14 +297,16 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
     return websocket::ParseFrameRest(buf, frame, direction);
   }
 
-  // Zeros where a frame begins are taken for bytes that were not captured, and the frames that
-  // were among them are lost.
-  if (absl::StartsWith(*buf, websocket::kZeroHeader)) {
-    buf->remove_prefix(websocket::LeadingZeros(*buf));
-    if (direction != nullptr) {
+  // No frame is found among bytes that were not captured: they are passed over, and the frames
+  // that were among them are lost.
+  constexpr size_t kFirstByte = 1;
+  if (direction != nullptr) {
+    const size_t lost = websocket::ThroughUncaptured(*direction, *buf, kFirstByte);
+    if (lost > 0) {
+      buf->remove_prefix(lost);
       websocket::LoseFrame(direction);
+      return ParseState::kIgnored;
     }
-    return ParseState::kIgnored;
   }
 
   BinaryDecoder decoder(*buf);
@@ -297,6 +314,16 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
   ParseState s = websocket::ParseHeader(&decoder, websocket::MaySetRsv1(state), &header);
   if (s != ParseState::kSuccess) {
     return s;
+  }
+  // Neither does a header say anything about its frame if not all of it was captured.
+  if (direction != nullptr) {
+    const size_t header_size = buf->size() - decoder.BufSize();
+    const size_t lost = websocket::ThroughUncaptured(*direction, *buf, header_size);
+    if (lost > 0) {
+      buf->remove_prefix(lost);
+      websocket::LoseFrame(direction);
+      return ParseState::kIgnored;
+    }
   }
   // After a gap, bytes are only taken for a frame if they are masked the way the frames of their
   // direction are (RFC 6455, section 5.1).

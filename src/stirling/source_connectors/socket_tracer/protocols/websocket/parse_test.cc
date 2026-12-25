@@ -562,41 +562,101 @@ TEST_F(WebSocketParseTest, ControlFrameIsParsedWhole) {
   EXPECT_EQ(Parse(&head), ParseState::kNeedsMoreData);
 }
 
-TEST_F(WebSocketParseTest, ZerosWhereAFrameBeginsAreNotFrames) {
+TEST_F(WebSocketParseTest, BytesThatWereNotCapturedAreNotFrames) {
   std::string data = std::string(5, '\0') + Bytes(kMaskedText);
   std::string_view buf = data;
+  HandleUncapturedRanges(message_type_t::kRequest, &state_, data.size(), {{0, 5}});
 
   ASSERT_EQ(Parse(&buf), ParseState::kIgnored);
   EXPECT_EQ(buf.size(), sizeof(kMaskedText));
   ASSERT_EQ(Parse(&buf), ParseState::kSuccess);
   EXPECT_EQ(frame_.payload, "Hello");
-  // The frames that were among the zeros are lost.
+  // The frames that were among the bytes are lost.
   EXPECT_TRUE(frame_.after_gap);
   EXPECT_TRUE(buf.empty());
 }
 
-TEST_F(WebSocketParseTest, BytesAfterZerosMustBeMaskedLikeTheirDirection) {
+TEST_F(WebSocketParseTest, BytesAfterTheOnesThatWereNotCapturedMustBeMaskedLikeTheirDirection) {
   std::string data = std::string(4, '\0') + Bytes(kUnmaskedText);
   std::string_view buf = data;
+  HandleUncapturedRanges(message_type_t::kRequest, &state_, data.size(), {{0, 4}});
 
   ASSERT_EQ(Parse(&buf), ParseState::kIgnored);
   EXPECT_EQ(Parse(&buf), ParseState::kInvalid);
 }
 
-TEST_F(WebSocketParseTest, ZerosUpToTheEndOfTheBytesAreAllPassed) {
+TEST_F(WebSocketParseTest, BytesThatWereNotCapturedAreAllPassed) {
   std::string data(1000, '\0');
   std::string_view buf = data;
+  HandleUncapturedRanges(message_type_t::kRequest, &state_, data.size(), {{0, 1000}});
 
   ASSERT_EQ(Parse(&buf), ParseState::kIgnored);
   EXPECT_TRUE(buf.empty());
 }
 
-TEST_F(WebSocketParseTest, OneZeroIsNotEnoughToTell) {
-  std::string data(1, '\0');
+TEST_F(WebSocketParseTest, BytesThatWereNotCapturedArePassedUpToWhereTheyEnd) {
+  // After the bytes that were not captured, a frame of a server that begins with a zero: it
+  // continues a message with "Hello".
+  std::string data = std::string(4, '\0') + std::string("\x00\x05Hello", 7);
+  std::string_view buf = data;
+  HandleUncapturedRanges(message_type_t::kResponse, &state_, data.size(), {{0, 4}});
+
+  ASSERT_EQ(ParseFrame(message_type_t::kResponse, &buf, &frame_, &state_), ParseState::kIgnored);
+  EXPECT_EQ(buf.size(), 7U);
+  ASSERT_EQ(ParseFrame(message_type_t::kResponse, &buf, &frame_, &state_), ParseState::kSuccess);
+  EXPECT_EQ(frame_.opcode, Opcode::kContinuation);
+  EXPECT_FALSE(frame_.fin);
+  EXPECT_EQ(frame_.payload, "Hello");
+  EXPECT_TRUE(buf.empty());
+}
+
+TEST_F(WebSocketParseTest, HeaderThatWasNotCapturedInFullIsNotAFrame) {
+  // The first byte of a header, three bytes that were not captured, and a frame.
+  std::string data = std::string("\x81", 1) + std::string(3, '\0') + Bytes(kMaskedText);
+  std::string_view buf = data;
+  HandleUncapturedRanges(message_type_t::kRequest, &state_, data.size(), {{1, 4}});
+
+  ASSERT_EQ(Parse(&buf), ParseState::kIgnored);
+  EXPECT_EQ(buf.size(), sizeof(kMaskedText));
+  ASSERT_EQ(Parse(&buf), ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload, "Hello");
+  EXPECT_TRUE(frame_.after_gap);
+  EXPECT_TRUE(buf.empty());
+}
+
+TEST_F(WebSocketParseTest, BytesThatWereNotCapturedInAnotherDirectionDoNotCount) {
+  std::string data = Bytes(kMaskedText);
+  std::string_view buf = data;
+  HandleUncapturedRanges(message_type_t::kResponse, &state_, data.size(), {{0, 5}});
+
+  ASSERT_EQ(Parse(&buf), ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload, "Hello");
+  EXPECT_FALSE(frame_.after_gap);
+}
+
+TEST_F(WebSocketParseTest, ZerosThatWereCapturedAreAFrame) {
+  // A frame that continues a message without a byte of payload, and that does not end it
+  // (RFC 6455, section 5.4).
+  std::string data(2, '\0');
   std::string_view buf = data;
 
-  EXPECT_EQ(Parse(&buf), ParseState::kNeedsMoreData);
-  EXPECT_EQ(buf.size(), 1U);
+  ASSERT_EQ(Parse(&buf), ParseState::kSuccess);
+  EXPECT_EQ(frame_.opcode, Opcode::kContinuation);
+  EXPECT_FALSE(frame_.fin);
+  EXPECT_TRUE(frame_.payload.empty());
+  EXPECT_FALSE(frame_.after_gap);
+  EXPECT_TRUE(buf.empty());
+}
+
+TEST_F(WebSocketParseTest, ZerosThatWereCapturedDoNotHideTheFrameAfterThem) {
+  std::string data = std::string(2, '\0') + std::string("\x00\x05Hello", 7);
+  std::string_view buf = data;
+
+  ASSERT_EQ(Parse(&buf), ParseState::kSuccess);
+  EXPECT_TRUE(frame_.payload.empty());
+  ASSERT_EQ(Parse(&buf), ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload, "Hello");
+  EXPECT_TRUE(buf.empty());
 }
 
 TEST_F(WebSocketParseTest, ZerosInAPayloadArePayload) {

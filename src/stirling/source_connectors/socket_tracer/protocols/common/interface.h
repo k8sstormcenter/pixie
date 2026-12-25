@@ -20,6 +20,7 @@
 
 #include <absl/container/flat_hash_map.h>
 #include <deque>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -133,6 +134,21 @@ inline void HandleStreamGap(message_type_t /*type*/, void* /*state*/) {}
  *        one that was not captured.
  */
 inline void HandleUncapturedBytes(void* /*frame*/, size_t /*offset*/) {}
+
+/**
+ * Tells a protocol where the bytes that it is about to parse have zeros in the place of bytes
+ * that were not captured (see SocketDataEvent::ExtractFillerEvent()). A protocol that could take
+ * such zeros for frames overloads this for its state, in the namespace and in the header of that
+ * state.
+ *
+ * @param type Whether the stream carries requests or responses.
+ * @param state The state of the protocol for the connection.
+ * @param size How many bytes the protocol is about to parse.
+ * @param ranges Where the bytes that were not captured begin and end, as offsets from the first
+ *        of the bytes that the protocol is about to parse.
+ */
+inline void HandleUncapturedRanges(message_type_t /*type*/, void* /*state*/, size_t /*size*/,
+                                   const std::vector<std::pair<size_t, size_t>>& /*ranges*/) {}
 
 /**
  * Returns the stream ID of the given frame.

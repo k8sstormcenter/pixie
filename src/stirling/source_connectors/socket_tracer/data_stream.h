@@ -26,6 +26,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/data_stream_buffer.h"
@@ -324,6 +325,18 @@ class DataStream : NotCopyMoveable {
       }
     }
     return std::nullopt;
+  }
+
+  // Where the given number of bytes from the given position on have filler: the offsets from the
+  // position at which the filler begins and ends.
+  std::vector<std::pair<size_t, size_t>> UncapturedRanges(size_t pos, size_t size) const {
+    std::vector<std::pair<size_t, size_t>> ranges;
+    for (const auto& [begin, end] : uncaptured_) {
+      if (begin < pos + size && pos < end) {
+        ranges.emplace_back(std::max(begin, pos) - pos, std::min(end, pos + size) - pos);
+      }
+    }
+    return ranges;
   }
 
   // Vector of parsed HTTP/MySQL messages.

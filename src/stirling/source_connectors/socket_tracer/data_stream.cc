@@ -130,6 +130,13 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
       HandleStreamGap(type, state);
     }
 
+    {
+      // Not qualified, so that the overload of the protocol is found.
+      using protocols::HandleUncapturedRanges;
+      HandleUncapturedRanges(type, state, contiguous_bytes,
+                             UncapturedRanges(parse_pos, contiguous_bytes));
+    }
+
     // Now parse the raw data.
     parse_result =
         protocols::ParseFrames(type, &data_buffer_, &typed_messages, IsSyncRequired(), state);

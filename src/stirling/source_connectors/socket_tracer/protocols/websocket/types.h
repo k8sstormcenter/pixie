@@ -56,10 +56,9 @@ struct Frame : public FrameBase {
   // The size of the header of the frame, in the object that the frame starts with.
   size_t header_size = 0;
   std::string payload;
-  // The payload of a long data frame is parsed as it arrives, and so is the payload of a frame
-  // of which bytes were lost, so that a frame can come as several objects with the same header
-  // fields: whether this is the object that the frame starts with, and whether it is the one
-  // that the kept part of the payload ends with.
+  // The payload of a frame is parsed as it arrives, so that a frame can come as several objects
+  // with the same header fields: whether this is the object that the frame starts with, and
+  // whether it is the one that the kept part of the payload ends with.
   bool first = true;
   bool last = true;
   // Whether bytes of the stream were lost between the frame before this one and this one.
@@ -230,8 +229,6 @@ struct DirectionState {
   bool lost = false;
   // Whether bytes of the stream were lost since the last frame was parsed.
   bool gap = false;
-  // Whether the bytes that are being parsed are the last ones before bytes that were lost.
-  bool before_gap = false;
   // How many bytes the parser was last given, and where they have zeros in the place of bytes
   // that were not captured: the offsets from the first of the bytes at which these begin and end.
   size_t parse_size = 0;
@@ -240,6 +237,10 @@ struct DirectionState {
   bool compressed = false;
   // The message that the direction is in the middle of.
   std::optional<PartialMessage> partial;
+  // The control frame that the direction is in the middle of, which can come between the frames
+  // of a message, and whether bytes of it were lost.
+  std::optional<Message> control;
+  bool control_incomplete = false;
   // Whether the direction is in the middle of a message whose first frame was lost.
   bool message_start_lost = false;
   // Whether bytes of the stream were lost since the last message of the direction began.
@@ -268,13 +269,17 @@ struct ProtocolTraits : public BaseProtocolTraits<Record> {
   }
 };
 
-// Overload protocols::HandleStreamGap(), protocols::HandleBytesBeforeGap(),
-// protocols::HandleUncapturedBytes() and protocols::HandleUncapturedRanges().
+// Overload protocols::HandleStreamGap(), protocols::HandleUncapturedBytes() and
+// protocols::HandleUncapturedRanges().
 void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size);
-void HandleBytesBeforeGap(message_type_t type, StateWrapper* state);
 void HandleUncapturedBytes(Frame* frame, size_t offset);
 void HandleUncapturedRanges(message_type_t type, StateWrapper* state, size_t size,
                             const std::vector<std::pair<size_t, size_t>>& ranges);
+
+// Overloads protocols::HandleStuckStream(). What the two sides of a connection agreed on when
+// they opened it, and what its messages built up since, outlast the bytes that a stream drops:
+// the stream tells the parser of the lost bytes when it goes on.
+inline void HandleStuckStream(StateWrapper* /*state*/, DirectionState* /*direction*/) {}
 
 }  // namespace websocket
 }  // namespace protocols

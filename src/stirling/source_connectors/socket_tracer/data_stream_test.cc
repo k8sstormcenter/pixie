@@ -375,10 +375,8 @@ TEST_F(DataStreamTest, FrameThatLostBytesThatItKeepsGoesOnAndSaysSo) {
     stream.set_protocol(kProtocolWebSocket);
     stream.AddData(std::make_unique<SocketDataEvent>(*resp0));
     if (!at_once) {
-      // The frame waits for the rest of its payload.
       stream.ProcessBytesToFrames<websocket::stream_id_t, websocket::Frame>(
           message_type_t::kResponse, &state);
-      EXPECT_THAT((stream.Frames<websocket::stream_id_t, websocket::Frame>()[0]), IsEmpty());
     }
     PX_UNUSED(resp1);  // Lost event.
     stream.AddData(std::make_unique<SocketDataEvent>(*resp2));

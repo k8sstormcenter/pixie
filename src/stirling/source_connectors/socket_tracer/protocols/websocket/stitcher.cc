@@ -187,6 +187,29 @@ Message ControlMessage(message_type_t type, Frame* frame) {
   return msg;
 }
 
+// Adds what arrived of a control frame of a direction. The frame is a message once all of it
+// arrived.
+void AddControlFrame(message_type_t type, Frame* frame, DirectionState* direction,
+                     std::vector<Message>* messages) {
+  if (frame->first) {
+    direction->control = ControlMessage(type, frame);
+    direction->control_incomplete = false;
+  } else if (direction->control.has_value()) {
+    direction->control->payload.append(frame->payload);
+  } else {
+    return;
+  }
+  direction->control_incomplete = direction->control_incomplete || frame->incomplete;
+  if (!frame->last) {
+    return;
+  }
+  // A control frame of which bytes were lost says nothing.
+  if (!direction->control_incomplete) {
+    messages->push_back(std::move(direction->control.value()));
+  }
+  direction->control.reset();
+}
+
 // Turns the frames of a direction into messages. A message whose last frame has not arrived
 // stays in the state of the direction.
 int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper* state,
@@ -204,16 +227,14 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
         direction->partial->msg.after_gap = true;
         messages->push_back(FinishMessage(payload_limit, direction));
       }
+      direction->control.reset();
       direction->deflate_stream_broken = true;
       direction->message_start_lost = true;
       direction->gap_before_message = true;
     }
 
     if (IsControl(frame.opcode)) {
-      // A control frame of which bytes were lost comes in parts, or with zeros.
-      if (frame.first && frame.last && !frame.incomplete) {
-        messages->push_back(ControlMessage(type, &frame));
-      }
+      AddControlFrame(type, &frame, direction, messages);
       continue;
     }
 

@@ -63,11 +63,6 @@ constexpr uint8_t kPayloadLength64 = 127;
 constexpr uint64_t kPayloadLength64MSB = 1ULL << 63;
 constexpr uint64_t kMaxControlPayloadLength = 125;
 constexpr size_t kMaskingKeySize = 4;
-// A frame of which at most this much payload is kept is parsed when all of that payload arrived.
-// The payload of a frame of which more is kept is parsed as it arrives, so that the parser waits
-// neither for more bytes than a stream buffer holds, nor for longer than a stream may make no
-// progress.
-constexpr uint64_t kMaxWholeFramePayloadBytes = 64 * 1024;
 
 struct Header {
   bool fin = false;
@@ -265,7 +260,6 @@ void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size) {
   if (direction == nullptr) {
     return;
   }
-  direction->before_gap = false;
   // Where a frame ends is known once its header was parsed. Lost bytes that are all its own
   // leave the parser where it is in the frame; other lost bytes held headers.
   if (size == 0 || size > direction->keep + direction->skip) {
@@ -284,13 +278,6 @@ void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size) {
   } else if (!IsControl(direction->frame.opcode)) {
     // No part of the frame is left to tell that the frame is not whole: the next frame does.
     direction->gap = true;
-  }
-}
-
-void HandleBytesBeforeGap(message_type_t type, StateWrapper* state) {
-  DirectionState* direction = Direction(type, state);
-  if (direction != nullptr) {
-    direction->before_gap = true;
   }
 }
 
@@ -361,10 +348,11 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
       kept = std::min<uint64_t>(kept, websocket::PayloadLimitBytes(state));
     }
   }
-  // Before lost bytes, what is there of a frame is all that comes of it in one piece.
-  const bool whole = direction == nullptr ||
-                     (kept <= websocket::kMaxWholeFramePayloadBytes && !direction->before_gap);
-  if (whole && decoder.BufSize() < kept) {
+  // The payload of a frame is parsed as it arrives. A parser that waited for it would make no
+  // progress for as long as the sender takes, which a stream takes for being stuck, and it would
+  // not know where the frame ends if bytes of the payload were lost. Without a state there is
+  // nowhere to keep the place in the frame.
+  if (direction == nullptr && decoder.BufSize() < kept) {
     return ParseState::kNeedsMoreData;
   }
   const size_t size = std::min<uint64_t>(kept, decoder.BufSize());
@@ -409,15 +397,17 @@ template <>
 size_t FindFrameBoundary<websocket::Frame>(message_type_t type, std::string_view buf,
                                            size_t start_pos, websocket::StateWrapper* state) {
   websocket::DirectionState* direction = websocket::Direction(type, state);
-  if (direction != nullptr) {
-    websocket::LoseFrame(direction);
-  }
   const bool may_set_rsv1 = websocket::MaySetRsv1(state);
   for (size_t pos = start_pos; pos < buf.size(); ++pos) {
     if (websocket::IsFrameBoundary(type, buf, pos, may_set_rsv1)) {
+      // The bytes up to here are passed.
+      if (direction != nullptr && pos > 0) {
+        websocket::LoseFrame(direction);
+      }
       return pos;
     }
   }
+  // Nothing is passed if no frame is found. If the bytes are dropped instead, the stream tells.
   return std::string_view::npos;
 }
 

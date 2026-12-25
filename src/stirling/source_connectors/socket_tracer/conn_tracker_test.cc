@@ -467,6 +467,7 @@ class WebSocketDeflateConnTrackerTest : public ConnTrackerTest {
   static constexpr std::string_view kHelloAgain = "\xc1\x05\xf2\x00\x11\x00\x00"sv;
 
   void Upgrade() {
+    tracker_.set_current_time(time_);
     tracker_.InitProtocolState<http::StateWrapper>();
     tracker_.AddControlEvent(event_gen_.InitConn());
     tracker_.AddDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kReq));
@@ -483,6 +484,27 @@ class WebSocketDeflateConnTrackerTest : public ConnTrackerTest {
     return records;
   }
 
+  // Lets time pass, and has the tracker do what it does with a connection at the end of an
+  // iteration in which nothing arrived (SocketTraceConnector::TransferStream()).
+  void Pass(std::chrono::seconds duration) {
+    constexpr size_t kFrameSizeLimitBytes = 1024 * 1024;
+    constexpr size_t kBufferSizeLimitBytes = 1024 * 1024;
+    constexpr std::chrono::seconds kFrameExpiry{60};
+    constexpr std::chrono::seconds kBufferExpiry{10};
+
+    time_ += duration;
+    tracker_.set_current_time(time_);
+    EXPECT_THAT(tracker_.ProcessToRecords<websocket::ProtocolTraits>(), IsEmpty());
+    tracker_.Cleanup<websocket::ProtocolTraits>(kFrameSizeLimitBytes, kBufferSizeLimitBytes,
+                                                time_ - kFrameExpiry, time_ - kBufferExpiry);
+    tracker_.IterationPostTick();
+  }
+
+  const websocket::State& global() {
+    return tracker_.protocol_state<websocket::StateWrapper>()->global;
+  }
+
+  std::chrono::time_point<std::chrono::steady_clock> time_{std::chrono::hours(1)};
   ConnTracker tracker_;
 };
 
@@ -536,6 +558,167 @@ TEST_F(WebSocketDeflateConnTrackerTest, NothingIsInflatedAfterLostBytes) {
   records = Receive(kHello);
   ASSERT_THAT(records, SizeIs(1));
   EXPECT_EQ(records[0].msg.payload, "<removed: compressed>");
+}
+
+TEST_F(WebSocketDeflateConnTrackerTest, WindowOfACompressedSideOutlastsAPause) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  Upgrade();
+
+  std::vector<websocket::Record> records = Receive(kHello);
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].msg.payload, "Hello");
+
+  // Longer than a connection may be idle before the tracker drops what it holds of it.
+  Pass(ConnTracker::InactivityDuration() + std::chrono::seconds(1));
+  EXPECT_NE(tracker_.state(), ConnTracker::State::kDisabled);
+  EXPECT_EQ(global().extensions, "permessage-deflate");
+  EXPECT_EQ(global().path, "/chat");
+
+  // The second message refers to the first one.
+  records = Receive(kHelloAgain);
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_TRUE(records[0].msg.compressed);
+  EXPECT_EQ(records[0].msg.payload, "Hello");
+  EXPECT_EQ(records[0].req_path, "/chat");
+  EXPECT_FALSE(records[0].msg.after_gap);
+}
+
+TEST_F(WebSocketDeflateConnTrackerTest, CompressedFramesAreValidAfterManyPauses) {
+  Upgrade();
+
+  // Frames that are only valid on a connection that agreed on an extension.
+  for (int i = 0; i < 10; ++i) {
+    std::vector<websocket::Record> records = Receive(i == 0 ? kHello : kHelloAgain);
+    ASSERT_THAT(records, SizeIs(1)) << i;
+    EXPECT_EQ(records[0].msg.payload, "<removed: compressed>") << i;
+    Pass(ConnTracker::InactivityDuration() + std::chrono::seconds(1));
+    ASSERT_NE(tracker_.state(), ConnTracker::State::kDisabled) << i;
+  }
+  EXPECT_EQ(tracker_.recv_data().stat_invalid_frames(), 0);
+}
+
+TEST_F(WebSocketDeflateConnTrackerTest, MessageThatArrivesSlowlyIsWhole) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  Upgrade();
+
+  // Each pause is longer than a parser may make no progress before its stream looks for a frame
+  // further on, and the pauses together are longer than a stream keeps bytes that its parser is
+  // stuck on.
+  EXPECT_THAT(Receive(kHello.substr(0, 2)), IsEmpty());
+  Pass(std::chrono::seconds(6));
+  EXPECT_THAT(Receive(kHello.substr(2, 3)), IsEmpty());
+  Pass(std::chrono::seconds(6));
+  EXPECT_THAT(Receive(kHello.substr(5, 3)), IsEmpty());
+  Pass(std::chrono::seconds(6));
+  std::vector<websocket::Record> records = Receive(kHello.substr(8));
+
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].msg.payload, "Hello");
+  EXPECT_EQ(records[0].msg.fragments, 1U);
+  EXPECT_FALSE(records[0].msg.after_gap);
+  EXPECT_EQ(tracker_.recv_data().stat_invalid_frames(), 0);
+
+  records = Receive(kHelloAgain);
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].msg.payload, "Hello");
+}
+
+TEST_F(WebSocketDeflateConnTrackerTest, HeaderThatArrivesSlowlyIsNoGap) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  Upgrade();
+
+  // Not as long as a stream keeps the bytes that its parser is stuck on.
+  EXPECT_THAT(Receive(kHello.substr(0, 1)), IsEmpty());
+  Pass(std::chrono::seconds(6));
+  std::vector<websocket::Record> records = Receive(kHello.substr(1));
+
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].msg.payload, "Hello");
+  EXPECT_FALSE(records[0].msg.after_gap);
+  EXPECT_EQ(tracker_.recv_data().stat_invalid_frames(), 0);
+}
+
+TEST_F(WebSocketDeflateConnTrackerTest, HeaderThatIsDroppedCostsItsFrameAndNoMore) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  Upgrade();
+
+  std::vector<websocket::Record> records = Receive(kHello);
+  ASSERT_THAT(records, SizeIs(1));
+
+  // The stream drops the beginning of a header on which its parser made no progress for longer
+  // than it keeps such bytes.
+  EXPECT_THAT(Receive(kHelloAgain.substr(0, 1)), IsEmpty());
+  Pass(std::chrono::seconds(6));
+  Pass(std::chrono::seconds(6));
+  EXPECT_THAT(Receive(kHelloAgain.substr(1)), IsEmpty());
+
+  // What the two sides agreed on is still known, so that the next frame is a valid one. The
+  // window of the server is not known any more.
+  EXPECT_EQ(global().extensions, "permessage-deflate");
+  EXPECT_EQ(global().path, "/chat");
+  records = Receive(kHelloAgain);
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_TRUE(records[0].msg.compressed);
+  EXPECT_EQ(records[0].msg.payload, "<removed: compressed>");
+  EXPECT_TRUE(records[0].msg.after_gap);
+  EXPECT_NE(tracker_.state(), ConnTracker::State::kDisabled);
+}
+
+TEST_F(ConnTrackerTest, TrackerWebSocketSubprotocolOutlastsAPause) {
+  constexpr std::string_view kExecReq =
+      "GET /exec/ns/pod/ctr?command=hostname&output=1 HTTP/1.1\r\n"
+      "Connection: Upgrade\r\n"
+      "Upgrade: websocket\r\n"
+      "Sec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+      "\r\n";
+  constexpr std::string_view kExecResp =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+      "\r\n";
+  constexpr std::string_view kStdout = "\x82\x05\x01pod\n"sv;
+  std::chrono::time_point<std::chrono::steady_clock> time{std::chrono::hours(1)};
+
+  ConnTracker tracker;
+  tracker.set_current_time(time);
+  tracker.InitProtocolState<http::StateWrapper>();
+  tracker.AddControlEvent(event_gen_.InitConn());
+  tracker.AddDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kExecReq));
+  tracker.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(absl::StrCat(kExecResp, kStdout)));
+  tracker.ProcessToRecords<http::ProtocolTraits>();
+  ASSERT_TRUE(tracker.MaybeUpgradeToWebSocket());
+  tracker.IterationPostTick();
+
+  std::vector<websocket::Record> records = tracker.ProcessToRecords<websocket::ProtocolTraits>();
+  tracker.IterationPostTick();
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].kind, websocket::RecordKind::kExec);
+
+  // A shell that is left alone for longer than a connection may be idle before the tracker
+  // drops what it holds of it.
+  time += ConnTracker::InactivityDuration() + std::chrono::seconds(1);
+  tracker.set_current_time(time);
+  tracker.IterationPostTick();
+
+  auto* state = tracker.protocol_state<websocket::StateWrapper>();
+  ASSERT_NE(state, nullptr);
+  EXPECT_EQ(state->global.subprotocol, "v5.channel.k8s.io");
+  EXPECT_EQ(state->global.path, "/exec/ns/pod/ctr?command=hostname&output=1");
+
+  // What the server sends next is output of the session, and no message of its own.
+  tracker.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kStdout));
+  tracker.AddControlEvent(event_gen_.InitClose());
+  records.clear();
+  for (int i = 0; i < 3; ++i) {
+    for (websocket::Record& record : tracker.ProcessToRecords<websocket::ProtocolTraits>()) {
+      records.push_back(std::move(record));
+    }
+  }
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].kind, websocket::RecordKind::kExit);
+  EXPECT_EQ(records[0].subprotocol, "v5.channel.k8s.io");
+  EXPECT_THAT(records[0].output, HasSubstr("pod\n"));
 }
 
 TEST_F(ConnTrackerTest, TrackerWebSocketSessionClosedWithoutStatusIsFlushed) {

@@ -377,7 +377,107 @@ TEST_F(WebSocketStitcherTest, FramesThatAreNothingButUncapturedBytesAreDropped) 
   EXPECT_EQ(result.error_count, 0);
 }
 
-TEST_F(WebSocketStitcherTest, ControlFrameThatComesInPiecesIsNotShown) {
+TEST_F(WebSocketStitcherTest, ControlFrameThatComesInPiecesIsOneMessage) {
+  Frame first = MakeFirstPiece(Opcode::kPing, true, "are", 13, 7);
+  Frame second = MakeNextPiece(first, " you", false);
+  Frame third = MakeNextPiece(second, " there", true);
+  req_frames_.push_back(first);
+  req_frames_.push_back(second);
+
+  // The frame is no message before all of it arrived.
+  RecordsWithErrorCount<Record> result = Stitch();
+  EXPECT_TRUE(result.records.empty());
+
+  req_frames_.push_back(third);
+  result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.error_count, 0);
+  EXPECT_EQ(result.records[0].msg.opcode, Opcode::kPing);
+  EXPECT_EQ(result.records[0].msg.payload, "are you there");
+  EXPECT_EQ(result.records[0].msg.payload_size, 13U);
+  EXPECT_EQ(result.records[0].msg.fragments, 1U);
+  EXPECT_EQ(result.records[0].msg.timestamp_ns, 7U);
+  EXPECT_FALSE(result.records[0].msg.removed);
+}
+
+TEST_F(WebSocketStitcherTest, ControlFrameInPiecesBetweenTheFramesOfAMessage) {
+  req_frames_.push_back(MakeFrame(Opcode::kText, false, "Hel", 1));
+  Frame first = MakeFirstPiece(Opcode::kPing, true, "p", 4, 2);
+  req_frames_.push_back(first);
+  req_frames_.push_back(MakeNextPiece(first, "ing", true));
+  req_frames_.push_back(MakeFrame(Opcode::kContinuation, true, "lo", 4));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.error_count, 0);
+  EXPECT_EQ(result.records[0].msg.opcode, Opcode::kPing);
+  EXPECT_EQ(result.records[0].msg.payload, "ping");
+  EXPECT_EQ(result.records[1].msg.payload, "Hello");
+  EXPECT_EQ(result.records[1].msg.fragments, 2U);
+}
+
+TEST_F(WebSocketStitcherTest, ControlFramesOfTheTwoDirectionsDoNotMix) {
+  Frame ping = MakeFirstPiece(Opcode::kPing, true, "pi", 4, 1);
+  Frame pong = MakeFirstPiece(Opcode::kPong, true, "po", 4, 2);
+  req_frames_.push_back(ping);
+  resp_frames_.push_back(pong);
+  EXPECT_TRUE(Stitch().records.empty());
+
+  resp_frames_.push_back(MakeNextPiece(pong, "ng", true));
+  req_frames_.push_back(MakeNextPiece(ping, "ng", true));
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.records[0].msg.type, message_type_t::kRequest);
+  EXPECT_EQ(result.records[0].msg.payload, "ping");
+  EXPECT_EQ(result.records[1].msg.type, message_type_t::kResponse);
+  EXPECT_EQ(result.records[1].msg.payload, "pong");
+}
+
+TEST_F(WebSocketStitcherTest, RestOfAControlFrameWithoutItsBeginningIsDropped) {
+  Frame first = MakeFirstPiece(Opcode::kPing, true, "pi", 4, 1);
+  req_frames_.push_back(MakeNextPiece(first, "ng", true));
+  req_frames_.push_back(MakeFrame(Opcode::kPong, true, "next", 5));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.error_count, 0);
+  EXPECT_EQ(result.records[0].msg.payload, "next");
+}
+
+TEST_F(WebSocketStitcherTest, ControlFrameWhoseEndWasLostIsForgotten) {
+  Frame first = MakeFirstPiece(Opcode::kPing, true, "pi", 4, 1);
+  req_frames_.push_back(first);
+  // The frame that follows the lost bytes begins anew.
+  Frame next = MakeFirstPiece(Opcode::kPong, true, "po", 4, 5);
+  next.after_gap = true;
+  req_frames_.push_back(next);
+  req_frames_.push_back(MakeNextPiece(next, "ng", true));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.opcode, Opcode::kPong);
+  EXPECT_EQ(result.records[0].msg.payload, "pong");
+  EXPECT_FALSE(state_.send.control.has_value());
+}
+
+TEST_F(WebSocketStitcherTest, ControlFrameThatFollowsOneWhoseEndWasLostIsItsOwn) {
+  Frame lost = MakeFirstPiece(Opcode::kPing, true, "pi", 4, 1);
+  req_frames_.push_back(lost);
+  req_frames_.push_back(MakeFrame(Opcode::kPong, true, "pong", 5));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.opcode, Opcode::kPong);
+  EXPECT_EQ(result.records[0].msg.payload, "pong");
+}
+
+TEST_F(WebSocketStitcherTest, ControlFrameThatComesInPiecesIsNotShownIfBytesWereLost) {
   // Bytes of the frame were lost between its pieces.
   Frame first = MakeFirstPiece(Opcode::kPing, true, "ar", 13, 1);
   Frame rest = MakeNextPiece(first, "there", true);

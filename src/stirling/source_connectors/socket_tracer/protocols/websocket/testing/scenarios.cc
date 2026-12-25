@@ -227,7 +227,7 @@ Scenario AroundThePayloadLimit() {
   return FromSession("around the payload limit", session);
 }
 
-// Frames that are longer than what the parser takes as a whole.
+// Frames that are longer than a data event can be.
 Scenario LongFrames() {
   Session session{Connection()};
   Rng rng(17);

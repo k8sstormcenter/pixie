@@ -44,6 +44,18 @@ jobs:
         registry: ghcr.io
         username: ${{ github.actor }}
         password: ${{ github.token }}
+    - name: Install cosign v3.1.5
+      shell: bash
+      run: |
+        set -euo pipefail
+        COSIGN_VERSION="v3.1.5"
+        COSIGN_SHA256="912502def4baf810eaf36b210a4f51e1da214f9f6d664e2a9a2154cfc67ee0d6"
+        curl -fsSL -o /usr/local/bin/cosign \
+          "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+        echo "${COSIGN_SHA256}  /usr/local/bin/cosign" | sha256sum -c -
+        chmod 0755 /usr/local/bin/cosign
+        echo "/usr/local/bin" >> "${GITHUB_PATH}"
+        /usr/local/bin/cosign version
     - name: Build & Push Artifacts
       env:
         REF: ${{ github.event.ref }}

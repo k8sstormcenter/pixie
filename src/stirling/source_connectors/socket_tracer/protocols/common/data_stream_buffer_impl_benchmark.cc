@@ -23,7 +23,7 @@
 #include "src/common/base/base.h"
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/always_contiguous_data_stream_buffer_impl.h"
-#include "src/stirling/source_connectors/socket_tracer/protocols/common/lazy_contiguous_data_stream_buffer_impl.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/common/base_data_stream_buffer_impl.h"
 
 template <typename TDataStreamBufferImpl>
 // NOLINTNEXTLINE : runtime/references.
@@ -229,43 +229,62 @@ static void BM_RemovePrefix(benchmark::State& state) {
   }
 }
 
+// What the tracer does with a connection whose events are in order: an event arrives, is parsed,
+// and is removed.
+template <typename TDataStreamBufferImpl>
+// NOLINTNEXTLINE : runtime/references.
+static void BM_InOrderEvents(benchmark::State& state) {
+  constexpr int kNumEvents = 1000;
+  std::string data(state.range(0), '0');
+  TDataStreamBufferImpl stream_buffer(50 * 1024 * 1024, 10 * 1024 * 1024, 1024 * 1024);
+  size_t pos = 0;
+  for (auto _ : state) {
+    for (int i = 0; i < kNumEvents; ++i) {
+      stream_buffer.Add(pos, data, pos);
+      pos += data.size();
+      benchmark::DoNotOptimize(stream_buffer.Head());
+      stream_buffer.RemovePrefix(data.size());
+      stream_buffer.Trim();
+    }
+  }
+  state.SetItemsProcessed(state.iterations() * kNumEvents);
+}
+
+// Events of 1 KiB arrive in the reverse order before a buffer that holds a lot already, so that
+// each of them moves what is there.
+template <typename TDataStreamBufferImpl>
+// NOLINTNEXTLINE : runtime/references.
+static void BM_LateEvents(benchmark::State& state) {
+  constexpr size_t kNumEvents = 128;
+  constexpr size_t kGapPos = 1024 * 1024;
+  const std::string held(state.range(0), '0');
+  const std::string data(1024, '0');
+  for (auto _ : state) {
+    state.PauseTiming();
+    TDataStreamBufferImpl stream_buffer(50 * 1024 * 1024, 10 * 1024 * 1024, 1024 * 1024);
+    stream_buffer.Add(kGapPos, held, kGapPos);
+    stream_buffer.Trim();
+    state.ResumeTiming();
+
+    for (size_t i = 1; i <= kNumEvents; ++i) {
+      stream_buffer.Add(kGapPos - i * data.size(), data, kGapPos - i * data.size());
+    }
+    benchmark::DoNotOptimize(stream_buffer.Head());
+  }
+  state.SetItemsProcessed(state.iterations() * kNumEvents);
+}
+
 using px::stirling::protocols::AlwaysContiguousDataStreamBufferImpl;
-using px::stirling::protocols::LazyContiguousDataStreamBufferImpl;
+using px::stirling::protocols::BaseDataStreamBufferImpl;
 
-BENCHMARK_TEMPLATE(BM_ContiguousBytes, LazyContiguousDataStreamBufferImpl)
-    ->Range(1024, 32 * 1024)
-    ->Unit(benchmark::kMillisecond);
-BENCHMARK_TEMPLATE(BM_ContiguousBytes, AlwaysContiguousDataStreamBufferImpl)
-    ->Range(1024, 32 * 1024)
-    ->Unit(benchmark::kMillisecond);
+#define COMPARE(name, ...)                                        \
+  BENCHMARK_TEMPLATE(name, BaseDataStreamBufferImpl) __VA_ARGS__; \
+  BENCHMARK_TEMPLATE(name, AlwaysContiguousDataStreamBufferImpl) __VA_ARGS__
 
-BENCHMARK_TEMPLATE(BM_SingleAdd, LazyContiguousDataStreamBufferImpl)->Range(1024, 32 * 1024);
-BENCHMARK_TEMPLATE(BM_SingleAdd, AlwaysContiguousDataStreamBufferImpl)->Range(1024, 32 * 1024);
-
-BENCHMARK_TEMPLATE(BM_OoOBytes, LazyContiguousDataStreamBufferImpl)
-    ->Range(1024, 32 * 1024)
-    ->Unit(benchmark::kMillisecond);
-BENCHMARK_TEMPLATE(BM_OoOBytes, AlwaysContiguousDataStreamBufferImpl)
-    ->Range(1024, 32 * 1024)
-    ->Unit(benchmark::kMillisecond);
-
-BENCHMARK_TEMPLATE(BM_OverrunCapacity, LazyContiguousDataStreamBufferImpl)
-    ->Range(1024, 32 * 1024)
-    ->Unit(benchmark::kMillisecond);
-BENCHMARK_TEMPLATE(BM_OverrunCapacity, AlwaysContiguousDataStreamBufferImpl)
-    ->Range(32 * 1024, 32 * 1024)
-    ->Unit(benchmark::kMillisecond);
-
-BENCHMARK_TEMPLATE(BM_LargeGap, LazyContiguousDataStreamBufferImpl)
-    ->Range(1024, 32 * 1024)
-    ->Unit(benchmark::kMillisecond);
-BENCHMARK_TEMPLATE(BM_LargeGap, AlwaysContiguousDataStreamBufferImpl)
-    ->Range(32 * 1024, 32 * 1024)
-    ->Unit(benchmark::kMillisecond);
-
-BENCHMARK_TEMPLATE(BM_RemovePrefix, LazyContiguousDataStreamBufferImpl)
-    ->Range(1024, 32 * 1024)
-    ->Unit(benchmark::kMillisecond);
-BENCHMARK_TEMPLATE(BM_RemovePrefix, AlwaysContiguousDataStreamBufferImpl)
-    ->Range(1024, 32 * 1024)
-    ->Unit(benchmark::kMillisecond);
+COMPARE(BM_InOrderEvents, ->Arg(100)->Arg(1024)->Arg(32 * 1024));
+COMPARE(BM_SingleAdd, ->Arg(1024)->Arg(32 * 1024));
+COMPARE(BM_ContiguousBytes, ->Arg(1024)->Arg(32 * 1024)->Unit(benchmark::kMillisecond));
+COMPARE(BM_OoOBytes, ->Arg(1024)->Arg(32 * 1024)->Unit(benchmark::kMillisecond));
+COMPARE(BM_LargeGap, ->Arg(32 * 1024)->Unit(benchmark::kMillisecond));
+COMPARE(BM_RemovePrefix, ->Arg(32 * 1024)->Unit(benchmark::kMillisecond));
+COMPARE(BM_LateEvents, ->Arg(1024 * 1024)->Arg(40 * 1024 * 1024)->Unit(benchmark::kMillisecond));

@@ -73,3 +73,11 @@ pl_cc_test(
         "//src/stirling/source_connectors/socket_tracer/protocols:cc_library",
     ],
 )
+
+sh_test(
+    name = "data_stream_buffer_speed_test",
+    timeout = "eternal",
+    srcs = ["data_stream_buffer_speed_test.sh"],
+    data = [":data_stream_buffer_impl_benchmark"],
+    tags = ["exclusive"],
+)

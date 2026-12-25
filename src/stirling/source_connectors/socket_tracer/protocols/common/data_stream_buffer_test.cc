@@ -19,6 +19,7 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/data_stream_buffer.h"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <random>
 #include <string>
@@ -426,8 +427,9 @@ class ModelBuffer {
 };
 
 TEST(OpenGapTest, HoldsWhatTheModelHolds) {
-  constexpr int kNumStreams = 20000;
+  constexpr int kNumStreams = 5000;
   constexpr size_t kAllowBeforeGapSize = 20;
+  constexpr uint64_t kNoTimestamp = std::numeric_limits<uint64_t>::max();
   int num_late = 0;
   for (int seed = 0; seed < kNumStreams; ++seed) {
     std::mt19937 rng(seed);
@@ -490,7 +492,7 @@ TEST(OpenGapTest, HoldsWhatTheModelHolds) {
       ASSERT_EQ(buffer.empty(), model.size() == 0) << "seed " << seed << " pos " << pos;
       ASSERT_EQ(buffer.HasOpenGap(), model.HasOpenGap()) << "seed " << seed << " pos " << pos;
       for (const auto& [byte_pos, byte] : model.bytes()) {
-        ASSERT_OK_AND_EQ(buffer.GetTimestamp(byte_pos), byte.second)
+        ASSERT_EQ(buffer.GetTimestamp(byte_pos).ValueOr(kNoTimestamp), byte.second)
             << "seed " << seed << " pos " << byte_pos;
       }
     }

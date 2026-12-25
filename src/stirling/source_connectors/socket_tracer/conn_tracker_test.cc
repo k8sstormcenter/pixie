@@ -50,6 +50,7 @@ namespace mysql = protocols::mysql;
 namespace websocket = protocols::websocket;
 namespace redis = protocols::redis;
 
+using ::testing::ElementsAre;
 using ::testing::Field;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
@@ -404,6 +405,63 @@ TEST_F(ConnTrackerTest, TrackerHTTP101UpgradesToWebSocket) {
   ASSERT_THAT(ws_records, SizeIs(1));
   EXPECT_EQ(ws_records[0].msg.opcode, websocket::Opcode::kPing);
   EXPECT_NE(tracker.state(), ConnTracker::State::kDisabled);
+}
+
+TEST_F(ConnTrackerTest, TrackerUpgradesToWebSocketIfTheHandshakeIsLate) {
+  constexpr std::string_view kMaskedHello0 =
+      "\x81\x87\x9b\x8c\x0a\x3d\xf3\xe9\x66\x51\xf4\xa1\x3a"sv;
+  constexpr std::string_view kMaskedHello1 =
+      "\x81\x87\x9d\x88\xd2\xcd\xf5\xed\xbe\xa1\xf2\xa5\xe3"sv;
+  constexpr std::string_view kMaskedBinary = "\x82\x84\x73\x4a\x43\xbe\x72\x48\x2b\xd7"sv;
+  constexpr std::string_view kMaskedClose = "\x88\x82\x39\x06\x5a\x72\x3a\xee"sv;
+
+  // The bytes of a TLS handshake, which are not captured, come first.
+  const std::string tls_handshake(1760, 'x');
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  event_gen_.InitSendEvent<kProtocolHTTP>(tls_handshake);
+  event_gen_.InitRecvEvent<kProtocolHTTP>(tls_handshake);
+  auto req0 = event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPUpgradeReq);
+  auto resp0 = event_gen_.InitRecvEvent<kProtocolHTTP>(kHTTPUpgradeResp);
+  auto req1 = event_gen_.InitSendEvent<kProtocolHTTP>(kMaskedHello0);
+  auto resp1 = event_gen_.InitRecvEvent<kProtocolHTTP>("\x81\x07hello-0"sv);
+  auto req2 = event_gen_.InitSendEvent<kProtocolHTTP>(kMaskedHello1);
+  auto resp2 = event_gen_.InitRecvEvent<kProtocolHTTP>("\x81\x07hello-1"sv);
+  auto req3 = event_gen_.InitSendEvent<kProtocolHTTP>(kMaskedBinary);
+  auto resp3 = event_gen_.InitRecvEvent<kProtocolHTTP>("\x81\x04\x01\x02hi"sv);
+  auto req4 = event_gen_.InitSendEvent<kProtocolHTTP>(kMaskedClose);
+
+  ConnTracker tracker;
+  tracker.InitProtocolState<http::StateWrapper>();
+  tracker.AddDataEvent(std::move(req3));
+  tracker.AddDataEvent(std::move(resp3));
+  tracker.AddControlEvent(conn);
+  EXPECT_THAT(tracker.ProcessToRecords<http::ProtocolTraits>(), IsEmpty());
+  EXPECT_FALSE(tracker.MaybeUpgradeToWebSocket());
+  tracker.IterationPostTick();
+
+  tracker.AddDataEvent(std::move(req0));
+  tracker.AddDataEvent(std::move(resp0));
+  tracker.AddDataEvent(std::move(req1));
+  tracker.AddDataEvent(std::move(resp1));
+  tracker.AddDataEvent(std::move(req2));
+  tracker.AddDataEvent(std::move(resp2));
+  tracker.AddDataEvent(std::move(req4));
+  std::vector<http::Record> http_records = tracker.ProcessToRecords<http::ProtocolTraits>();
+  ASSERT_THAT(http_records, SizeIs(1));
+  EXPECT_EQ(http_records[0].resp.resp_status, 101);
+  ASSERT_TRUE(tracker.MaybeUpgradeToWebSocket());
+  tracker.IterationPostTick();
+
+  std::vector<std::string> sent;
+  std::vector<std::string> received;
+  for (const auto& record : tracker.ProcessToRecords<websocket::ProtocolTraits>()) {
+    if (!websocket::IsControl(record.msg.opcode)) {
+      auto& payloads = record.msg.type == message_type_t::kRequest ? sent : received;
+      payloads.push_back(record.msg.payload);
+    }
+  }
+  EXPECT_THAT(sent, ElementsAre("hello-0", "hello-1", "\x01\x02hi"));
+  EXPECT_THAT(received, ElementsAre("hello-0", "hello-1", "\x01\x02hi"));
 }
 
 TEST_F(ConnTrackerTest, TrackerWebSocketUpgradeKeepsSubprotocol) {

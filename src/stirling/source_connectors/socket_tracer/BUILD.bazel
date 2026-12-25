@@ -62,6 +62,19 @@ pl_cc_test(
 )
 
 pl_cc_test(
+    name = "websocket_table_oracle_test",
+    timeout = "long",
+    srcs = ["websocket_table_oracle_test.cc"],
+    shard_count = 8,
+    deps = [
+        ":cc_library",
+        "//src/stirling/source_connectors/socket_tracer/protocols/websocket/testing:cc_library",
+        "//src/stirling/source_connectors/socket_tracer/testing:cc_library",
+        "//src/stirling/testing:cc_library",
+    ],
+)
+
+pl_cc_test(
     name = "socket_trace_protocols_test",
     srcs = ["socket_trace_protocols_test.cc"],
     deps = [

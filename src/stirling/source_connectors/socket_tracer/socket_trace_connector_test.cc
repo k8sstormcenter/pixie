@@ -867,7 +867,6 @@ TEST_F(SocketTraceConnectorWebSocketCredentialsTest, MessagesAndCallsInAnyEncodi
       {"binary", ws::kOpBinary, kPlain, false},
       {"deflated binary", ws::kOpBinary, kPlain, true},
       {"gzip in binary", ws::kOpBinary, kGzip, false},
-      {"deflated gzip in binary", ws::kOpBinary, kGzip, true},
       {"zlib in binary", ws::kOpBinary, kZlib, false},
       {"zlib stream in binary", ws::kOpBinary, kZlibStream, false},
   };

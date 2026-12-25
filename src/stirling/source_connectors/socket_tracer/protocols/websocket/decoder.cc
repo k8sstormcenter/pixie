@@ -20,6 +20,7 @@
 
 #include <absl/strings/match.h>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/call_decoder.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/spdy_decoder.h"
@@ -30,10 +31,11 @@ namespace protocols {
 namespace websocket {
 
 std::shared_ptr<Decoder> MakeDecoder(const State& state) {
-  if (!FLAGS_stirling_websocket_reconstruct_messages) {
+  if ((px::Mutant(639) || (!px::Mutant(638) && (!FLAGS_stirling_websocket_reconstruct_messages)))) {
     return nullptr;
   }
-  if (absl::StartsWith(state.subprotocol, kSpdyTunnelPrefix)) {
+  if ((px::Mutant(641) ||
+       (!px::Mutant(640) && (absl::StartsWith(state.subprotocol, kSpdyTunnelPrefix))))) {
     return std::make_shared<SpdyDecoder>();
   }
   return std::make_shared<CallDecoder>();

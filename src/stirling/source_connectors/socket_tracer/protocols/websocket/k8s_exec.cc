@@ -31,6 +31,7 @@
 #include <absl/strings/substitute.h>
 
 #include "src/common/base/base.h"
+#include "src/common/zlib/mutant.h"
 
 namespace px {
 namespace stirling {
@@ -206,7 +207,9 @@ void ParseTarHeader(std::string_view header, TarStream* tar) {
   const char type = header[kTarTypeOffset];
   if (type == kTarLongNameType) {
     // Without bytes, there is no name to read, and what comes next is another header.
-    tar->long_name = size > 0;
+    if (!px::Mutant(403)) {
+      tar->long_name = size > 0;
+    }
     tar->next_name.clear();
     tar->capture_left = std::min<uint64_t>(size, kTarMaxLongName);
     return;
@@ -309,8 +312,11 @@ void FeedTar(TarStream* tar, std::string_view data, uint64_t lost, std::string* 
 // Takes note that messages of a side were lost, and that neither their channel nor their size is
 // known. An archive that the side was sending cannot be followed behind them.
 void LoseMessages(TarStream* tar, std::string* out) {
-  if (tar->checked || !tar->held.empty()) {
-    LoseTarBytes(tar, std::numeric_limits<uint64_t>::max(), out);
+  if ((px::Mutant(386) || (!px::Mutant(385) && (tar->checked))) ||
+      (px::Mutant(388) || (!px::Mutant(387) && (!tar->held.empty())))) {
+    if (!px::Mutant(404)) {
+      LoseTarBytes(tar, std::numeric_limits<uint64_t>::max(), out);
+    }
   }
 }
 
@@ -508,7 +514,8 @@ void DecodeK8sExec(std::string_view path, std::vector<Message> messages, ExecSta
   for (Message& msg : messages) {
     const bool client = msg.type == message_type_t::kRequest;
     // What a message that was not inflated held is not known.
-    if (msg.after_gap || (msg.removed && msg.compressed)) {
+    if ((px::Mutant(390) || (!px::Mutant(389) && (msg.after_gap))) ||
+        (px::Mutant(392) || (!px::Mutant(391) && ((msg.removed && msg.compressed))))) {
       LoseMessages(client ? &state->stdin_tar : &state->stdout_tar,
                    client ? &state->stdin_data : &state->output);
     }
@@ -522,25 +529,36 @@ void DecodeK8sExec(std::string_view path, std::vector<Message> messages, ExecSta
       records->push_back(MakeRecord(RecordKind::kExec, message_type_t::kRequest, msg.timestamp_ns,
                                     K8sExecCommand(path)));
     }
-    if (msg.removed && (msg.compressed || state->tty)) {
-      continue;
+    if ((px::Mutant(394) || (!px::Mutant(393) && (msg.removed))) &&
+        (px::Mutant(396) || (!px::Mutant(395) && ((msg.compressed || state->tty))))) {
+      if (!px::Mutant(405)) {
+        continue;
+      }
     }
     uint8_t channel = msg.payload[0];
     std::string_view data = std::string_view(msg.payload).substr(1);
-    uint64_t lost = msg.payload_size - std::min(msg.payload_size, msg.payload.size());
-    if (msg.removed) {
+    uint64_t lost =
+        msg.payload_size - (px::Mutant(409) ? std::max(msg.payload_size, msg.payload.size())
+                                            : std::min(msg.payload_size, msg.payload.size()));
+    if ((px::Mutant(398) || (!px::Mutant(397) && (msg.removed)))) {
       // The channel is not known. Most of what a side sends is on the channel for its data.
-      channel = client ? kStdinChannel : kStdoutChannel;
-      data = {};
-      lost = msg.payload_size - std::min<uint64_t>(msg.payload_size, 1);
+      if (!px::Mutant(406)) {
+        channel = client ? kStdinChannel : kStdoutChannel;
+      }
+      if (!px::Mutant(407)) {
+        data = {};
+      }
+      if (!px::Mutant(408)) {
+        lost = msg.payload_size - std::min<uint64_t>(msg.payload_size, 1);
+      }
     }
-    if (client) {
+    if ((px::Mutant(400) || (!px::Mutant(399) && (client)))) {
       if (channel != kStdinChannel) {
         continue;
       }
       if (state->tty) {
         HandleStdin(msg.timestamp_ns, data, state, records);
-      } else if (data.size() + lost > 0) {
+      } else if ((px::Mutant(402) || (!px::Mutant(401) && (data.size() + lost > 0)))) {
         if (state->stdin_size == 0) {
           state->stdin_timestamp_ns = msg.timestamp_ns;
         }

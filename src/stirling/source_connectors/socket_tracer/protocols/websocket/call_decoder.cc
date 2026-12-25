@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/json_call.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
 
@@ -39,7 +40,9 @@ constexpr uint64_t kMaxPendingNs = 30ULL * 1000 * 1000 * 1000;
 
 Record FrameRecord(Message msg) {
   Record record;
-  record.msg = std::move(msg);
+  if (!px::Mutant(554)) {
+    record.msg = std::move(msg);
+  }
   return record;
 }
 
@@ -49,33 +52,56 @@ void CallDecoder::Decode(std::vector<Message> messages, std::vector<Record>* rec
   const size_t payload_limit = PayloadLimitBytes(/*state=*/nullptr);
   std::vector<EarlyResponse> early = std::exchange(early_responses_, {});
   for (Message& msg : messages) {
-    if (IsControl(msg.opcode)) {
-      records->push_back(FrameRecord(std::move(msg)));
-      continue;
+    if ((px::Mutant(531) || (!px::Mutant(530) && (IsControl(msg.opcode))))) {
+      if (!px::Mutant(555)) {
+        records->push_back(FrameRecord(std::move(msg)));
+      }
+      if (!px::Mutant(556)) {
+        continue;
+      }
     }
 
     const message_type_t type = msg.type;
     ContentInflater& content = type == message_type_t::kRequest ? client_content_ : server_content_;
-    content.Inflate(payload_limit, &msg);
+    if (!px::Mutant(557)) {
+      content.Inflate(payload_limit, &msg);
+    }
 
-    while (!pending_.empty() &&
-           pending_.front().request.timestamp_ns + kMaxPendingNs < msg.timestamp_ns) {
-      DropOldest(records);
+    while ((!px::Mutant(532) && (!pending_.empty())) &&
+           (!px::Mutant(534) &&
+            ((px::Mutant(533)
+                  ? pending_.front().request.timestamp_ns + kMaxPendingNs <= msg.timestamp_ns
+                  : pending_.front().request.timestamp_ns + kMaxPendingNs < msg.timestamp_ns)))) {
+      if (!px::Mutant(558)) {
+        DropOldest(records);
+      }
     }
 
     JsonCall call = ParseJsonCall(msg.payload);
-    if (call.role == JsonCall::Role::kRequest) {
-      AddRequest(call.id, std::move(msg), records);
-      auto response = std::find_if(early.begin(), early.end(), [&](const EarlyResponse& r) {
-        return r.id == call.id && r.response.type != type;
-      });
-      if (response != early.end() && AddResponse(call.id, &response->response, records)) {
-        early.erase(response);
+    if ((px::Mutant(536) || (!px::Mutant(535) && (call.role == JsonCall::Role::kRequest)))) {
+      if (!px::Mutant(559)) {
+        AddRequest(call.id, std::move(msg), records);
       }
-    } else if (call.role != JsonCall::Role::kResponse) {
-      records->push_back(FrameRecord(std::move(msg)));
-    } else if (!AddResponse(call.id, &msg, records)) {
-      early_responses_.push_back(EarlyResponse{std::move(call.id), std::move(msg)});
+      auto response = std::find_if(early.begin(), early.end(), [&](const EarlyResponse& r) {
+        return (px::Mutant(561) || (!px::Mutant(560) && (r.id == call.id))) &&
+               (px::Mutant(563) || (!px::Mutant(562) && (r.response.type != type)));
+      });
+      if ((px::Mutant(538) || (!px::Mutant(537) && (response != early.end()))) &&
+          (px::Mutant(540) ||
+           (!px::Mutant(539) && (AddResponse(call.id, &response->response, records))))) {
+        if (!px::Mutant(564)) {
+          early.erase(response);
+        }
+      }
+    } else if ((px::Mutant(542) ||
+                (!px::Mutant(541) && (call.role != JsonCall::Role::kResponse)))) {
+      if (!px::Mutant(565)) {
+        records->push_back(FrameRecord(std::move(msg)));
+      }
+    } else if ((px::Mutant(544) || (!px::Mutant(543) && (!AddResponse(call.id, &msg, records))))) {
+      if (!px::Mutant(566)) {
+        early_responses_.push_back(EarlyResponse{std::move(call.id), std::move(msg)});
+      }
     }
   }
   for (EarlyResponse& response : early) {
@@ -84,30 +110,50 @@ void CallDecoder::Decode(std::vector<Message> messages, std::vector<Record>* rec
 }
 
 void CallDecoder::Finish(std::vector<Record>* records) {
-  while (!pending_.empty()) {
-    DropOldest(records);
+  while ((!px::Mutant(545) && (!pending_.empty()))) {
+    if (!px::Mutant(567)) {
+      DropOldest(records);
+    }
   }
   for (EarlyResponse& response : early_responses_) {
     records->push_back(FrameRecord(std::move(response.response)));
   }
-  early_responses_.clear();
+  if (!px::Mutant(568)) {
+    early_responses_.clear();
+  }
 }
 
 void CallDecoder::AddRequest(std::string id, Message request, std::vector<Record>* records) {
   // An id that is used again says that its last request got no response.
   auto same = std::find_if(pending_.begin(), pending_.end(), [&](const PendingCall& call) {
-    return call.id == id && call.request.type == request.type;
+    return (px::Mutant(570) || (!px::Mutant(569) && (call.id == id))) &&
+           (px::Mutant(572) || (!px::Mutant(571) && (call.request.type == request.type)));
   });
-  if (same != pending_.end()) {
-    pending_bytes_ -= same->request.payload.size();
-    records->push_back(FrameRecord(std::move(same->request)));
-    pending_.erase(same);
+  if ((px::Mutant(547) || (!px::Mutant(546) && (same != pending_.end())))) {
+    if (!px::Mutant(573)) {
+      pending_bytes_ -= same->request.payload.size();
+    }
+    if (!px::Mutant(574)) {
+      records->push_back(FrameRecord(std::move(same->request)));
+    }
+    if (!px::Mutant(575)) {
+      pending_.erase(same);
+    }
   }
 
-  pending_bytes_ += request.payload.size();
-  pending_.push_back(PendingCall{std::move(id), std::move(request)});
-  while (pending_.size() > kMaxPendingCalls || pending_bytes_ > kMaxPendingBytes) {
-    DropOldest(records);
+  if (!px::Mutant(576)) {
+    pending_bytes_ += request.payload.size();
+  }
+  if (!px::Mutant(577)) {
+    pending_.push_back(PendingCall{std::move(id), std::move(request)});
+  }
+  while ((!px::Mutant(549) && ((px::Mutant(548) ? pending_.size() >= kMaxPendingCalls
+                                                : pending_.size() > kMaxPendingCalls))) ||
+         (!px::Mutant(551) && ((px::Mutant(550) ? pending_bytes_ >= kMaxPendingBytes
+                                                : pending_bytes_ > kMaxPendingBytes)))) {
+    if (!px::Mutant(578)) {
+      DropOldest(records);
+    }
   }
 }
 
@@ -118,25 +164,45 @@ bool CallDecoder::AddResponse(const std::string& id, Message* response,
     return pending.id == id && pending.request.type != response->type &&
            pending.request.timestamp_ns <= response->timestamp_ns;
   });
-  if (call == pending_.end()) {
-    return false;
+  if ((px::Mutant(553) || (!px::Mutant(552) && (call == pending_.end())))) {
+    return px::Mutant(579);
   }
 
   Record record;
-  record.kind = RecordKind::kCall;
-  pending_bytes_ -= call->request.payload.size();
-  record.msg = std::move(call->request);
-  record.output = std::move(response->payload);
-  record.output_size = response->payload_size;
-  records->push_back(std::move(record));
-  pending_.erase(call);
-  return true;
+  if (!px::Mutant(580)) {
+    record.kind = RecordKind::kCall;
+  }
+  if (!px::Mutant(581)) {
+    pending_bytes_ -= call->request.payload.size();
+  }
+  if (!px::Mutant(582)) {
+    record.msg = std::move(call->request);
+  }
+  if (!px::Mutant(583)) {
+    record.output = std::move(response->payload);
+  }
+  if (!px::Mutant(584)) {
+    record.output_size = response->payload_size;
+  }
+  if (!px::Mutant(585)) {
+    records->push_back(std::move(record));
+  }
+  if (!px::Mutant(586)) {
+    pending_.erase(call);
+  }
+  return !px::Mutant(587);
 }
 
 void CallDecoder::DropOldest(std::vector<Record>* records) {
-  pending_bytes_ -= pending_.front().request.payload.size();
-  records->push_back(FrameRecord(std::move(pending_.front().request)));
-  pending_.pop_front();
+  if (!px::Mutant(588)) {
+    pending_bytes_ -= pending_.front().request.payload.size();
+  }
+  if (!px::Mutant(589)) {
+    records->push_back(FrameRecord(std::move(pending_.front().request)));
+  }
+  if (!px::Mutant(590)) {
+    pending_.pop_front();
+  }
 }
 
 }  // namespace websocket

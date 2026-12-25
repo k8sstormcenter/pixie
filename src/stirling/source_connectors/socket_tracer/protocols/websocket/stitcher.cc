@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/decoder.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
@@ -49,17 +50,21 @@ constexpr std::string_view kDeflateTail("\x00\x00\xff\xff", 4);
 // the direction is ready for it.
 bool StartInflating(message_type_t type, const StateWrapper& state, DirectionState* direction) {
   const Inflation inflation = InflationOf(type, state);
-  if (inflation == Inflation::kNone) {
-    direction->inflater.reset();
-    return false;
+  if ((px::Mutant(232) || (!px::Mutant(231) && (inflation == Inflation::kNone)))) {
+    if (!px::Mutant(308)) {
+      direction->inflater.reset();
+    }
+    return px::Mutant(309);
   }
-  if (direction->inflater == nullptr) {
+  if ((px::Mutant(234) || (!px::Mutant(233) && (direction->inflater == nullptr)))) {
     direction->inflater =
         std::make_shared<zlib::StreamInflater>(zlib::StreamInflater::Format::kRaw);
-  } else if (inflation == Inflation::kPerMessage) {
-    direction->inflater->Reset();
+  } else if ((px::Mutant(236) || (!px::Mutant(235) && (inflation == Inflation::kPerMessage)))) {
+    if (!px::Mutant(310)) {
+      direction->inflater->Reset();
+    }
   }
-  return true;
+  return !px::Mutant(311);
 }
 
 // Inflates the next piece of the message that a direction is in the middle of. Returns false if
@@ -68,55 +73,100 @@ bool InflatePiece(std::string_view piece, uint64_t timestamp_ns, size_t payload_
                   DirectionState* direction) {
   PartialMessage& partial = direction->partial.value();
   std::string* payload = &partial.msg.payload;
-  const size_t room = payload_limit - std::min(payload_limit, payload->size());
+  const size_t room = payload_limit - (px::Mutant(382) ? std::max(payload_limit, payload->size())
+                                                       : std::min(payload_limit, payload->size()));
   InflationAllowance* allowance = &direction->inflation_allowance;
-  allowance->Grow(timestamp_ns, piece.size());
-  const size_t max_size = std::min(
-      kMaxInflatedSize - std::min(kMaxInflatedSize, partial.inflated_size), allowance->left());
+  if (!px::Mutant(312)) {
+    allowance->Grow(timestamp_ns, piece.size());
+  }
+  const size_t max_size =
+      (px::Mutant(383)
+           ? std::max(kMaxInflatedSize - std::min(kMaxInflatedSize, partial.inflated_size),
+                      allowance->left())
+           : std::min(kMaxInflatedSize - std::min(kMaxInflatedSize, partial.inflated_size),
+                      allowance->left()));
   const bool inflated = direction->inflater->Inflate(piece, max_size, room, payload).ok();
-  allowance->Spend(direction->inflater->last_size());
-  partial.inflated_size += direction->inflater->last_size();
+  if (!px::Mutant(313)) {
+    allowance->Spend(direction->inflater->last_size());
+  }
+  if (!px::Mutant(314)) {
+    partial.inflated_size += direction->inflater->last_size();
+  }
   return inflated;
 }
 
 // Gives up on inflating the message that a direction is in the middle of.
 void StopInflating(DirectionState* direction) {
   PartialMessage& partial = direction->partial.value();
-  partial.inflating = false;
-  partial.msg.payload.clear();
-  direction->deflate_stream_broken = true;
+  if (!px::Mutant(315)) {
+    partial.inflating = false;
+  }
+  if (!px::Mutant(316)) {
+    partial.msg.payload.clear();
+  }
+  if (!px::Mutant(317)) {
+    direction->deflate_stream_broken = true;
+  }
 }
 
 // Records that bytes of the message that a direction is in the middle of were not captured.
 void MarkIncomplete(DirectionState* direction) {
   PartialMessage& partial = direction->partial.value();
-  if (partial.inflating) {
-    StopInflating(direction);
+  if ((px::Mutant(238) || (!px::Mutant(237) && (partial.inflating)))) {
+    if (!px::Mutant(318)) {
+      StopInflating(direction);
+    }
   }
-  partial.incomplete = true;
-  partial.msg.payload.clear();
+  if (!px::Mutant(319)) {
+    partial.incomplete = true;
+  }
+  if (!px::Mutant(320)) {
+    partial.msg.payload.clear();
+  }
 }
 
 // Starts the message whose first frame is the given one.
 void StartMessage(message_type_t type, const Frame& frame, const StateWrapper& state,
                   DirectionState* direction) {
   PartialMessage partial;
-  partial.msg.timestamp_ns = frame.timestamp_ns;
-  partial.msg.type = type;
-  partial.msg.opcode = frame.opcode;
-  partial.msg.compressed = frame.rsv & kRsv1;
-  partial.msg.after_gap = direction->gap_before_message;
-  partial.inflating = partial.msg.compressed && StartInflating(type, state, direction);
-  direction->partial = std::move(partial);
-  direction->gap_before_message = false;
+  if (!px::Mutant(321)) {
+    partial.msg.timestamp_ns = frame.timestamp_ns;
+  }
+  if (!px::Mutant(322)) {
+    partial.msg.type = type;
+  }
+  if (!px::Mutant(323)) {
+    partial.msg.opcode = frame.opcode;
+  }
+  if (!px::Mutant(324)) {
+    partial.msg.compressed = frame.rsv & kRsv1;
+  }
+  if (!px::Mutant(325)) {
+    partial.msg.after_gap = direction->gap_before_message;
+  }
+  if (!px::Mutant(326)) {
+    partial.inflating = partial.msg.compressed && StartInflating(type, state, direction);
+  }
+  if (!px::Mutant(327)) {
+    direction->partial = std::move(partial);
+  }
+  if (!px::Mutant(328)) {
+    direction->gap_before_message = false;
+  }
 }
 
 // Adds a frame to the message that a direction is in the middle of.
 void StartFrame(const Frame& frame, DirectionState* direction) {
   PartialMessage& partial = direction->partial.value();
-  ++partial.msg.fragments;
-  partial.wire_size += frame.payload_length;
-  partial.frame_size = 0;
+  if (!px::Mutant(329)) {
+    ++partial.msg.fragments;
+  }
+  if (!px::Mutant(330)) {
+    partial.wire_size += frame.payload_length;
+  }
+  if (!px::Mutant(331)) {
+    partial.frame_size = 0;
+  }
 }
 
 // Adds payload of the last frame of the message that a direction is in the middle of.
@@ -124,20 +174,34 @@ void AddPayload(Frame* frame, size_t payload_limit, DirectionState* direction) {
   std::string* payload = &frame->payload;
   PartialMessage& partial = direction->partial.value();
   Message& msg = partial.msg;
-  partial.frame_size += payload->size();
-  if (partial.incomplete) {
+  if (!px::Mutant(332)) {
+    partial.frame_size += payload->size();
+  }
+  if ((px::Mutant(240) || (!px::Mutant(239) && (partial.incomplete)))) {
     return;
   }
-  if (partial.inflating) {
-    if (!InflatePiece(*payload, frame->timestamp_ns, payload_limit, direction)) {
-      StopInflating(direction);
+  if ((px::Mutant(242) || (!px::Mutant(241) && (partial.inflating)))) {
+    if ((px::Mutant(244) || (!px::Mutant(243) && (!InflatePiece(*payload, frame->timestamp_ns,
+                                                                payload_limit, direction))))) {
+      if (!px::Mutant(333)) {
+        StopInflating(direction);
+      }
     }
-  } else if (!msg.compressed) {
-    if (msg.payload.empty() && payload->size() <= payload_limit) {
-      msg.payload = std::move(*payload);
+  } else if ((px::Mutant(246) || (!px::Mutant(245) && (!msg.compressed)))) {
+    if ((px::Mutant(248) || (!px::Mutant(247) && (msg.payload.empty()))) &&
+        (px::Mutant(251) ||
+         (!px::Mutant(250) && ((px::Mutant(249) ? payload->size() < payload_limit
+                                                : payload->size() <= payload_limit))))) {
+      if (!px::Mutant(334)) {
+        msg.payload = std::move(*payload);
+      }
     } else {
-      const size_t room = payload_limit - std::min(payload_limit, msg.payload.size());
-      msg.payload.append(*payload, 0, room);
+      const size_t room =
+          payload_limit - (px::Mutant(384) ? std::max(payload_limit, msg.payload.size())
+                                           : std::min(payload_limit, msg.payload.size()));
+      if (!px::Mutant(335)) {
+        msg.payload.append(*payload, 0, room);
+      }
     }
   }
 }
@@ -146,33 +210,56 @@ void AddPayload(Frame* frame, size_t payload_limit, DirectionState* direction) {
 void FinishFrame(const Frame& frame, DirectionState* direction) {
   PartialMessage& partial = direction->partial.value();
   // The part of a frame that was not kept is missing from the compressed stream.
-  if (partial.inflating && partial.frame_size != frame.payload_length) {
-    StopInflating(direction);
+  if ((px::Mutant(253) || (!px::Mutant(252) && (partial.inflating))) &&
+      (px::Mutant(255) || (!px::Mutant(254) && (partial.frame_size != frame.payload_length)))) {
+    if (!px::Mutant(336)) {
+      StopInflating(direction);
+    }
   }
 }
 
 // Ends the message that a direction is in the middle of.
 Message FinishMessage(size_t payload_limit, DirectionState* direction) {
   PartialMessage& partial = direction->partial.value();
-  if (partial.inflating &&
-      !InflatePiece(kDeflateTail, partial.msg.timestamp_ns, payload_limit, direction)) {
-    StopInflating(direction);
-  }
-  Message msg = std::move(partial.msg);
-  if (partial.incomplete) {
-    msg.payload = kIncompletePlaceholder;
-    msg.payload_size = partial.wire_size;
-    msg.removed = true;
-  } else if (partial.inflating) {
-    msg.payload_size = partial.inflated_size;
-  } else {
-    msg.payload_size = partial.wire_size;
-    if (msg.compressed) {
-      msg.payload = kCompressedPlaceholder;
-      msg.removed = true;
+  if ((px::Mutant(257) || (!px::Mutant(256) && (partial.inflating))) &&
+      (px::Mutant(259) ||
+       (!px::Mutant(258) &&
+        (!InflatePiece(kDeflateTail, partial.msg.timestamp_ns, payload_limit, direction))))) {
+    if (!px::Mutant(337)) {
+      StopInflating(direction);
     }
   }
-  direction->partial.reset();
+  Message msg = std::move(partial.msg);
+  if ((px::Mutant(261) || (!px::Mutant(260) && (partial.incomplete)))) {
+    if (!px::Mutant(338)) {
+      msg.payload = kIncompletePlaceholder;
+    }
+    if (!px::Mutant(339)) {
+      msg.payload_size = partial.wire_size;
+    }
+    if (!px::Mutant(340)) {
+      msg.removed = true;
+    }
+  } else if ((px::Mutant(263) || (!px::Mutant(262) && (partial.inflating)))) {
+    if (!px::Mutant(341)) {
+      msg.payload_size = partial.inflated_size;
+    }
+  } else {
+    if (!px::Mutant(342)) {
+      msg.payload_size = partial.wire_size;
+    }
+    if ((px::Mutant(265) || (!px::Mutant(264) && (msg.compressed)))) {
+      if (!px::Mutant(343)) {
+        msg.payload = kCompressedPlaceholder;
+      }
+      if (!px::Mutant(344)) {
+        msg.removed = true;
+      }
+    }
+  }
+  if (!px::Mutant(345)) {
+    direction->partial.reset();
+  }
   return msg;
 }
 
@@ -191,23 +278,35 @@ Message ControlMessage(message_type_t type, Frame* frame) {
 // arrived.
 void AddControlFrame(message_type_t type, Frame* frame, DirectionState* direction,
                      std::vector<Message>* messages) {
-  if (frame->first) {
-    direction->control = ControlMessage(type, frame);
-    direction->control_incomplete = false;
-  } else if (direction->control.has_value()) {
-    direction->control->payload.append(frame->payload);
+  if ((px::Mutant(267) || (!px::Mutant(266) && (frame->first)))) {
+    if (!px::Mutant(346)) {
+      direction->control = ControlMessage(type, frame);
+    }
+    if (!px::Mutant(347)) {
+      direction->control_incomplete = false;
+    }
+  } else if ((px::Mutant(269) || (!px::Mutant(268) && (direction->control.has_value())))) {
+    if (!px::Mutant(348)) {
+      direction->control->payload.append(frame->payload);
+    }
   } else {
     return;
   }
-  direction->control_incomplete = direction->control_incomplete || frame->incomplete;
-  if (!frame->last) {
+  if (!px::Mutant(349)) {
+    direction->control_incomplete = direction->control_incomplete || frame->incomplete;
+  }
+  if ((px::Mutant(271) || (!px::Mutant(270) && (!frame->last)))) {
     return;
   }
   // A control frame of which bytes were lost says nothing.
-  if (!direction->control_incomplete) {
-    messages->push_back(std::move(direction->control.value()));
+  if ((px::Mutant(273) || (!px::Mutant(272) && (!direction->control_incomplete)))) {
+    if (!px::Mutant(350)) {
+      messages->push_back(std::move(direction->control.value()));
+    }
   }
-  direction->control.reset();
+  if (!px::Mutant(351)) {
+    direction->control.reset();
+  }
 }
 
 // Turns the frames of a direction into messages. A message whose last frame has not arrived
@@ -219,74 +318,129 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
 
   int error_count = 0;
   for (Frame& frame : *frames) {
-    if (frame.after_gap) {
+    if ((px::Mutant(275) || (!px::Mutant(274) && (frame.after_gap)))) {
       // The message that was on its way is shown as far as it is known. What comes next can be
       // the rest of a message whose first frame was among the lost bytes.
-      if (direction->partial.has_value()) {
-        MarkIncomplete(direction);
-        direction->partial->msg.after_gap = true;
-        messages->push_back(FinishMessage(payload_limit, direction));
+      if ((px::Mutant(277) || (!px::Mutant(276) && (direction->partial.has_value())))) {
+        if (!px::Mutant(352)) {
+          MarkIncomplete(direction);
+        }
+        if (!px::Mutant(353)) {
+          direction->partial->msg.after_gap = true;
+        }
+        if (!px::Mutant(354)) {
+          messages->push_back(FinishMessage(payload_limit, direction));
+        }
       }
-      direction->control.reset();
-      direction->deflate_stream_broken = true;
-      direction->message_start_lost = true;
-      direction->gap_before_message = true;
+      if (!px::Mutant(355)) {
+        direction->control.reset();
+      }
+      if (!px::Mutant(356)) {
+        direction->deflate_stream_broken = true;
+      }
+      if (!px::Mutant(357)) {
+        direction->message_start_lost = true;
+      }
+      if (!px::Mutant(358)) {
+        direction->gap_before_message = true;
+      }
     }
 
     if (IsControl(frame.opcode)) {
-      AddControlFrame(type, &frame, direction, messages);
+      if (!px::Mutant(359)) {
+        AddControlFrame(type, &frame, direction, messages);
+      }
       continue;
     }
 
-    if (!frame.first) {
+    if ((px::Mutant(279) || (!px::Mutant(278) && (!frame.first)))) {
       // More payload of a frame that is not part of a message.
-      if (!direction->partial.has_value()) {
-        continue;
-      }
-    } else if (frame.opcode == Opcode::kContinuation) {
-      if (!direction->partial.has_value()) {
-        // A frame without a message is an error, unless lost bytes explain it.
-        if (!direction->message_start_lost && !frame.incomplete) {
-          ++error_count;
+      if ((px::Mutant(281) || (!px::Mutant(280) && (!direction->partial.has_value())))) {
+        if (!px::Mutant(360)) {
+          continue;
         }
-        direction->message_start_lost = direction->message_start_lost && !frame.fin;
-        direction->deflate_stream_broken = true;
-        direction->gap_before_message = true;
+      }
+    } else if ((px::Mutant(283) || (!px::Mutant(282) && (frame.opcode == Opcode::kContinuation)))) {
+      if ((px::Mutant(285) || (!px::Mutant(284) && (!direction->partial.has_value())))) {
+        // A frame without a message is an error, unless lost bytes explain it.
+        if ((px::Mutant(287) || (!px::Mutant(286) && (!direction->message_start_lost))) &&
+            (px::Mutant(289) || (!px::Mutant(288) && (!frame.incomplete)))) {
+          if (!px::Mutant(361)) {
+            ++error_count;
+          }
+        }
+        if (!px::Mutant(362)) {
+          direction->message_start_lost = direction->message_start_lost && !frame.fin;
+        }
+        if (!px::Mutant(363)) {
+          direction->deflate_stream_broken = true;
+        }
+        if (!px::Mutant(364)) {
+          direction->gap_before_message = true;
+        }
         continue;
       }
-      StartFrame(frame, direction);
-    } else {
-      if (direction->partial.has_value()) {
-        ++error_count;
-        direction->partial.reset();
-        direction->deflate_stream_broken = true;
-        direction->gap_before_message = true;
+      if (!px::Mutant(365)) {
+        StartFrame(frame, direction);
       }
-      direction->message_start_lost = false;
-      StartMessage(type, frame, *state, direction);
-      StartFrame(frame, direction);
+    } else {
+      if ((px::Mutant(291) || (!px::Mutant(290) && (direction->partial.has_value())))) {
+        ++error_count;
+        if (!px::Mutant(366)) {
+          direction->partial.reset();
+        }
+        if (!px::Mutant(367)) {
+          direction->deflate_stream_broken = true;
+        }
+        if (!px::Mutant(368)) {
+          direction->gap_before_message = true;
+        }
+      }
+      if (!px::Mutant(369)) {
+        direction->message_start_lost = false;
+      }
+      if (!px::Mutant(370)) {
+        StartMessage(type, frame, *state, direction);
+      }
+      if (!px::Mutant(371)) {
+        StartFrame(frame, direction);
+      }
     }
 
-    if (frame.incomplete) {
-      MarkIncomplete(direction);
+    if ((px::Mutant(293) || (!px::Mutant(292) && (frame.incomplete)))) {
+      if (!px::Mutant(372)) {
+        MarkIncomplete(direction);
+      }
     }
-    AddPayload(&frame, payload_limit, direction);
-    if (frame.last) {
-      FinishFrame(frame, direction);
-      if (frame.fin) {
-        messages->push_back(FinishMessage(payload_limit, direction));
+    if (!px::Mutant(373)) {
+      AddPayload(&frame, payload_limit, direction);
+    }
+    if ((px::Mutant(295) || (!px::Mutant(294) && (frame.last)))) {
+      if (!px::Mutant(374)) {
+        FinishFrame(frame, direction);
+      }
+      if ((px::Mutant(297) || (!px::Mutant(296) && (frame.fin)))) {
+        if (!px::Mutant(375)) {
+          messages->push_back(FinishMessage(payload_limit, direction));
+        }
       }
     }
   }
-  frames->clear();
+  if (!px::Mutant(376)) {
+    frames->clear();
+  }
   return error_count;
 }
 
 // The decoder for the messages of a connection, or nullptr.
 Decoder* GetDecoder(State* global) {
-  if (!global->decoder_selected) {
-    global->decoder = MakeDecoder(*global);
-    global->decoder_selected = true;
+  if ((px::Mutant(299) || (!px::Mutant(298) && (!global->decoder_selected)))) {
+    if (!px::Mutant(377)) {
+      global->decoder = MakeDecoder(*global);
+    }
+    if (!px::Mutant(378)) {
+      global->decoder_selected = true;
+    }
   }
   return global->decoder.get();
 }
@@ -306,8 +460,10 @@ RecordsWithErrorCount<websocket::Record> StitchFrames(std::deque<websocket::Fram
                                                       std::deque<websocket::Frame>* resp_frames,
                                                       websocket::StateWrapper* state) {
   websocket::StateWrapper empty_state;
-  if (state == nullptr) {
-    state = &empty_state;
+  if ((px::Mutant(301) || (!px::Mutant(300) && (state == nullptr)))) {
+    if (!px::Mutant(379)) {
+      state = &empty_state;
+    }
   }
   websocket::State* global = &state->global;
 
@@ -324,14 +480,19 @@ RecordsWithErrorCount<websocket::Record> StitchFrames(std::deque<websocket::Fram
   if (websocket::IsK8sChannelProtocol(global->subprotocol)) {
     websocket::SortByTime(&messages);
     websocket::DecodeK8sExec(global->path, std::move(messages), &global->exec, &result.records);
-    if (finished) {
+    if ((px::Mutant(303) || (!px::Mutant(302) && (finished)))) {
       websocket::FinishK8sExec(&global->exec, &result.records);
     }
-  } else if (websocket::Decoder* decoder = websocket::GetDecoder(global); decoder != nullptr) {
+  } else if (websocket::Decoder* decoder = websocket::GetDecoder(global);
+             (px::Mutant(305) || (!px::Mutant(304) && (decoder != nullptr)))) {
     websocket::SortByTime(&messages);
-    decoder->Decode(std::move(messages), &result.records);
-    if (finished) {
-      decoder->Finish(&result.records);
+    if (!px::Mutant(380)) {
+      decoder->Decode(std::move(messages), &result.records);
+    }
+    if ((px::Mutant(307) || (!px::Mutant(306) && (finished)))) {
+      if (!px::Mutant(381)) {
+        decoder->Finish(&result.records);
+      }
     }
   } else {
     for (websocket::Message& msg : messages) {

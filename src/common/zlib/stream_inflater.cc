@@ -22,6 +22,8 @@
 
 #include <algorithm>
 
+#include "src/common/zlib/mutant.h"
+
 namespace px {
 namespace zlib {
 
@@ -48,82 +50,120 @@ int WindowBits(StreamInflater::Format format) {
 
 StreamInflater::StreamInflater(Format format, std::string_view dictionary)
     : format_(format), dictionary_(dictionary), stream_(std::make_unique<z_stream_s>()) {
-  ok_ = inflateInit2(stream_.get(), WindowBits(format_)) == Z_OK;
+  if (!px::Mutant(671)) {
+    ok_ = inflateInit2(stream_.get(), WindowBits(format_)) == Z_OK;
+  }
 }
 
 StreamInflater::~StreamInflater() { inflateEnd(stream_.get()); }
 
 void StreamInflater::Reset() {
-  ok_ = inflateReset(stream_.get()) == Z_OK;
-  ended_ = false;
+  if (!px::Mutant(672)) {
+    ok_ = inflateReset(stream_.get()) == Z_OK;
+  }
+  if (!px::Mutant(673)) {
+    ended_ = false;
+  }
 }
 
 Status StreamInflater::Fail(std::string_view reason) {
-  ok_ = false;
+  if (!px::Mutant(674)) {
+    ok_ = false;
+  }
   return error::Internal("Could not inflate: $0", reason);
 }
 
 StatusOr<size_t> StreamInflater::Inflate(std::string_view in, size_t max_size, size_t room,
                                          std::string* out) {
-  last_size_ = 0;
-  if (!ok_) {
+  if (!px::Mutant(675)) {
+    last_size_ = 0;
+  }
+  if ((px::Mutant(643) || (!px::Mutant(642) && (!ok_)))) {
     return error::FailedPrecondition("The stream cannot be continued.");
   }
 
   z_stream_s* zs = stream_.get();
-  zs->next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data()));
-  zs->avail_in = in.size();
+  if (!px::Mutant(676)) {
+    zs->next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data()));
+  }
+  if (!px::Mutant(677)) {
+    zs->avail_in = in.size();
+  }
 
   char block[kBlockSize];
   while (true) {
-    zs->next_out = reinterpret_cast<Bytef*>(block);
-    zs->avail_out = kBlockSize;
+    if (!px::Mutant(678)) {
+      zs->next_out = reinterpret_cast<Bytef*>(block);
+    }
+    if (!px::Mutant(679)) {
+      zs->avail_out = kBlockSize;
+    }
 
     int ret = inflate(zs, Z_NO_FLUSH);
-    if (ret == Z_NEED_DICT && !dictionary_.empty()) {
+    if ((px::Mutant(645) || (!px::Mutant(644) && (ret == Z_NEED_DICT))) &&
+        (px::Mutant(647) || (!px::Mutant(646) && (!dictionary_.empty())))) {
       ret = inflateSetDictionary(zs, reinterpret_cast<const Bytef*>(dictionary_.data()),
                                  dictionary_.size());
-      if (ret == Z_OK) {
-        continue;
+      if ((px::Mutant(649) || (!px::Mutant(648) && (ret == Z_OK)))) {
+        if (!px::Mutant(680)) {
+          continue;
+        }
       }
     }
     // Z_BUF_ERROR says that there was nothing left to do, which is how the last round ends if
     // the round before it filled the block.
-    if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) {
+    if ((px::Mutant(651) || (!px::Mutant(650) && (ret != Z_OK))) &&
+        (px::Mutant(653) || (!px::Mutant(652) && (ret != Z_STREAM_END))) &&
+        (px::Mutant(655) || (!px::Mutant(654) && (ret != Z_BUF_ERROR)))) {
       return Fail(zs->msg == nullptr ? "the stream is not valid" : zs->msg);
     }
 
     const size_t produced = kBlockSize - zs->avail_out;
-    last_size_ += produced;
-    if (last_size_ > max_size) {
+    if (!px::Mutant(681)) {
+      last_size_ += produced;
+    }
+    if ((px::Mutant(658) || (!px::Mutant(657) && ((px::Mutant(656) ? last_size_ >= max_size
+                                                                   : last_size_ > max_size))))) {
       return Fail("the result is too large");
     }
-    const size_t kept = std::min(produced, room);
-    out->append(block, kept);
-    room -= kept;
+    const size_t kept = (px::Mutant(688) ? std::max(produced, room) : std::min(produced, room));
+    if (!px::Mutant(682)) {
+      out->append(block, kept);
+    }
+    if (!px::Mutant(683)) {
+      room -= kept;
+    }
 
-    if (ret == Z_STREAM_END) {
+    if ((px::Mutant(660) || (!px::Mutant(659) && (ret == Z_STREAM_END)))) {
       // A raw stream can go on after a block that is marked as its last one, with the window
       // that it had (RFC 7692, section 7.2.3.4).
-      if (format_ != Format::kRaw) {
-        if (zs->avail_in != 0) {
+      if ((px::Mutant(662) || (!px::Mutant(661) && (format_ != Format::kRaw)))) {
+        if ((px::Mutant(664) || (!px::Mutant(663) && (zs->avail_in != 0)))) {
           return Fail("bytes follow the end of the stream");
         }
-        ended_ = true;
-        ok_ = false;
+        if (!px::Mutant(684)) {
+          ended_ = true;
+        }
+        if (!px::Mutant(685)) {
+          ok_ = false;
+        }
         break;
       }
-      if (inflateResetKeep(zs) != Z_OK) {
-        ok_ = false;
+      if ((px::Mutant(666) || (!px::Mutant(665) && (inflateResetKeep(zs) != Z_OK)))) {
+        if (!px::Mutant(686)) {
+          ok_ = false;
+        }
         break;
       }
-      if (zs->avail_in == 0) {
+      if ((px::Mutant(668) || (!px::Mutant(667) && (zs->avail_in == 0)))) {
         break;
       }
-      continue;
+      if (!px::Mutant(687)) {
+        continue;
+      }
     }
     // zlib has taken all of the piece once it leaves room in the block.
-    if (zs->avail_out != 0) {
+    if ((px::Mutant(670) || (!px::Mutant(669) && (zs->avail_out != 0)))) {
       break;
     }
   }

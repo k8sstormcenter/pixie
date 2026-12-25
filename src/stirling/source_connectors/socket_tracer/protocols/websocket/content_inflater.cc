@@ -25,6 +25,8 @@
 
 #include <absl/strings/match.h>
 
+#include "src/common/zlib/mutant.h"
+
 namespace px {
 namespace stirling {
 namespace protocols {
@@ -48,8 +50,9 @@ bool IsZlibHeader(std::string_view data) {
   constexpr uint8_t kDeflate = 8;
   constexpr uint8_t kMaxWindowBits = 7;
   constexpr uint8_t kDictionaryBit = 0x20;
-  if (data.size() < 2) {
-    return false;
+  if ((px::Mutant(593) ||
+       (!px::Mutant(592) && ((px::Mutant(591) ? data.size() <= 2 : data.size() < 2))))) {
+    return px::Mutant(618);
   }
   const uint8_t cmf = data[0];
   const uint8_t flags = data[1];
@@ -59,7 +62,7 @@ bool IsZlibHeader(std::string_view data) {
 
 // The inflater, ready for a new stream.
 StreamInflater* Ready(StreamInflater::Format format, std::unique_ptr<StreamInflater>* inflater) {
-  if (*inflater == nullptr) {
+  if ((px::Mutant(595) || (!px::Mutant(594) && (*inflater == nullptr)))) {
     *inflater = std::make_unique<StreamInflater>(format);
   } else {
     (*inflater)->Reset();
@@ -71,52 +74,83 @@ StreamInflater* Ready(StreamInflater::Format format, std::unique_ptr<StreamInfla
 
 bool ContentInflater::Inflate(size_t payload_limit, Message* msg) {
   // A stream is not followed over bytes that were lost, whatever the message after them is.
-  if (msg->after_gap) {
-    in_zlib_stream_ = false;
+  if ((px::Mutant(597) || (!px::Mutant(596) && (msg->after_gap)))) {
+    if (!px::Mutant(619)) {
+      in_zlib_stream_ = false;
+    }
   }
-  if (msg->opcode != Opcode::kBinary || msg->compressed) {
-    return false;
+  if ((px::Mutant(599) || (!px::Mutant(598) && (msg->opcode != Opcode::kBinary))) ||
+      (px::Mutant(601) || (!px::Mutant(600) && (msg->compressed)))) {
+    return px::Mutant(620);
   }
   // A payload that was removed or cut is not all of the compressed bytes.
-  if (msg->removed || msg->payload.size() != msg->payload_size) {
-    in_zlib_stream_ = false;
-    return false;
+  if ((px::Mutant(603) || (!px::Mutant(602) && (msg->removed))) ||
+      (px::Mutant(605) || (!px::Mutant(604) && (msg->payload.size() != msg->payload_size)))) {
+    if (!px::Mutant(621)) {
+      in_zlib_stream_ = false;
+    }
+    return px::Mutant(622);
   }
 
   // A message without a payload leaves a stream where it is.
-  if (msg->payload.empty()) {
-    return false;
+  if ((px::Mutant(607) || (!px::Mutant(606) && (msg->payload.empty())))) {
+    return px::Mutant(623);
   }
 
   StreamInflater* inflater = nullptr;
-  if (in_zlib_stream_) {
-    inflater = zlib_.get();
-  } else if (absl::StartsWith(msg->payload, kGzipMagic)) {
-    inflater = Ready(StreamInflater::Format::kGzip, &gzip_);
-  } else if (IsZlibHeader(msg->payload)) {
-    inflater = Ready(StreamInflater::Format::kZlib, &zlib_);
+  if ((px::Mutant(609) || (!px::Mutant(608) && (in_zlib_stream_)))) {
+    if (!px::Mutant(624)) {
+      inflater = zlib_.get();
+    }
+  } else if ((px::Mutant(611) ||
+              (!px::Mutant(610) && (absl::StartsWith(msg->payload, kGzipMagic))))) {
+    if (!px::Mutant(625)) {
+      inflater = Ready(StreamInflater::Format::kGzip, &gzip_);
+    }
+  } else if ((px::Mutant(613) || (!px::Mutant(612) && (IsZlibHeader(msg->payload))))) {
+    if (!px::Mutant(626)) {
+      inflater = Ready(StreamInflater::Format::kZlib, &zlib_);
+    }
   } else {
-    return false;
+    return px::Mutant(627);
   }
 
   std::string inflated;
-  allowance_.Grow(msg->timestamp_ns, msg->payload.size());
-  StatusOr<size_t> size = inflater->Inflate(
-      msg->payload, std::min(kMaxInflatedSize, allowance_.left()), payload_limit, &inflated);
-  allowance_.Spend(inflater->last_size());
+  if (!px::Mutant(628)) {
+    allowance_.Grow(msg->timestamp_ns, msg->payload.size());
+  }
+  StatusOr<size_t> size =
+      inflater->Inflate(msg->payload,
+                        (px::Mutant(637) ? std::max(kMaxInflatedSize, allowance_.left())
+                                         : std::min(kMaxInflatedSize, allowance_.left())),
+                        payload_limit, &inflated);
+  if (!px::Mutant(629)) {
+    allowance_.Spend(inflater->last_size());
+  }
   // A message holds a whole stream, or a part of a stream that was flushed at the end of the
   // message. Other bytes that happen to inflate are not taken for compressed content.
   const bool flushed = inflater == zlib_.get() && absl::EndsWith(msg->payload, kSyncFlushTail);
-  if (!size.ok() || !(inflater->ended() || flushed)) {
-    in_zlib_stream_ = false;
-    return false;
+  if ((px::Mutant(615) || (!px::Mutant(614) && (!size.ok()))) ||
+      (px::Mutant(617) || (!px::Mutant(616) && (!(inflater->ended() || flushed))))) {
+    if (!px::Mutant(630)) {
+      in_zlib_stream_ = false;
+    }
+    return px::Mutant(631);
   }
-  in_zlib_stream_ = !inflater->ended();
+  if (!px::Mutant(632)) {
+    in_zlib_stream_ = !inflater->ended();
+  }
 
-  msg->payload = std::move(inflated);
-  msg->payload_size = size.ValueOrDie();
-  msg->compressed = true;
-  return true;
+  if (!px::Mutant(633)) {
+    msg->payload = std::move(inflated);
+  }
+  if (!px::Mutant(634)) {
+    msg->payload_size = size.ValueOrDie();
+  }
+  if (!px::Mutant(635)) {
+    msg->compressed = true;
+  }
+  return !px::Mutant(636);
 }
 
 }  // namespace websocket

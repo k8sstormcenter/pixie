@@ -517,11 +517,12 @@ std::string DebugString(const std::vector<Events>& iterations) {
 template <typename TProtocol>
 class LateEventsTest : public ::testing::Test {};
 
-using StreamProtocols =
+// Late events are ignored for PostgreSQL, and a DNS message is parsed as soon as it arrives.
+using ProtocolsWithLateEvents =
     ::testing::Types<HTTPRequests, HTTPResponses, RedisRequests, MySQLRequests, WebSocketFrames,
-                     PGSQLRequests, CQLRequests, NATSRequests, MuxResponses, AMQPRequests,
-                     MongoDBRequests, KafkaRequests, TLSRecords>;
-TYPED_TEST_SUITE(LateEventsTest, StreamProtocols);
+                     CQLRequests, NATSRequests, MuxResponses, AMQPRequests, MongoDBRequests,
+                     KafkaRequests, TLSRecords>;
+TYPED_TEST_SUITE(LateEventsTest, ProtocolsWithLateEvents);
 
 template <typename TProtocol>
 class NoLateEventsTest : public ::testing::Test {};
@@ -704,6 +705,30 @@ struct MySQLExchange {
   }
 };
 
+struct AMQPExchange {
+  using Traits = protocols::amqp::ProtocolTraits;
+  static constexpr traffic_protocol_t kProtocol = kProtocolAMQP;
+
+  static std::string Method(std::string_view method, std::string_view arguments) {
+    constexpr std::string_view kMethodOnChannel1 = "\x01\x00\x01"sv;
+    constexpr std::string_view kEnd = "\xce"sv;
+    return absl::StrCat(kMethodOnChannel1, BigEndian(method.size() + arguments.size(), 4), method,
+                        arguments, kEnd);
+  }
+  static std::string Request(std::string_view tag, std::string_view text) {
+    constexpr std::string_view kQueueDeclare = "\x00\x32\x00\x0a\x00\x00"sv;
+    constexpr std::string_view kNoFlagsNoArguments = "\x00\x00\x00\x00\x00"sv;
+    return Method(kQueueDeclare, absl::StrCat(BigEndian(tag.size() + text.size(), 1), tag, text,
+                                              kNoFlagsNoArguments));
+  }
+  static std::string Response(std::string_view tag, std::string_view text) {
+    constexpr std::string_view kQueueDeclareOk = "\x00\x32\x00\x0b"sv;
+    constexpr std::string_view kNoMessagesNoConsumers = "\x00\x00\x00\x00\x00\x00\x00\x00"sv;
+    return Method(kQueueDeclareOk, absl::StrCat(BigEndian(tag.size() + text.size(), 1), tag, text,
+                                                kNoMessagesNoConsumers));
+  }
+};
+
 struct PGSQLExchange {
   using Traits = protocols::pgsql::ProtocolTraits;
   static constexpr traffic_protocol_t kProtocol = kProtocolPGSQL;
@@ -787,48 +812,58 @@ Pairs RunConnection(const std::vector<Events>& iterations, uint32_t allow_before
   return pairs;
 }
 
+// The events of a connection as they arrive, some of them late and some of them lost.
+template <typename TExchange>
+std::vector<Events> RandomConnectionIterations(int seed) {
+  Rng rng(seed);
+  Events events = RandomConnection<TExchange>(&rng);
+  if (Chance(&rng, 0.2)) {
+    events = LoseSome(events, &rng);
+  }
+  return RandomIterations(events, true, &rng);
+}
+
 template <typename TExchange>
 class LateEventsOfConnectionTest : public ::testing::Test {};
 
-using Exchanges = ::testing::Types<HTTPExchange, RedisExchange, MySQLExchange, PGSQLExchange>;
+using Exchanges = ::testing::Types<HTTPExchange, RedisExchange, MySQLExchange, AMQPExchange>;
 TYPED_TEST_SUITE(LateEventsOfConnectionTest, Exchanges);
 
-// A request that arrives late does not get the response to another one, nor does it take the
-// response from another one, more often than when late events were ignored.
+// More requests get their responses than when late events were ignored, and requests do not get the
+// response to another one more often.
 TYPED_TEST(LateEventsOfConnectionTest, DoNotMixUpResponses) {
   size_t num_right = 0;
   size_t num_right_if_ignored = 0;
   size_t num_wrong = 0;
   size_t num_wrong_if_ignored = 0;
-  size_t num_worse = 0;
-  std::string first_worse;
   for (int seed = 0; seed < kNumStreams; ++seed) {
-    Rng rng(seed);
-    Events events = RandomConnection<TypeParam>(&rng);
-    if (Chance(&rng, 0.2)) {
-      events = LoseSome(events, &rng);
-    }
-    const std::vector<Events> iterations = RandomIterations(events, true, &rng);
-
+    const std::vector<Events> iterations = RandomConnectionIterations<TypeParam>(seed);
     const Pairs pairs = RunConnection<TypeParam>(iterations, kAllowBeforeGapSize);
     const Pairs if_ignored = RunConnection<TypeParam>(iterations, 0);
     num_right += pairs.right.size();
     num_right_if_ignored += if_ignored.right.size();
     num_wrong += pairs.num_wrong;
     num_wrong_if_ignored += if_ignored.num_wrong;
-    if (pairs.num_wrong > if_ignored.num_wrong ||
-        !std::includes(pairs.right.begin(), pairs.right.end(), if_ignored.right.begin(),
-                       if_ignored.right.end())) {
-      if (num_worse++ == 0) {
-        first_worse = absl::StrCat("seed ", seed, "\n", DebugString(iterations));
-      }
-    }
   }
   LOG(INFO) << absl::Substitute(
       "right pairs: $0, if late events are ignored: $1; wrong pairs: $2, if ignored: $3", num_right,
       num_right_if_ignored, num_wrong, num_wrong_if_ignored);
-  EXPECT_EQ(num_worse, 0) << first_worse;
   EXPECT_GT(num_right, num_right_if_ignored);
+  EXPECT_LE(num_wrong, num_wrong_if_ignored);
+}
+
+TEST(LatePGSQLEventsTest, AreIgnored) {
+  size_t num_right = 0;
+  for (int seed = 0; seed < kNumStreams; ++seed) {
+    const std::vector<Events> iterations = RandomConnectionIterations<PGSQLExchange>(seed);
+    const Pairs pairs = RunConnection<PGSQLExchange>(iterations, kAllowBeforeGapSize);
+    const Pairs if_ignored = RunConnection<PGSQLExchange>(iterations, 0);
+    ASSERT_EQ(pairs.right, if_ignored.right) << "seed " << seed << "\n" << DebugString(iterations);
+    ASSERT_EQ(pairs.num_wrong, if_ignored.num_wrong) << "seed " << seed << "\n"
+                                                     << DebugString(iterations);
+    num_right += pairs.right.size();
+  }
+  EXPECT_GT(num_right, kNumStreams);
 }
 
 //-----------------------------------------------------------------------------

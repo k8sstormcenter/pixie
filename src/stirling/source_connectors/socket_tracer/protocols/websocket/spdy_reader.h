@@ -84,6 +84,9 @@ class SpdyReader {
   // Whether the reader knows where the next frame begins.
   bool synced() const { return synced_; }
 
+  // How many times the reader lost track of frames that it was following.
+  size_t losses() const { return losses_; }
+
  private:
   void StartFrame(const Callback& callback);
   // Takes bytes of the frame that the reader is in, and bytes of it that were lost after them.
@@ -97,6 +100,7 @@ class SpdyReader {
   bool synced_ = true;
   // Whether the next frame is the first one after lost bytes.
   bool after_loss_ = false;
+  size_t losses_ = 0;
   // The bytes of the header of the next frame that arrived.
   std::string header_;
 

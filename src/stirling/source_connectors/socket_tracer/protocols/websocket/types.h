@@ -87,7 +87,7 @@ struct Message {
   // Whether the payload was removed. It then says why, in the place of the bytes that were sent.
   bool removed = false;
   // Whether bytes of the side were lost between the message before this one and the end of this
-  // one, without it being known how many.
+  // one, without it being known how many, or belong to a message that is not shown.
   bool after_gap = false;
 
   std::string ToString() const {
@@ -252,7 +252,8 @@ struct DirectionState {
   bool control_incomplete = false;
   // Whether the direction is in the middle of a message whose first frame was lost.
   bool message_start_lost = false;
-  // Whether bytes of the stream were lost since the last message of the direction began.
+  // Whether bytes of the stream were lost since the last message of the direction began, or were
+  // passed over because they are not a part of a whole message.
   bool gap_before_message = false;
   // Inflates the compressed messages of the direction, if messages are reconstructed.
   std::shared_ptr<zlib::StreamInflater> inflater;

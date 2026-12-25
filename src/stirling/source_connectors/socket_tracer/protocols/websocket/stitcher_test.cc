@@ -289,6 +289,26 @@ TEST_F(WebSocketStitcherTest, LostBytesAreToldEvenIfTheNextMessageComesLater) {
   EXPECT_TRUE(result.records[0].msg.after_gap);
 }
 
+// What decodes the messages has to know that it does not get all of them.
+TEST_F(WebSocketStitcherTest, MessageAfterOneThatIsNotShownSaysSo) {
+  // A message without an end, and a frame without a message.
+  req_frames_.push_back(MakeFrame(Opcode::kText, false, "not shown", 1));
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "one", 2));
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "two", 3));
+  req_frames_.push_back(MakeFrame(Opcode::kContinuation, true, "not shown", 4));
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "three", 5));
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "four", 6));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 4U);
+  EXPECT_EQ(result.error_count, 2);
+  EXPECT_TRUE(result.records[0].msg.after_gap);
+  EXPECT_FALSE(result.records[1].msg.after_gap);
+  EXPECT_TRUE(result.records[2].msg.after_gap);
+  EXPECT_FALSE(result.records[3].msg.after_gap);
+}
+
 TEST_F(WebSocketStitcherTest, MessagesThatAreNotDecodedAreInTheOrderOfTheirDirections) {
   req_frames_.push_back(MakeFrame(Opcode::kText, true, "b", 2));
   req_frames_.push_back(MakeFrame(Opcode::kText, true, "d", 4));

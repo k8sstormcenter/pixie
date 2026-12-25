@@ -57,12 +57,14 @@ void SpdyDecoder::Decode(std::vector<Message> messages, std::vector<Record>* rec
   for (Message& msg : messages) {
     const bool binary = msg.opcode == Opcode::kBinary;
     SpdyReader& reader = msg.type == message_type_t::kRequest ? client_ : server_;
-    const bool was_synced = reader.synced();
     // Messages that carried bytes of the connection can have been among the bytes that were
-    // lost, whatever the message is that comes after them.
+    // lost, whatever the message is that comes after them. What comes after lost frames does not
+    // go on where an exchange stopped.
     if (msg.after_gap) {
       reader.LoseTrack();
+      FlushAll(records);
     }
+    const size_t losses = reader.losses();
     if (binary) {
       FlushOld(msg.timestamp_ns, records);
 
@@ -81,9 +83,7 @@ void SpdyDecoder::Decode(std::vector<Message> messages, std::vector<Record>* rec
       }
     }
 
-    // What comes after lost frames does not go on where an exchange stopped.
-    const bool lost_frames = was_synced && !reader.synced();
-    if (lost_frames || kept_bytes_ > kMaxKeptBytes) {
+    if (reader.losses() > losses || kept_bytes_ > kMaxKeptBytes) {
       FlushAll(records);
     }
     if (!binary) {

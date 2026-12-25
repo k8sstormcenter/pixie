@@ -274,6 +274,53 @@ TEST_F(SpdyReaderTest, LostBytesBetweenFramesLoseTheFrames) {
   EXPECT_EQ(found_[1].data, "c");
 }
 
+TEST_F(SpdyReaderTest, TellsHowOftenFramesThatItFollowedWereLost) {
+  EXPECT_EQ(reader_.losses(), 0U);
+  Lose(10);
+  EXPECT_EQ(reader_.losses(), 1U);
+  // Without a frame in between, no more frames are lost.
+  Lose(10);
+  reader_.LoseTrack();
+  Read(SpdyDataFrame(3, "a"));
+  EXPECT_EQ(reader_.losses(), 1U);
+
+  // A frame, and bytes that are not one: the reader follows the frames and loses them again.
+  const std::string unknown = SpdyControlFrame(/*type=*/5, /*flags=*/0, SpdyWord(1));
+  Read(SpdyPing(1) + unknown);
+  EXPECT_FALSE(reader_.synced());
+  EXPECT_EQ(reader_.losses(), 2U);
+
+  // The reader does not go on with bytes that turn out not to be a frame.
+  Read(unknown);
+  Read(std::string_view(unknown).substr(0, 4));
+  EXPECT_TRUE(reader_.synced());
+  Read(std::string_view(unknown).substr(4));
+  EXPECT_FALSE(reader_.synced());
+  EXPECT_EQ(reader_.losses(), 2U);
+}
+
+TEST_F(SpdyReaderTest, LongDataFrameIsNotReadOnceFramesWereLost) {
+  constexpr uint32_t kMaxSizeAfterLoss = 1024 * 1024;
+  const std::string longest = SpdyWord(3) + SpdyWord(kMaxSizeAfterLoss);
+  const std::string too_long = SpdyWord(3) + SpdyWord(kMaxSizeAfterLoss + 1);
+
+  Read(too_long);
+  Lose(kMaxSizeAfterLoss + 1);
+  EXPECT_TRUE(reader_.synced());
+  EXPECT_EQ(reader_.losses(), 0U);
+
+  reader_.LoseTrack();
+  Read(SpdyPing(1) + longest);
+  Lose(kMaxSizeAfterLoss);
+  EXPECT_TRUE(reader_.synced());
+  EXPECT_EQ(reader_.losses(), 1U);
+  found_.clear();
+  Read(too_long);
+  EXPECT_FALSE(reader_.synced());
+  EXPECT_EQ(reader_.losses(), 2U);
+  EXPECT_TRUE(found_.empty());
+}
+
 TEST_F(SpdyReaderTest, MoreLostBytesThanAFrameHasLeftLoseTheFrames) {
   const std::string frame = SpdyDataFrame(3, "HelloWorld");
   Read(std::string_view(frame).substr(0, 10));

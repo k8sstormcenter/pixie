@@ -65,6 +65,8 @@ constexpr uint64_t kMaxExchangeNs = 30 * kSecondNs;
 constexpr uint64_t kCheckPeriodNs = kSecondNs;
 // A control frame with more bytes than this after its first two words is passed over.
 constexpr size_t kMaxControlFrameSize = 64 * 1024;
+// Once the tracer lost track of a side, it does not take a data frame of more bytes for one.
+constexpr size_t kMaxDataFrameSizeAfterLoss = 1024 * 1024;
 // The headers of a frame are not read if they inflate to more than this.
 constexpr size_t kMaxHeadersSize = 64 * 1024;
 
@@ -420,6 +422,8 @@ struct Seen {
 //   begins with a control frame whose length is one that the draft gives its type. The headers of
 //   the side cannot be read any more then. A message that begins with other bytes, or with a
 //   frame of another length, changes nothing: nothing of it was read.
+// - Once the tracer lost track of a side, it takes a data frame of the side that is longer than a
+//   limit for bytes that are no frame.
 // - A message that is not binary is not a part of the tunnel, and becomes a record of its own.
 class Model {
  public:
@@ -487,6 +491,8 @@ class Model {
     // Whether the tracer has not taken a frame since it lost track: the frame whose first two
     // words arrive next is the first one after the lost bytes.
     bool after_loss = false;
+    // Whether the tracer ever lost track.
+    bool was_lost = false;
   };
 
   Side& SideOf(message_type_t type) { return type == message_type_t::kRequest ? client_ : server_; }
@@ -512,6 +518,7 @@ class Model {
       side.in_step = false;
       side.headers_ok = false;
       side.damaged = false;
+      side.was_lost = true;
       // No frame is lost that was not lost before if the tracer did not go on with the message.
       lost_track = !side.after_loss;
     }
@@ -592,6 +599,9 @@ class Model {
       }
 
       if (frame.kind == TunnelFrame::Kind::kData) {
+        if (header_ends_here && side->was_lost && it->end - body > kMaxDataFrameSizeAfterLoss) {
+          return false;
+        }
         const size_t data_from = std::max(from, body);
         if (it->end == body) {
           if (header_ends_here) {

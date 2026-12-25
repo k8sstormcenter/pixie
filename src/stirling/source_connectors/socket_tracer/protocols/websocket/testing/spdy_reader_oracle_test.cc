@@ -547,7 +547,9 @@ TEST(SpdyReaderLossTest, EveryLossAcrossTheEndOfADataFrame) {
 
       std::vector<std::string> expected;
       if (pos > 0) {
-        expected.push_back(Line(DataEntry(7, true, kData.substr(0, pos), 0, false)));
+        // The frame can have ended before the loss.
+        const bool fin = pos == kData.size();
+        expected.push_back(Line(DataEntry(7, true, kData.substr(0, pos), 0, fin)));
       }
       // The lost bytes can have held headers.
       Append(NextLines(false), &expected);

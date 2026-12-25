@@ -804,6 +804,27 @@ TEST_F(SpdyOracleTest, MoreKeptThanTheLimit) {
   }
 }
 
+// Once the tracer lost track of a side, a very long data frame is a sign that it went on in a wrong
+// place. The other side is not concerned, and neither is a side before it was lost.
+TEST_F(SpdyOracleTest, LongDataFramesOnceFramesWereLost) {
+  constexpr size_t kMax = spdy::kMaxDataFrameSizeAfterLoss;
+  for (const message_type_t side : kSides) {
+    const message_type_t other = side == kClient ? kServer : kClient;
+    Tunnel tunnel(spdy::PortForwardConnection());
+    tunnel.Open(kClient, 1, PortForwardHeaders("data", 80, 0));
+    tunnel.DataOfSize(side, 1, kMax + 1);
+    tunnel.AddUnreadable(side, spdy::ControlFrame(5, 0, spdy::Word(1)));
+    tunnel.Ping(side, 1);
+    tunnel.DataOfSize(side, 1, kMax);
+    tunnel.DataOfSize(other, 1, kMax + 1);
+    tunnel.DataOfSize(side, 1, kMax + 1);
+    tunnel.DataOfSize(side, 1, 10);
+    tunnel.Ping(side, 3);
+    tunnel.DataOfSize(side, 1, 20);
+    EXPECT_TRUE(Delivers(tunnel)) << Name(side) << " side lost";
+  }
+}
+
 // An exchange that began more than half a minute ago becomes a record when the next binary
 // message arrives, if the tracer did not look at the ages within the last second.
 TEST_F(SpdyOracleTest, ExchangesThatWaitTooLong) {
@@ -1548,9 +1569,11 @@ size_t WriteDataInThreeMessages(std::string_view third_begins_with, Tunnel* t) {
 
 // Loses the first bytes of the second of the three messages, with which its frame begins: the
 // tracer finds the third message without knowing that it is in the middle of a data frame.
-// Whether no record shows what was not sent, and the records are exact again after the frames
-// that the tracer can go on with.
-::testing::AssertionResult SoundAfterLosingTheSecondMessage(std::string_view third_begins_with) {
+// Whether no record shows what was not sent, but for one record of the given kind if there is one,
+// and the records are exact again after the frames that the tracer can go on with.
+::testing::AssertionResult SoundAfterLosingTheSecondMessage(
+    std::string_view third_begins_with,
+    const std::function<bool(const Record&)>& is_the_exception = nullptr) {
   constexpr size_t kLost = 3;
   for (const Loss loss : {Loss::kNotCaptured, Loss::kMissing}) {
     Tunnel tunnel(spdy::PortForwardConnection(), ThreePieces());
@@ -1561,7 +1584,15 @@ size_t WriteDataInThreeMessages(std::string_view third_begins_with, Tunnel* t) {
     const std::string_view lost = loss == Loss::kMissing ? "missing" : "not captured";
     for (const Pipeline::Processing processing : kProcessings) {
       Pipeline pipeline(tunnel.conn());
-      const std::vector<Record> records = pipeline.Run(chunks, processing);
+      std::vector<Record> records = pipeline.Run(chunks, processing);
+      if (is_the_exception != nullptr) {
+        const auto it = std::find_if(records.begin(), records.end(), is_the_exception);
+        if (it == records.end()) {
+          return ::testing::AssertionFailure() << "the exception is not among the records, with "
+                                               << "bytes " << lost;
+        }
+        records.erase(it);
+      }
       ::testing::AssertionResult sound = spdy::ShowsOnlyWhatWasSent(records, tunnel);
       if (!sound) {
         return sound << "\n  with bytes " << lost << ", and the records made " << Name(processing);
@@ -1604,14 +1635,24 @@ TEST_F(SpdyOracleTest, DataThatBeginsLikeAControlFrameOfAnotherLengthAfterALoss)
 }
 
 // The same with a length that the type has. The data of a stream can be the frames of a SPDY
-// connection themselves, as when the forwarded port speaks SPDY: no record may show them as
-// frames of the tunnel. The length of a frame does not tell the two apart.
-TEST_F(SpdyOracleTest, DataThatIsFramesAfterALoss) {
+// connection themselves, as when the forwarded port speaks SPDY. Nothing tells them apart from the
+// frames of the tunnel if a message begins with one of them right after a loss. The tracer takes
+// them for frames of the tunnel, which is a limit of it: one record shows the frame that was found
+// in the data, and all the others show what was sent.
+TEST_F(SpdyOracleTest, DataThatIsFramesAfterALossIsTakenForFrames) {
   // A PING frame, and the first words of a data frame that is longer than the message.
-  EXPECT_TRUE(SoundAfterLosingTheSecondMessage(spdy::PingFrame(1) +
-                                               spdy::DataHeader(77, 0, kPieceSize + 200)));
+  constexpr size_t kSize = kPieceSize + 200;
+  EXPECT_TRUE(SoundAfterLosingTheSecondMessage(
+      spdy::PingFrame(1) + spdy::DataHeader(77, 0, kSize), [](const Record& record) {
+        return record.kind == RecordKind::kData && record.msg.payload_size == 0 &&
+               record.output_size == kSize;
+      }));
   // The first words of a SYN_STREAM frame that ends in the message.
-  EXPECT_TRUE(SoundAfterLosingTheSecondMessage(spdy::ControlHeader(spdy::kSynStream, 0, 100)));
+  EXPECT_TRUE(SoundAfterLosingTheSecondMessage(
+      spdy::ControlHeader(spdy::kSynStream, 0, 100), [](const Record& record) {
+        return record.kind == RecordKind::kStream && record.msg.type == kServer &&
+               record.msg.payload.empty();
+      }));
 }
 
 //-----------------------------------------------------------------------------

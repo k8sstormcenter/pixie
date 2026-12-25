@@ -358,6 +358,36 @@ TEST_F(SpdyDecoderTest, MessageAfterLostBytesIsNotReadAsWhatFollowsTheLastOne) {
   EXPECT_EQ(records_[0].msg.payload, "again");
 }
 
+TEST_F(SpdyDecoderTest, ExchangeEndsWhereFramesWereLostAlsoIfTheNextMessageBeginsWithAFrame) {
+  OpenStreams();
+  Message after = Client(SpdyPing(1) + SpdyDataFrame(3, "after"), 6);
+  after.after_gap = true;
+  Decode({Client(SpdyDataFrame(3, "before"), 5), after, Client(SpdyDataFrame(3, " it"), 7)});
+  decoder_.Finish(&records_);
+
+  ASSERT_EQ(records_.size(), 2U);
+  EXPECT_EQ(records_[0].msg.payload, "before");
+  EXPECT_EQ(records_[0].msg.payload_size, 6U);
+  EXPECT_EQ(records_[1].msg.payload, "after it");
+  EXPECT_EQ(records_[1].msg.timestamp_ns, 6U);
+}
+
+TEST_F(SpdyDecoderTest, ExchangeEndsWhereFramesWereFoundAndLostInOneMessage) {
+  OpenStreams();
+  // A control frame of a type that there is not.
+  const std::string unknown = SpdyControlFrame(/*type=*/5, /*flags=*/0, SpdyWord(1));
+  Decode({Client(SpdyDataFrame(3, "one") + unknown, 5),
+          Client(SpdyPing(1) + SpdyDataFrame(3, "two") + unknown, 6),
+          Client(SpdyDataFrame(3, "not read"), 7),
+          Client(SpdyPing(3) + SpdyDataFrame(3, "three"), 8)});
+  decoder_.Finish(&records_);
+
+  ASSERT_EQ(records_.size(), 3U);
+  EXPECT_EQ(records_[0].msg.payload, "one");
+  EXPECT_EQ(records_[1].msg.payload, "two");
+  EXPECT_EQ(records_[2].msg.payload, "three");
+}
+
 TEST_F(SpdyDecoderTest, LostBytesBeforeAMessageThatIsNotBinaryLoseTheFramesToo) {
   OpenStreams();
   Decode({Client(SpdyDataFrame(3, "GET / HTTP/1.1\r\n").substr(0, 12), 5)});

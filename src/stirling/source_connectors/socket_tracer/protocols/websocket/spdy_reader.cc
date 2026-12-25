@@ -72,6 +72,10 @@ constexpr size_t kStreamIdSize = 4;
 
 // A control frame that is longer than this is passed over.
 constexpr size_t kMaxControlFrameSize = 64 * 1024;
+// Once the reader lost track, a longer data frame than this says that it goes on in a wrong place.
+// Peers send frames of a buffer of theirs, while a length that is read from other bytes can be any
+// number of 24 bits, and the reader would take all that follows for the data of that frame.
+constexpr size_t kMaxDataFrameSizeAfterLoss = 1024 * 1024;
 // The headers of a frame are not read if they inflate to more than this.
 constexpr size_t kMaxHeadersSize = 64 * 1024;
 
@@ -171,6 +175,10 @@ void SpdyReader::Lose(size_t size, const Callback& callback) {
 }
 
 void SpdyReader::LoseTrack() {
+  // Without a frame since the last time, there was nothing to follow.
+  if (synced_ && !after_loss_) {
+    ++losses_;
+  }
   synced_ = false;
   header_.clear();
   left_ = 0;
@@ -185,9 +193,12 @@ void SpdyReader::StartFrame(const Callback& callback) {
   flags_ = static_cast<uint8_t>(second_word >> kFlagsShift);
   left_ = second_word & kLengthBits;
   control_ = first_word & kControlBit;
-  const bool after_loss = std::exchange(after_loss_, false);
 
   if (!control_) {
+    if (losses_ > 0 && left_ > kMaxDataFrameSizeAfterLoss) {
+      LoseTrack();
+      return;
+    }
     stream_id_ = first_word & kStreamIdBits;
     first_ = true;
     if (left_ == 0) {
@@ -199,10 +210,11 @@ void SpdyReader::StartFrame(const Callback& callback) {
   type_ = static_cast<uint16_t>(first_word & kTypeBits);
   const std::optional<size_t> min_size = MinControlFrameSize(type_);
   if (((first_word >> kVersionShift) & kVersionBits) != kVersion || !min_size.has_value() ||
-      left_ < min_size.value() || (after_loss && !ShowsControlFrame(type_, left_))) {
+      left_ < min_size.value() || (after_loss_ && !ShowsControlFrame(type_, left_))) {
     LoseTrack();
     return;
   }
+  after_loss_ = false;
   body_.clear();
   body_kept_ = left_ <= kMaxControlFrameSize;
 }

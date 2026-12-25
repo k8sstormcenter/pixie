@@ -251,6 +251,7 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
         }
         direction->message_start_lost = direction->message_start_lost && !frame.fin;
         direction->deflate_stream_broken = true;
+        direction->gap_before_message = true;
         continue;
       }
       StartFrame(frame, direction);
@@ -259,6 +260,7 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
         ++error_count;
         direction->partial.reset();
         direction->deflate_stream_broken = true;
+        direction->gap_before_message = true;
       }
       direction->message_start_lost = false;
       StartMessage(type, frame, *state, direction);

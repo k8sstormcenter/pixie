@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -41,7 +42,23 @@ namespace stirling {
  */
 class Symbolizer : public NotCopyable {
  public:
+  struct SymbolizerSweepStats {
+    uint64_t symbolizers_created = 0;
+    uint64_t create_ns = 0;
+    uint64_t lookup_ns = 0;
+  };
+
   virtual ~Symbolizer() = default;
+
+  /**
+   * Resets per-sweep accounting counters without modifying any symbol caches.
+   */
+  virtual void ResetSweepStats() {}
+
+  /**
+   * Returns per-sweep symbolizer creation and lookup timing statistics.
+   */
+  virtual SymbolizerSweepStats GetSweepStats() const { return {}; }
 
   /**
    * Create a symbolizer for the process specified by UPID.

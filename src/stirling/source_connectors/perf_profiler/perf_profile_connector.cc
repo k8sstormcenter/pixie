@@ -26,6 +26,8 @@
 #include <utility>
 #include <vector>
 
+#include <absl/container/flat_hash_set.h>
+
 #include "src/stirling/bpf_tools/macros.h"
 #include "src/stirling/source_connectors/perf_profiler/symbolizers/java_symbolizer.h"
 
@@ -295,6 +297,7 @@ PerfProfileConnector::StackTraceHisto PerfProfileConnector::AggregateStackTraces
   const uint32_t asid = ctx->GetASID();
 
   // Cause symbolizers to perform any necessary updates before we put them to work.
+  u_symbolizer_->ResetSweepStats();
   u_symbolizer_->IterationPreTick();
   k_symbolizer_->IterationPreTick();
 
@@ -302,6 +305,7 @@ PerfProfileConnector::StackTraceHisto PerfProfileConnector::AggregateStackTraces
   Stringifier stringifier(u_symbolizer_.get(), k_symbolizer_.get(), stack_traces);
 
   absl::flat_hash_set<int> k_stack_ids_to_remove;
+  absl::flat_hash_set<md::UPID> looked_up_upids;
 
   last_raw_keys_count_ = raw_histo_data_.size();
 
@@ -311,6 +315,7 @@ PerfProfileConnector::StackTraceHisto PerfProfileConnector::AggregateStackTraces
     const md::UPID upid(asid, stack_trace_key.upid.pid, stack_trace_key.upid.start_time_ticks);
 
     if (ctx->UPIDIsInContext(upid)) {
+      looked_up_upids.insert(upid);
       // The stringifier clears stack-ids out of the stack traces table when it
       // first encounters them. If a stack-id is reused by a different stack-trace-key,
       // the stringifier returns its memoized stack trace string. Because the stack-ids
@@ -348,6 +353,12 @@ PerfProfileConnector::StackTraceHisto PerfProfileConnector::AggregateStackTraces
     // ... count_and_id.count += count;
     // alternate impl. is a map from "stack-trace-id" => "count & symbolic-stack-trace"
   }
+
+  const Symbolizer::SymbolizerSweepStats u_sweep_stats = u_symbolizer_->GetSweepStats();
+  last_upids_looked_up_ = looked_up_upids.size();
+  last_symbolizers_created_ = u_sweep_stats.symbolizers_created;
+  last_symbolizer_create_ms_ = u_sweep_stats.create_ns / 1'000'000ULL;
+  last_symbol_lookup_ms_ = u_sweep_stats.lookup_ns / 1'000'000ULL;
 
   if (FLAGS_stirling_profiler_cache_symbols) {
     if (FLAGS_stirling_profiler_release_user_symcaches_after_iter) {
@@ -492,6 +503,10 @@ void PerfProfileConnector::TransferDataImpl(ConnectorContext* ctx) {
   const auto sweep_start = std::chrono::steady_clock::now();
   last_raw_keys_count_ = 0;
   last_symbolic_histo_count_ = 0;
+  last_upids_looked_up_ = 0;
+  last_symbolizers_created_ = 0;
+  last_symbolizer_create_ms_ = 0;
+  last_symbol_lookup_ms_ = 0;
 
   ProcessBPFStackTraces(ctx, data_table);
 
@@ -513,8 +528,10 @@ void PerfProfileConnector::TransferDataImpl(ConnectorContext* ctx) {
                             .count();
   LOG(INFO) << absl::Substitute(
       "PerfProfileConnector sweep finished in $0 ms (raw_keys=$1, symbolic_stacks=$2, "
-      "release_user_symcaches=$3)",
-      sweep_ms, last_raw_keys_count_, last_symbolic_histo_count_,
+      "upids_looked_up=$3, symbolizers_created=$4, create_ms=$5, lookup_ms=$6, "
+      "release_user_symcaches=$7)",
+      sweep_ms, last_raw_keys_count_, last_symbolic_histo_count_, last_upids_looked_up_,
+      last_symbolizers_created_, last_symbolizer_create_ms_, last_symbol_lookup_ms_,
       FLAGS_stirling_profiler_release_user_symcaches_after_iter);
 
   if (sampling_freq_mgr_.count() % stats_log_interval_ == 0) {

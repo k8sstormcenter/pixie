@@ -22,6 +22,7 @@
 #include <absl/functional/bind_front.h>
 #include <prometheus/counter.h>
 
+#include "src/common/base/base.h"
 #include "src/common/fs/fs_wrapper.h"
 #include "src/common/metrics/metrics.h"
 #include "src/common/system/proc_parser.h"
@@ -257,6 +258,31 @@ void JavaSymbolizer::IterationPreTick() {
 
 void JavaSymbolizer::IterationPostTick() { native_symbolizer_->IterationPostTick(); }
 
+void JavaSymbolizer::ResetSweepStats() {
+  own_create_ns_ = 0;
+  own_lookup_ns_ = 0;
+  native_symbolizer_->ResetSweepStats();
+}
+
+Symbolizer::SymbolizerSweepStats JavaSymbolizer::GetSweepStats() const {
+  SymbolizerSweepStats stats = native_symbolizer_->GetSweepStats();
+  stats.create_ns += own_create_ns_;
+  stats.lookup_ns += own_lookup_ns_;
+  return stats;
+}
+
+void JavaSymbolizer::RecordCreateElapsed(std::chrono::steady_clock::time_point start,
+                                         uint64_t native_create_ns_before) {
+  const uint64_t elapsed_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
+          .count();
+  const uint64_t native_create_ns_delta =
+      native_symbolizer_->GetSweepStats().create_ns - native_create_ns_before;
+  if (elapsed_ns > native_create_ns_delta) {
+    own_create_ns_ += (elapsed_ns - native_create_ns_delta);
+  }
+}
+
 void JavaSymbolizer::DeleteUPID(const struct upid_t& upid) {
   auto iter = symbolization_contexts_.find(upid);
   if (iter != symbolization_contexts_.end()) {
@@ -273,7 +299,19 @@ void JavaSymbolizer::DeleteUPID(const struct upid_t& upid) {
 }
 
 std::string_view JavaSymbolizer::Symbolize(JavaSymbolizationContext* ctx, const uintptr_t addr) {
-  return ctx->Symbolize(addr);
+  const SymbolizerSweepStats native_before = native_symbolizer_->GetSweepStats();
+  const auto lookup_start = std::chrono::steady_clock::now();
+  const std::string_view sym = ctx->Symbolize(addr);
+  const uint64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - lookup_start)
+                                  .count();
+  const SymbolizerSweepStats native_after = native_symbolizer_->GetSweepStats();
+  const uint64_t native_accounted_ns = (native_after.create_ns - native_before.create_ns) +
+                                       (native_after.lookup_ns - native_before.lookup_ns);
+  if (elapsed_ns > native_accounted_ns) {
+    own_lookup_ns_ += (elapsed_ns - native_accounted_ns);
+  }
+  return sym;
 }
 
 Status JavaSymbolizer::CreateNewJavaSymbolizationContext(const struct upid_t& upid) {
@@ -362,6 +400,10 @@ profiler::SymbolizerFn JavaSymbolizer::GetSymbolizerFn(const struct upid_t& upid
   if (fn_it != symbolizer_functions_.end()) {
     return fn_it->second;
   }
+
+  const uint64_t native_create_ns_before = native_symbolizer_->GetSweepStats().create_ns;
+  const auto create_start = std::chrono::steady_clock::now();
+  DEFER(RecordCreateElapsed(create_start, native_create_ns_before););
 
   // The underlying symbolization function is the fallback if we fail out at some point below,
   // and is also the fallback if eventually we do not find a Java symbol.

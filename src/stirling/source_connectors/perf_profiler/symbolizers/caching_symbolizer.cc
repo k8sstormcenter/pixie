@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <chrono>
 #include <string>
 #include <utility>
 #include <vector>
@@ -98,6 +99,17 @@ void CachingSymbolizer::IterationPostTick() {
   symbolizer_->IterationPostTick();
 }
 
+void CachingSymbolizer::ResetSweepStats() {
+  own_lookup_ns_ = 0;
+  symbolizer_->ResetSweepStats();
+}
+
+Symbolizer::SymbolizerSweepStats CachingSymbolizer::GetSweepStats() const {
+  SymbolizerSweepStats stats = symbolizer_->GetSweepStats();
+  stats.lookup_ns += own_lookup_ns_;
+  return stats;
+}
+
 profiler::SymbolizerFn CachingSymbolizer::GetSymbolizerFn(const struct upid_t& upid) {
   if (symbolizer_->Uncacheable(upid)) {
     // NB: the normal cache eviction process will eventually zero out the memory used
@@ -155,7 +167,18 @@ size_t CachingSymbolizer::PerformEvictions() {
 std::string_view CachingSymbolizer::Symbolize(SymbolCache* symbol_cache, const uintptr_t addr) {
   ++stat_accesses_;
 
+  const SymbolizerSweepStats inner_before = symbolizer_->GetSweepStats();
+  const auto lookup_start = std::chrono::steady_clock::now();
   const SymbolCache::LookupResult result = symbol_cache->Lookup(addr);
+  const uint64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - lookup_start)
+                                  .count();
+  const SymbolizerSweepStats inner_after = symbolizer_->GetSweepStats();
+  const uint64_t inner_accounted_ns = (inner_after.create_ns - inner_before.create_ns) +
+                                      (inner_after.lookup_ns - inner_before.lookup_ns);
+  if (elapsed_ns > inner_accounted_ns) {
+    own_lookup_ns_ += (elapsed_ns - inner_accounted_ns);
+  }
 
   if (result.hit) {
     ++stat_hits_;

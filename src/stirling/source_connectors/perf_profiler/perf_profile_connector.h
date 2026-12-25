@@ -18,6 +18,9 @@
 
 #pragma once
 
+#include <gtest/gtest_prod.h>
+
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -40,6 +43,7 @@
 #include "src/stirling/utils/stat_counter.h"
 
 DECLARE_bool(stirling_enable_perf_profiler);
+DECLARE_bool(stirling_profiler_release_user_symcaches_after_iter);
 DECLARE_uint32(stirling_profiler_max_stack_traces);
 
 namespace px {
@@ -89,6 +93,8 @@ class PerfProfileConnector : public BCCSourceConnector {
   utils::StatCounter<StatKey> stats() const { return stats_; }
 
  private:
+  FRIEND_TEST(PerfProfileConnectorTest, AggregateStackTracesRecordsSweepStats);
+
   // The time interval between stack trace samples, i.e. the sample rate used inside of BPF.
   const std::chrono::milliseconds stack_trace_sampling_period_;
 
@@ -144,6 +150,10 @@ class PerfProfileConnector : public BCCSourceConnector {
   RawHistoData raw_histo_data_;
   size_t last_raw_keys_count_ = 0;
   size_t last_symbolic_histo_count_ = 0;
+  size_t last_upids_looked_up_ = 0;
+  uint64_t last_symbolizers_created_ = 0;
+  uint64_t last_symbolizer_create_ms_ = 0;
+  uint64_t last_symbol_lookup_ms_ = 0;
   bool bpf_initialized_ = false;
 
   // For converting stack trace addresses to symbols.

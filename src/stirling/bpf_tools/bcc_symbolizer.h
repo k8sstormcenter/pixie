@@ -28,6 +28,8 @@
 #undef DECLARE_ERROR
 #endif
 
+#include <chrono>
+#include <cstdint>
 #include <string>
 
 #include "src/common/base/mixins.h"
@@ -69,6 +71,15 @@ class BCCSymbolizer : public NotCopyMoveable {
   size_t num_sym_caches() const { return bcc_symbol_caches_by_pid_.size(); }
   size_t sym_caches_bucket_count() const { return bcc_symbol_caches_by_pid_.bucket_count(); }
 
+  void ResetSweepStats() {
+    sweep_symbolizers_created_ = 0;
+    sweep_create_ns_ = 0;
+    sweep_lookup_ns_ = 0;
+  }
+  uint64_t sweep_symbolizers_created() const { return sweep_symbolizers_created_; }
+  uint64_t sweep_create_ns() const { return sweep_create_ns_; }
+  uint64_t sweep_lookup_ns() const { return sweep_lookup_ns_; }
+
  private:
   /**
    * FormatModuleName(): populates symbol_ when the memory region is known, but symbol is not.
@@ -90,6 +101,9 @@ class BCCSymbolizer : public NotCopyMoveable {
    * the symbols within each mapped memory region.
    */
   void* GetBCCSymbolCache(const int pid);
+
+  void RecordLookupElapsed(std::chrono::steady_clock::time_point call_start,
+                           uint64_t create_ns_before);
 
   /**
    * Options that impact the behavior of the underlying BCC symbolizer.
@@ -116,6 +130,10 @@ class BCCSymbolizer : public NotCopyMoveable {
    * the main public API of this class.
    */
   std::string symbol_;
+
+  uint64_t sweep_symbolizers_created_ = 0;
+  uint64_t sweep_create_ns_ = 0;
+  uint64_t sweep_lookup_ns_ = 0;
 };
 
 }  // namespace bpf_tools

@@ -1067,6 +1067,9 @@ void StirlingImpl::RunCore() {
   ctx_freq_mgr.set_period(std::chrono::milliseconds{200});
   std::unique_ptr<ConnectorContext> ctx = GetContext();
 
+  absl::flat_hash_map<std::string, int64_t> max_transfer_ms_by_source;
+  auto last_max_transfer_log = now;
+
   while (run_enable_) {
     // To batch up work, i.e. to do more work per wakeup, we want to run our data
     // transfer or push data if its desired run time is anywhere between
@@ -1091,6 +1094,7 @@ void StirlingImpl::RunCore() {
         }
         // Phase 1: Probe each source for its data.
         if (source->sampling_freq_mgr().Expired(now_plus_run_window)) {
+          const auto transfer_start = std::chrono::steady_clock::now();
           try {
             source->TransferData(ctx.get());
           } catch (const std::exception& ex) {
@@ -1111,6 +1115,18 @@ void StirlingImpl::RunCore() {
 
           // TransferData() is normally a significant amount of work: update "time now".
           now = std::chrono::steady_clock::now();
+          const int64_t transfer_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(now - transfer_start).count();
+          if (transfer_ms > 200) {
+            LOG(WARNING) << absl::Substitute(
+                "Stirling RunCore slow TransferData: source=$0 duration_ms=$1", source->name(),
+                transfer_ms);
+          }
+          auto [max_it, inserted] =
+              max_transfer_ms_by_source.try_emplace(std::string(source->name()), transfer_ms);
+          if (!inserted && transfer_ms > max_it->second) {
+            max_it->second = transfer_ms;
+          }
           source->sampling_freq_mgr().Reset(now);
           run_core_stats_.IncrementTransferDataCount();
         }
@@ -1149,6 +1165,24 @@ void StirlingImpl::RunCore() {
       // Did not sleep, but we still update the histograms in run core stats
       // *and* trigger a periodic printout of the same.
       run_core_stats_.EndIter(std::chrono::milliseconds::zero());
+    }
+
+    if (now - last_max_transfer_log >= std::chrono::minutes{1}) {
+      std::vector<std::pair<std::string, int64_t>> sorted_sources(max_transfer_ms_by_source.begin(),
+                                                                  max_transfer_ms_by_source.end());
+      std::sort(sorted_sources.begin(), sorted_sources.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) {
+          return a.second > b.second;
+        }
+        return a.first < b.first;
+      });
+      LOG(INFO) << absl::Substitute(
+          "Stirling RunCore 1m max TransferData ms by source: [$0]",
+          absl::StrJoin(sorted_sources, ", ", [](std::string* out, const auto& entry) {
+            absl::StrAppend(out, entry.first, "=", entry.second);
+          }));
+      max_transfer_ms_by_source.clear();
+      last_max_transfer_log = now;
     }
   }
   running_ = false;

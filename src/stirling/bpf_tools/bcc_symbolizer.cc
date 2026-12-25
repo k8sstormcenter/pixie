@@ -38,13 +38,33 @@ void* BCCSymbolizer::GetBCCSymbolCache(const int pid) {
   const auto [iter, inserted] = bcc_symbol_caches_by_pid_.try_emplace(pid, nullptr);
 
   if (inserted) {
+    ++sweep_symbolizers_created_;
+    const auto create_start = std::chrono::steady_clock::now();
     iter->second = bcc_symcache_new(pid, &bcc_symbolization_options_);
+    sweep_create_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - create_start)
+                            .count();
   }
   return iter->second;
 }
 
+void BCCSymbolizer::RecordLookupElapsed(std::chrono::steady_clock::time_point call_start,
+                                        uint64_t create_ns_before) {
+  const uint64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - call_start)
+                                  .count();
+  const uint64_t create_ns_delta = sweep_create_ns_ - create_ns_before;
+  if (elapsed_ns > create_ns_delta) {
+    sweep_lookup_ns_ += (elapsed_ns - create_ns_delta);
+  }
+}
+
 std::string_view BCCSymbolizer::SymbolOrAddrIfUnknown(const int pid, const uintptr_t addr) {
   DCHECK(pid >= 0 || pid == -1);
+
+  const uint64_t create_ns_before = sweep_create_ns_;
+  const auto call_start = std::chrono::steady_clock::now();
+  DEFER(RecordLookupElapsed(call_start, create_ns_before););
 
   bcc_symbol_struct_ = {};
   void* bcc_symbol_cache = GetBCCSymbolCache(pid);

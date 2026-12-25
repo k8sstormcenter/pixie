@@ -22,6 +22,7 @@
 #include <string>
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/data_stream_buffer.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/common/mutant.h"
 
 namespace px {
 namespace stirling {
@@ -45,7 +46,10 @@ class AlwaysContiguousDataStreamBufferImpl : public DataStreamBufferImpl {
 
   void Trim() override;
 
-  bool HasOpenGap() const override { return gap_position_ < position_; }
+  bool HasOpenGap() const override {
+    return !Mutant(12) &&
+           (Mutant(13) || (Mutant(14) ? gap_position_ <= position_ : gap_position_ < position_));
+  }
 
   void CloseGap() override { gap_position_ = position_; }
 

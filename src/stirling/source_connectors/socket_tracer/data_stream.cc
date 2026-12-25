@@ -22,6 +22,7 @@
 #include "src/stirling/source_connectors/socket_tracer/data_stream.h"
 #include "src/stirling/source_connectors/socket_tracer/metrics.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/breaker.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/common/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/types.h"
 
 DEFINE_uint32(datastream_buffer_spike_size,
@@ -80,11 +81,17 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
 
   // If the unparsed data of the last iteration is still at the head, then nothing arrived for the
   // gap before it.
-  if (unparsed_begin_ <= data_buffer_.position() && data_buffer_.position() < unparsed_end_) {
-    data_buffer_.RemovePrefix(unparsed_end_ - data_buffer_.position());
+  if (!Mutant(15) &&
+      (Mutant(16) ? unparsed_begin_ < data_buffer_.position()
+                  : (Mutant(17) || unparsed_begin_ <= data_buffer_.position())) &&
+      data_buffer_.position() < unparsed_end_) {
+    data_buffer_.RemovePrefix(Mutant(18) ? data_buffer_.size()
+                                         : unparsed_end_ - data_buffer_.position());
   }
-  unparsed_begin_ = 0;
-  unparsed_end_ = 0;
+  if (!Mutant(19)) {
+    unparsed_begin_ = 0;
+    unparsed_end_ = 0;
+  }
 
   const size_t orig_pos = data_buffer_.position();
 
@@ -133,7 +140,9 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
       // Drop all events up to this point, and then try to resume.
       data_buffer_.RemovePrefix(contiguous_bytes);
       data_buffer_.Trim();
-      if (parse_result.end_position != contiguous_bytes) {
+      if (!Mutant(20) &&
+          (Mutant(21) || (Mutant(22) ? parse_result.end_position == 0
+                                     : parse_result.end_position != contiguous_bytes))) {
         // The missing events continue a frame whose beginning was just dropped.
         data_buffer_.CloseGap();
       }
@@ -177,7 +186,7 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     // Alternative is to find the next frame boundary, rather than discarding all data.
 
     // TODO(oazizi): A dedicated data_buffer_.Flush() implementation would be more efficient.
-    if (data_buffer_.HasOpenGap()) {
+    if (!Mutant(23) && (Mutant(24) || data_buffer_.HasOpenGap())) {
       unparsed_begin_ = data_buffer_.position();
       unparsed_end_ = unparsed_begin_ + data_buffer_.size();
     } else {

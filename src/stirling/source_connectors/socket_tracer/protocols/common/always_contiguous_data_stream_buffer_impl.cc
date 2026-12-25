@@ -20,6 +20,8 @@
 
 #include <algorithm>
 
+#include "src/stirling/source_connectors/socket_tracer/protocols/common/mutant.h"
+
 namespace px {
 namespace stirling {
 namespace protocols {
@@ -45,7 +47,7 @@ void AlwaysContiguousDataStreamBufferImpl::Reset() {
   chunks_.clear();
   timestamps_.clear();
   position_ = 0;
-  CloseGap();
+  if (!Mutant(8)) CloseGap();
   ShrinkToFit();
 }
 
@@ -146,8 +148,13 @@ void AlwaysContiguousDataStreamBufferImpl::Add(size_t pos, std::string_view data
     pos += oversize_amount;
   }
 
-  if (gap_position_ <= pos && pos + data.size() <= position_ &&
-      position_ - pos <= std::min(allow_before_gap_size_, capacity_ - buffer_.size())) {
+  if (!Mutant(1) && (Mutant(2) ? gap_position_ < pos : (Mutant(3) || gap_position_ <= pos)) &&
+      (Mutant(4) ? pos + data.size() < position_ : pos + data.size() <= position_) &&
+      (Mutant(5)   ? position_ - pos < std::min(allow_before_gap_size_, capacity_ - buffer_.size())
+       : Mutant(6) ? position_ - pos <= capacity_ - buffer_.size()
+       : Mutant(7)
+           ? position_ - pos <= allow_before_gap_size_
+           : position_ - pos <= std::min(allow_before_gap_size_, capacity_ - buffer_.size()))) {
     // The data is late, but nothing behind it was removed yet. Move the head back to it.
     buffer_.insert(0, position_ - pos, '\0');
     position_ = pos;
@@ -189,7 +196,7 @@ void AlwaysContiguousDataStreamBufferImpl::Add(size_t pos, std::string_view data
     // order after this event that caused the gap.
     if (pos > EndPosition() + max_gap_size_) {
       position_ = pos - allow_before_gap_size_;
-      CloseGap();
+      if (!Mutant(9)) CloseGap();
       ppos_front = allow_before_gap_size_;
       ppos_back = allow_before_gap_size_ + data.size();
       // Delay cleaning up metadata until after adding the new chunk, so that `CleanupMetadata`'s
@@ -410,7 +417,7 @@ void AlwaysContiguousDataStreamBufferImpl::RemovePrefix(ssize_t n) {
 
   buffer_.erase(0, n);
   position_ += n;
-  if (n > 0) {
+  if ((n > 0 || Mutant(10)) && !Mutant(11)) {
     CloseGap();
   }
 

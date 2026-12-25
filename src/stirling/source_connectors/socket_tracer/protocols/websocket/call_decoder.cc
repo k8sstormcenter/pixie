@@ -46,15 +46,17 @@ Record FrameRecord(Message msg) {
 }  // namespace
 
 void CallDecoder::Decode(std::vector<Message> messages, std::vector<Record>* records) {
-  const size_t payload_limit = FLAGS_websocket_reconstruction_limit_bytes;
+  const size_t payload_limit = PayloadLimitBytes(/*state=*/nullptr);
+  std::vector<EarlyResponse> early = std::exchange(early_responses_, {});
   for (Message& msg : messages) {
     if (IsControl(msg.opcode)) {
       records->push_back(FrameRecord(std::move(msg)));
       continue;
     }
 
-    const bool request = msg.type == message_type_t::kRequest;
-    (request ? client_content_ : server_content_).Inflate(payload_limit, &msg);
+    const message_type_t type = msg.type;
+    ContentInflater& content = type == message_type_t::kRequest ? client_content_ : server_content_;
+    content.Inflate(payload_limit, &msg);
 
     while (!pending_.empty() &&
            pending_.front().request.timestamp_ns + kMaxPendingNs < msg.timestamp_ns) {
@@ -63,10 +65,21 @@ void CallDecoder::Decode(std::vector<Message> messages, std::vector<Record>* rec
 
     JsonCall call = ParseJsonCall(msg.payload);
     if (call.role == JsonCall::Role::kRequest) {
-      AddRequest(std::move(call.id), std::move(msg), records);
-    } else if (call.role != JsonCall::Role::kResponse || !AddResponse(call.id, &msg, records)) {
+      AddRequest(call.id, std::move(msg), records);
+      auto response = std::find_if(early.begin(), early.end(), [&](const EarlyResponse& r) {
+        return r.id == call.id && r.response.type != type;
+      });
+      if (response != early.end() && AddResponse(call.id, &response->response, records)) {
+        early.erase(response);
+      }
+    } else if (call.role != JsonCall::Role::kResponse) {
       records->push_back(FrameRecord(std::move(msg)));
+    } else if (!AddResponse(call.id, &msg, records)) {
+      early_responses_.push_back(EarlyResponse{std::move(call.id), std::move(msg)});
     }
+  }
+  for (EarlyResponse& response : early) {
+    records->push_back(FrameRecord(std::move(response.response)));
   }
 }
 
@@ -74,6 +87,10 @@ void CallDecoder::Finish(std::vector<Record>* records) {
   while (!pending_.empty()) {
     DropOldest(records);
   }
+  for (EarlyResponse& response : early_responses_) {
+    records->push_back(FrameRecord(std::move(response.response)));
+  }
+  early_responses_.clear();
 }
 
 void CallDecoder::AddRequest(std::string id, Message request, std::vector<Record>* records) {
@@ -96,9 +113,10 @@ void CallDecoder::AddRequest(std::string id, Message request, std::vector<Record
 
 bool CallDecoder::AddResponse(const std::string& id, Message* response,
                               std::vector<Record>* records) {
-  // The response comes from the side that did not send the request.
+  // The response comes after the request, from the side that did not send it.
   auto call = std::find_if(pending_.begin(), pending_.end(), [&](const PendingCall& pending) {
-    return pending.id == id && pending.request.type != response->type;
+    return pending.id == id && pending.request.type != response->type &&
+           pending.request.timestamp_ns <= response->timestamp_ns;
   });
   if (call == pending_.end()) {
     return false;

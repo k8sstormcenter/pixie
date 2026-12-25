@@ -44,6 +44,12 @@ class CallDecoder : public Decoder {
     std::string id;
     Message request;
   };
+  // A response without a request. The bytes of the two sides reach the tracer separately, so that
+  // the request can come one round after its response.
+  struct EarlyResponse {
+    std::string id;
+    Message response;
+  };
 
   void AddRequest(std::string id, Message request, std::vector<Record>* records);
   bool AddResponse(const std::string& id, Message* response, std::vector<Record>* records);
@@ -55,6 +61,8 @@ class CallDecoder : public Decoder {
   // The requests that wait, oldest first, and the size of their payloads.
   std::deque<PendingCall> pending_;
   size_t pending_bytes_ = 0;
+  // The responses of the last round whose requests did not arrive yet.
+  std::vector<EarlyResponse> early_responses_;
 };
 
 }  // namespace websocket

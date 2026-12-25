@@ -143,6 +143,8 @@ TEST_F(CallDecoderTest, OtherMessagesBecomeOneRecordEach) {
   Decode(Response(R"({"id":9,"result":0})", 4));
   Decode(Request(R"({"id":5,"method":"m"})", 5));
   Decode(Request(R"({"id":5,"result":0})", 6));
+  // A round without messages.
+  decoder_.Decode({}, &records_);
 
   ASSERT_EQ(records_.size(), 5U);
   for (const Record& record : records_) {
@@ -198,12 +200,82 @@ TEST_F(CallDecoderTest, RequestDoesNotWaitForLong) {
 
   // Too late.
   Decode(Response(R"({"id":1,"result":0})", 33 * kSecond));
-  ASSERT_EQ(records_.size(), 4U);
-  EXPECT_EQ(records_[3].kind, RecordKind::kFrame);
-
   Decode(Response(R"({"id":2,"result":0})", 34 * kSecond));
   ASSERT_EQ(records_.size(), 5U);
-  EXPECT_EQ(records_[4].kind, RecordKind::kCall);
+  EXPECT_EQ(records_[3].kind, RecordKind::kCall);
+  EXPECT_EQ(records_[3].output, R"({"id":2,"result":0})");
+  EXPECT_EQ(records_[4].kind, RecordKind::kFrame);
+  EXPECT_EQ(records_[4].msg.payload, R"({"id":1,"result":0})");
+}
+
+TEST_F(CallDecoderTest, ResponseCanArriveOneRoundBeforeItsRequest) {
+  Decode(Response(R"({"id":1,"result":"of the server"})", 20));
+  EXPECT_TRUE(records_.empty());
+
+  Decode(Request(R"({"id":1,"method":"m"})", 10));
+  ASSERT_EQ(records_.size(), 1U);
+  EXPECT_EQ(records_[0].kind, RecordKind::kCall);
+  EXPECT_EQ(records_[0].msg.timestamp_ns, 10U);
+  EXPECT_EQ(records_[0].output, R"({"id":1,"result":"of the server"})");
+
+  decoder_.Finish(&records_);
+  EXPECT_EQ(records_.size(), 1U);
+}
+
+TEST_F(CallDecoderTest, EarlyResponseWaitsForARequestOfTheOtherSide) {
+  std::vector<Message> responses;
+  responses.push_back(Request(R"({"id":1,"result":"of the client"})", 20));
+  responses.push_back(Response(R"({"id":1,"result":"of the server"})", 21));
+  decoder_.Decode(std::move(responses), &records_);
+
+  Decode(Request(R"({"id":1,"method":"m"})", 10));
+  ASSERT_EQ(records_.size(), 2U);
+  EXPECT_EQ(records_[0].kind, RecordKind::kCall);
+  EXPECT_EQ(records_[0].output, R"({"id":1,"result":"of the server"})");
+  EXPECT_EQ(records_[1].kind, RecordKind::kFrame);
+  EXPECT_EQ(records_[1].msg.payload, R"({"id":1,"result":"of the client"})");
+}
+
+TEST_F(CallDecoderTest, EarlyResponseWaitsForNoMoreThanOneRound) {
+  Decode(Response(R"({"id":1,"result":0})", 20));
+  decoder_.Decode({}, &records_);
+  ASSERT_EQ(records_.size(), 1U);
+  EXPECT_EQ(records_[0].kind, RecordKind::kFrame);
+
+  Decode(Request(R"({"id":1,"method":"m"})", 10));
+  decoder_.Finish(&records_);
+  ASSERT_EQ(records_.size(), 2U);
+  EXPECT_EQ(records_[1].kind, RecordKind::kFrame);
+}
+
+TEST_F(CallDecoderTest, EarlyResponseIsARecordAtTheEnd) {
+  Decode(Response(R"({"id":1,"result":0})", 20));
+  decoder_.Finish(&records_);
+  ASSERT_EQ(records_.size(), 1U);
+  EXPECT_EQ(records_[0].kind, RecordKind::kFrame);
+
+  decoder_.Finish(&records_);
+  EXPECT_EQ(records_.size(), 1U);
+}
+
+TEST_F(CallDecoderTest, ResponseIsNotOneToALaterRequest) {
+  // The request that was sent after the response arrives with it.
+  std::vector<Message> messages;
+  messages.push_back(Response(R"({"id":1,"result":0})", 10));
+  messages.push_back(Request(R"({"id":1,"method":"m"})", 20));
+  decoder_.Decode(std::move(messages), &records_);
+  decoder_.Decode({}, &records_);
+  ASSERT_EQ(records_.size(), 1U);
+  EXPECT_EQ(records_[0].kind, RecordKind::kFrame);
+
+  // A response that arrives late, after a request that was sent later.
+  Decode(Response(R"({"id":1,"result":1})", 15));
+  Decode(Response(R"({"id":1,"result":2})", 30));
+  decoder_.Decode({}, &records_);
+  ASSERT_EQ(records_.size(), 3U);
+  EXPECT_EQ(records_[1].kind, RecordKind::kCall);
+  EXPECT_EQ(records_[1].output, R"({"id":1,"result":2})");
+  EXPECT_EQ(records_[2].msg.payload, R"({"id":1,"result":1})");
 }
 
 TEST_F(CallDecoderTest, NoMoreThanSoManyRequestsWait) {

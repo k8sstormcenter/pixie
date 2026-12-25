@@ -329,7 +329,7 @@
       "globalFuncOutputName": "g_kpi_signed"
     },
     {
-      "name": "Host Fragments by Type:Class and Surface",
+      "name": "Host Fragments by Type:Class and Surface (counted profiles only)",
       "position": {
         "x": 0,
         "y": 1,
@@ -354,7 +354,7 @@
       "globalFuncOutputName": "g_host_bars"
     },
     {
-      "name": "Container Fragments by Type:Class and Surface",
+      "name": "Container Fragments by Type:Class and Surface (counted profiles only)",
       "position": {
         "x": 6,
         "y": 1,
@@ -392,7 +392,7 @@
       "globalFuncOutputName": "g_class_summary"
     },
     {
-      "name": "Host Fragments (Kernel / Runtime / Other)",
+      "name": "Host Fragments (Kernel / Runtime / Other; -1 = not counted)",
       "position": {
         "x": 0,
         "y": 7,
@@ -405,7 +405,7 @@
       "globalFuncOutputName": "g_host_table"
     },
     {
-      "name": "Container Fragments (Base / Admission / Overlay)",
+      "name": "Container Fragments (Base / Admission / Overlay; -1 = not counted)",
       "position": {
         "x": 6,
         "y": 7,

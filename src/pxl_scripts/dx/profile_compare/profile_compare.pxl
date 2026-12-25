@@ -94,8 +94,130 @@ def _kelvin_sbobs():
 
 
 def _all(clickhouse_dsn: str):
-    df = px.DataFrame('dx_profiles__compare', clickhouse_dsn=clickhouse_dsn,
-                      start_time=_WINDOW)
+    df = px.DataFrame(
+        'dx_profile_compare_summary',
+        select=['namespace', 'name', 'kind', 'learned_name', 'workload',
+                'workload_kind', 'workload_container',
+                'fragment_type', 'fragment_class', 'bundle',
+                'pairing', 'sbob_name', 'completion', 'status',
+                'signed', 'mirror_version', 'deleted', 'hostname',
+                'event_time', 'row_time',
+                'outside_n_execs', 'uncomparable_n_execs', 'unpaired_n_execs',
+                'only_in_sbob_n_execs',
+                'outside_n_opens', 'uncomparable_n_opens', 'unpaired_n_opens',
+                'only_in_sbob_n_opens',
+                'outside_n_egress', 'uncomparable_n_egress', 'unpaired_n_egress',
+                'only_in_sbob_n_egress',
+                'outside_n_ingress', 'uncomparable_n_ingress', 'unpaired_n_ingress',
+                'only_in_sbob_n_ingress',
+                'outside_n_syscalls', 'uncomparable_n_syscalls', 'unpaired_n_syscalls',
+                'only_in_sbob_n_syscalls',
+                'outside_n_capabilities', 'uncomparable_n_capabilities',
+                'unpaired_n_capabilities', 'only_in_sbob_n_capabilities',
+                'only_in_shadow_total', 'only_in_sbob_total'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_WINDOW,
+    )
+    last = df.groupby(['namespace', 'name', 'kind']).agg(event_time=('event_time', px.max))
+    df = df.merge(
+        last,
+        how='inner',
+        left_on=['namespace', 'name', 'kind', 'event_time'],
+        right_on=['namespace', 'name', 'kind', 'event_time'],
+        suffixes=['', '_l'],
+    )
+    # ReplacingMergeTree(event_time) can return unmerged rows with tied event_time.
+    # Collapse to strictly one row per (namespace, name, kind) before filtering
+    # deleted == 0 so tombstones always win ties and are never resurrected.
+    df = df.groupby(['namespace', 'name', 'kind']).agg(
+        event_time=('event_time', px.max),
+        row_time=('row_time', px.max),
+        deleted=('deleted', px.max),
+        learned_name=('learned_name', px.any),
+        workload=('workload', px.any),
+        workload_kind=('workload_kind', px.any),
+        workload_container=('workload_container', px.any),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
+        pairing=('pairing', px.any),
+        sbob_name=('sbob_name', px.any),
+        completion=('completion', px.any),
+        status=('status', px.any),
+        signed=('signed', px.max),
+        mirror_version=('mirror_version', px.max),
+        hostname=('hostname', px.any),
+        outside_n_execs=('outside_n_execs', px.max),
+        uncomparable_n_execs=('uncomparable_n_execs', px.max),
+        unpaired_n_execs=('unpaired_n_execs', px.max),
+        only_in_sbob_n_execs=('only_in_sbob_n_execs', px.max),
+        outside_n_opens=('outside_n_opens', px.max),
+        uncomparable_n_opens=('uncomparable_n_opens', px.max),
+        unpaired_n_opens=('unpaired_n_opens', px.max),
+        only_in_sbob_n_opens=('only_in_sbob_n_opens', px.max),
+        outside_n_egress=('outside_n_egress', px.max),
+        uncomparable_n_egress=('uncomparable_n_egress', px.max),
+        unpaired_n_egress=('unpaired_n_egress', px.max),
+        only_in_sbob_n_egress=('only_in_sbob_n_egress', px.max),
+        outside_n_ingress=('outside_n_ingress', px.max),
+        uncomparable_n_ingress=('uncomparable_n_ingress', px.max),
+        unpaired_n_ingress=('unpaired_n_ingress', px.max),
+        only_in_sbob_n_ingress=('only_in_sbob_n_ingress', px.max),
+        outside_n_syscalls=('outside_n_syscalls', px.max),
+        uncomparable_n_syscalls=('uncomparable_n_syscalls', px.max),
+        unpaired_n_syscalls=('unpaired_n_syscalls', px.max),
+        only_in_sbob_n_syscalls=('only_in_sbob_n_syscalls', px.max),
+        outside_n_capabilities=('outside_n_capabilities', px.max),
+        uncomparable_n_capabilities=('uncomparable_n_capabilities', px.max),
+        unpaired_n_capabilities=('unpaired_n_capabilities', px.max),
+        only_in_sbob_n_capabilities=('only_in_sbob_n_capabilities', px.max),
+        only_in_shadow_total=('only_in_shadow_total', px.max),
+        only_in_sbob_total=('only_in_sbob_total', px.max),
+    )
+    df = df[(df.deleted == 0) and ((df.kind == 'learned') or (df.kind == 'sbob_only'))]
+    # Keep only the newest learned generation per container, matching
+    # dx_profiles__compare. Keep all non-deleted sbob_only rows.
+    learned = df[df.kind == 'learned']
+    learned.eff_wl = px.select(learned.workload != '', learned.workload, learned.name)
+    l_last = learned.groupby(
+        ['namespace', 'workload_kind', 'eff_wl', 'workload_container']
+    ).agg(row_time=('row_time', px.max))
+    learned = learned.merge(
+        l_last,
+        how='inner',
+        left_on=['namespace', 'workload_kind', 'eff_wl', 'workload_container', 'row_time'],
+        right_on=['namespace', 'workload_kind', 'eff_wl', 'workload_container', 'row_time'],
+        suffixes=['', '_lr'],
+    )
+    l_name = learned.groupby(
+        ['namespace', 'workload_kind', 'eff_wl', 'workload_container']
+    ).agg(name=('name', px.any))
+    learned = learned.merge(
+        l_name,
+        how='inner',
+        left_on=['namespace', 'workload_kind', 'eff_wl', 'workload_container', 'name'],
+        right_on=['namespace', 'workload_kind', 'eff_wl', 'workload_container', 'name'],
+        suffixes=['', '_ln'],
+    )
+    sbob_only = df[df.kind == 'sbob_only']
+    cols = ['namespace', 'name', 'kind', 'event_time', 'row_time',
+            'learned_name', 'workload', 'workload_kind', 'workload_container',
+            'fragment_type', 'fragment_class', 'bundle', 'pairing', 'sbob_name',
+            'completion', 'status', 'signed', 'mirror_version', 'hostname',
+            'outside_n_execs', 'uncomparable_n_execs', 'unpaired_n_execs',
+            'only_in_sbob_n_execs',
+            'outside_n_opens', 'uncomparable_n_opens', 'unpaired_n_opens',
+            'only_in_sbob_n_opens',
+            'outside_n_egress', 'uncomparable_n_egress', 'unpaired_n_egress',
+            'only_in_sbob_n_egress',
+            'outside_n_ingress', 'uncomparable_n_ingress', 'unpaired_n_ingress',
+            'only_in_sbob_n_ingress',
+            'outside_n_syscalls', 'uncomparable_n_syscalls', 'unpaired_n_syscalls',
+            'only_in_sbob_n_syscalls',
+            'outside_n_capabilities', 'uncomparable_n_capabilities',
+            'unpaired_n_capabilities', 'only_in_sbob_n_capabilities',
+            'only_in_shadow_total', 'only_in_sbob_total']
+    df = learned[cols].append(sbob_only[cols])
     # completion is set at container START; status only after the sniffing
     # window closes. So completion=complete with status!=completed is a profile
     # still being written, and a divergence against it is provisional rather
@@ -158,6 +280,23 @@ def profiles(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):
     df.fragment_type = px.select(df.k_ft != '', df.k_ft, df.fragment_type)
     df.fragment_class = px.select(df.k_fc != '', df.k_fc, '')
     df.bundle = px.select(df.k_bundle != '', df.k_bundle, df.bundle)
+    df.target_name = px.select(df.learned_name != '', df.learned_name, df.sbob_name)
+    df.learned_name = px.script_reference(df.learned_name, 'dx/profile_compare', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'pairing': pairing,
+        'workload': workload,
+        'namespace': df.namespace,
+        'name': df.target_name,
+    })
+    df.sbob_name = px.script_reference(df.sbob_name, 'dx/profile_compare', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'pairing': pairing,
+        'workload': workload,
+        'namespace': df.namespace,
+        'name': df.target_name,
+    })
     return df[['namespace', 'workload', 'workload_kind', 'workload_container',
                'fragment_type', 'fragment_class', 'bundle',
                'pairing', 'baseline', 'only_in_shadow_total', 'only_in_sbob_total',
@@ -168,27 +307,10 @@ def profiles(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):
 
 
 def divergence(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):
-    """What the two sides do not share. A report, never an instruction to edit.
+    """Per-surface divergence counts per profile (no wide text in list).
 
-    in shadow, not in SBoB  the container did this and the SBoB does not allow
-                            it, so expect alerts for it
-    in SBoB, not seen       the SBoB allows this and the container never did it
-
-    The SBoB side changes through bobctl, the only tool that shapes a profile.
-    A divergence is a finding for an entlein/bob issue stating the desired
-    YAML. Nothing in this panel edits anything.
-
-    Known false positive until entlein/node-agent#22 lands: a learned profile
-    can hold the same command twice, once as the exec tracer saw it and once
-    shredded on spaces into many fields. The mirror keeps both deliberately —
-    they are different vectors and collapsing them would hide the defect — so
-    the shredded copy appears here as in shadow, not in SBoB. A many-field line
-    whose fields concatenate to a shorter line on the same path is that defect,
-    not divergence. It is not special-cased here on purpose.
-
-    If argv is ever rendered from these sets: an exec entry with empty or
-    missing args FAILS OPEN, argv checking is off for that path entirely. Show
-    such an entry as unchecked, never as tighter than the learned side.
+    Click a profile name in this table or the summary table above to load its
+    full diff text in the single-profile detail panel below.
     """
     df = _all(clickhouse_dsn)
     df = df[px.contains(df.pairing, pairing)]
@@ -209,17 +331,82 @@ def divergence(start_time: str, clickhouse_dsn: str, pairing: str, workload: str
     df.fragment_type = px.select(df.k_ft != '', df.k_ft, df.fragment_type)
     df.fragment_class = px.select(df.k_fc != '', df.k_fc, '')
     df.bundle = px.select(df.k_bundle != '', df.k_bundle, df.bundle)
-    return df[['namespace', 'workload', 'workload_container',
+    df.target_name = px.select(df.learned_name != '', df.learned_name, df.sbob_name)
+    df.profile = px.script_reference(df.target_name, 'dx/profile_compare', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'pairing': pairing,
+        'workload': workload,
+        'namespace': df.namespace,
+        'name': df.target_name,
+    })
+    df.only_in_shadow_execs_n = (
+        df.outside_n_execs + df.uncomparable_n_execs + df.unpaired_n_execs
+    )
+    df.only_in_sbob_execs_n = df.only_in_sbob_n_execs
+    df.only_in_shadow_opens_n = (
+        df.outside_n_opens + df.uncomparable_n_opens + df.unpaired_n_opens
+    )
+    df.only_in_sbob_opens_n = df.only_in_sbob_n_opens
+    df.only_in_shadow_egress_n = (
+        df.outside_n_egress + df.uncomparable_n_egress + df.unpaired_n_egress
+    )
+    df.only_in_sbob_egress_n = df.only_in_sbob_n_egress
+    df.only_in_shadow_ingress_n = (
+        df.outside_n_ingress + df.uncomparable_n_ingress + df.unpaired_n_ingress
+    )
+    df.only_in_sbob_ingress_n = df.only_in_sbob_n_ingress
+    df.only_in_shadow_syscalls_n = (
+        df.outside_n_syscalls + df.uncomparable_n_syscalls + df.unpaired_n_syscalls
+    )
+    df.only_in_sbob_syscalls_n = df.only_in_sbob_n_syscalls
+    df.only_in_shadow_capabilities_n = (
+        df.outside_n_capabilities + df.uncomparable_n_capabilities
+        + df.unpaired_n_capabilities
+    )
+    df.only_in_sbob_capabilities_n = df.only_in_sbob_n_capabilities
+    return df[['namespace', 'workload', 'workload_container', 'profile',
                'fragment_type', 'fragment_class', 'bundle',
                'pairing', 'baseline',
+               'only_in_shadow_execs_n', 'only_in_sbob_execs_n',
+               'only_in_shadow_opens_n', 'only_in_sbob_opens_n',
+               'only_in_shadow_egress_n', 'only_in_sbob_egress_n',
+               'only_in_shadow_ingress_n', 'only_in_sbob_ingress_n',
+               'only_in_shadow_syscalls_n', 'only_in_sbob_syscalls_n',
+               'only_in_shadow_capabilities_n', 'only_in_sbob_capabilities_n',
+               'rule_count', 'subtract_count', 'suspicious_subtracted',
+               'subtract_summary']]
+
+
+def divergence_detail(start_time: str, clickhouse_dsn: str, namespace: str, name: str):
+    """Full diff text for ONE selected profile using strict equality on both keys.
+
+    Returns empty when either argument is empty so opening the list page never
+    loads wide diff texts across all profiles.
+    """
+    df = px.DataFrame(
+        'dx_profiles__compare',
+        select=['namespace', 'workload', 'workload_container', 'learned_name', 'sbob_name',
+                'pairing', 'completion', 'status',
+                'only_in_shadow_execs', 'only_in_sbob_execs',
+                'only_in_shadow_opens', 'only_in_sbob_opens',
+                'only_in_shadow_egress', 'only_in_sbob_egress',
+                'only_in_shadow_ingress', 'only_in_sbob_ingress',
+                'only_in_shadow_syscalls', 'only_in_sbob_syscalls',
+                'only_in_shadow_capabilities', 'only_in_sbob_capabilities'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_WINDOW,
+    )
+    df = df[(((namespace != '') and (name != '')) and (df.namespace == namespace))
+            and ((df.learned_name == name) or (df.sbob_name == name))]
+    return df[['namespace', 'workload', 'workload_container', 'learned_name', 'sbob_name',
+               'pairing', 'completion', 'status',
                'only_in_shadow_execs', 'only_in_sbob_execs',
                'only_in_shadow_opens', 'only_in_sbob_opens',
                'only_in_shadow_egress', 'only_in_sbob_egress',
                'only_in_shadow_ingress', 'only_in_sbob_ingress',
                'only_in_shadow_syscalls', 'only_in_sbob_syscalls',
-               'only_in_shadow_capabilities', 'only_in_sbob_capabilities',
-               'rule_count', 'subtract_count', 'suspicious_subtracted',
-               'subtract_summary']]
+               'only_in_shadow_capabilities', 'only_in_sbob_capabilities']]
 
 
 def freshness(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):
@@ -234,5 +421,5 @@ def freshness(start_time: str, clickhouse_dsn: str, pairing: str, workload: str)
     df.one = 1
     agg = df.groupby(['one']).agg(newest=('event_time', px.max),
                                   profiles=('namespace', px.count))
-    agg.source = 'dx_profiles__compare'
+    agg.source = 'dx_profile_compare_summary'
     return agg[['source', 'profiles', 'newest']]

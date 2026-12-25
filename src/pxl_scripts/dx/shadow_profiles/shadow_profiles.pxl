@@ -36,29 +36,109 @@ def user_profiles():
                'byte_size']]
 
 
+def _summary_counts(clickhouse_dsn: str):
+    s = px.DataFrame(
+        'dx_profile_compare_summary',
+        select=['namespace', 'name', 'kind', 'deleted', 'event_time',
+                'completion', 'status',
+                'total_n_execs', 'total_n_opens', 'total_n_egress',
+                'total_n_ingress', 'total_n_syscalls', 'total_n_capabilities'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
+    last = s.groupby(['namespace', 'name', 'kind']).agg(event_time=('event_time', px.max))
+    s = s.merge(
+        last,
+        how='inner',
+        left_on=['namespace', 'name', 'kind', 'event_time'],
+        right_on=['namespace', 'name', 'kind', 'event_time'],
+        suffixes=['', '_l'],
+    )
+    # ReplacingMergeTree(event_time) can return unmerged rows with tied event_time.
+    # Collapse to strictly one row per (namespace, name, kind) before filtering
+    # deleted == 0 so tombstones always win ties and are never resurrected.
+    s = s.groupby(['namespace', 'name', 'kind']).agg(
+        deleted=('deleted', px.max),
+        completion=('completion', px.any),
+        status=('status', px.any),
+        total_n_execs=('total_n_execs', px.max),
+        total_n_opens=('total_n_opens', px.max),
+        total_n_egress=('total_n_egress', px.max),
+        total_n_ingress=('total_n_ingress', px.max),
+        total_n_syscalls=('total_n_syscalls', px.max),
+        total_n_capabilities=('total_n_capabilities', px.max),
+    )
+    s = s[(s.deleted == 0) and (s.kind == 'learned')]
+    s.summary_present = 1
+    return s[['namespace', 'name', 'kind', 'summary_present', 'completion', 'status',
+              'total_n_execs', 'total_n_opens', 'total_n_egress',
+              'total_n_ingress', 'total_n_syscalls', 'total_n_capabilities']]
+
+
+def _fmt_count(present, val):
+    return px.select(present == 1, px.itoa(val), 'not counted')
+
+
 def learned(start_time: str, clickhouse_dsn: str):
-    # Reads dx_profiles__latest, a view that resolves the newest generation per
-    # (namespace, name) over event_time ALONE and only then projects the wide
-    # columns. Do not go back to kubescape_profiles directly.
-    #
-    # This function used to pull the base table and groupby/px.any over execs,
-    # opens, egress, ingress, syscalls and capabilities. Those columns hold a
-    # container's entire learned behaviour as newline-joined text, so the query
-    # materialised every generation of every profile in the window to compute an
-    # arbitrary "any" of the newest. Measured on edge4: ~1.95 GiB per run against
-    # a 501 MB / 631k-row table, re-run every 10-40s by the panel's own
-    # auto-refresh. Concurrent runs crossed the server's 5.40 GiB total budget and
-    # the ClickHouse container was OOMKilled (exit 137) at 09:39:19Z on
-    # 2026-09-10. It also cost the KPI series a tick — the single gap in edge4's
-    # 220 ticks is this outage — so the panel put a hole in the measurement that
-    # is supposed to evidence completeness.
-    #
-    # The failure needs no attacker and no unusual state: one open tab.
-    df = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn,
-                      start_time=start_time)
-    # The view carries authored and learned profiles together; this panel is the
-    # learned set. Rows written before the mirror read the authored marker carry
-    # neither value and are excluded rather than assumed learned.
-    df = df[df.kind == 'learned']
+    # List view reads only slim metadata (dx_profiles__meta) joined to precomputed
+    # counts (dx_profile_compare_summary), never full newline-joined profile text.
+    # Profiles with no summary row are explicitly labeled 'not counted'.
+    meta = px.DataFrame(
+        'dx_profiles__meta',
+        select=['namespace', 'name', 'kind', 'row_time'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+    )
+    last_m = meta.groupby(['namespace', 'name', 'kind']).agg(row_time=('row_time', px.max))
+    meta = meta.merge(
+        last_m,
+        how='inner',
+        left_on=['namespace', 'name', 'kind', 'row_time'],
+        right_on=['namespace', 'name', 'kind', 'row_time'],
+        suffixes=['', '_m'],
+    )
+    meta = meta.groupby(['namespace', 'name', 'kind']).agg(row_time=('row_time', px.max))
+    meta = meta[meta.kind == 'learned']
+    s = _summary_counts(clickhouse_dsn)
+    df = meta.merge(
+        s,
+        how='left',
+        left_on=['namespace', 'name', 'kind'],
+        right_on=['namespace', 'name', 'kind'],
+        suffixes=['', '_s'],
+    )
+    # dx_profiles__meta does not currently expose completion/status, so profiles
+    # without a summary row are labeled 'not counted' rather than blank/zero.
+    df.completion = px.select(df.summary_present == 1, df.completion, 'not counted')
+    df.status = px.select(df.summary_present == 1, df.status, 'not counted')
+    df.execs = _fmt_count(df.summary_present, df.total_n_execs)
+    df.opens = _fmt_count(df.summary_present, df.total_n_opens)
+    df.egress = _fmt_count(df.summary_present, df.total_n_egress)
+    df.ingress = _fmt_count(df.summary_present, df.total_n_ingress)
+    df.syscalls = _fmt_count(df.summary_present, df.total_n_syscalls)
+    df.capabilities = _fmt_count(df.summary_present, df.total_n_capabilities)
+    df.name = px.script_reference(df.name, 'dx/shadow_profiles', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'namespace': df.namespace,
+        'name': df.name,
+    })
     return df[['namespace', 'name', 'completion', 'status', 'execs', 'opens',
+               'egress', 'ingress', 'syscalls', 'capabilities']]
+
+
+def profile_detail(start_time: str, clickhouse_dsn: str, namespace: str, name: str):
+    # Full text for a single selected profile via strict equality on both keys.
+    # Returns empty when either argument is empty so opening the list page never
+    # loads wide profile texts across all profiles.
+    df = px.DataFrame(
+        'dx_profiles__latest',
+        select=['namespace', 'name', 'kind', 'completion', 'status',
+                'execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
+    df = df[(((namespace != '') and (name != '')) and (df.namespace == namespace))
+            and (df.name == name)]
+    return df[['namespace', 'name', 'kind', 'completion', 'status', 'execs', 'opens',
                'egress', 'ingress', 'syscalls', 'capabilities']]

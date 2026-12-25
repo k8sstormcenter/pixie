@@ -208,7 +208,7 @@ TEST_P(HeaderOracleTest, EveryHeaderIsJudgedAsTheRfcsJudgeIt) {
   EXPECT_GT(invalid, 1000U);
 }
 
-TEST_P(HeaderOracleTest, EveryBeginningOfAValidFrameWaitsForTheRest) {
+TEST_P(HeaderOracleTest, EveryValidFrameCanBeCutAnywhere) {
   for (int b0 = 0; b0 < 256; ++b0) {
     for (int b1 = 0; b1 < 256; ++b1) {
       const HeaderFacts facts = FactsOf(b0, b1);
@@ -216,18 +216,56 @@ TEST_P(HeaderOracleTest, EveryBeginningOfAValidFrameWaitsForTheRest) {
         if (!IsValid(facts, length, GetParam().deflate_negotiated)) {
           continue;
         }
-        const std::string bytes = FrameBytes(b0, b1, length, PayloadOf(length));
+        const std::string payload = PayloadOf(length);
+        const std::string bytes = FrameBytes(b0, b1, length, payload);
+        const size_t header_size = bytes.size() - payload.size();
         for (size_t size = 0; size < bytes.size(); ++size) {
+          const std::string what =
+              absl::Substitute("b0=$0 b1=$1 length=$2 size=$3", b0, b1, length, size);
           state_.send = DirectionState();
           state_.recv = DirectionState();
           std::string_view buf(bytes.data(), size);
           Frame frame;
-          ASSERT_EQ(Parse(&buf, &frame), ParseState::kNeedsMoreData)
-              << absl::Substitute("b0=$0 b1=$1 length=$2 size=$3", b0, b1, length, size);
-          ASSERT_EQ(buf.size(), size);
+          if (size < header_size) {
+            ASSERT_EQ(Parse(&buf, &frame), ParseState::kNeedsMoreData) << what;
+            ASSERT_EQ(buf.size(), size) << what;
+            continue;
+          }
+
+          // The parser takes what is there of the payload, and the rest when it is there.
+          ASSERT_EQ(Parse(&buf, &frame), ParseState::kSuccess) << what;
+          ASSERT_TRUE(buf.empty()) << what;
+          ASSERT_TRUE(frame.first) << what;
+          ASSERT_FALSE(frame.last) << what;
+          ASSERT_EQ(frame.header_size, header_size) << what;
+          ASSERT_EQ(frame.payload_length, length) << what;
+          const std::string beginning = frame.payload;
+
+          buf = std::string_view(bytes).substr(size);
+          ASSERT_EQ(Parse(&buf, &frame), ParseState::kSuccess) << what;
+          ASSERT_TRUE(buf.empty()) << what;
+          ASSERT_FALSE(frame.first) << what;
+          ASSERT_TRUE(frame.last) << what;
+          ASSERT_FALSE(frame.incomplete) << what;
+          ASSERT_EQ(frame.payload_length, length) << what;
+          ASSERT_EQ(beginning + frame.payload, payload) << what;
         }
       }
     }
+  }
+}
+
+TEST_P(HeaderOracleTest, WhatTheFirstByteRulesOutIsFoundWithoutMoreBytes) {
+  for (int b0 = 0; b0 < 256; ++b0) {
+    // Without a payload, whether a frame is valid depends on its first byte alone.
+    const bool valid = IsValid(FactsOf(b0, 0), 0, GetParam().deflate_negotiated);
+    const std::string bytes(1, static_cast<char>(b0));
+    state_.send = DirectionState();
+    state_.recv = DirectionState();
+    std::string_view buf = bytes;
+    Frame frame;
+    ASSERT_EQ(Parse(&buf, &frame), valid ? ParseState::kNeedsMoreData : ParseState::kInvalid)
+        << absl::Substitute("b0=$0", b0);
   }
 }
 

@@ -229,6 +229,10 @@ struct DirectionState {
   bool lost = false;
   // Whether bytes of the stream were lost since the last frame was parsed.
   bool gap = false;
+  // Whether the lost bytes held a header, so that it is not known where the next frame starts,
+  // and whether the bytes to look for it in start where a data event does.
+  bool searching = false;
+  bool search_from_event = false;
   // How many bytes the parser was last given, and where they have zeros in the place of bytes
   // that were not captured: the offsets from the first of the bytes at which these begin and end.
   size_t parse_size = 0;

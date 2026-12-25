@@ -203,9 +203,9 @@ TEST_F(DataStreamTest, FramesAmongBytesThatWereNotCapturedAreLost) {
 TEST_F(DataStreamTest, BytesAfterTheOnesThatWereNotCapturedAreNotTakenForThem) {
   namespace websocket = protocols::websocket;
   // A binary frame of a server, bytes that were not captured, and a frame that begins with a zero:
-  // it continues a message with "Hello".
+  // it continues a message with "Hello". The frame after it ends the message.
   const std::string whole("\x82\x05Hello", 7);
-  const std::string continuation("\x00\x05Hello", 7);
+  const std::string continuation("\x00\x05Hello\x80\x00", 9);
   std::unique_ptr<SocketDataEvent> resp0 = event_gen_.InitRecvEvent<kProtocolHTTP>(whole);
   std::unique_ptr<SocketDataEvent> filler =
       event_gen_.InitRecvEvent<kProtocolHTTP>(std::string(21, '\0'));
@@ -223,11 +223,13 @@ TEST_F(DataStreamTest, BytesAfterTheOnesThatWereNotCapturedAreNotTakenForThem) {
 
   const std::deque<websocket::Frame>& frames =
       stream.Frames<websocket::stream_id_t, websocket::Frame>()[0];
-  ASSERT_THAT(frames, SizeIs(2));
+  ASSERT_THAT(frames, SizeIs(3));
   EXPECT_EQ(frames[1].opcode, websocket::Opcode::kContinuation);
+  EXPECT_FALSE(frames[1].fin);
   EXPECT_EQ(frames[1].payload, "Hello");
   EXPECT_TRUE(frames[1].after_gap);
   EXPECT_FALSE(frames[1].incomplete);
+  EXPECT_TRUE(frames[2].fin);
 }
 
 TEST_F(DataStreamTest, ZerosThatWereCapturedAreFrames) {
@@ -421,11 +423,22 @@ TEST_F(DataStreamTest, LostBytesThatHoldAHeaderAreAGap) {
   stream.ProcessBytesToFrames<websocket::stream_id_t, websocket::Frame>(message_type_t::kResponse,
                                                                         &state);
 
-  // The beginning of the first frame says nothing of where the next frame is: the rest of the
-  // second frame is passed, and the third one is found.
+  // The beginning of the first frame says nothing of where the next frame is. The rest of the
+  // second frame is passed. What is after it reads as a frame, which has to show.
   const std::deque<websocket::Frame>& frames =
       stream.Frames<websocket::stream_id_t, websocket::Frame>()[0];
-  ASSERT_THAT(frames, SizeIs(2));
+  EXPECT_THAT(frames, SizeIs(1));
+  EXPECT_FALSE(stream.data_buffer().empty());
+
+  // It does once enough frames follow it. It is then still not shown itself: bytes just before
+  // a frame can read as the header of one.
+  for (int i = 0; i < 3; ++i) {
+    stream.AddData(event_gen_.InitRecvEvent<kProtocolHTTP>(whole));
+  }
+  stream.ProcessBytesToFrames<websocket::stream_id_t, websocket::Frame>(message_type_t::kResponse,
+                                                                        &state);
+  EXPECT_TRUE(stream.data_buffer().empty());
+  ASSERT_THAT(frames, SizeIs(1 + 3));
   EXPECT_TRUE(frames[0].first);
   EXPECT_FALSE(frames[0].last);
   EXPECT_EQ(frames[0].payload, "Hel");

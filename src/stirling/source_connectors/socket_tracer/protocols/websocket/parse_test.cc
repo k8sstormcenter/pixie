@@ -19,6 +19,9 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
 
 #include <string>
+#include <vector>
+
+#include <absl/strings/str_cat.h>
 
 #include "src/common/testing/testing.h"
 
@@ -26,6 +29,10 @@ namespace px {
 namespace stirling {
 namespace protocols {
 namespace websocket {
+
+using ::testing::ElementsAre;
+using ::testing::IsEmpty;
+using ::testing::SizeIs;
 
 constexpr uint8_t kUnmaskedText[] = {0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f};
 constexpr uint8_t kMaskedText[] = {0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d,
@@ -76,10 +83,49 @@ std::string Frame64(uint64_t len) {
   return frame + std::string(len, 'x');
 }
 
+// A frame of a client whose payload is masked with a key of the frame's own.
+std::string MaskedFrame(uint8_t first_byte, uint8_t key, std::string_view payload) {
+  const std::string masking_key = {static_cast<char>(key), static_cast<char>(key + 1),
+                                   static_cast<char>(key + 2), static_cast<char>(key + 3)};
+  std::string frame = {static_cast<char>(first_byte), static_cast<char>(0x80 | payload.size())};
+  frame.append(masking_key);
+  for (size_t i = 0; i < payload.size(); ++i) {
+    frame.push_back(static_cast<char>(payload[i] ^ masking_key[i % masking_key.size()]));
+  }
+  return frame;
+}
+
+// Text frames of a client that follow one another.
+std::string MaskedFrames(int count) {
+  std::string frames;
+  for (int i = 0; i < count; ++i) {
+    frames += MaskedFrame(0x81, 0x10 + 4 * i, absl::StrCat("message ", i));
+  }
+  return frames;
+}
+
 class WebSocketParseTest : public ::testing::Test {
  protected:
   ParseState Parse(std::string_view* buf) {
     return ParseFrame(message_type_t::kRequest, buf, &frame_, &state_);
+  }
+
+  // Tells the parser of lost bytes after which it does not know where a frame starts.
+  void LosePlace(message_type_t type) { HandleStreamGap(type, &state_, kUnknownSize); }
+
+  // Parses what there is, and returns the payloads of the frames. Leaves what the parser waits
+  // with.
+  std::vector<std::string> ParseAll(message_type_t type, std::string_view* buf) {
+    std::vector<std::string> payloads;
+    while (!buf->empty()) {
+      const ParseState s = ParseFrame(type, buf, &frame_, &state_);
+      if (s == ParseState::kSuccess) {
+        payloads.push_back(frame_.payload);
+      } else if (s != ParseState::kIgnored) {
+        break;
+      }
+    }
+    return payloads;
   }
 
   Frame frame_;
@@ -271,12 +317,15 @@ TEST_F(WebSocketParseTest, InvalidFrames) {
   std::string_view reserved = CreateCharArrayView<char>(kReservedOpcode);
   EXPECT_EQ(Parse(&reserved), ParseState::kInvalid);
 
+  state_ = {};
   std::string_view fragmented_ping = CreateCharArrayView<char>(kFragmentedPing);
   EXPECT_EQ(Parse(&fragmented_ping), ParseState::kInvalid);
 
+  state_ = {};
   std::string_view oversized_close = CreateCharArrayView<char>(kOversizedClose);
   EXPECT_EQ(Parse(&oversized_close), ParseState::kInvalid);
 
+  state_ = {};
   std::string msb_set = {'\x82', '\x7f', '\x80', 0, 0, 0, 0, 0, 0, 0};
   std::string_view msb_view = msb_set;
   EXPECT_EQ(Parse(&msb_view), ParseState::kInvalid);
@@ -287,6 +336,7 @@ TEST_F(WebSocketParseTest, ReservedRsvBitsAreInvalid) {
   std::string_view rsv2_view = rsv2;
   EXPECT_EQ(Parse(&rsv2_view), ParseState::kInvalid);
 
+  state_ = {};
   std::string rsv3 = {'\x91', '\x00'};
   std::string_view rsv3_view = rsv3;
   EXPECT_EQ(Parse(&rsv3_view), ParseState::kInvalid);
@@ -304,6 +354,7 @@ TEST_F(WebSocketParseTest, CompressedControlAndContinuationFramesAreInvalid) {
   std::string_view ping_view = ping;
   EXPECT_EQ(Parse(&ping_view), ParseState::kInvalid);
 
+  state_.send = {};
   std::string continuation = {'\xc0', '\x00'};
   std::string_view continuation_view = continuation;
   EXPECT_EQ(Parse(&continuation_view), ParseState::kInvalid);
@@ -369,44 +420,257 @@ TEST_F(WebSocketParseTest, DirectionsSkipIndependently) {
 }
 
 TEST_F(WebSocketParseTest, FindFrameBoundarySkipsGarbage) {
-  std::string data = "xxxx" + Bytes(kMaskedText) + Bytes(kMaskedPong);
-  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kRequest, data, 1, &state_), 4U);
+  LosePlace(message_type_t::kRequest);
+  // The first of the frames is not sure to be one: its header could be a part of what is before.
+  const std::string first = MaskedFrame(0x81, 0x70, "first");
+  const std::string data = "xxxx" + first + MaskedFrames(4);
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kRequest, data, 1, &state_), 4 + first.size());
+}
+
+TEST_F(WebSocketParseTest, FindFrameBoundaryTakesALongFirstFrame) {
+  LosePlace(message_type_t::kResponse);
+  // A length in two bytes that is right where the next frame starts is not a coincidence.
+  std::string data = "xxxx" + Frame16(126);
+  for (int i = 0; i < 3; ++i) {
+    data += Bytes(kUnmaskedText);
+  }
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kResponse, data, 1, &state_), 4U);
+}
+
+TEST_F(WebSocketParseTest, FindFrameBoundaryRequiresEnoughFrames) {
+  LosePlace(message_type_t::kRequest);
+  // The end of the last frame counts like a frame if it is where the bytes end.
+  EXPECT_EQ(
+      FindFrameBoundary<Frame>(message_type_t::kRequest, "xxxx" + MaskedFrames(3), 1, &state_),
+      std::string_view::npos);
+  EXPECT_NE(
+      FindFrameBoundary<Frame>(message_type_t::kRequest, "xxxx" + MaskedFrames(4), 1, &state_),
+      std::string_view::npos);
 }
 
 TEST_F(WebSocketParseTest, FindFrameBoundaryRequiresDirectionalMasking) {
-  std::string data = Bytes(kMaskedText) + Bytes(kUnmaskedText) + Bytes(kUnmaskedPing);
-  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kResponse, data, 1, &state_),
-            sizeof(kMaskedText));
+  LosePlace(message_type_t::kRequest);
+  LosePlace(message_type_t::kResponse);
+  std::string data = Bytes(kMaskedText);
+  for (int i = 0; i < 5; ++i) {
+    data += Bytes(kUnmaskedText);
+  }
   EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kRequest, data, 1, &state_),
             std::string_view::npos);
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kResponse, data, 1, &state_),
+            sizeof(kMaskedText) + sizeof(kUnmaskedText));
 }
 
 TEST_F(WebSocketParseTest, FindFrameBoundaryWithoutFrameIsNpos) {
+  LosePlace(message_type_t::kRequest);
   EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kRequest, "xxxx", 0, &state_),
             std::string_view::npos);
 }
 
-TEST_F(WebSocketParseTest, ResyncDropsPendingSkip) {
-  PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, 16);
-  std::string big = Frame16(300);
-  std::string_view head(big.data(), 100);
+TEST_F(WebSocketParseTest, NoBoundaryIsLookedForIfItIsKnownWhereAFrameStarts) {
+  // A stream asks for a boundary if nothing had its parser parse for some time.
+  const std::string data = MaskedFrames(8);
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kRequest, data, 1, &state_),
+            std::string_view::npos);
+
+  std::string_view buf = data;
+  EXPECT_THAT(ParseAll(message_type_t::kRequest, &buf), SizeIs(8));
+}
+
+TEST_F(WebSocketParseTest, NoBoundaryIsLookedForInTheMiddleOfAFrame) {
+  std::string payload;
+  const std::string data = MaskedFrame64(300, &payload) + MaskedFrames(8);
+  std::string_view head(data.data(), 100);
   ASSERT_EQ(Parse(&head), ParseState::kSuccess);
 
-  std::string data = "xxxx" + Bytes(kMaskedText);
-  ASSERT_EQ(FindFrameBoundary<Frame>(message_type_t::kRequest, data, 1, &state_), 4U);
-  std::string_view next = std::string_view(data).substr(4);
-  ASSERT_EQ(Parse(&next), ParseState::kSuccess);
-  EXPECT_EQ(frame_.payload, "Hello");
+  std::string_view rest = std::string_view(data).substr(100);
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kRequest, rest, 1, &state_),
+            std::string_view::npos);
+  EXPECT_THAT(ParseAll(message_type_t::kRequest, &rest), SizeIs(1 + 8));
+}
+
+TEST_F(WebSocketParseTest, BoundaryIsLookedForAfterBytesThatAreNotAHeader) {
+  const std::string data = "xxxx" + MaskedFrames(5);
+  std::string_view buf = data;
+  ASSERT_EQ(Parse(&buf), ParseState::kInvalid);
+  ASSERT_EQ(buf.size(), data.size());
+
+  const size_t pos = FindFrameBoundary<Frame>(message_type_t::kRequest, buf, 1, &state_);
+  ASSERT_NE(pos, std::string_view::npos);
+  buf.remove_prefix(pos);
+  EXPECT_THAT(ParseAll(message_type_t::kRequest, &buf),
+              ElementsAre("message 1", "message 2", "message 3", "message 4"));
 }
 
 TEST_F(WebSocketParseTest, FindFrameBoundaryTakesCompressedFramesOnlyWithAnExtension) {
-  std::string data = "x" + Bytes(kCompressedText) + Bytes(kUnmaskedText) + Bytes(kUnmaskedPing);
+  LosePlace(message_type_t::kResponse);
+  std::string data = "x" + Bytes(kCompressedText) + Bytes(kCompressedText);
+  const size_t second = 1 + sizeof(kCompressedText);
+  const size_t plain = second + sizeof(kCompressedText);
+  for (int i = 0; i < 5; ++i) {
+    data += Bytes(kUnmaskedText);
+  }
 
   EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kResponse, data, 0, &state_),
-            1 + sizeof(kCompressedText));
+            plain + sizeof(kUnmaskedText));
 
+  state_ = {};
+  LosePlace(message_type_t::kResponse);
   state_.global.extensions = "permessage-deflate";
-  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kResponse, data, 0, &state_), 1U);
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kResponse, data, 0, &state_), second);
+}
+
+TEST_F(WebSocketParseTest, LoneFrameThatIsAnEventIsFound) {
+  LosePlace(message_type_t::kRequest);
+  std::string_view buf = CreateCharArrayView<char>(kMaskedText);
+  EXPECT_THAT(ParseAll(message_type_t::kRequest, &buf), ElementsAre("Hello"));
+  EXPECT_TRUE(frame_.after_gap);
+}
+
+TEST_F(WebSocketParseTest, FrameBehindOtherBytesIsFoundOnceEnoughFollow) {
+  LosePlace(message_type_t::kRequest);
+  // "xxxx" cannot be a header, and is passed. The frames after it wait for more.
+  const std::string data = "xxxx" + MaskedFrames(5);
+  std::string_view buf = std::string_view(data).substr(0, 4 + MaskedFrames(3).size());
+  EXPECT_THAT(ParseAll(message_type_t::kRequest, &buf), IsEmpty());
+  ASSERT_EQ(buf.size(), MaskedFrames(3).size());
+
+  buf = std::string_view(data).substr(4);
+  EXPECT_THAT(ParseAll(message_type_t::kRequest, &buf),
+              ElementsAre("message 1", "message 2", "message 3", "message 4"));
+  EXPECT_TRUE(buf.empty());
+}
+
+TEST_F(WebSocketParseTest, BytesThatHoldNoFrameArePassedAndTheNextEventIsLookedAt) {
+  LosePlace(message_type_t::kRequest);
+  std::string_view other = "bytes without a header";
+  EXPECT_THAT(ParseAll(message_type_t::kRequest, &other), IsEmpty());
+  EXPECT_TRUE(other.empty());
+
+  std::string_view buf = CreateCharArrayView<char>(kMaskedText);
+  EXPECT_THAT(ParseAll(message_type_t::kRequest, &buf), ElementsAre("Hello"));
+  EXPECT_TRUE(frame_.after_gap);
+}
+
+TEST_F(WebSocketParseTest, EventThatStartsWithAFrameWaitsForItsEnd) {
+  LosePlace(message_type_t::kRequest);
+  const std::string data = MaskedFrames(2);
+  // The second frame is not whole, and could turn out not to be one.
+  std::string_view buf(data.data(), data.size() - 1);
+  ASSERT_EQ(Parse(&buf), ParseState::kNeedsMoreData);
+  EXPECT_EQ(buf.size(), data.size() - 1);
+
+  buf = data;
+  EXPECT_THAT(ParseAll(message_type_t::kRequest, &buf), ElementsAre("message 0", "message 1"));
+}
+
+TEST_F(WebSocketParseTest, FramesAreNotFoundInZeros) {
+  LosePlace(message_type_t::kResponse);
+  // Read as frames, these neither start nor end a message, and none has a payload.
+  const std::string zeros(1000, '\0');
+  std::string_view buf = zeros;
+  EXPECT_THAT(ParseAll(message_type_t::kResponse, &buf), IsEmpty());
+  EXPECT_TRUE(buf.empty());
+
+  buf = CreateCharArrayView<char>(kUnmaskedText);
+  EXPECT_THAT(ParseAll(message_type_t::kResponse, &buf), ElementsAre("Hello"));
+  EXPECT_TRUE(frame_.after_gap);
+}
+
+TEST_F(WebSocketParseTest, FramesAreNotFoundInSmallNumbers) {
+  LosePlace(message_type_t::kResponse);
+  // 32-bit integers, the least significant byte first: many places read as the header of a
+  // frame that continues a message.
+  std::string numbers = "\x7f";
+  for (int i = 0; i < 500; ++i) {
+    numbers += std::string({static_cast<char>(i % 100), '\0', '\0', '\0'});
+  }
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kResponse, numbers, 1, &state_),
+            std::string_view::npos);
+}
+
+TEST_F(WebSocketParseTest, FramesAreNotFoundInAMaskedPayloadThatRepeatsItself) {
+  LosePlace(message_type_t::kRequest);
+  // Zeros that are masked with a key that reads as the header of a frame with two bytes of
+  // payload. That frame ends where the key does, again and again.
+  std::string masked = "\x7f";
+  for (int i = 0; i < 100; ++i) {
+    masked += "\x82\x82\x37\xfa";
+  }
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kRequest, masked, 1, &state_),
+            std::string_view::npos);
+}
+
+TEST_F(WebSocketParseTest, FramesThatNoMessageIsMadeOfAreNotFound) {
+  LosePlace(message_type_t::kResponse);
+  // Each of these starts a message before the one before it ended.
+  std::string starts;
+  // Each of these continues a message after the one before it ended it.
+  std::string ends;
+  for (int i = 0; i < 20; ++i) {
+    starts += std::string("\x01\x01x", 3);
+    ends += std::string("\x80\x01x", 3);
+  }
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kResponse, starts, 0, &state_),
+            std::string_view::npos);
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kResponse, ends, 0, &state_),
+            std::string_view::npos);
+}
+
+TEST_F(WebSocketParseTest, FramesOfAMessageAreFound) {
+  LosePlace(message_type_t::kResponse);
+  // Three messages of four frames each, with a ping between the frames. The frames in the middle
+  // of a message do not count.
+  std::string data = "x";
+  for (int i = 0; i < 3; ++i) {
+    data += std::string("\x01\x01h", 3) + std::string("\x00\x01o", 3) + Bytes(kUnmaskedPing) +
+            std::string("\x00\x01y", 3) + std::string("\x80\x00", 2);
+  }
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kResponse, data, 0, &state_), 1U + 3U);
+}
+
+TEST_F(WebSocketParseTest, NoFrameLongerThanAStreamHoldsIsWaitedFor) {
+  LosePlace(message_type_t::kResponse);
+  // What reads as a frame of 2 MiB, and the frames that really follow.
+  std::string data("\x82\x7f\x00\x00\x00\x00\x00\x20\x00\x00", 10);
+  std::string_view buf = data;
+  EXPECT_THAT(ParseAll(message_type_t::kResponse, &buf), IsEmpty());
+  EXPECT_TRUE(buf.empty());
+
+  buf = CreateCharArrayView<char>(kUnmaskedText);
+  EXPECT_THAT(ParseAll(message_type_t::kResponse, &buf), ElementsAre("Hello"));
+}
+
+TEST_F(WebSocketParseTest, FrameThatEndsWhereBytesWereNotCapturedIsFound) {
+  LosePlace(message_type_t::kRequest);
+  const std::string frame = Bytes(kMaskedText);
+  const std::string data = frame + std::string(20, '\0') + frame;
+  HandleUncapturedRanges(message_type_t::kRequest, &state_, data.size(),
+                         {{frame.size(), frame.size() + 20}});
+  std::string_view buf = data;
+  EXPECT_THAT(ParseAll(message_type_t::kRequest, &buf), ElementsAre("Hello", "Hello"));
+  EXPECT_TRUE(frame_.after_gap);
+}
+
+TEST_F(WebSocketParseTest, HeaderWithBytesThatWereNotCapturedDoesNotCount) {
+  LosePlace(message_type_t::kRequest);
+  // The second byte of the second header was not captured, so that it is not known whether the
+  // first frame ends where it seems to.
+  const std::string frame = Bytes(kMaskedText);
+  std::string data = frame + frame;
+  data[frame.size() + 1] = '\0';
+  HandleUncapturedRanges(message_type_t::kRequest, &state_, data.size(),
+                         {{frame.size() + 1, frame.size() + 2}});
+  std::string_view buf = data;
+  EXPECT_THAT(ParseAll(message_type_t::kRequest, &buf), IsEmpty());
+}
+
+TEST_F(WebSocketParseTest, FirstByteOfAHeaderIsEnoughToSeeThatItIsNone) {
+  std::string_view reserved("\x83", 1);
+  EXPECT_EQ(Parse(&reserved), ParseState::kInvalid);
+  std::string_view text("\x81", 1);
+  state_ = {};
+  EXPECT_EQ(Parse(&text), ParseState::kNeedsMoreData);
 }
 
 TEST_F(WebSocketParseTest, FrameAfterAGapIsMarked) {
@@ -425,12 +689,17 @@ TEST_F(WebSocketParseTest, FrameAfterAGapIsMarked) {
 }
 
 TEST_F(WebSocketParseTest, FrameAfterAResyncIsMarked) {
-  std::string data = "xxxx" + Bytes(kMaskedText) + Bytes(kMaskedPong);
-  ASSERT_EQ(FindFrameBoundary<Frame>(message_type_t::kRequest, data, 1, &state_), 4U);
+  LosePlace(message_type_t::kRequest);
+  const std::string data = "xxxx" + MaskedFrames(5);
+  const size_t pos = FindFrameBoundary<Frame>(message_type_t::kRequest, data, 1, &state_);
+  ASSERT_NE(pos, std::string_view::npos);
 
-  std::string_view next = std::string_view(data).substr(4);
+  std::string_view next = std::string_view(data).substr(pos);
   ASSERT_EQ(Parse(&next), ParseState::kSuccess);
+  EXPECT_EQ(frame_.payload, "message 1");
   EXPECT_TRUE(frame_.after_gap);
+  ASSERT_EQ(Parse(&next), ParseState::kSuccess);
+  EXPECT_FALSE(frame_.after_gap);
 }
 
 TEST_F(WebSocketParseTest, GapOfOneDirectionLeavesTheOtherAlone) {
@@ -673,7 +942,8 @@ TEST_F(WebSocketParseTest, BytesAfterAGapMustBeMaskedLikeTheirDirection) {
   HandleStreamGap(message_type_t::kRequest, &state_, kUnknownSize);
 
   std::string_view unmasked = CreateCharArrayView<char>(kUnmaskedText);
-  EXPECT_EQ(Parse(&unmasked), ParseState::kInvalid);
+  EXPECT_EQ(Parse(&unmasked), ParseState::kIgnored);
+  EXPECT_TRUE(unmasked.empty());
 
   std::string_view masked = CreateCharArrayView<char>(kMaskedText);
   ASSERT_EQ(Parse(&masked), ParseState::kSuccess);
@@ -882,7 +1152,9 @@ TEST_F(WebSocketParseTest, BytesAfterTheOnesThatWereNotCapturedMustBeMaskedLikeT
   HandleUncapturedRanges(message_type_t::kRequest, &state_, data.size(), {{0, 4}});
 
   ASSERT_EQ(Parse(&buf), ParseState::kIgnored);
-  EXPECT_EQ(Parse(&buf), ParseState::kInvalid);
+  EXPECT_EQ(buf.size(), sizeof(kUnmaskedText));
+  EXPECT_EQ(Parse(&buf), ParseState::kIgnored);
+  EXPECT_TRUE(buf.empty());
 }
 
 TEST_F(WebSocketParseTest, BytesThatWereNotCapturedAreAllPassed) {
@@ -896,18 +1168,19 @@ TEST_F(WebSocketParseTest, BytesThatWereNotCapturedAreAllPassed) {
 
 TEST_F(WebSocketParseTest, BytesThatWereNotCapturedArePassedUpToWhereTheyEnd) {
   // After the bytes that were not captured, a frame of a server that begins with a zero: it
-  // continues a message with "Hello".
-  std::string data = std::string(4, '\0') + std::string("\x00\x05Hello", 7);
+  // continues a message with "Hello". The frame after it ends the message.
+  std::string data =
+      std::string(4, '\0') + std::string("\x00\x05Hello", 7) + std::string("\x80\x00", 2);
   std::string_view buf = data;
   HandleUncapturedRanges(message_type_t::kResponse, &state_, data.size(), {{0, 4}});
 
   ASSERT_EQ(ParseFrame(message_type_t::kResponse, &buf, &frame_, &state_), ParseState::kIgnored);
-  EXPECT_EQ(buf.size(), 7U);
+  EXPECT_EQ(buf.size(), 9U);
   ASSERT_EQ(ParseFrame(message_type_t::kResponse, &buf, &frame_, &state_), ParseState::kSuccess);
   EXPECT_EQ(frame_.opcode, Opcode::kContinuation);
   EXPECT_FALSE(frame_.fin);
   EXPECT_EQ(frame_.payload, "Hello");
-  EXPECT_TRUE(buf.empty());
+  EXPECT_EQ(buf.size(), 2U);
 }
 
 TEST_F(WebSocketParseTest, HeaderThatWasNotCapturedInFullIsNotAFrame) {

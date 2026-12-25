@@ -25,7 +25,7 @@ import (
 	"strings"
 
 	"github.com/gofrs/uuid"
-	"github.com/jackc/pgx"
+	"github.com/jackc/pgconn"
 	"github.com/jmoiron/sqlx"
 )
 
@@ -447,11 +447,9 @@ func (d *Datastore) createUserUsingTxn(txn *sqlx.Tx, userInfo *UserInfo) (uuid.U
 		return id, nil
 	}
 	err = rows.Err()
-	switch e := err.(type) {
-	case pgx.PgError:
-		if e.Code == uniqueViolation {
-			return uuid.Nil, ErrDuplicateUser
-		}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation {
+		return uuid.Nil, ErrDuplicateUser
 	}
 	return uuid.Nil, err
 }
@@ -472,11 +470,9 @@ func (d *Datastore) createOrgUsingTxn(txn *sqlx.Tx, orgInfo *OrgInfo) (uuid.UUID
 		return id, nil
 	}
 	err = rows.Err()
-	switch e := err.(type) {
-	case pgx.PgError:
-		if e.Code == uniqueViolation {
-			return uuid.Nil, ErrDuplicateOrgName
-		}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation {
+		return uuid.Nil, ErrDuplicateOrgName
 	}
 	return uuid.Nil, err
 }

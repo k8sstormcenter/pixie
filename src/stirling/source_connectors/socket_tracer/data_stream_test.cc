@@ -290,6 +290,40 @@ TEST_F(DataStreamTest, NoUncapturedBytesAreTakenForFramesHoweverManyTimesBytesWe
   EXPECT_TRUE(frames.back().after_gap);
 }
 
+TEST_F(DataStreamTest, WritesOfWhichNothingWasCapturedCountAsOneIfTheyFollowOneAnother) {
+  namespace websocket = protocols::websocket;
+  // More such writes than the stream remembers one by one. The frame after them is not taken for a
+  // part of what was not captured.
+  constexpr int kWrites = 100;
+  const std::string whole("\x82\x05Hello", 7);
+  const auto filler = [this] {
+    std::unique_ptr<SocketDataEvent> event =
+        event_gen_.InitRecvEvent<kProtocolHTTP>(std::string(21, '\0'));
+    event->filler = true;
+    return event;
+  };
+  websocket::StateWrapper state{};
+
+  DataStream stream;
+  stream.set_protocol(kProtocolWebSocket);
+  for (int i = 0; i < kWrites; ++i) {
+    stream.AddData(filler());
+  }
+  stream.AddData(event_gen_.InitRecvEvent<kProtocolHTTP>(whole));
+  stream.AddData(filler());
+  stream.AddData(event_gen_.InitRecvEvent<kProtocolHTTP>(whole));
+  stream.ProcessBytesToFrames<websocket::stream_id_t, websocket::Frame>(message_type_t::kResponse,
+                                                                        &state);
+
+  const std::deque<websocket::Frame>& frames =
+      stream.Frames<websocket::stream_id_t, websocket::Frame>()[0];
+  ASSERT_THAT(frames, SizeIs(2));
+  for (const websocket::Frame& frame : frames) {
+    EXPECT_EQ(frame.payload, "Hello");
+    EXPECT_TRUE(frame.after_gap);
+  }
+}
+
 TEST_F(DataStreamTest, UncapturedBytesAreFoundBehindAHeaderOfAnySize) {
   namespace websocket = protocols::websocket;
   // A binary frame of a server whose length of 5 is written in two bytes of their own, and of

@@ -1092,6 +1092,26 @@ TEST_F(WebSocketParseTest, CompressedMessageThatIsInflatedIsKeptWhole) {
   EXPECT_EQ(frame_.payload.size(), 16U);
 }
 
+TEST_F(WebSocketParseTest, CompressedMessageIsKeptWholeBehindAControlFrameInsideIt) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, 16);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, 16);
+  state_.global.extensions = "permessage-deflate";
+
+  std::string first = Frame16(300);
+  first[0] = '\x42';
+  std::string continuation = Frame16(300);
+  continuation[0] = '\x80';
+  const std::string stream = first + std::string("\x89\x00", 2) + continuation;
+
+  std::string_view buf = stream;
+  for (const size_t size : {300, 0, 300}) {
+    ASSERT_EQ(ParseFrame(message_type_t::kResponse, &buf, &frame_, &state_), ParseState::kSuccess);
+    EXPECT_EQ(frame_.payload.size(), size);
+  }
+  EXPECT_TRUE(buf.empty());
+}
+
 TEST_F(WebSocketParseTest, CompressedMessageThatIsNotInflatedIsCappedAtLimit) {
   PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
   PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, 16);

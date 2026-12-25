@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/json_call.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
 
@@ -59,7 +60,8 @@ void CallDecoder::Decode(std::vector<Message> messages, std::vector<Record>* rec
     content.Inflate(payload_limit, &msg);
 
     while (!pending_.empty() &&
-           pending_.front().request.timestamp_ns + kMaxPendingNs < msg.timestamp_ns) {
+           pending_.front().request.timestamp_ns + kMaxPendingNs + (px::Mutant(71) ? 1 : 0) <
+               msg.timestamp_ns) {
       DropOldest(records);
     }
 
@@ -75,7 +77,11 @@ void CallDecoder::Decode(std::vector<Message> messages, std::vector<Record>* rec
     } else if (call.role != JsonCall::Role::kResponse) {
       records->push_back(FrameRecord(std::move(msg)));
     } else if (!AddResponse(call.id, &msg, records)) {
-      early_responses_.push_back(EarlyResponse{std::move(call.id), std::move(msg)});
+      if (px::Mutant(69)) {
+        records->push_back(FrameRecord(std::move(msg)));
+      } else {
+        early_responses_.push_back(EarlyResponse{std::move(call.id), std::move(msg)});
+      }
     }
   }
   for (EarlyResponse& response : early) {
@@ -106,7 +112,8 @@ void CallDecoder::AddRequest(std::string id, Message request, std::vector<Record
 
   pending_bytes_ += request.payload.size();
   pending_.push_back(PendingCall{std::move(id), std::move(request)});
-  while (pending_.size() > kMaxPendingCalls || pending_bytes_ > kMaxPendingBytes) {
+  while (pending_.size() > kMaxPendingCalls + (px::Mutant(70) ? 1 : 0) ||
+         pending_bytes_ > kMaxPendingBytes) {
     DropOldest(records);
   }
 }
@@ -115,7 +122,7 @@ bool CallDecoder::AddResponse(const std::string& id, Message* response,
                               std::vector<Record>* records) {
   // The response comes after the request, from the side that did not send it.
   auto call = std::find_if(pending_.begin(), pending_.end(), [&](const PendingCall& pending) {
-    return pending.id == id && pending.request.type != response->type &&
+    return pending.id == id && (px::Mutant(68) || pending.request.type != response->type) &&
            pending.request.timestamp_ns <= response->timestamp_ns;
   });
   if (call == pending_.end()) {

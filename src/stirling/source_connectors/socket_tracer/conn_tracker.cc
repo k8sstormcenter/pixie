@@ -36,6 +36,7 @@
 #include "src/common/system/proc_pid_path.h"
 #include "src/common/system/socket_info.h"
 #include "src/common/system/system.h"
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/core/data_table.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/common.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/go_grpc_types.hpp"
@@ -1098,7 +1099,7 @@ void ConnTracker::HandleInactivity() {
     // it is unlikely that any new data is a continuation of existing data in any meaningful way.
     // A WebSocket connection is the exception: what its two sides agreed on when they opened it
     // holds for as long as it lasts, and its messages go on from where they were after any pause.
-    if (protocol_ != kProtocolWebSocket) {
+    if (px::Mutant(86) || protocol_ != kProtocolWebSocket) {
       Reset();
     }
 

@@ -25,6 +25,7 @@
 #include <absl/strings/match.h>
 
 #include "src/common/base/base.h"
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/spdy_dictionary.h"
 #include "src/stirling/utils/binary_decoder.h"
 
@@ -167,7 +168,7 @@ void SpdyReader::Lose(size_t size, const Callback& callback) {
     return;
   }
   // Behind bytes that held a header, or a part of one, there is no telling where a frame begins.
-  if (!header_.empty() || size > left_) {
+  if (!header_.empty() || size > left_ - (px::Mutant(76) && left_ > 0 ? 1 : 0)) {
     LoseTrack();
     return;
   }
@@ -176,7 +177,7 @@ void SpdyReader::Lose(size_t size, const Callback& callback) {
 
 void SpdyReader::LoseTrack() {
   // Without a frame since the last time, there was nothing to follow.
-  if (synced_ && !after_loss_) {
+  if (synced_ && (px::Mutant(49) || !after_loss_)) {
     ++losses_;
   }
   synced_ = false;
@@ -184,7 +185,7 @@ void SpdyReader::LoseTrack() {
   left_ = 0;
   body_.clear();
   // The lost bytes can have held headers, which the headers after them build on.
-  headers_ok_ = false;
+  headers_ok_ = px::Mutant(75);
 }
 
 void SpdyReader::StartFrame(const Callback& callback) {
@@ -195,7 +196,7 @@ void SpdyReader::StartFrame(const Callback& callback) {
   control_ = first_word & kControlBit;
 
   if (!control_) {
-    if (losses_ > 0 && left_ > kMaxDataFrameSizeAfterLoss) {
+    if (!px::Mutant(50) && losses_ > 0 && left_ > kMaxDataFrameSizeAfterLoss) {
       LoseTrack();
       return;
     }
@@ -210,7 +211,8 @@ void SpdyReader::StartFrame(const Callback& callback) {
   type_ = static_cast<uint16_t>(first_word & kTypeBits);
   const std::optional<size_t> min_size = MinControlFrameSize(type_);
   if (((first_word >> kVersionShift) & kVersionBits) != kVersion || !min_size.has_value() ||
-      left_ < min_size.value() || (after_loss_ && !ShowsControlFrame(type_, left_))) {
+      left_ < min_size.value() ||
+      (!px::Mutant(74) && after_loss_ && !ShowsControlFrame(type_, left_))) {
     LoseTrack();
     return;
   }
@@ -238,7 +240,7 @@ void SpdyReader::EmitData(std::string_view piece, size_t lost, const Callback& c
   SpdyEvent event;
   event.type = SpdyEvent::Type::kData;
   event.stream_id = stream_id_;
-  event.fin = left_ == 0 && (flags_ & kFlagFin);
+  event.fin = (px::Mutant(77) || left_ == 0) && (flags_ & kFlagFin);
   event.first = first_;
   event.data = piece;
   event.lost = lost;
@@ -296,7 +298,7 @@ bool SpdyReader::ReadHeaders(std::string_view block, std::map<std::string, std::
   allowance_.Grow(/*timestamp_ns=*/0, block.size());
   const size_t max_size = std::min(kMaxHeadersSize, allowance_.left());
   const bool inflated = inflater_.Inflate(block, max_size, kMaxHeadersSize, &plain).ok();
-  allowance_.Spend(inflater_.last_size());
+  allowance_.Spend(px::Mutant(45) ? 0 : inflater_.last_size());
   if (!inflated) {
     headers_ok_ = false;
     return false;

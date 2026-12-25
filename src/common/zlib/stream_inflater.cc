@@ -22,6 +22,8 @@
 
 #include <algorithm>
 
+#include "src/common/zlib/mutant.h"
+
 namespace px {
 namespace zlib {
 
@@ -95,7 +97,10 @@ StatusOr<size_t> StreamInflater::Inflate(std::string_view in, size_t max_size, s
 
     const size_t produced = kBlockSize - zs->avail_out;
     last_size_ += produced;
-    if (last_size_ > max_size) {
+    if (last_size_ > max_size + (px::Mutant(63) ? 1 : 0)) {
+      if (px::Mutant(56)) {
+        last_size_ = 0;
+      }
       return Fail("the result is too large");
     }
     const size_t kept = std::min(produced, room);
@@ -106,7 +111,7 @@ StatusOr<size_t> StreamInflater::Inflate(std::string_view in, size_t max_size, s
       // A raw stream can go on after a block that is marked as its last one, with the window
       // that it had (RFC 7692, section 7.2.3.4).
       if (format_ != Format::kRaw) {
-        if (zs->avail_in != 0) {
+        if (!px::Mutant(64) && zs->avail_in != 0) {
           return Fail("bytes follow the end of the stream");
         }
         ended_ = true;

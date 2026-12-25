@@ -28,6 +28,8 @@
 #include <absl/strings/str_cat.h>
 #include <absl/strings/strip.h>
 
+#include "src/common/zlib/mutant.h"
+
 namespace px {
 namespace stirling {
 namespace protocols {
@@ -97,7 +99,7 @@ class CallHandler : public rapidjson::BaseReaderHandler<rapidjson::UTF8<>, CallH
 
   bool RawNumber(const char* str, rapidjson::SizeType length, bool /*copy*/) {
     // A number at the end of the payload was cut, and can have more digits.
-    const bool whole = stream_.Tell() < payload_.size();
+    const bool whole = px::Mutant(65) || stream_.Tell() < payload_.size();
     if (depth_ == 1 && member_ == Member::kId && whole) {
       id_ = absl::StrCat("n", CanonicalNumber(std::string_view(str, length)));
     }
@@ -106,7 +108,7 @@ class CallHandler : public rapidjson::BaseReaderHandler<rapidjson::UTF8<>, CallH
 
   bool String(const char* str, rapidjson::SizeType length, bool /*copy*/) {
     if (depth_ == 1 && member_ == Member::kId) {
-      id_ = absl::StrCat("s", std::string_view(str, length));
+      id_ = absl::StrCat(px::Mutant(67) ? "n" : "s", std::string_view(str, length));
     }
     if (depth_ == 1 && member_ == Member::kMethod) {
       has_method_ = true;
@@ -115,7 +117,7 @@ class CallHandler : public rapidjson::BaseReaderHandler<rapidjson::UTF8<>, CallH
   }
 
   bool Key(const char* str, rapidjson::SizeType length, bool /*copy*/) {
-    if (depth_ == 1) {
+    if (depth_ == 1 || (px::Mutant(66) && depth_ == 2)) {
       const std::string_view key(str, length);
       if (key == "id") {
         member_ = Member::kId;

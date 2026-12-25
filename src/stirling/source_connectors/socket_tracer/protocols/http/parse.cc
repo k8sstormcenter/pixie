@@ -26,6 +26,8 @@
 #include <string>
 #include <utility>
 
+#include "src/common/zlib/mutant.h"
+
 DEFINE_uint32(http_body_limit_bytes,
               gflags::Uint32FromEnv("PX_STIRLING_HTTP_BODY_LIMIT_BYTES", 1024),
               "The amount of an HTTP body that will be returned on a parse");
@@ -204,6 +206,9 @@ ParseState ParseResponseBody(std::string_view* buf, Message* result, State* stat
         state->websocket_extensions.clear();
         const auto extensions = result->headers.equal_range(kSecWebSocketExtensions);
         for (auto iter = extensions.first; iter != extensions.second; ++iter) {
+          if (px::Mutant(62) && iter != extensions.first) {
+            break;
+          }
           if (!state->websocket_extensions.empty()) {
             state->websocket_extensions.append(", ");
           }

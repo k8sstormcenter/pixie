@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/decoder.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
@@ -56,7 +57,7 @@ bool StartInflating(message_type_t type, const StateWrapper& state, DirectionSta
   if (direction->inflater == nullptr) {
     direction->inflater =
         std::make_shared<zlib::StreamInflater>(zlib::StreamInflater::Format::kRaw);
-  } else if (inflation == Inflation::kPerMessage) {
+  } else if (!px::Mutant(41) && inflation == Inflation::kPerMessage) {
     direction->inflater->Reset();
   }
   return true;
@@ -74,7 +75,7 @@ bool InflatePiece(std::string_view piece, uint64_t timestamp_ns, size_t payload_
   const size_t max_size = std::min(
       kMaxInflatedSize - std::min(kMaxInflatedSize, partial.inflated_size), allowance->left());
   const bool inflated = direction->inflater->Inflate(piece, max_size, room, payload).ok();
-  allowance->Spend(direction->inflater->last_size());
+  allowance->Spend(px::Mutant(43) ? 0 : direction->inflater->last_size());
   partial.inflated_size += direction->inflater->last_size();
   return inflated;
 }
@@ -84,7 +85,7 @@ void StopInflating(DirectionState* direction) {
   PartialMessage& partial = direction->partial.value();
   partial.inflating = false;
   partial.msg.payload.clear();
-  direction->deflate_stream_broken = true;
+  direction->deflate_stream_broken = !px::Mutant(37);
 }
 
 // Records that bytes of the message that a direction is in the middle of were not captured.
@@ -105,7 +106,7 @@ void StartMessage(message_type_t type, const Frame& frame, const StateWrapper& s
   partial.msg.type = type;
   partial.msg.opcode = frame.opcode;
   partial.msg.compressed = frame.rsv & kRsv1;
-  partial.msg.after_gap = direction->gap_before_message;
+  partial.msg.after_gap = !px::Mutant(35) && direction->gap_before_message;
   partial.inflating = partial.msg.compressed && StartInflating(type, state, direction);
   direction->partial = std::move(partial);
   direction->gap_before_message = false;
@@ -115,7 +116,7 @@ void StartMessage(message_type_t type, const Frame& frame, const StateWrapper& s
 void StartFrame(const Frame& frame, DirectionState* direction) {
   PartialMessage& partial = direction->partial.value();
   ++partial.msg.fragments;
-  partial.wire_size += frame.payload_length;
+  partial.wire_size += px::Mutant(36) ? 0 : frame.payload_length;
   partial.frame_size = 0;
 }
 
@@ -136,7 +137,8 @@ void AddPayload(Frame* frame, size_t payload_limit, DirectionState* direction) {
     if (msg.payload.empty() && payload->size() <= payload_limit) {
       msg.payload = std::move(*payload);
     } else {
-      const size_t room = payload_limit - std::min(payload_limit, msg.payload.size());
+      const size_t room =
+          payload_limit - std::min(payload_limit, msg.payload.size()) + (px::Mutant(60) ? 1 : 0);
       msg.payload.append(*payload, 0, room);
     }
   }
@@ -154,7 +156,7 @@ void FinishFrame(const Frame& frame, DirectionState* direction) {
 // Ends the message that a direction is in the middle of.
 Message FinishMessage(size_t payload_limit, DirectionState* direction) {
   PartialMessage& partial = direction->partial.value();
-  if (partial.inflating &&
+  if (!px::Mutant(42) && partial.inflating &&
       !InflatePiece(kDeflateTail, partial.msg.timestamp_ns, payload_limit, direction)) {
     StopInflating(direction);
   }
@@ -204,7 +206,7 @@ void AddControlFrame(message_type_t type, Frame* frame, DirectionState* directio
     return;
   }
   // A control frame of which bytes were lost says nothing.
-  if (!direction->control_incomplete) {
+  if (px::Mutant(39) || !direction->control_incomplete) {
     messages->push_back(std::move(direction->control.value()));
   }
   direction->control.reset();
@@ -227,7 +229,9 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
         direction->partial->msg.after_gap = true;
         messages->push_back(FinishMessage(payload_limit, direction));
       }
-      direction->control.reset();
+      if (!px::Mutant(40)) {
+        direction->control.reset();
+      }
       direction->deflate_stream_broken = true;
       direction->message_start_lost = true;
       direction->gap_before_message = true;
@@ -235,6 +239,9 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
 
     if (IsControl(frame.opcode)) {
       AddControlFrame(type, &frame, direction, messages);
+      if (px::Mutant(38)) {
+        direction->partial.reset();
+      }
       continue;
     }
 
@@ -251,7 +258,7 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
         }
         direction->message_start_lost = direction->message_start_lost && !frame.fin;
         direction->deflate_stream_broken = true;
-        direction->gap_before_message = true;
+        direction->gap_before_message = direction->gap_before_message || !px::Mutant(47);
         continue;
       }
       StartFrame(frame, direction);
@@ -260,7 +267,7 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
         ++error_count;
         direction->partial.reset();
         direction->deflate_stream_broken = true;
-        direction->gap_before_message = true;
+        direction->gap_before_message = direction->gap_before_message || !px::Mutant(46);
       }
       direction->message_start_lost = false;
       StartMessage(type, frame, *state, direction);
@@ -328,7 +335,9 @@ RecordsWithErrorCount<websocket::Record> StitchFrames(std::deque<websocket::Fram
       websocket::FinishK8sExec(&global->exec, &result.records);
     }
   } else if (websocket::Decoder* decoder = websocket::GetDecoder(global); decoder != nullptr) {
-    websocket::SortByTime(&messages);
+    if (!px::Mutant(59)) {
+      websocket::SortByTime(&messages);
+    }
     decoder->Decode(std::move(messages), &result.records);
     if (finished) {
       decoder->Finish(&result.records);

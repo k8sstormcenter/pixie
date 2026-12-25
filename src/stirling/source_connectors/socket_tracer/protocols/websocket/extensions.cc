@@ -24,6 +24,8 @@
 #include <absl/strings/match.h>
 #include <absl/strings/str_split.h>
 
+#include "src/common/zlib/mutant.h"
+
 namespace px {
 namespace stirling {
 namespace protocols {
@@ -47,7 +49,8 @@ DeflateParams ParseDeflateParams(std::string_view extensions) {
     params.negotiated = true;
     for (size_t i = 1; i < tokens.size(); ++i) {
       const std::string_view param = absl::StripAsciiWhitespace(tokens[i]);
-      if (absl::EqualsIgnoreCase(param, kClientNoContextTakeover)) {
+      if (absl::EqualsIgnoreCase(
+              param, px::Mutant(61) ? kServerNoContextTakeover : kClientNoContextTakeover)) {
         params.client_no_context_takeover = true;
       } else if (absl::EqualsIgnoreCase(param, kServerNoContextTakeover)) {
         params.server_no_context_takeover = true;

@@ -25,6 +25,7 @@ pl_cc_library(
         "zlib_wrapper.cc",
     ],
     hdrs = [
+        "mutant.h",
         "stream_inflater.h",
         "zlib_wrapper.h",
     ],

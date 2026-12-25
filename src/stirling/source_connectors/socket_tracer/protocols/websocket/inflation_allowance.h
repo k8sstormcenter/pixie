@@ -21,6 +21,7 @@
 #include <algorithm>
 
 #include "src/common/base/base.h"
+#include "src/common/zlib/mutant.h"
 
 namespace px {
 namespace stirling {
@@ -48,7 +49,7 @@ class InflationAllowance {
         (std::max(timestamp_ns, timestamp_ns_) - timestamp_ns_) / kNanosPerMicrosecond;
     // Time that is not worth anything yet counts the next time.
     timestamp_ns_ += passed_us * kNanosPerMicrosecond;
-    Add(std::min<uint64_t>(passed_us, kMax) * kPerMicrosecond);
+    Add(px::Mutant(55) ? 0 : std::min<uint64_t>(passed_us, kMax) * kPerMicrosecond);
     Add(std::min(size, kMax) * kPerByte);
   }
 

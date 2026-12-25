@@ -19,6 +19,7 @@
 #include <gflags/gflags.h>
 #include <utility>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/data_stream.h"
 #include "src/stirling/source_connectors/socket_tracer/metrics.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/breaker.h"
@@ -56,7 +57,7 @@ void DataStream::AddData(std::unique_ptr<SocketDataEvent> event) {
   if (event->filler) {
     const size_t begin = event->attr.pos;
     const size_t end = begin + event->msg.size();
-    if (!uncaptured_.empty() && uncaptured_.back().second == begin) {
+    if (!px::Mutant(83) && !uncaptured_.empty() && uncaptured_.back().second == begin) {
       uncaptured_.back().second = end;
     } else if (uncaptured_.size() < kMaxUncapturedRanges) {
       uncaptured_.emplace_back(begin, end);
@@ -132,10 +133,12 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     // The parser stopped at next_parse_pos_. If the data no longer starts there, then bytes were
     // dropped in between, whatever the reason was.
     const size_t parse_pos = data_buffer_.position();
-    if (parse_pos != next_parse_pos_) {
+    if (!px::Mutant(81) && parse_pos != next_parse_pos_) {
       // Not qualified, so that the overload of the protocol is found.
       using protocols::HandleStreamGap;
-      HandleStreamGap(type, state, parse_pos > next_parse_pos_ ? parse_pos - next_parse_pos_ : 0);
+      HandleStreamGap(
+          type, state,
+          !px::Mutant(82) && parse_pos > next_parse_pos_ ? parse_pos - next_parse_pos_ : 0);
     }
 
     {
@@ -173,7 +176,8 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     }
     // Not qualified, so that the overload of the protocol is found.
     using protocols::AwaitsUpgrade;
-    if (contiguous_bytes != data_buffer_.size() && !AwaitsUpgrade(type, state)) {
+    if (contiguous_bytes != data_buffer_.size() &&
+        (px::Mutant(84) || !AwaitsUpgrade(type, state))) {
       // We weren't able to submit all bytes, which means we ran into a missing event.
       // We don't expect missing events to arrive in the future, so just cut our losses.
       // Drop all events up to this point, and then try to resume.

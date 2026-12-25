@@ -23,6 +23,7 @@
 
 #include <absl/strings/str_join.h>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
 
 namespace px {
@@ -60,9 +61,11 @@ void SpdyDecoder::Decode(std::vector<Message> messages, std::vector<Record>* rec
     // Messages that carried bytes of the connection can have been among the bytes that were
     // lost, whatever the message is that comes after them. What comes after lost frames does not
     // go on where an exchange stopped.
-    if (msg.after_gap) {
+    if (!px::Mutant(78) && msg.after_gap) {
       reader.LoseTrack();
-      FlushAll(records);
+      if (!px::Mutant(48)) {
+        FlushAll(records);
+      }
     }
     const size_t losses = reader.losses();
     if (binary) {
@@ -113,7 +116,8 @@ void SpdyDecoder::Handle(const Message& msg, const SpdyEvent& event, std::vector
       record.msg.payload = HeaderLines(event.headers);
       record.msg.payload_size = record.msg.payload.size();
       record.msg.payload.resize(
-          std::min(record.msg.payload.size(), PayloadLimitBytes(/*state=*/nullptr)));
+          std::min(record.msg.payload.size(),
+                   px::Mutant(58) ? size_t{1} << 30 : PayloadLimitBytes(/*state=*/nullptr)));
       records->push_back(std::move(record));
 
       Stream* stream = GetStream(event.stream_id, records);
@@ -158,7 +162,7 @@ void SpdyDecoder::AddData(const Message& msg, const SpdyEvent& event, Stream* st
   }
   const bool client = msg.type == message_type_t::kRequest;
   // The client goes on after the server answered: the next exchange begins.
-  if (client && stream->exchange.received_size > 0) {
+  if (!px::Mutant(79) && client && stream->exchange.received_size > 0) {
     Flush(stream, records);
   }
 
@@ -175,7 +179,7 @@ void SpdyDecoder::AddData(const Message& msg, const SpdyEvent& event, Stream* st
   size_t* total = client ? &exchange.sent_size : &exchange.received_size;
   // Only the beginning is kept of what a side sent: nothing after bytes that were lost or left
   // out.
-  if (kept->size() == *total) {
+  if (px::Mutant(80) || kept->size() == *total) {
     const size_t limit = FLAGS_websocket_reconstruction_limit_bytes;
     const size_t room = limit - std::min(limit, kept->size());
     const std::string_view piece = event.data.substr(0, room);

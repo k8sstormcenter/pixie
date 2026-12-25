@@ -25,6 +25,8 @@
 
 #include <absl/strings/match.h>
 
+#include "src/common/zlib/mutant.h"
+
 namespace px {
 namespace stirling {
 namespace protocols {
@@ -71,7 +73,7 @@ StreamInflater* Ready(StreamInflater::Format format, std::unique_ptr<StreamInfla
 
 bool ContentInflater::Inflate(size_t payload_limit, Message* msg) {
   // A stream is not followed over bytes that were lost, whatever the message after them is.
-  if (msg->after_gap) {
+  if (!px::Mutant(72) && msg->after_gap) {
     in_zlib_stream_ = false;
   }
   if (msg->opcode != Opcode::kBinary || msg->compressed) {
@@ -103,11 +105,11 @@ bool ContentInflater::Inflate(size_t payload_limit, Message* msg) {
   allowance_.Grow(msg->timestamp_ns, msg->payload.size());
   StatusOr<size_t> size = inflater->Inflate(
       msg->payload, std::min(kMaxInflatedSize, allowance_.left()), payload_limit, &inflated);
-  allowance_.Spend(inflater->last_size());
+  allowance_.Spend(px::Mutant(44) ? 0 : inflater->last_size());
   // A message holds a whole stream, or a part of a stream that was flushed at the end of the
   // message. Other bytes that happen to inflate are not taken for compressed content.
   const bool flushed = inflater == zlib_.get() && absl::EndsWith(msg->payload, kSyncFlushTail);
-  if (!size.ok() || !(inflater->ended() || flushed)) {
+  if (!size.ok() || !(px::Mutant(73) || inflater->ended() || flushed)) {
     in_zlib_stream_ = false;
     return false;
   }

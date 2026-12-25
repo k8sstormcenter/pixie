@@ -23,14 +23,16 @@ no package database. Bazel has the full list, with the address and checksum of e
 
   bazel --output_base=<empty folder> cquery <build flags> --notool_deps --output=label \\
       --experimental_repository_resolved_file=resolved.bzl 'deps(//src/vizier/services/agent/pem:pem_image)' > deps.txt
-  ci/pem_direct_sbom.py --deps deps.txt --resolved resolved.bzl --image <name>@<digest> --version <v> --commit <sha>
+  crane export <name>@<digest> - | tar -xf - var/lib/dpkg/status.d
+  ci/pem_direct_sbom.py --deps deps.txt --resolved resolved.bzl --packages var/lib/dpkg/status.d \\
+      --image <name>@<digest> --version <v> --commit <sha>
 
 The folder has to be empty: Bazel writes down only the sources it fetches while it answers. "bazel query //external:*"
 is no way around that, it gives the last definition of a source in the WORKSPACE, and Bazel uses the first.
 
-The packages of the runtime sysroot, which is the image's base, are in runtime_packages.json next to sysroots.bzl,
-by the checksum of the sysroot. The script stops if the sysroot of the build is not in that file, and if it meets a
-source it cannot describe, so that a new dependency cannot be missing from the SBOM unnoticed.
+The Debian packages are read from the image itself, where distroless and rules_docker leave their list. The script
+stops if a package Bazel put in is not in that list, and if it meets a source it cannot describe, so that a new
+dependency cannot be missing from the SBOM unnoticed.
 """
 
 import argparse
@@ -41,9 +43,6 @@ import sys
 import urllib.parse
 import uuid
 
-REPO = pathlib.Path(__file__).resolve().parent.parent
-SYSROOTS = REPO / "bazel/cc_toolchains/sysroots"
-
 # Compilers, build rules and test libraries. They are not in the image; they are listed with the scope "excluded".
 BUILD_ONLY = re.compile(
     r"^(clang-|cmake-|ninja_|rules_|io_bazel_rules_|com_google_googletest$|com_oracle_openjdk_18$"
@@ -52,8 +51,9 @@ BUILD_ONLY = re.compile(
 NOT_A_SOURCE = re.compile(
     r"^(platforms|bazel_tools|internal_platforms_do_not_use|docker_config|local_config_.*|local_xla|local_tsl"
     r"|gogo_grpc_proto|rules_foreign_cc_framework_.*|px)$")
-# The base image of a build without a sysroot, and its packages: in the query's answer, but not in the image.
-BASE_WITHOUT_SYSROOT = {"base_image", "libc6", "libelf1", "liblzma5", "libtinfo6", "libunwind8", "zlib1g"}
+# The base image and the packages on top of it (bazel/container_images.bzl): described by the image's package list.
+BASE = "pem_distroless_base"
+BASE_PACKAGE = re.compile(r"^debian13_")
 
 
 def read_resolved(path):
@@ -139,24 +139,36 @@ def describe(name, rule, attrs):
                      scope=scope, kind=kind)
 
 
-def sysroot_packages(name):
-    text = (SYSROOTS / "sysroots.bzl").read_text(encoding="utf-8")
-    m = re.search(re.escape(name) + r" = dict\(\s*sha256 = \"([0-9a-f]{64})\"", text)
-    if not m:
-        sys.exit(f"sbom: {name} is not in sysroots.bzl")
-    known = json.loads((SYSROOTS / "runtime_packages.json").read_text(encoding="utf-8"))
-    if m[1] not in known:
-        sys.exit(f"sbom: the packages of the sysroot {m[1]} are not in runtime_packages.json; add them")
-    entry = known[m[1]]
-    for p in entry["packages"]:
-        version = urllib.parse.quote(p["version"], safe="")
-        purl = f"pkg:deb/debian/{p['name']}@{version}?arch={entry['arch']}&distro={entry['distro']}"
-        yield component(p["name"], p["version"], purl, sha256=p["sha256"], bazel=name)
+def read_packages(folder):
+    """The Debian packages in the image: name -> fields of the control file."""
+    out = {}
+    for f in sorted(pathlib.Path(folder).iterdir()):
+        if f.suffix != ".md5sums":
+            fields = dict(re.findall(r"^(Package|Version|Architecture): (.*)$", f.read_text(encoding="utf-8"), re.M))
+            out[fields["Package"]] = fields
+    return out
+
+
+def describe_packages(packages, fetched, used):
+    """One component a package; those that Bazel put on the base come with address and checksum of the file."""
+    files = {}
+    for name in filter(BASE_PACKAGE.match, used):
+        url = fetched[name][1]["urls"][0]
+        package, version = urllib.parse.unquote(url.rsplit("/", 1)[-1]).split("_")[:2]
+        # A file name has no epoch: zlib1g_1.3.1 for version 1:1.3.1.
+        if package not in packages or packages[package]["Version"].split(":")[-1] != version:
+            sys.exit(f"sbom: {package} {version} is not in the image's list of packages")
+        files[package] = (url, fetched[name][1]["sha256"])
+    for name, p in packages.items():
+        url, sha256 = files.get(name, ("", ""))
+        version = urllib.parse.quote(p["Version"], safe="")
+        purl = f"pkg:deb/debian/{name}@{version}?arch={p['Architecture']}&distro=debian-13"
+        yield component(name, p["Version"], purl, url=url, sha256=sha256)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    for flag in ("--deps", "--resolved", "--image", "--version", "--commit"):
+    for flag in ("--deps", "--resolved", "--packages", "--image", "--version", "--commit"):
         ap.add_argument(flag, required=True)
     ap.add_argument("--timestamp", default="", help="UTC, as 2026-01-31T00:00:00Z")
     ap.add_argument("--out", default="-")
@@ -164,15 +176,14 @@ def main():
 
     fetched = read_resolved(args.resolved)
     used = sorted({m[1] for m in (re.match(r"@+([^/]+)//", line) for line in open(args.deps, encoding="utf-8")) if m})
-    sysroot = next((r for r in used if re.match(r"sysroot_.*_runtime$", r)), None)
-    if not sysroot:
-        sys.exit("sbom: the build does not use a runtime sysroot; the base image of such a build is not described here")
+    if BASE not in used:
+        sys.exit(f"sbom: the image is not built on {BASE}; its base is not described here")
 
     found, unknown = {}, []
-    for c in sysroot_packages(sysroot):
+    for c in describe_packages(read_packages(args.packages), fetched, used):
         found[c["bom-ref"]] = c
     for name in used:
-        if NOT_A_SOURCE.match(name) or name == sysroot or name in BASE_WITHOUT_SYSROOT:
+        if NOT_A_SOURCE.match(name) or name == BASE or BASE_PACKAGE.match(name):
             continue
         rule, attrs = fetched.get(name, ("", {}))
         c = with_patches(describe(name, rule, attrs), attrs)

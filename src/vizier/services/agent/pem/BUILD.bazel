@@ -16,6 +16,7 @@
 
 load("@io_bazel_rules_docker//cc:image.bzl", "cc_image")
 load("@io_bazel_rules_docker//container:container.bzl", "container_image", "container_layer")
+load("//bazel:container_images.bzl", "PEM_BASE_PACKAGES")
 load("//bazel:pl_build_system.bzl", "pl_cc_binary", "pl_cc_library", "pl_cc_test")
 
 package(default_visibility = ["//src/vizier:__subpackages__"])
@@ -166,9 +167,23 @@ container_layer(
     mode = "0755",
 )
 
+# distroless and the six libraries the PEM and its helpers load. A build for another processor keeps the common base.
+container_image(
+    name = "pem_distroless_image",
+    base = "@pem_distroless_base//image",
+    debs = ["@debian13_{}//file".format(name.replace("-", "_")) for name in PEM_BASE_PACKAGES],
+    files = [
+        "//:embedding.proto",
+        "//:sentencepiece.proto",
+    ],
+)
+
 container_image(
     name = "pem_base_image",
-    base = "//:pl_cc_base_image",
+    base = select({
+        "@platforms//cpu:aarch64": "//:pl_cc_base_image",
+        "//conditions:default": ":pem_distroless_image",
+    }),
     layers = [
         "//src/stirling:bpf_layer",
         ":pem_k8s_sync_layer",

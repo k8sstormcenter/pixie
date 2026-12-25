@@ -37,6 +37,6 @@ An image scanner finds next to nothing in the PEM, because its libraries are com
 
 - Scope `required`: in the image, compiled in or as a file. Scope `excluded`: compilers and build rules, listed because they made the image.
 - A source that is changed before it is built names its patches (`pixie:patch`).
-- The Debian packages of the base are listed with their exact versions ([runtime_packages.json](../../../../../bazel/cc_toolchains/sysroots/runtime_packages.json)). A build on a base that is not in that file fails.
+- The base is [distroless](https://github.com/GoogleContainerTools/distroless), Debian 13 without OpenSSL and without a shell, with six libraries on top ([container_images.bzl](../../../../../bazel/container_images.bzl)). Its Debian packages are read from the image itself, where any scanner finds them too.
 - A source the script cannot describe fails the release, so that a new dependency cannot be missing unnoticed.
 - Not covered: what a source has copied into its own tree, such as the third-party folder of a library.

@@ -517,11 +517,12 @@ std::string DebugString(const std::vector<Events>& iterations) {
 template <typename TProtocol>
 class LateEventsTest : public ::testing::Test {};
 
-// Late events are ignored for PostgreSQL, and a DNS message is parsed as soon as it arrives.
+// Late events are ignored for PostgreSQL and WebSocket, and a DNS message is parsed as soon as it
+// arrives.
 using ProtocolsWithLateEvents =
-    ::testing::Types<HTTPRequests, HTTPResponses, RedisRequests, MySQLRequests, WebSocketFrames,
-                     CQLRequests, NATSRequests, MuxResponses, AMQPRequests, MongoDBRequests,
-                     KafkaRequests, TLSRecords>;
+    ::testing::Types<HTTPRequests, HTTPResponses, RedisRequests, MySQLRequests, CQLRequests,
+                     NATSRequests, MuxResponses, AMQPRequests, MongoDBRequests, KafkaRequests,
+                     TLSRecords>;
 TYPED_TEST_SUITE(LateEventsTest, ProtocolsWithLateEvents);
 
 template <typename TProtocol>

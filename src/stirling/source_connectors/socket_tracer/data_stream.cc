@@ -130,7 +130,11 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
   // PostgreSQL has no message IDs, and its requests are matched with responses by their order only.
   // A late request whose response was already dropped would get the response to the next request,
   // and so would all requests after it.
-  constexpr bool kIgnoreLateEvents = std::is_same_v<TFrameType, protocols::pgsql::RegularMessage>;
+  // WebSocket keeps stream state across frames (gap search, frame continuation, and deflate
+  // context), so parsing past a gap and then taking late bytes before it leaves the parser out of
+  // sync.
+  constexpr bool kIgnoreLateEvents = std::is_same_v<TFrameType, protocols::pgsql::RegularMessage> ||
+                                     std::is_same_v<TFrameType, protocols::websocket::Frame>;
 
   // We appear to be stuck with an an unparsable sequence of events blocking the head.
   bool attempt_sync = IsSyncRequired();

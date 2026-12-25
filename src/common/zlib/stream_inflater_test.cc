@@ -157,6 +157,18 @@ TEST(StreamInflaterTest, GoesOnAfterABlockThatIsMarkedAsTheLast) {
   EXPECT_EQ(out, "HelloHello");
 }
 
+TEST(StreamInflaterTest, GoesOnInTheSamePieceAfterABlockThatIsMarkedAsTheLast) {
+  // The last block without the byte that begins the empty block of the tail.
+  const std::string_view last_block = kHelloInLastBlock.substr(0, kHelloInLastBlock.size() - 1);
+  StreamInflater inflater(StreamInflater::Format::kRaw);
+  std::string out;
+
+  EXPECT_OK_AND_EQ(
+      inflater.Inflate(std::string(last_block) + WithTail(kHelloAgain), kNoLimit, kNoLimit, &out),
+      10U);
+  EXPECT_EQ(out, "HelloHello");
+}
+
 TEST(StreamInflaterTest, InflatesAResultThatIsLargerThanOneBlock) {
   std::string text;
   for (int i = 0; i < 20000; ++i) {
@@ -185,6 +197,8 @@ TEST(StreamInflaterTest, FailsIfThePieceInflatesToMoreThanAllowed) {
   std::string out;
   EXPECT_NOT_OK(inflater.Inflate(deflated, 50000, kNoLimit, &out));
   EXPECT_LE(out.size(), 50000U);
+  // The rest of the result does not come with the next piece.
+  EXPECT_NOT_OK(inflater.Inflate("", kNoLimit, kNoLimit, &out));
 
   StreamInflater other(StreamInflater::Format::kRaw);
   out.clear();
@@ -237,6 +251,9 @@ TEST(StreamInflaterTest, InflatesAZlibStreamWithADictionary) {
 
   StreamInflater without_dictionary(StreamInflater::Format::kZlib);
   EXPECT_NOT_OK(without_dictionary.Inflate(first, kNoLimit, kNoLimit, &out));
+
+  StreamInflater with_another_dictionary(StreamInflater::Format::kZlib, "accept-language");
+  EXPECT_NOT_OK(with_another_dictionary.Inflate(first, kNoLimit, kNoLimit, &out));
 }
 
 TEST(StreamInflaterTest, AStreamInTheZlibFormatEnds) {
@@ -248,6 +265,7 @@ TEST(StreamInflaterTest, AStreamInTheZlibFormatEnds) {
   EXPECT_OK_AND_EQ(inflater.Inflate(deflated, kNoLimit, kNoLimit, &out), 5U);
   EXPECT_TRUE(inflater.ended());
   EXPECT_NOT_OK(inflater.Inflate(deflated, kNoLimit, kNoLimit, &out));
+  EXPECT_NOT_OK(inflater.Inflate("", kNoLimit, kNoLimit, &out));
 
   inflater.Reset();
   EXPECT_FALSE(inflater.ended());

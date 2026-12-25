@@ -160,6 +160,29 @@ TEST_F(CallDecoderTest, OtherMessagesBecomeOneRecordEach) {
   EXPECT_EQ(records_[4].msg.payload, R"({"id":5,"result":0})");
 }
 
+// What a control frame carries is for the connection, whatever it looks like.
+TEST_F(CallDecoderTest, ControlFramesAreNoCalls) {
+  Message ping = Request(R"({"id":1,"method":"m"})", 10);
+  ping.opcode = Opcode::kPing;
+  Decode(std::move(ping));
+  ASSERT_EQ(records_.size(), 1U);
+  EXPECT_EQ(records_[0].kind, RecordKind::kFrame);
+  EXPECT_EQ(records_[0].msg.opcode, Opcode::kPing);
+
+  Decode(Request(R"({"id":2,"method":"m"})", 11));
+  Message pong = Response(R"({"id":2,"result":0})", 12);
+  pong.opcode = Opcode::kPong;
+  Decode(std::move(pong));
+  ASSERT_EQ(records_.size(), 2U);
+  EXPECT_EQ(records_[1].kind, RecordKind::kFrame);
+  EXPECT_EQ(records_[1].msg.opcode, Opcode::kPong);
+
+  Decode(Response(R"({"id":2,"result":1})", 13));
+  ASSERT_EQ(records_.size(), 3U);
+  EXPECT_EQ(records_[2].kind, RecordKind::kCall);
+  EXPECT_EQ(records_[2].output, R"({"id":2,"result":1})");
+}
+
 TEST_F(CallDecoderTest, RequestWithoutResponseIsARecordAtTheEnd) {
   Decode(Request(R"({"id":1,"method":"m"})", 10));
   Decode(Request(R"({"id":2,"method":"m"})", 11));
@@ -262,6 +285,20 @@ TEST_F(CallDecoderTest, EarlyResponseWaitsForARequestOfTheOtherSide) {
   EXPECT_EQ(records_[1].msg.payload, R"({"id":1,"result":"of the client"})");
 }
 
+TEST_F(CallDecoderTest, EarlyResponseWaitsForARequestWithItsId) {
+  std::vector<Message> responses;
+  responses.push_back(Response(R"({"id":2,"result":"second"})", 20));
+  responses.push_back(Response(R"({"id":3,"result":"third"})", 21));
+  decoder_.Decode(std::move(responses), &records_);
+
+  Decode(Request(R"({"id":3,"method":"m"})", 10));
+  ASSERT_EQ(records_.size(), 2U);
+  EXPECT_EQ(records_[0].kind, RecordKind::kCall);
+  EXPECT_EQ(records_[0].output, R"({"id":3,"result":"third"})");
+  EXPECT_EQ(records_[1].kind, RecordKind::kFrame);
+  EXPECT_EQ(records_[1].msg.payload, R"({"id":2,"result":"second"})");
+}
+
 TEST_F(CallDecoderTest, EarlyResponseWaitsForNoMoreThanOneRound) {
   Decode(Response(R"({"id":1,"result":0})", 20));
   decoder_.Decode({}, &records_);
@@ -337,6 +374,21 @@ TEST_F(CallDecoderTest, NoMoreThanSoManyBytesWait) {
   ASSERT_EQ(records_.size(), 3U);
   EXPECT_EQ(records_[1].kind, RecordKind::kCall);
   EXPECT_EQ(records_[2].kind, RecordKind::kCall);
+}
+
+// A request whose id was used again does not wait, and does not take the place of others.
+TEST_F(CallDecoderTest, BytesOfARequestWhoseIdWasUsedAgainDoNotCount) {
+  const std::string request =
+      absl::Substitute(R"({"id":1,"method":"m","params":"$0"})", std::string(400 * 1024, 'x'));
+  constexpr size_t kTimes = 8;
+  for (size_t i = 0; i < kTimes; ++i) {
+    Decode(Request(request, 10 + i));
+  }
+  EXPECT_EQ(records_.size(), kTimes - 1);
+
+  Decode(Response(R"({"id":1,"result":0})", 30));
+  ASSERT_EQ(records_.size(), kTimes);
+  EXPECT_EQ(records_.back().kind, RecordKind::kCall);
 }
 
 TEST_F(CallDecoderTest, ContentThatIsCompressedIsInflatedFirst) {

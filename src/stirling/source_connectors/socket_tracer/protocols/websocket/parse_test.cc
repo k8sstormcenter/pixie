@@ -670,7 +670,8 @@ TEST_F(WebSocketParseTest, FrameAsLongAsWhatAStreamHoldsIsWaitedFor) {
   LosePlace(message_type_t::kResponse);
   buf = too_long;
   EXPECT_THAT(ParseAll(message_type_t::kResponse, &buf), IsEmpty());
-  EXPECT_TRUE(buf.empty());
+  // The last byte can be the first one of a header.
+  EXPECT_EQ(buf, "\x01");
 }
 
 TEST_F(WebSocketParseTest, SearchComesBackToSoManyPlacesOnly) {

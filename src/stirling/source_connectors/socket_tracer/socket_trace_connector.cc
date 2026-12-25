@@ -1981,9 +1981,9 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   md::UPID upid(ctx->GetASID(), conn_tracker.conn_id().upid.pid,
                 conn_tracker.conn_id().upid.start_time_ticks);
 
-  // A row has the time at which all that it shows had arrived. Some come even later, such as a
-  // request that got no response: they get the time of the last row that the table gave out,
-  // because the table drops what is older than that.
+  // A row has the time at which all that it shows had arrived, or at which the input of an exec
+  // session did. Some come even later, such as a request that got no response: they get the time of
+  // the last row that the table gave out, because the table drops what is older than that.
   const uint64_t time = std::max(msg.end_timestamp_ns, data_table->start_time());
   DataTable::RecordBuilder<&kWebSocketTable> r(data_table, time);
   r.Append<r.ColIndex("time_")>(time);

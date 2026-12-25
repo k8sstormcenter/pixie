@@ -17,6 +17,7 @@
  */
 
 #include <gflags/gflags.h>
+#include <type_traits>
 #include <utility>
 
 #include "src/stirling/source_connectors/socket_tracer/data_stream.h"
@@ -34,7 +35,9 @@ DEFINE_uint32(
 DEFINE_uint32(datastream_buffer_allow_before_gap_size,
               gflags::Uint32FromEnv("PL_DATASTREAM_BUFFER_ALLOW_BEFORE_GAP_SIZE", 1 * 1024 * 1024),
               "After a PL_DATASTREAM_BUFFER_MAX_GAP_SIZE gap occurs, we allow for this amount of "
-              "data to come in before (byte position wise) the event that caused the large gap.");
+              "data to come in before (byte position wise) the event that caused the large gap. "
+              "It is also how far before the head of the buffer late data is still taken; with 0, "
+              "late data is ignored.");
 
 DEFINE_uint32(buffer_resync_duration_secs, 5,
               "The duration, in seconds, after which a buffer resync will happen if there has been "
@@ -62,7 +65,7 @@ void DataStream::AddData(std::unique_ptr<SocketDataEvent> event) {
 // It considers contiguous events from the head of the stream. Any missing events in the sequence
 // are treated as lost, but can still arrive in a subsequent iteration: the perf buffers of the CPUs
 // are read one after the other, so a later event can be read before an earlier one. Such an event
-// is still parsed if nothing behind it was consumed.
+// is still parsed if nothing behind it was consumed, except for PostgreSQL.
 //
 // If a gap (missing event) in the stream occurs, it is skipped over, and the next sequence
 // of contiguous events are processed. Note that the sequence of contiguous events are parsed
@@ -108,6 +111,11 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
   //                 new events, because we have hit the threshold to attempt a stream recovery.
   //                 Used for the first iteration only.
 
+  // PostgreSQL has no message IDs, and its requests are matched with responses by their order only.
+  // A late request whose response was already dropped would get the response to the next request,
+  // and so would all requests after it.
+  constexpr bool kIgnoreLateEvents = std::is_same_v<TFrameType, protocols::pgsql::RegularMessage>;
+
   // We appear to be stuck with an an unparsable sequence of events blocking the head.
   bool attempt_sync = IsSyncRequired();
 
@@ -133,8 +141,8 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
       // Drop all events up to this point, and then try to resume.
       data_buffer_.RemovePrefix(contiguous_bytes);
       data_buffer_.Trim();
-      if (parse_result.end_position != contiguous_bytes) {
-        // The missing events continue a frame whose beginning was just dropped.
+      if (kIgnoreLateEvents || parse_result.end_position != contiguous_bytes) {
+        // In the second case, the missing events continue a frame whose beginning was just dropped.
         data_buffer_.CloseGap();
       }
 

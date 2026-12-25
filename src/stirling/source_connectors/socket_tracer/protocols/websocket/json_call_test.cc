@@ -103,6 +103,26 @@ TEST(JsonCallTest, NotJSON) {
   EXPECT_EQ(ParseJsonCall(R"({id:7,"id":8,"method":"m"})").role, Role::kNone);
 }
 
+TEST(JsonCallTest, ValuesThatAreNestedAsDeepAsAMessageIsLong) {
+  // As many arrays or objects inside one another as fit into the largest payload that is kept.
+  constexpr size_t kDepth = 260000;
+  const std::string arrays = R"({"id":7,"params":)" + std::string(kDepth, '[');
+  EXPECT_EQ(ParseJsonCall(arrays).role, Role::kNone);
+
+  std::string objects = R"({"id":7,"params":)";
+  for (size_t i = 0; i < kDepth; ++i) {
+    objects.append(R"({"a":)");
+  }
+  EXPECT_EQ(ParseJsonCall(objects).role, Role::kNone);
+
+  // What says what the message is can come after them.
+  const std::string closed = R"({"id":7,"params":)" + std::string(kDepth, '[') +
+                             std::string(kDepth, ']') + R"(,"method":"m"})";
+  const JsonCall call = ParseJsonCall(closed);
+  EXPECT_EQ(call.role, Role::kRequest);
+  EXPECT_EQ(call.id, "n7");
+}
+
 }  // namespace websocket
 }  // namespace protocols
 }  // namespace stirling

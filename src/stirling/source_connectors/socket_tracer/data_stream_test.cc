@@ -35,6 +35,7 @@ namespace http = protocols::http;
 namespace mysql = protocols::mysql;
 
 using ::testing::IsEmpty;
+using ::testing::Not;
 using ::testing::SizeIs;
 
 using testing::kHTTPIncompleteResp;
@@ -253,6 +254,38 @@ TEST_F(DataStreamTest, ZerosThatWereCapturedAreFrames) {
   EXPECT_FALSE(frames[0].after_gap);
   EXPECT_EQ(frames[1].payload, "Hello");
   EXPECT_FALSE(frames[1].after_gap);
+}
+
+TEST_F(DataStreamTest, NoUncapturedBytesAreTakenForFramesHoweverManyTimesBytesWereNotCaptured) {
+  namespace websocket = protocols::websocket;
+  // Binary frames of a server, with bytes that were not captured after each of them, more times
+  // than the stream remembers one by one.
+  constexpr int kTimes = 200;
+  const std::string whole("\x82\x05Hello", 7);
+  websocket::StateWrapper state{};
+
+  DataStream stream;
+  stream.set_protocol(kProtocolWebSocket);
+  for (int i = 0; i < kTimes; ++i) {
+    stream.AddData(event_gen_.InitRecvEvent<kProtocolHTTP>(whole));
+    std::unique_ptr<SocketDataEvent> filler =
+        event_gen_.InitRecvEvent<kProtocolHTTP>(std::string(21, '\0'));
+    filler->filler = true;
+    stream.AddData(std::move(filler));
+  }
+  stream.AddData(event_gen_.InitRecvEvent<kProtocolHTTP>(whole));
+  stream.ProcessBytesToFrames<websocket::stream_id_t, websocket::Frame>(message_type_t::kResponse,
+                                                                        &state);
+
+  const std::deque<websocket::Frame>& frames =
+      stream.Frames<websocket::stream_id_t, websocket::Frame>()[0];
+  ASSERT_THAT(frames, Not(IsEmpty()));
+  for (const websocket::Frame& frame : frames) {
+    EXPECT_EQ(frame.opcode, websocket::Opcode::kBinary);
+    EXPECT_EQ(frame.payload, "Hello");
+  }
+  // The frame after the last of the bytes that were not captured is found.
+  EXPECT_TRUE(frames.back().after_gap);
 }
 
 TEST_F(DataStreamTest, UncapturedBytesThatAFrameDoesNotKeepDoNotCount) {

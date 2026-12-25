@@ -40,6 +40,15 @@ pl_cc_test(
 )
 
 pl_cc_test(
+    name = "stream_inflater_oracle_test",
+    timeout = "long",
+    srcs = ["stream_inflater_oracle_test.cc"],
+    deps = [
+        ":cc_library",
+    ],
+)
+
+pl_cc_test(
     name = "zlib_wrapper_test",
     srcs = ["zlib_wrapper_test.cc"],
     deps = [

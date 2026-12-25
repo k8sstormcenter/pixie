@@ -102,3 +102,11 @@ pl_cc_test(
     shard_count = 2,
     deps = [":cc_library"],
 )
+
+pl_cc_test(
+    name = "deflate_oracle_test",
+    timeout = "long",
+    srcs = ["deflate_oracle_test.cc"],
+    shard_count = 8,
+    deps = [":cc_library"],
+)

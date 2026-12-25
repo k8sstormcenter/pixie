@@ -126,6 +126,17 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, TFrameType* fr
 inline void HandleStreamGap(message_type_t /*type*/, void* /*state*/, size_t /*size*/) {}
 
 /**
+ * Whether what a stream still holds is for the protocol that the connection is being upgraded to.
+ * It is then left where it is, also if bytes are missing further on. A protocol that connections
+ * are upgraded from overloads this for its state, in the namespace and in the header of that
+ * state.
+ *
+ * @param type Whether the stream carries requests or responses.
+ * @param state The state of the protocol for the connection.
+ */
+inline bool AwaitsUpgrade(message_type_t /*type*/, const void* /*state*/) { return false; }
+
+/**
  * Resets the state of a protocol for a connection after one of its streams dropped the bytes
  * that the parser made no progress on. A protocol whose state holds what lasts for as long as
  * the connection does overloads this for its state, in the namespace and in the header of that

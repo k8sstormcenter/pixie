@@ -171,7 +171,9 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     if (std::string reason = protocols::TakeParserBreakerReason(); !reason.empty()) {
       breaker_reason_ = std::move(reason);
     }
-    if (contiguous_bytes != data_buffer_.size()) {
+    // Not qualified, so that the overload of the protocol is found.
+    using protocols::AwaitsUpgrade;
+    if (contiguous_bytes != data_buffer_.size() && !AwaitsUpgrade(type, state)) {
       // We weren't able to submit all bytes, which means we ran into a missing event.
       // We don't expect missing events to arrive in the future, so just cut our losses.
       // Drop all events up to this point, and then try to resume.
@@ -180,7 +182,8 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
 
       keep_processing = (parse_result.state != ParseState::kEOS);
     } else {
-      // We had a contiguous stream, with no missing events.
+      // We had a contiguous stream, with no missing events, or one whose missing events are for
+      // the next protocol to deal with.
       // Erase bytes that have been fully processed.
       // If anything was processed at all, reset stuck count.
       if (parse_result.end_position != 0) {

@@ -119,6 +119,13 @@ struct StateWrapper {
   std::monostate recv;
 };
 
+// Overloads protocols::AwaitsUpgrade(). A client can send messages as soon as it asked for the
+// upgrade, a server once it accepted it.
+inline bool AwaitsUpgrade(message_type_t type, const StateWrapper* state) {
+  return type == message_type_t::kRequest ? state->global.websocket_upgrade_requested
+                                          : state->global.websocket_upgrade_accepted;
+}
+
 using stream_id_t = uint16_t;
 struct ProtocolTraits : public BaseProtocolTraits<Record> {
   using frame_type = Message;

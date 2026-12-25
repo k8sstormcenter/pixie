@@ -26,6 +26,7 @@
 #include <absl/strings/substitute.h>
 
 #include "src/common/testing/testing.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/http/credentials.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/testing/capture.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/testing/pipeline.h"
@@ -202,6 +203,25 @@ TEST(WorstCasePerfTest, MessagesThatInflateToMuchMore) {
         absl::Substitute("messages of $0 bytes that inflate to $1", message.size(), inflated), conn,
         bytes);
   }
+}
+
+// The messages that are shown are searched for credentials first, up to the limit of what is kept
+// of a message.
+TEST(WorstCasePerfTest, SearchForCredentials) {
+  const size_t size = FLAGS_websocket_reconstruction_limit_bytes;
+  Rng rng(1);
+  const auto measure = [](std::string_view name, const std::string& message) {
+    Measure(absl::StrCat("credentials, ", name), message.size(), [&] {
+      return absl::StrCat(http::RedactCredentialBody(message).size(), " bytes shown");
+    });
+  };
+  measure("random bytes", rng.Bytes(size));
+  measure("JSON without any", "[" + Repeat(R"({"name":"value","count":12},)", size));
+  measure("JSON with nothing but secrets", "{" + Repeat(R"("token":"x",)", size));
+  measure("names of secrets without a value", "\"" + Repeat("token ", size));
+  measure("names of secrets and spaces", "\"" + Repeat("token" + std::string(1000, ' '), size));
+  measure("a secret that does not end", R"({"token":")" + rng.Text(size));
+  measure("a form with nothing but secrets", Repeat("token=x&", size));
 }
 
 TEST(WorstCasePerfTest, JsonThatIsNestedDeeply) {

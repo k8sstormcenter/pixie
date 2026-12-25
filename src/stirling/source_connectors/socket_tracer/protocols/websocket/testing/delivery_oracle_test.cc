@@ -17,14 +17,10 @@
  */
 
 #include <algorithm>
-#include <cctype>
 #include <string>
-#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
-
-#include <absl/strings/substitute.h>
 
 #include "src/common/testing/testing.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
@@ -32,6 +28,7 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/testing/expect.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/testing/pipeline.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/testing/rng.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/testing/scenarios.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/testing/wire.h"
 
 // Gives the tracer the bytes of a connection in every way in which they can be cut into events,
@@ -49,272 +46,14 @@ constexpr message_type_t kSides[] = {message_type_t::kRequest, message_type_t::k
 constexpr Pipeline::Processing kProcessings[] = {Pipeline::Processing::kAtTheEnd,
                                                  Pipeline::Processing::kAfterEachEvent};
 
+// How many scenarios there are. A test is made for each of them when the tests are listed, which
+// is before the scenarios are.
+constexpr size_t kScenarios = 17;
+
 // A stream up to this size is cut at every position, and a longer one at some.
 constexpr size_t kMaxSizeForEveryCut = 3000;
 // A stream up to this size is cut at every pair of positions.
 constexpr size_t kMaxSizeForEveryPair = 150;
-
-struct Scenario {
-  std::string name;
-  Connection conn;
-  // What the two sides wrote: one write for each entry.
-  std::vector<Sent> writes;
-  // The messages that the writes hold, in the order in which the records of a side are expected.
-  std::vector<Sent> messages;
-};
-
-Scenario FromSession(std::string name, const Session& session) {
-  Scenario scenario;
-  scenario.name = std::move(name);
-  scenario.conn = session.conn();
-  scenario.writes = session.sent();
-  scenario.messages = session.sent();
-  return scenario;
-}
-
-Connection Deflate(std::string_view params = "") {
-  Connection conn;
-  conn.path = "/socket";
-  conn.extensions = absl::Substitute("permessage-deflate$0", params);
-  return conn;
-}
-
-Scenario Greetings() {
-  Session session{Connection()};
-  session.Request(kOpText, "Hello");
-  session.Response(kOpText, "hi");
-  session.Request(kOpBinary, std::string("\x00\x01\x02\xff", 4));
-  session.Response(kOpBinary, std::string("\xfe\x00", 2));
-  return FromSession("greetings", session);
-}
-
-Scenario EmptyMessages() {
-  Session session{Connection()};
-  session.Request(kOpText, "");
-  session.Response(kOpBinary, "");
-  session.Request(kOpPing, "");
-  session.Response(kOpPong, "");
-  session.Request(kOpText, "", Shape{false, {0, 0}});
-  session.Response(kOpClose, "");
-  session.Request(kOpClose, "");
-  return FromSession("empty messages", session);
-}
-
-Scenario Fragments() {
-  Session session{Connection()};
-  session.Request(kOpText, "a message in several frames", Shape{false, {1, 2, 3, 4}});
-  session.Response(kOpBinary, "frames without payload in between", Shape{false, {0, 5, 0, 0, 7}});
-  session.Request(kOpBinary, "x", Shape{false, {1}});
-  session.Response(kOpText, "the last frame is empty", Shape{false, {23}});
-  return FromSession("fragments", session);
-}
-
-Scenario ControlFrames() {
-  Session session{Connection()};
-  session.Request(kOpPing, "are you there");
-  session.Response(kOpPong, "are you there");
-  session.Response(kOpPing, std::string(125, 'p'));
-  session.Request(kOpPong, std::string(125, 'p'));
-  session.Request(kOpClose, std::string("\x03\xe8", 2) + "done");
-  session.Response(kOpClose, std::string("\x03\xe8", 2));
-  return FromSession("control frames", session);
-}
-
-// A ping of the client between the frames of a message of the client, in one write. The ping
-// is shown before the message, which ends after it.
-Scenario ControlFrameInsideAMessage() {
-  const std::string key("\x11\x22\x33\x44", 4);
-  WireFrame first;
-  first.fin = false;
-  first.opcode = kOpText;
-  first.masking_key = key;
-  first.payload = "Hel";
-  WireFrame ping;
-  ping.opcode = kOpPing;
-  ping.masking_key = key;
-  ping.payload = "p";
-  WireFrame last;
-  last.opcode = kOpContinuation;
-  last.masking_key = key;
-  last.payload = "lo";
-
-  Sent write;
-  write.type = message_type_t::kRequest;
-  write.wire = Encode(first) + Encode(ping) + Encode(last);
-  write.timestamp_ns = 1000;
-
-  Sent ping_message;
-  ping_message.type = message_type_t::kRequest;
-  ping_message.opcode = kOpPing;
-  ping_message.payload = "p";
-  ping_message.frames = 1;
-  ping_message.timestamp_ns = 1000;
-  Sent text_message;
-  text_message.type = message_type_t::kRequest;
-  text_message.opcode = kOpText;
-  text_message.payload = "Hello";
-  text_message.frames = 2;
-  text_message.wire_payload_size = 5;
-  text_message.timestamp_ns = 1000;
-
-  Scenario scenario;
-  scenario.name = "control frame inside a message";
-  scenario.writes = {write};
-  scenario.messages = {ping_message, text_message};
-  return scenario;
-}
-
-Scenario LengthsOfEveryForm() {
-  Session session{Connection()};
-  Rng rng(7);
-  for (const size_t size : {124, 125, 126, 127, 128, 255, 256}) {
-    session.Request(kOpBinary, rng.Bytes(size));
-    session.Response(kOpText, rng.Text(size));
-  }
-  return FromSession("lengths of every form", session);
-}
-
-// Lengths that are written in more bytes than they take, which RFC 6455 does not allow, and
-// which a peer can send all the same.
-Scenario LengthsInMoreBytesThanTheyTake() {
-  Scenario scenario;
-  scenario.name = "lengths in more bytes than they take";
-  uint64_t timestamp_ns = 0;
-  for (const WireFrame::Length length : {WireFrame::Length::k16Bits, WireFrame::Length::k64Bits}) {
-    for (const message_type_t type : kSides) {
-      WireFrame frame;
-      frame.opcode = kOpBinary;
-      frame.length = length;
-      frame.payload = "short";
-      if (type == message_type_t::kRequest) {
-        frame.masking_key = std::string("\xa1\xb2\xc3\xd4", 4);
-      }
-      Sent sent;
-      sent.type = type;
-      sent.opcode = kOpBinary;
-      sent.payload = frame.payload;
-      sent.wire = Encode(frame);
-      sent.frames = 1;
-      sent.wire_payload_size = frame.payload.size();
-      sent.timestamp_ns = timestamp_ns += 1000;
-      scenario.writes.push_back(sent);
-    }
-  }
-  scenario.messages = scenario.writes;
-  return scenario;
-}
-
-Scenario ManySmallMessages() {
-  Session session{Connection()};
-  Rng rng(11);
-  for (int i = 0; i < 40; ++i) {
-    const message_type_t type = rng.OneIn(2) ? message_type_t::kRequest : message_type_t::kResponse;
-    const uint8_t opcode = rng.OneIn(2) ? kOpText : kOpBinary;
-    session.Send(type, opcode, rng.Text(rng.Below(4)));
-  }
-  return FromSession("many small messages", session);
-}
-
-// Payloads of zeros, and frames whose bytes are all zeros: bytes that were captured, however
-// much they look like bytes that were not.
-Scenario Zeros() {
-  Session session{Connection()};
-  session.Response(kOpBinary, std::string(40, '\0'));
-  session.Response(kOpBinary, std::string(9, '\0'), Shape{false, {0, 0, 3, 0}});
-  session.Request(kOpBinary, std::string(40, '\0'));
-  session.Response(kOpBinary, "", Shape{false, {0, 0, 0}});
-  session.Response(kOpText, "after the zeros");
-  return FromSession("zeros", session);
-}
-
-// Payloads that are the bytes of frames.
-Scenario FramesInPayloads() {
-  Session inner{Connection()};
-  inner.Request(kOpText, "inner request");
-  inner.Response(kOpText, "inner response");
-  inner.Response(kOpPing, "inner ping");
-
-  Session session{Connection()};
-  for (const Sent& sent : inner.sent()) {
-    session.Request(kOpBinary, sent.wire);
-    session.Response(kOpBinary, sent.wire, Shape{false, {1, 1}});
-  }
-  return FromSession("frames in payloads", session);
-}
-
-Scenario AroundThePayloadLimit() {
-  Session session{Connection()};
-  Rng rng(13);
-  for (const size_t size : {1023, 1024, 1025, 2000}) {
-    session.Request(kOpBinary, rng.Bytes(size));
-    session.Response(kOpText, rng.Text(size), Shape{false, {500, 500}});
-  }
-  session.Request(kOpText, "after the long ones");
-  return FromSession("around the payload limit", session);
-}
-
-// Frames that are longer than what the parser takes as a whole.
-Scenario LongFrames() {
-  Session session{Connection()};
-  Rng rng(17);
-  session.Request(kOpBinary, rng.Bytes(70000));
-  session.Response(kOpBinary, rng.Bytes(100000), Shape{false, {66000, 10}});
-  session.Request(kOpText, "after the long frames");
-  session.Response(kOpText, "and on the other side");
-  return FromSession("long frames", session);
-}
-
-Scenario Compressed(std::string name, std::string_view params) {
-  Session session{Deflate(params)};
-  Rng rng(19);
-  const std::string text = rng.Text(300);
-  session.Request(kOpText, text, Shape{true, {}});
-  session.Response(kOpText, text, Shape{true, {}});
-  // The same text again: with a window that is kept, it is sent as a reference to the first one.
-  session.Request(kOpText, text, Shape{true, {5, 1}});
-  session.Response(kOpText, text, Shape{true, {1}});
-  session.Request(kOpText, "not compressed in between");
-  session.Response(kOpBinary, "", Shape{true, {}});
-  session.Request(kOpBinary, rng.Bytes(64), Shape{true, {10, 10}});
-  session.Response(kOpText, text + text, Shape{true, {3, 3, 3}});
-  session.Request(kOpPing, "ping");
-  session.Request(kOpText, text.substr(100), Shape{true, {}});
-  return FromSession(std::move(name), session);
-}
-
-Scenario CompressedLong() {
-  Session session{Deflate()};
-  Rng rng(23);
-  session.Request(kOpText, rng.Text(200000), Shape{true, {}});
-  session.Response(kOpBinary, rng.Bytes(70000), Shape{true, {66000}});
-  session.Request(kOpText, rng.Text(5000), Shape{true, {100}});
-  session.Response(kOpText, "the end", Shape{true, {}});
-  return FromSession("compressed and long", session);
-}
-
-const std::vector<Scenario>& Scenarios() {
-  static const std::vector<Scenario>* scenarios = new std::vector<Scenario>{
-      Greetings(),
-      EmptyMessages(),
-      Fragments(),
-      ControlFrames(),
-      ControlFrameInsideAMessage(),
-      LengthsOfEveryForm(),
-      LengthsInMoreBytesThanTheyTake(),
-      ManySmallMessages(),
-      Zeros(),
-      FramesInPayloads(),
-      AroundThePayloadLimit(),
-      LongFrames(),
-      Compressed("compressed", ""),
-      Compressed("compressed, client without takeover", "; client_no_context_takeover"),
-      Compressed("compressed, server without takeover", "; server_no_context_takeover"),
-      Compressed("compressed, neither with takeover",
-                 "; client_no_context_takeover; server_no_context_takeover"),
-      CompressedLong(),
-  };
-  return *scenarios;
-}
 
 // The positions at which the stream of a side is cut: all of them if the stream is short, and
 // else the ones up to a few bytes behind the beginning of each write, and some in between.
@@ -480,20 +219,16 @@ TEST_P(DeliveryOracleTest, WritesThatAreJoinedIntoOneEvent) {
 }
 
 std::string CaseName(const ::testing::TestParamInfo<std::tuple<size_t, bool>>& info) {
-  std::string name = Scenarios()[std::get<0>(info.param)].name;
-  for (char& c : name) {
-    if (!std::isalnum(static_cast<unsigned char>(c))) {
-      c = '_';
-    }
-  }
-  return name + (std::get<1>(info.param) ? "_reconstructed" : "_as_frames");
+  return TestName(Scenarios()[std::get<0>(info.param)]) +
+         (std::get<1>(info.param) ? "_reconstructed" : "_as_frames");
 }
 
 INSTANTIATE_TEST_SUITE_P(Scenarios, DeliveryOracleTest,
-                         ::testing::Combine(::testing::Range<size_t>(0, 17), ::testing::Bool()),
+                         ::testing::Combine(::testing::Range<size_t>(0, kScenarios),
+                                            ::testing::Bool()),
                          CaseName);
 
-TEST(DeliveryOracleScenariosTest, AllScenariosAreRun) { EXPECT_EQ(Scenarios().size(), 17U); }
+TEST(DeliveryOracleScenariosTest, AllScenariosAreRun) { EXPECT_EQ(Scenarios().size(), kScenarios); }
 
 }  // namespace
 

@@ -41,6 +41,14 @@ pl_cc_test(
 )
 
 pl_cc_test(
+    name = "loss_oracle_test",
+    timeout = "long",
+    srcs = ["loss_oracle_test.cc"],
+    shard_count = 8,
+    deps = [":cc_library"],
+)
+
+pl_cc_test(
     name = "header_oracle_test",
     timeout = "moderate",
     srcs = ["header_oracle_test.cc"],

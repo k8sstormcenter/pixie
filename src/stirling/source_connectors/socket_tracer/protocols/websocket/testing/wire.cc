@@ -185,7 +185,12 @@ Sent Endpoint::Message(uint8_t opcode, std::string_view payload, const Shape& sh
       frame.masking_key = rng_.Bytes(kMaskingKeySize);
     }
     frame.payload = std::string(rest.substr(0, size));
+    FrameSpan span;
+    span.begin = sent.wire.size();
     sent.wire.append(Encode(frame));
+    span.end = sent.wire.size();
+    span.payload = span.end - size;
+    sent.frame_spans.push_back(span);
     ++sent.frames;
     rest.remove_prefix(size);
   }

@@ -115,6 +115,14 @@ struct Shape {
   std::vector<size_t> frame_sizes;
 };
 
+// Where a frame is in the bytes of its message: where its header begins, where its payload
+// begins, and where it ends.
+struct FrameSpan {
+  size_t begin = 0;
+  size_t payload = 0;
+  size_t end = 0;
+};
+
 // A message as it was sent.
 struct Sent {
   message_type_t type = message_type_t::kRequest;
@@ -122,9 +130,10 @@ struct Sent {
   // What the application sent.
   std::string payload;
   bool compressed = false;
-  // The frames of the message, and how many they are.
+  // The frames of the message, how many they are, and where they are.
   std::string wire;
   size_t frames = 0;
+  std::vector<FrameSpan> frame_spans;
   // The size of the payloads of the frames together.
   size_t wire_payload_size = 0;
   // When the message was written.

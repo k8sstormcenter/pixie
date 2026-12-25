@@ -45,6 +45,17 @@ namespace http {
 RecordsWithErrorCount<Record> ProcessMessages(std::deque<Message>* req_messages,
                                               std::deque<Message>* resp_messages);
 
+/**
+ * Notes in the state if the last request for an upgrade to the WebSocket protocol was refused.
+ * The parser cannot tell: a response can also be the one to a request before that.
+ *
+ * @param records: the requests that got a response, with that response.
+ * @param req_messages: the requests that have no response yet.
+ * @param state: the state of the connection.
+ */
+void HandleRefusedUpgrade(const std::vector<Record>& records,
+                          const std::deque<Message>& req_messages, State* state);
+
 void PreProcessRespMessage(Message* message);
 void PreProcessReqMessage(Message* message);
 
@@ -53,9 +64,14 @@ void PreProcessReqMessage(Message* message);
 template <>
 inline RecordsWithErrorCount<http::Record> StitchFrames(std::deque<http::Message>* req_messages,
                                                         std::deque<http::Message>* resp_messages,
-                                                        http::StateWrapper* /* state */) {
+                                                        http::StateWrapper* state) {
   // NOTE: This cannot handle HTTP pipelining if there is any missing message.
-  return StitchMessagesWithTimestampOrder<http::Record>(req_messages, resp_messages);
+  RecordsWithErrorCount<http::Record> result =
+      StitchMessagesWithTimestampOrder<http::Record>(req_messages, resp_messages);
+  if (state != nullptr) {
+    http::HandleRefusedUpgrade(result.records, *req_messages, &state->global);
+  }
+  return result;
 }
 
 }  // namespace protocols

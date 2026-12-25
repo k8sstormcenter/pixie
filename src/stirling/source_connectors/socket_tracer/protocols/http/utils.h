@@ -66,6 +66,12 @@ std::string HTTPUrlDecode(std::string_view input);
  */
 bool IsJSONContent(const Message& message);
 
+/**
+ * Whether the headers of a request ask for an upgrade to the WebSocket protocol, or the ones of a
+ * response with status 101 accept it.
+ */
+bool IsWebSocketUpgrade(const HeadersMap& headers);
+
 }  // namespace http
 }  // namespace protocols
 }  // namespace stirling

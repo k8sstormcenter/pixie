@@ -328,6 +328,112 @@ TEST_P(RandomConnectionTest, IsFollowedInAnyDelivery) {
   }
 }
 
+// The events of requests and their responses that have nothing to do with WebSocket messages: for
+// pages, with and without bodies, and for upgrades that the server refuses.
+std::vector<Chunk> RandomHTTPExchanges(size_t count, Rng* rng) {
+  std::vector<Chunk> chunks;
+  const auto add = [&](message_type_t type, std::string bytes) {
+    Chunk chunk;
+    chunk.type = type;
+    chunk.timestamp_ns = chunks.size() + 1;
+    chunk.pos = StreamSize(chunks, type);
+    chunk.bytes = std::move(bytes);
+    chunks.push_back(std::move(chunk));
+  };
+  for (size_t i = 0; i < count; ++i) {
+    // A body can hold what looks like frames, or like another request.
+    std::string body(rng->Below(3), '\x81');
+    if (rng->OneIn(2)) {
+      body += "GET /in/a/body HTTP/1.1\r\n\r\n";
+    }
+    body.append(rng->Below(2000), 'b');
+    const std::string with_body = absl::StrCat("Content-Length: ", body.size(), "\r\n\r\n", body);
+    const std::string page = absl::StrCat("/page/", i, " HTTP/1.1\r\nHost: example.com\r\n");
+    switch (rng->Below(5)) {
+      case 0:
+        add(message_type_t::kRequest, absl::StrCat("GET ", page, "\r\n"));
+        add(message_type_t::kResponse, absl::StrCat("HTTP/1.1 200 OK\r\n", with_body));
+        break;
+      case 1:
+        add(message_type_t::kRequest, absl::StrCat("POST ", page, with_body));
+        add(message_type_t::kResponse, "HTTP/1.1 204 No Content\r\n\r\n");
+        break;
+      case 2:
+        add(message_type_t::kRequest, absl::StrCat("PUT ", page, with_body));
+        add(message_type_t::kResponse,
+            "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nyes\r\n0\r\n\r\n");
+        break;
+      default: {
+        // With a path and a subprotocol that are not the ones of the connection.
+        Connection refused;
+        refused.path = absl::StrCat("/refused/", i);
+        refused.subprotocol = "v5.channel.k8s.io";
+        refused.extensions = "permessage-deflate";
+        add(message_type_t::kRequest, UpgradeRequest(refused));
+        const std::string_view status = rng->Pick(std::vector<std::string_view>{
+            "400 Bad Request", "401 Unauthorized", "426 Upgrade Required", "200 OK"});
+        add(message_type_t::kResponse,
+            absl::StrCat("HTTP/1.1 ", status,
+                         "\r\nUpgrade: websocket\r\nSec-WebSocket-Protocol: chat\r\n", with_body));
+        break;
+      }
+    }
+  }
+  return chunks;
+}
+
+TEST_P(RandomConnectionTest, IsFollowedWhateverItWasUsedForBefore) {
+  constexpr uint64_t kSessions = 300;
+  for (uint64_t i = 0; i < kSessions; ++i) {
+    const uint64_t seed = Seed(i, kSessions);
+    Rng rng(seed);
+    const Scenario scenario = RandomScenario(seed);
+    const size_t exchanges = rng.Between(1, 6);
+    const std::vector<Chunk> before = RandomHTTPExchanges(exchanges, &rng);
+    std::vector<Chunk> chunks = before;
+    for (Chunk chunk : WithHandshake(scenario.conn, WholeWrites(scenario.writes))) {
+      chunk.pos += StreamSize(before, chunk.type);
+      chunk.timestamp_ns += before.size();
+      chunks.push_back(std::move(chunk));
+    }
+    if (rng.OneIn(2)) {
+      chunks = CutAtRandom(chunks, rng.Between(1, 3000), &rng);
+    }
+
+    TrackedConnection connection(role());
+    const std::vector<Record> records = connection.Run(chunks, rng.Between(1, 8), &rng);
+    ASSERT_EQ(connection.http_records(), exchanges + 1) << "seed " << seed;
+    ASSERT_TRUE(connection.upgraded()) << "seed " << seed;
+    ASSERT_FALSE(connection.disabled()) << "seed " << seed;
+    ASSERT_EQ(connection.invalid_frames(), 0) << "seed " << seed;
+    ASSERT_TRUE(
+        SameRecords(WithoutTimestamps(records),
+                    WithoutTimestamps(FrameRecords(scenario.messages, scenario.conn, limits_))))
+        << "seed " << seed;
+  }
+}
+
+TEST_P(RandomConnectionTest, StaysAnHTTPConnectionIfEveryUpgradeIsRefused) {
+  constexpr uint64_t kSessions = 300;
+  for (uint64_t i = 0; i < kSessions; ++i) {
+    const uint64_t seed = Seed(i, kSessions);
+    Rng rng(seed);
+    const size_t exchanges = rng.Between(1, 12);
+    std::vector<Chunk> chunks = RandomHTTPExchanges(exchanges, &rng);
+    if (rng.OneIn(2)) {
+      chunks = CutAtRandom(chunks, rng.Between(1, 3000), &rng);
+    }
+
+    TrackedConnection connection(role());
+    ASSERT_THAT(connection.Run(chunks, rng.Between(1, 8), &rng), ::testing::IsEmpty())
+        << "seed " << seed;
+    ASSERT_EQ(connection.http_records(), exchanges) << "seed " << seed;
+    ASSERT_FALSE(connection.upgraded()) << "seed " << seed;
+    ASSERT_FALSE(connection.disabled()) << "seed " << seed;
+    ASSERT_EQ(connection.invalid_frames(), 0) << "seed " << seed;
+  }
+}
+
 TEST_P(RandomConnectionTest, OutlivesTheLossOfBytes) {
   constexpr uint64_t kSessions = 400;
   for (uint64_t i = 0; i < kSessions; ++i) {

@@ -20,6 +20,8 @@
 
 #include <utility>
 
+#include <absl/strings/match.h>
+
 namespace px {
 namespace stirling {
 namespace protocols {
@@ -122,6 +124,12 @@ bool IsJSONContent(const Message& message) {
     return true;
   }
   return false;
+}
+
+bool IsWebSocketUpgrade(const HeadersMap& headers) {
+  const auto upgrade_iter = headers.find(kUpgrade);
+  return upgrade_iter != headers.end() &&
+         absl::EqualsIgnoreCase(upgrade_iter->second, kWebSocketUpgrade);
 }
 
 }  // namespace http

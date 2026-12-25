@@ -240,8 +240,10 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     uncaptured_.pop_front();
   }
 
-  // has_new_events_ should be false for the next transfer cycle.
-  has_new_events_ = false;
+  // has_new_events_ should be false for the next transfer cycle, except for what waits for an
+  // upgrade: it is for this protocol after all if the upgrade is refused.
+  using protocols::AwaitsUpgrade;
+  has_new_events_ = !data_buffer_.empty() && AwaitsUpgrade(type, state);
 }
 
 // PROTOCOL_LIST: Requires update on new protocols.

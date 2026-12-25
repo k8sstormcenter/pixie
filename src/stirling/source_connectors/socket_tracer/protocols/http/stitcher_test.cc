@@ -105,6 +105,73 @@ TEST(PreProcessRespRecordTest, ZeroSizedBodyNotRewritten) {
   EXPECT_THAT(message.body, StrEq("-"));
 }
 
+// The request for an upgrade stays open until a response to that very request refuses it.
+TEST(StitchFramesTest, UpgradeIsRefusedByTheResponseToItsRequestOnly) {
+  const auto request = [](uint64_t timestamp_ns, bool upgrade) {
+    Message message;
+    message.type = message_type_t::kRequest;
+    message.timestamp_ns = timestamp_ns;
+    if (upgrade) {
+      message.headers = {{"Upgrade", "websocket"}};
+    }
+    return message;
+  };
+  const auto response = [](uint64_t timestamp_ns, int status) {
+    Message message;
+    message.type = message_type_t::kResponse;
+    message.timestamp_ns = timestamp_ns;
+    message.resp_status = status;
+    // A response can name the protocols that a client could ask for.
+    message.headers = {{"Upgrade", "websocket"}};
+    return message;
+  };
+
+  const struct {
+    std::string_view name;
+    std::deque<Message> requests;
+    std::deque<Message> responses;
+    bool open;
+  } kCases[] = {
+      {"no response yet", {request(1, true)}, {}, true},
+      {"refused", {request(1, true)}, {response(2, 400)}, false},
+      {"refused with the first final status", {request(1, true)}, {response(2, 200)}, false},
+      {"a response that is not final", {request(1, true)}, {response(2, 100)}, true},
+      {"accepted", {request(1, true)}, {response(2, 101)}, true},
+      {"a response from before the request", {request(2, true)}, {response(1, 200)}, true},
+      {"the response to the request before",
+       {request(1, false), request(3, true)},
+       {response(2, 200)},
+       true},
+      {"the responses to both requests",
+       {request(1, false), request(3, true)},
+       {response(2, 200), response(4, 426)},
+       false},
+      {"refused, and asked for again",
+       {request(1, true), request(3, true)},
+       {response(2, 401)},
+       true},
+      {"refused two times",
+       {request(1, true), request(3, true)},
+       {response(2, 401), response(4, 401)},
+       false},
+      {"refused, and another request after that",
+       {request(1, true), request(3, false)},
+       {response(2, 401)},
+       false},
+  };
+  for (const auto& c : kCases) {
+    SCOPED_TRACE(c.name);
+    std::deque<Message> requests = c.requests;
+    std::deque<Message> responses = c.responses;
+    StateWrapper state;
+    state.global.websocket_upgrade_requested = true;
+
+    StitchFrames<Record, Message, StateWrapper>(&requests, &responses, &state);
+
+    EXPECT_EQ(state.global.websocket_upgrade_requested, c.open);
+  }
+}
+
 }  // namespace http
 }  // namespace protocols
 }  // namespace stirling

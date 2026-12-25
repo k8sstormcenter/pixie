@@ -26,6 +26,7 @@
 
 #include <absl/container/flat_hash_map.h>
 #include <absl/strings/str_cat.h>
+#include <absl/strings/str_replace.h>
 #include <absl/strings/substitute.h>
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/test_utils.h"
@@ -42,6 +43,7 @@ using ::testing::IsEmpty;
 using ::testing::Key;
 using ::testing::Not;
 using ::testing::Pair;
+using ::testing::SizeIs;
 
 //=============================================================================
 // Test Utilities
@@ -459,6 +461,81 @@ TEST_F(HTTPParserTest, WebSocketUpgradeWhateverFollowsTheResponse) {
       }
     }
   }
+}
+
+constexpr std::string_view kUpgradeRequest =
+    "GET /first HTTP/1.1\r\n"
+    "Connection: Upgrade\r\n"
+    "Upgrade: websocket\r\n"
+    "\r\n";
+
+// The bytes that a client sends after its request for an upgrade are left for the next protocol,
+// whichever frame they are the first bytes of (RFC 6455, section 5.2).
+TEST_F(HTTPParserTest, FramesBehindTheRequestForAnUpgradeAreLeft) {
+  constexpr int kFinBit = 0x80;
+  constexpr int kRsv1Bit = 0x40;
+  constexpr int kFirstControlOpcode = 0x8;
+  for (const int opcode : {0x0, 0x1, 0x2, 0x8, 0x9, 0xa}) {
+    for (const int bits : {0, kFinBit, kRsv1Bit, kFinBit | kRsv1Bit}) {
+      if (opcode >= kFirstControlOpcode && bits != kFinBit) {
+        continue;
+      }
+      for (int second_byte = 0; second_byte <= 0xff; ++second_byte) {
+        std::string frame = {static_cast<char>(bits | opcode), static_cast<char>(second_byte)};
+        // Bytes that end what could be a request.
+        frame += " / HTTP/1.1\r\n\r\n";
+        StateWrapper state{};
+        absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+
+        const ParseResult<stream_id_t> result =
+            ParseFramesLoop(message_type_t::kRequest, absl::StrCat(kUpgradeRequest, frame),
+                            &parsed_messages, &state);
+
+        ASSERT_EQ(result.state, ParseState::kNeedsMoreData) << bits << " " << second_byte;
+        ASSERT_EQ(result.end_position, kUpgradeRequest.size()) << bits << " " << second_byte;
+        ASSERT_EQ(result.invalid_frames, 0) << bits << " " << second_byte;
+        ASSERT_THAT(parsed_messages[0], SizeIs(1)) << bits << " " << second_byte;
+        ASSERT_TRUE(state.global.websocket_upgrade_requested) << bits << " " << second_byte;
+      }
+    }
+  }
+}
+
+// A client whose request for an upgrade was refused goes on with HTTP.
+TEST_F(HTTPParserTest, RequestsBehindTheRequestForAnUpgradeAreParsed) {
+  for (std::string_view method :
+       {"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"}) {
+    SCOPED_TRACE(method);
+    const std::string request = absl::StrCat(method, " /second HTTP/1.1\r\nHost: a\r\n\r\n");
+    // With as much of the request as has arrived.
+    for (size_t size = 1; size <= request.size(); ++size) {
+      StateWrapper state{};
+      absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+
+      const ParseResult<stream_id_t> result = ParseFramesLoop(
+          message_type_t::kRequest, absl::StrCat(kUpgradeRequest, request.substr(0, size)),
+          &parsed_messages, &state);
+
+      const bool whole = size == request.size();
+      ASSERT_EQ(result.state, whole ? ParseState::kSuccess : ParseState::kNeedsMoreData) << size;
+      ASSERT_EQ(result.end_position, kUpgradeRequest.size() + (whole ? size : 0)) << size;
+      ASSERT_THAT(parsed_messages[0], SizeIs(whole ? 2 : 1)) << size;
+      ASSERT_EQ(state.global.websocket_upgrade_requested, !whole) << size;
+    }
+  }
+}
+
+TEST_F(HTTPParserTest, PathOfTheLastRequestForAnUpgradeIsKept) {
+  const std::string second = absl::StrReplaceAll(kUpgradeRequest, {{"/first", "/second"}});
+  StateWrapper state{};
+  absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+
+  ParseFramesLoop(message_type_t::kRequest, absl::StrCat(kUpgradeRequest, second, "\x81\x80"),
+                  &parsed_messages, &state);
+
+  EXPECT_THAT(parsed_messages[0], SizeIs(2));
+  EXPECT_TRUE(state.global.websocket_upgrade_requested);
+  EXPECT_EQ(state.global.websocket_path, "/second");
 }
 
 TEST_F(HTTPParserTest, SwitchToAnotherProtocolIsNotAWebSocketUpgrade) {

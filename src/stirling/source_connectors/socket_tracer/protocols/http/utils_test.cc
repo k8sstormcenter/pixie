@@ -99,6 +99,18 @@ TEST(HTTPUrlDecode, DecodeTruncatedInput) {
   EXPECT_EQ(HTTPUrlDecode(truncated_second_digit), truncated_second_digit);
 }
 
+TEST(IsWebSocketUpgradeTest, LooksAtTheUpgradeHeaderOnly) {
+  EXPECT_TRUE(IsWebSocketUpgrade({{"Upgrade", "websocket"}}));
+  EXPECT_TRUE(IsWebSocketUpgrade({{"upgrade", "WebSocket"}, {"Connection", "Upgrade"}}));
+
+  EXPECT_FALSE(IsWebSocketUpgrade({}));
+  EXPECT_FALSE(IsWebSocketUpgrade({{"Upgrade", ""}}));
+  EXPECT_FALSE(IsWebSocketUpgrade({{"Upgrade", "h2c"}}));
+  EXPECT_FALSE(IsWebSocketUpgrade({{"Upgrade", "websockets"}}));
+  EXPECT_FALSE(IsWebSocketUpgrade({{"Upgrade-Insecure-Requests", "1"}}));
+  EXPECT_FALSE(IsWebSocketUpgrade({{"X-Upgrade", "websocket"}, {"Connection", "websocket"}}));
+}
+
 }  // namespace http
 }  // namespace protocols
 }  // namespace stirling

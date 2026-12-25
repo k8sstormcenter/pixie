@@ -501,6 +501,58 @@ TEST_F(ConnTrackerTest, TrackerGoesOnWithHTTPAfterARejectedUpgrade) {
   EXPECT_EQ(records[2].req.req_path, "/third");
 }
 
+// What the client sent behind lost bytes is parsed as soon as the upgrade was refused, also if
+// nothing more arrives of the client.
+TEST_F(ConnTrackerTest, TrackerLooksAtRequestsAgainAfterARejectedUpgrade) {
+  constexpr std::string_view kRequest = "GET /kept HTTP/1.1\r\nHost: example.com\r\n\r\n";
+  constexpr std::string_view kRejection = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+  constexpr std::string_view kOK = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+  ConnTracker tracker;
+  tracker.InitProtocolState<http::StateWrapper>();
+  tracker.AddControlEvent(event_gen_.InitConn());
+  tracker.AddDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPUpgradeReq));
+  tracker.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kRejection));
+  event_gen_.InitSendEvent<kProtocolHTTP>(kRequest);  // Lost.
+  tracker.AddDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kRequest));
+  std::vector<http::Record> records = tracker.ProcessToRecords<http::ProtocolTraits>();
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].resp.resp_status, 400);
+
+  tracker.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kOK));
+  records = tracker.ProcessToRecords<http::ProtocolTraits>();
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].req.req_path, "/kept");
+  EXPECT_EQ(records[0].resp.resp_status, 200);
+}
+
+// The response to an earlier request says nothing about the upgrade that the client asked for
+// after it: the first frames can arrive in the same iteration as the response that accepts it.
+TEST_F(ConnTrackerTest, TrackerWebSocketUpgradeOnAConnectionThatWasUsedBefore) {
+  constexpr std::string_view kRequest = "GET /page HTTP/1.1\r\nHost: example.com\r\n\r\n";
+  constexpr std::string_view kOK = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+  constexpr std::string_view kClientText = "\x81\x02hi";
+
+  ConnTracker tracker;
+  tracker.InitProtocolState<http::StateWrapper>();
+  tracker.AddControlEvent(event_gen_.InitConn());
+  tracker.AddDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kRequest));
+  tracker.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kOK));
+  tracker.AddDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPUpgradeReq));
+  EXPECT_THAT(tracker.ProcessToRecords<http::ProtocolTraits>(), SizeIs(1));
+  EXPECT_FALSE(tracker.MaybeUpgradeToWebSocket());
+
+  tracker.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kHTTPUpgradeResp));
+  tracker.AddDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kClientText));
+  EXPECT_THAT(tracker.ProcessToRecords<http::ProtocolTraits>(), SizeIs(1));
+  ASSERT_TRUE(tracker.MaybeUpgradeToWebSocket());
+
+  const std::vector<websocket::Record> records =
+      tracker.ProcessToRecords<websocket::ProtocolTraits>();
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].msg.payload, "hi");
+}
+
 TEST_F(ConnTrackerTest, TrackerWebSocketUpgradeKeepsSubprotocol) {
   constexpr std::string_view kExecReq =
       "GET /exec/ns/pod/ctr?command=hostname&output=1 HTTP/1.1\r\n"

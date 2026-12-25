@@ -94,6 +94,8 @@ class SpdyReader {
   bool ReadHeaders(std::string_view block, std::map<std::string, std::string>* headers);
 
   bool synced_ = true;
+  // Whether the next frame is the first one after lost bytes.
+  bool after_loss_ = false;
   // The bytes of the header of the next frame that arrived.
   std::string header_;
 

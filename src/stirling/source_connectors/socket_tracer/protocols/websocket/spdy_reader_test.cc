@@ -290,6 +290,87 @@ TEST_F(SpdyReaderTest, LostBytesAfterAPartOfAHeaderLoseTheFrames) {
   EXPECT_FALSE(reader_.synced());
 }
 
+TEST_F(SpdyReaderTest, FirstFrameAfterLostFramesHasALengthThatItsTypeAllows) {
+  struct Case {
+    uint16_t type;
+    size_t size;
+    bool is_frame;
+  };
+  constexpr size_t kMaxSize = 64 * 1024;
+  const Case cases[] = {
+      // SYN_STREAM, SYN_REPLY and HEADERS.
+      {1, 9, false},
+      {1, 10, true},
+      {1, kMaxSize, true},
+      {1, kMaxSize + 1, false},
+      {2, 3, false},
+      {2, 4, true},
+      {2, kMaxSize + 1, false},
+      {8, 4, true},
+      {8, kMaxSize + 1, false},
+      // RST_STREAM.
+      {3, 7, false},
+      {3, 8, true},
+      {3, 9, false},
+      // SETTINGS: a number, and an id and a value for each setting.
+      {4, 4, true},
+      {4, 8, false},
+      {4, 12, true},
+      {4, 4 + 8 * 8191, true},
+      {4, 4 + 8 * 8192, false},
+      // PING.
+      {6, 3, false},
+      {6, 4, true},
+      {6, 8, false},
+      // GOAWAY and WINDOW_UPDATE.
+      {7, 4, false},
+      {7, 8, true},
+      {7, 12, false},
+      {9, 4, false},
+      {9, 8, true},
+      {9, 12, false},
+      // There are no frames of these types.
+      {0, 8, false},
+      {5, 8, false},
+      {10, 8, false},
+  };
+  for (const Case& c : cases) {
+    const std::string frame = SpdyControlFrame(c.type, 0, std::string(c.size, '\0'));
+    // The header can come in pieces.
+    for (const size_t cut : {size_t{2}, size_t{4}, size_t{8}}) {
+      SpdyReader reader;
+      reader.LoseTrack();
+      reader.Read(std::string_view(frame).substr(0, cut), [](const SpdyEvent&) {});
+      reader.Read(std::string_view(frame).substr(cut), [](const SpdyEvent&) {});
+      EXPECT_EQ(reader.synced(), c.is_frame)
+          << "type " << c.type << ", " << c.size << " bytes, cut at " << cut;
+    }
+  }
+}
+
+TEST_F(SpdyReaderTest, LengthOfALaterFrameIsNotAskedForMoreThanItsTypeNeeds) {
+  reader_.LoseTrack();
+  constexpr uint16_t kRstStream = 3;
+  Read(SpdyPing(1) + SpdyControlFrame(kRstStream, 0, std::string(12, '\0')) +
+       SpdyDataFrame(3, "a"));
+
+  EXPECT_TRUE(reader_.synced());
+  ASSERT_EQ(found_.size(), 2U);
+  EXPECT_EQ(found_[1].data, "a");
+}
+
+TEST_F(SpdyReaderTest, BytesThatAreNoFrameAfterALossDoNotHideTheNextOne) {
+  reader_.LoseTrack();
+  // The payload of a data frame that begins like a control frame.
+  Read(std::string("\x80\x03\x00\x06\x00\x00\x10\x00", 8));
+  EXPECT_FALSE(reader_.synced());
+
+  Read(SpdyPing(1) + SpdyDataFrame(3, "a"));
+  EXPECT_TRUE(reader_.synced());
+  ASSERT_EQ(found_.size(), 1U);
+  EXPECT_EQ(found_[0].data, "a");
+}
+
 TEST_F(SpdyReaderTest, HeadersAfterLostFramesAreNotRead) {
   Read(SpdySynStream(1, kErrorStreamHeaders));
   reader_.LoseTrack();

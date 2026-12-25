@@ -94,6 +94,25 @@ std::optional<size_t> MinControlFrameSize(uint16_t type) {
   }
 }
 
+// Whether bytes that read as the header of a control frame are taken for one where nothing else
+// says that a frame begins. The payload of a data frame can begin with the same bytes, but it
+// seldom goes on with a length that the type allows (sections 2.6.3 to 2.6.8).
+bool ShowsControlFrame(uint16_t type, size_t size) {
+  constexpr size_t kSettingSize = 8;
+  switch (type) {
+    case kPing:
+      return size == 4;
+    case kRstStream:
+    case kGoAway:
+    case kWindowUpdate:
+      return size == 8;
+    case kSettings:
+      return size <= kMaxControlFrameSize && size % kSettingSize == sizeof(uint32_t);
+    default:
+      return size <= kMaxControlFrameSize;
+  }
+}
+
 // The word of 32 bits that the given bytes begin with. The numbers of a frame are sent with their
 // most significant byte first (section 2.2).
 uint32_t Word(std::string_view bytes) {
@@ -119,6 +138,7 @@ void SpdyReader::Read(std::string_view bytes, const Callback& callback) {
       return;
     }
     synced_ = true;
+    after_loss_ = true;
   }
 
   while (synced_ && !bytes.empty()) {
@@ -165,6 +185,7 @@ void SpdyReader::StartFrame(const Callback& callback) {
   flags_ = static_cast<uint8_t>(second_word >> kFlagsShift);
   left_ = second_word & kLengthBits;
   control_ = first_word & kControlBit;
+  const bool after_loss = std::exchange(after_loss_, false);
 
   if (!control_) {
     stream_id_ = first_word & kStreamIdBits;
@@ -178,7 +199,7 @@ void SpdyReader::StartFrame(const Callback& callback) {
   type_ = static_cast<uint16_t>(first_word & kTypeBits);
   const std::optional<size_t> min_size = MinControlFrameSize(type_);
   if (((first_word >> kVersionShift) & kVersionBits) != kVersion || !min_size.has_value() ||
-      left_ < min_size.value()) {
+      left_ < min_size.value() || (after_loss && !ShowsControlFrame(type_, left_))) {
     LoseTrack();
     return;
   }

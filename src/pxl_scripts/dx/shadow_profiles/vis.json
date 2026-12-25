@@ -11,6 +11,18 @@
       "type": "PX_STRING",
       "description": "ClickHouse DSN. user@host:9440/db logs in over TLS with the client certificate of the vizier.",
       "defaultValue": "forensic_analyst@clickhouse-forensic-soc-db.clickhouse.svc.cluster.local:9440/forensic_db"
+    },
+    {
+      "name": "namespace",
+      "type": "PX_STRING",
+      "description": "Exact namespace for the single-profile detail panel. Empty returns no rows.",
+      "defaultValue": ""
+    },
+    {
+      "name": "name",
+      "type": "PX_STRING",
+      "description": "Exact profile name for the single-profile detail panel. Empty returns no rows.",
+      "defaultValue": ""
     }
   ],
   "globalFuncs": [
@@ -36,11 +48,35 @@
         "name": "user_profiles",
         "args": []
       }
+    },
+    {
+      "outputName": "g_profile_detail",
+      "func": {
+        "name": "profile_detail",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "name",
+            "variable": "name"
+          }
+        ]
+      }
     }
   ],
   "widgets": [
     {
-      "name": "Shadow profiles (current set \u2014 the time picker does not filter this panel)",
+      "name": "Shadow profiles (counts; click a name for full text)",
       "position": {
         "x": 0,
         "y": 0,
@@ -53,10 +89,23 @@
       }
     },
     {
-      "name": "User SBoB profiles (Kelvin Arrow)",
+      "name": "Selected profile full text (click a name above)",
       "position": {
         "x": 0,
         "y": 4,
+        "w": 12,
+        "h": 4
+      },
+      "globalFuncOutputName": "g_profile_detail",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      }
+    },
+    {
+      "name": "User SBoB profiles (Kelvin Arrow)",
+      "position": {
+        "x": 0,
+        "y": 8,
         "w": 12,
         "h": 4
       },

@@ -48,7 +48,8 @@ class AlwaysContiguousDataStreamBufferImpl : public DataStreamBufferImpl {
 
   bool HasOpenGap() const override {
     return !Mutant(12) &&
-           (Mutant(13) || (Mutant(14) ? gap_position_ <= position_ : gap_position_ < position_));
+           (Mutant(13) || (Mutant(14) ? gap_position_ <= position_ : gap_position_ < position_)) &&
+           (Mutant(26) || allow_before_gap_size_ > 0);
   }
 
   void CloseGap() override { gap_position_ = position_; }

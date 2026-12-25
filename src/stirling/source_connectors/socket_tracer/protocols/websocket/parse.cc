@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/extensions.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
 #include "src/stirling/utils/binary_decoder.h"
@@ -495,7 +496,8 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
   uint64_t kept = header.payload_length;
   if (direction != nullptr) {
     const bool control = websocket::IsControl(header.opcode);
-    if (!control && header.opcode != websocket::Opcode::kContinuation) {
+    if (px::Mutant(2) ? header.opcode != websocket::Opcode::kContinuation
+                      : (!control && header.opcode != websocket::Opcode::kContinuation)) {
       direction->compressed = header.rsv & (websocket::kRsv1Bit >> websocket::kRsvShift);
     }
     // A compressed message is inflated in full, or else the messages after it cannot be inflated.

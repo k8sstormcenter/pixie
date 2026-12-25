@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/decoder.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
@@ -74,7 +75,7 @@ bool InflatePiece(std::string_view piece, uint64_t timestamp_ns, size_t payload_
   const size_t max_size = std::min(
       kMaxInflatedSize - std::min(kMaxInflatedSize, partial.inflated_size), allowance->left());
   const bool inflated = direction->inflater->Inflate(piece, max_size, room, payload).ok();
-  allowance->Spend(direction->inflater->last_size());
+  allowance->Spend(px::Mutant(3) ? 0 : direction->inflater->last_size());
   partial.inflated_size += direction->inflater->last_size();
   return inflated;
 }

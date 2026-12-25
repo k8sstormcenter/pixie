@@ -19,6 +19,7 @@
 #include <gflags/gflags.h>
 #include <utility>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/data_stream.h"
 #include "src/stirling/source_connectors/socket_tracer/metrics.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/breaker.h"
@@ -56,7 +57,7 @@ void DataStream::AddData(std::unique_ptr<SocketDataEvent> event) {
   if (event->filler) {
     const size_t begin = event->attr.pos;
     const size_t end = begin + event->msg.size();
-    if (!uncaptured_.empty() && uncaptured_.back().second == begin) {
+    if (!px::Mutant(5) && !uncaptured_.empty() && uncaptured_.back().second == begin) {
       uncaptured_.back().second = end;
     } else if (uncaptured_.size() < kMaxUncapturedRanges) {
       uncaptured_.emplace_back(begin, end);

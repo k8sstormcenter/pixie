@@ -36,6 +36,7 @@ using testing::kErrorStreamHeaders;
 using testing::kReplyHeaders;
 using testing::kSecondReplyHeaders;
 using testing::kSpdyFlagFin;
+using testing::SpdyControlFrame;
 using testing::SpdyDataFrame;
 using testing::SpdyPing;
 using testing::SpdyRstStream;

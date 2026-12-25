@@ -45,6 +45,7 @@ using testing::SpdyPing;
 using testing::SpdyRstStream;
 using testing::SpdySynReply;
 using testing::SpdySynStream;
+using testing::SpdyWord;
 
 namespace {
 

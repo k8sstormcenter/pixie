@@ -2003,24 +2003,24 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   const size_t body_limit = FLAGS_stirling_websocket_reconstruct_messages
                                 ? FLAGS_websocket_reconstruction_limit_bytes
                                 : FLAGS_max_body_bytes;
-  auto printable = [body_limit](std::string_view data) {
-    return protocols::websocket::Printable(data.substr(0, body_limit));
-  };
   // The messages of a call are of the same kind.
-  const bool frame = record.kind == protocols::websocket::RecordKind::kFrame;
-  const bool call = record.kind == protocols::websocket::RecordKind::kCall;
-  const bool text = (frame || call) && msg.opcode == protocols::websocket::Opcode::kText;
-  if (text) {
-    r.Append<r.ColIndex("payload")>(RedactedBody(msg.payload, body_limit), kNoTruncation);
-  } else {
-    r.Append<r.ColIndex("payload")>(printable(msg.payload), body_limit);
-  }
+  const bool message = record.kind == protocols::websocket::RecordKind::kFrame ||
+                       record.kind == protocols::websocket::RecordKind::kCall;
+  const bool text = message && msg.opcode == protocols::websocket::Opcode::kText;
+  // A binary message that was reconstructed can be text that an application compressed, or JSON.
+  const bool redacted = message && FLAGS_stirling_websocket_reconstruct_messages;
+  auto shown = [&](std::string_view data) {
+    if (text) {
+      return RedactedBody(data, body_limit);
+    }
+    data = data.substr(0, body_limit);
+    return protocols::websocket::Printable(redacted ? protocols::http::RedactCredentialBody(data)
+                                                    : std::string(data));
+  };
+  const size_t shown_limit = text ? kNoTruncation : body_limit;
+  r.Append<r.ColIndex("payload")>(shown(msg.payload), shown_limit);
   r.Append<r.ColIndex("payload_size")>(msg.payload_size);
-  if (text && call) {
-    r.Append<r.ColIndex("output")>(RedactedBody(record.output, body_limit), kNoTruncation);
-  } else {
-    r.Append<r.ColIndex("output")>(printable(record.output), body_limit);
-  }
+  r.Append<r.ColIndex("output")>(shown(record.output), shown_limit);
   r.Append<r.ColIndex("output_size")>(record.output_size);
   r.Append<r.ColIndex("req_path")>(protocols::http::RedactCredentialPath(record.req_path));
 #ifndef NDEBUG

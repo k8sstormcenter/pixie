@@ -19,10 +19,16 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/spdy_decoder.h"
 
 #include <algorithm>
+#include <map>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include <absl/strings/str_join.h>
+#include <absl/strings/str_split.h>
 
+#include "src/stirling/source_connectors/socket_tracer/protocols/http/credentials.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
 
 namespace px {
@@ -46,8 +52,19 @@ Record FrameRecord(Message msg) {
   return record;
 }
 
-// The headers of a stream, one in a line.
-std::string HeaderLines(const std::map<std::string, std::string>& headers) {
+// The headers of a stream, one in a line, with the credentials in them redacted.
+std::string HeaderLines(std::map<std::string, std::string> headers) {
+  // A header can have more than one value, with a zero between them (section 2.6.10).
+  constexpr std::string_view kBetweenValues("\0", 1);
+  for (auto& [name, value] : headers) {
+    std::vector<std::string> values = absl::StrSplit(value, kBetweenValues);
+    for (std::string& v : values) {
+      if (auto redacted = http::RedactCredentialHeader(name, v); redacted.has_value()) {
+        v = std::move(redacted.value());
+      }
+    }
+    value = absl::StrJoin(values, kBetweenValues);
+  }
   return absl::StrJoin(headers, "\n", absl::PairFormatter(": "));
 }
 

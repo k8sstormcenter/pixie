@@ -19,11 +19,15 @@
 #include "src/stirling/source_connectors/socket_tracer/socket_trace_connector.h"
 
 #include <memory>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include <absl/functional/bind_front.h>
 #include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
+#include <absl/strings/substitute.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -36,6 +40,10 @@
 #include "src/stirling/core/connector_context.h"
 #include "src/stirling/core/data_tables.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/cql/test_utils.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/testing/packer.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/testing/spdy_writer.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/testing/wire.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/event_generator.h"
 #include "src/stirling/source_connectors/socket_tracer/testing/socket_trace_connector_friend.h"
 #include "src/stirling/testing/common.h"
@@ -45,6 +53,7 @@ namespace px {
 namespace stirling {
 
 namespace http = protocols::http;
+namespace ws = protocols::websocket::testing;
 
 using ::testing::AllOf;
 using ::testing::ElementsAre;
@@ -774,6 +783,203 @@ TEST_F(SocketTraceConnectorWebSocketTest, CompressedFrameWithoutAnExtensionIsNot
   RecordBatch records = TransferUpgradedServerFrames(kCompressedText);
 
   EXPECT_TRUE(records.empty());
+}
+
+// Sends secrets over connections whose messages are reconstructed. None may reach the table.
+class SocketTraceConnectorWebSocketCredentialsTest : public SocketTraceConnectorWebSocketTest {
+ protected:
+  // What a secret begins with, however long it is.
+  static constexpr std::string_view kCanary = "cs-canary";
+
+  struct Row {
+    std::string kind;
+    std::string payload;
+    std::string output;
+  };
+
+  // What the table holds of a connection, whose client the traced process is.
+  std::vector<Row> Trace(const ws::Session& session) {
+    testing::EventGenerator event_gen(&mock_clock_, kPID, ++fd_);
+    const ws::Connection& conn = session.conn();
+    std::string upgrade_resp =
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
+    if (!conn.subprotocol.empty()) {
+      absl::StrAppend(&upgrade_resp, "Sec-WebSocket-Protocol: ", conn.subprotocol, "\r\n");
+    }
+    if (!conn.extensions.empty()) {
+      absl::StrAppend(&upgrade_resp, "Sec-WebSocket-Extensions: ", conn.extensions, "\r\n");
+    }
+    absl::StrAppend(&upgrade_resp, "\r\n");
+
+    source_->AcceptControlEvent(event_gen.InitConn());
+    source_->AcceptDataEvent(event_gen.InitSendEvent<kProtocolHTTP>(testing::kHTTPUpgradeReq));
+    source_->AcceptDataEvent(event_gen.InitRecvEvent<kProtocolHTTP>(upgrade_resp));
+    for (const ws::Sent& sent : session.sent()) {
+      source_->AcceptDataEvent(sent.type == message_type_t::kRequest
+                                   ? event_gen.InitSendEvent<kProtocolHTTP>(sent.wire)
+                                   : event_gen.InitRecvEvent<kProtocolHTTP>(sent.wire));
+    }
+    source_->AcceptControlEvent(event_gen.InitClose());
+    constexpr int kIterations = 3;
+    for (int i = 0; i < kIterations; ++i) {
+      connector_->TransferData(ctx_.get());
+    }
+
+    std::vector<Row> rows;
+    for (const TaggedRecordBatch& tablet : websocket_table_->ConsumeRecords()) {
+      const std::vector<std::string> kinds = ToStringVector(tablet.records[kWebSocketKindIdx]);
+      const std::vector<std::string> payloads =
+          ToStringVector(tablet.records[kWebSocketPayloadIdx]);
+      const std::vector<std::string> outputs = ToStringVector(tablet.records[kWebSocketOutputIdx]);
+      for (size_t i = 0; i < kinds.size(); ++i) {
+        rows.push_back({kinds[i], payloads[i], outputs[i]});
+      }
+    }
+    return rows;
+  }
+
+  int32_t fd_ = kFD;
+};
+
+TEST_F(SocketTraceConnectorWebSocketCredentialsTest, MessagesAndCallsInAnyEncoding) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+
+  using Encode = std::string (*)(std::string_view);
+  // The content as the application sends it: as it is, or compressed by the application.
+  const Encode kPlain = [](std::string_view content) { return std::string(content); };
+  const Encode kGzip = [](std::string_view content) { return ws::Gzip(content); };
+  const Encode kZlib = [](std::string_view content) {
+    return ws::Packer(ws::kZlibFormat).Pack(content, Z_SYNC_FLUSH);
+  };
+  struct Encoding {
+    std::string_view name;
+    uint8_t opcode;
+    Encode encode;
+    bool deflated;
+  };
+  const Encoding kEncodings[] = {
+      {"text", ws::kOpText, kPlain, false},
+      {"deflated text", ws::kOpText, kPlain, true},
+      {"binary", ws::kOpBinary, kPlain, false},
+      {"deflated binary", ws::kOpBinary, kPlain, true},
+      {"gzip in binary", ws::kOpBinary, kGzip, false},
+      {"zlib in binary", ws::kOpBinary, kZlib, false},
+  };
+  constexpr std::string_view kFields[] = {"access_token", "id_token", "refresh_token", "token",
+                                          "api_key",      "apikey",   "client_secret", "password",
+                                          "secret",       "Password", "ACCESS_TOKEN"};
+
+  for (const Encoding& encoding : kEncodings) {
+    for (std::string_view field : kFields) {
+      for (const std::vector<size_t>& frame_sizes :
+           {std::vector<size_t>{}, std::vector<size_t>{1, 0, 20}}) {
+        SCOPED_TRACE(absl::StrCat(encoding.name, ", ", field, ", ", frame_sizes.size() + 1));
+        const auto member = [&](std::string_view side) {
+          return absl::Substitute(R"("user":"u","$0" : "$1-$2")", field, kCanary, side);
+        };
+        ws::Session session({"/", "", encoding.deflated ? "permessage-deflate" : ""});
+        const ws::Shape shape{encoding.deflated, frame_sizes};
+        session.Request(encoding.opcode,
+                        encoding.encode(absl::Substitute(
+                            R"({"id":7,"method":"login","params":{$0}})", member("request"))),
+                        shape);
+        session.Response(
+            encoding.opcode,
+            encoding.encode(absl::Substitute(R"({"id":7,"result":{$0}})", member("response"))),
+            shape);
+        session.Response(encoding.opcode,
+                         encoding.encode(absl::Substitute(R"({"event":1,$0})", member("event"))),
+                         shape);
+
+        const std::vector<Row> rows = Trace(session);
+
+        // The messages were decoded, and nothing else of them is missing.
+        ASSERT_EQ(rows.size(), 2U);
+        EXPECT_EQ(rows[0].kind, "call");
+        EXPECT_THAT(rows[0].payload, AllOf(HasSubstr(R"("method":"login")"), HasSubstr("<cred:")));
+        EXPECT_THAT(rows[0].output, AllOf(HasSubstr(R"("result")"), HasSubstr("<cred:")));
+        EXPECT_EQ(rows[1].kind, "frame");
+        EXPECT_THAT(rows[1].payload, AllOf(HasSubstr(R"("event":1)"), HasSubstr("<cred:")));
+        for (const Row& row : rows) {
+          EXPECT_THAT(row.payload, AllOf(HasSubstr(R"("user":"u")"), Not(HasSubstr(kCanary))));
+          EXPECT_THAT(row.output, Not(HasSubstr(kCanary)));
+        }
+      }
+    }
+  }
+}
+
+TEST_F(SocketTraceConnectorWebSocketCredentialsTest, SecretsThatTheLimitCuts) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  constexpr size_t kLimit = 128;
+  PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, kLimit);
+  PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, kLimit);
+
+  for (const uint8_t opcode : {ws::kOpText, ws::kOpBinary}) {
+    for (const bool compressed : {false, true}) {
+      for (size_t padding = 0; padding <= kLimit; ++padding) {
+        SCOPED_TRACE(absl::StrCat("opcode ", opcode, ", gzip ", compressed, ", at ", padding));
+        const std::string content = absl::Substitute(R"({"p":"$0","token":"$1-of-many-bytes"})",
+                                                     std::string(padding, 'x'), kCanary);
+        ws::Session session(ws::Connection{});
+        session.Response(opcode, compressed ? ws::Gzip(content) : content);
+
+        const std::vector<Row> rows = Trace(session);
+
+        ASSERT_EQ(rows.size(), 1U);
+        // Not even the first bytes of a secret may be left.
+        EXPECT_THAT(rows[0].payload,
+                    AllOf(HasSubstr(R"("p":")"), Not(HasSubstr(kCanary.substr(0, 3)))));
+      }
+    }
+  }
+}
+
+TEST_F(SocketTraceConnectorWebSocketCredentialsTest, HeadersOfStreams) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+
+  const std::string secret(kCanary);
+  // Each header with a value that stays, if there is one.
+  const struct {
+    ws::spdy::HeaderList headers;
+    std::string_view stays;
+  } kCases[] = {
+      {{{"authorization", "Bearer " + secret}}, "authorization: Bearer <cred:"},
+      {{{"proxy-authorization", "Basic " + secret}}, "proxy-authorization: Basic <cred:"},
+      {{{"x-api-key", secret}}, "x-api-key: <cred:"},
+      {{{"x-auth-token", secret}}, "x-auth-token: <cred:"},
+      {{{"cookie", "session=" + secret + "; other=" + secret}}, "cookie: session=<cred:"},
+      {{{"set-cookie", "session=" + secret + "; Path=/"}}, "; Path=/"},
+      {{{":path", "/a?token=" + secret + "&b=c"}}, "&b=c"},
+      {{{"location", "https://host/a?b=c&access_token=" + secret}}, "https://host/a?b=c&"},
+      // More than one value, with a zero between them.
+      {{{"set-cookie",
+         absl::StrCat("a=", secret, "; Path=/", std::string(1, '\0'), "b=", secret, "; HttpOnly")}},
+       "; HttpOnly"},
+      {{{"x-api-key", absl::StrCat(secret, std::string(1, '\0'), secret)}}, "x-api-key: <cred:"},
+      {{{"authorization",
+         absl::StrCat("Bearer ", secret, std::string(1, '\0'), "Bearer ", secret)}},
+       "authorization: Bearer <cred:"},
+  };
+
+  for (const auto& c : kCases) {
+    // Either side can open a stream.
+    for (const message_type_t side : {message_type_t::kRequest, message_type_t::kResponse}) {
+      SCOPED_TRACE(absl::StrCat(c.headers[0].first, ", side ", static_cast<int>(side)));
+      ws::spdy::HeaderList headers = c.headers;
+      headers.emplace_back("port", "80");
+      ws::Session session({"/", "SPDY/3.1+portforward.k8s.io", ""});
+      ws::spdy::Writer writer;
+      session.Send(side, ws::kOpBinary, writer.SynStream(1, headers));
+
+      const std::vector<Row> rows = Trace(session);
+
+      ASSERT_EQ(rows.size(), 1U);
+      EXPECT_EQ(rows[0].kind, "stream");
+      EXPECT_THAT(rows[0].payload,
+                  AllOf(HasSubstr(c.stays), HasSubstr("port: 80"), Not(HasSubstr(kCanary))));
+    }
+  }
 }
 
 TEST_F(SocketTraceConnectorTest, HTTPDelayedRespBody) {

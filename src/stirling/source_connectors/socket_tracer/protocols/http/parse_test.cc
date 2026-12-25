@@ -525,6 +525,27 @@ TEST_F(HTTPParserTest, RequestsBehindTheRequestForAnUpgradeAreParsed) {
   }
 }
 
+// So are bytes that only begin like a request.
+TEST_F(HTTPParserTest, BytesLikeARequestBehindTheRequestForAnUpgradeAreLeft) {
+  for (std::string_view method :
+       {"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"}) {
+    SCOPED_TRACE(method);
+    StateWrapper state{};
+    absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+
+    const ParseResult<stream_id_t> result = ParseFramesLoop(
+        message_type_t::kRequest,
+        absl::StrCat(kUpgradeRequest, method, "S /second HTTP/1.1\r\nHost: a\r\n\r\n"),
+        &parsed_messages, &state);
+
+    EXPECT_EQ(result.state, ParseState::kNeedsMoreData);
+    EXPECT_EQ(result.end_position, kUpgradeRequest.size());
+    EXPECT_EQ(result.invalid_frames, 0);
+    EXPECT_THAT(parsed_messages[0], SizeIs(1));
+    EXPECT_TRUE(state.global.websocket_upgrade_requested);
+  }
+}
+
 TEST_F(HTTPParserTest, PathOfTheLastRequestForAnUpgradeIsKept) {
   const std::string second = absl::StrReplaceAll(kUpgradeRequest, {{"/first", "/second"}});
   StateWrapper state{};
@@ -536,6 +557,18 @@ TEST_F(HTTPParserTest, PathOfTheLastRequestForAnUpgradeIsKept) {
   EXPECT_THAT(parsed_messages[0], SizeIs(2));
   EXPECT_TRUE(state.global.websocket_upgrade_requested);
   EXPECT_EQ(state.global.websocket_path, "/second");
+}
+
+TEST_F(HTTPParserTest, PathOfARequestForNoUpgradeIsNotKept) {
+  constexpr std::string_view kOther = "GET /other HTTP/1.1\r\nHost: a\r\n\r\n";
+  StateWrapper state{};
+  absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+
+  ParseFramesLoop(message_type_t::kRequest, absl::StrCat(kOther, kUpgradeRequest, kOther),
+                  &parsed_messages, &state);
+
+  EXPECT_THAT(parsed_messages[0], SizeIs(3));
+  EXPECT_EQ(state.global.websocket_path, "/first");
 }
 
 TEST_F(HTTPParserTest, SwitchToAnotherProtocolIsNotAWebSocketUpgrade) {

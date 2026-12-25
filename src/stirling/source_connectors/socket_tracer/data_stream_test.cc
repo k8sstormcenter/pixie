@@ -348,6 +348,29 @@ TEST_F(DataStreamTest, UncapturedBytesThatArriveLateAreNotTakenForFrames) {
   EXPECT_TRUE(frames[1].after_gap);
 }
 
+TEST_F(DataStreamTest, UncapturedBytesBeforeLostOnesAreNotThoseBehindThem) {
+  namespace websocket = protocols::websocket;
+  websocket::StateWrapper state{};
+
+  DataStream stream;
+  stream.set_protocol(kProtocolWebSocket);
+  stream.AddData(event_gen_.InitRecvEvent<kProtocolHTTP>("\x82\x05Hello"));
+  stream.AddData(UncapturedRecvEvent());
+  // An event that does not arrive.
+  PX_UNUSED(event_gen_.InitRecvEvent<kProtocolHTTP>("\x82\x05Hello"));
+  stream.AddData(event_gen_.InitRecvEvent<kProtocolHTTP>("\x82\x05World"));
+  stream.ProcessBytesToFrames<websocket::stream_id_t, websocket::Frame>(message_type_t::kResponse,
+                                                                        &state);
+
+  const std::deque<websocket::Frame>& frames =
+      stream.Frames<websocket::stream_id_t, websocket::Frame>()[0];
+  ASSERT_THAT(frames, SizeIs(2));
+  EXPECT_EQ(frames[0].payload, "Hello");
+  EXPECT_FALSE(frames[0].after_gap);
+  EXPECT_EQ(frames[1].payload, "World");
+  EXPECT_TRUE(frames[1].after_gap);
+}
+
 TEST_F(DataStreamTest, WritesOfWhichNothingWasCapturedCountAsOneIfTheyFollowOneAnother) {
   namespace websocket = protocols::websocket;
   // More such writes than the stream remembers one by one. The frame after them is not taken for a
@@ -811,6 +834,11 @@ TEST_F(DataStreamTest, Stats) {
   EXPECT_EQ(stream.stat_raw_data_gaps(), 1);
   EXPECT_EQ(stream.stat_invalid_frames(), 2);
   EXPECT_EQ(stream.stat_valid_frames(), 5);
+
+  stream.SwitchProtocol(kProtocolWebSocket);
+  EXPECT_EQ(stream.stat_raw_data_gaps(), 0);
+  EXPECT_EQ(stream.stat_invalid_frames(), 0);
+  EXPECT_EQ(stream.stat_valid_frames(), 0);
 }
 
 TEST_F(DataStreamTest, Stress) {

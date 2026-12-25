@@ -852,6 +852,74 @@ TEST_F(WebSocketDeflateConnTrackerTest, HeaderThatIsDroppedCostsItsFrameAndNoMor
   EXPECT_NE(tracker_.state(), ConnTracker::State::kDisabled);
 }
 
+// A WebSocket connection is the only one that outlasts a pause.
+TEST_F(ConnTrackerTest, NothingIsHeldOfAnHTTPConnectionThatIsIdle) {
+  std::chrono::time_point<std::chrono::steady_clock> time{std::chrono::hours(1)};
+  ConnTracker tracker;
+  tracker.set_current_time(time);
+  tracker.AddControlEvent(event_gen_.InitConn());
+  tracker.AddDataEvent(
+      event_gen_.InitSendEvent<kProtocolHTTP>(absl::StrCat(kHTTPUpgradeReq, "GET /par")));
+  tracker.ProcessToRecords<http::ProtocolTraits>();
+
+  time += ConnTracker::InactivityDuration();
+  tracker.set_current_time(time);
+  tracker.IterationPostTick();
+  EXPECT_EQ(tracker.send_data().data_buffer().size(), 8U);
+  ASSERT_NE(tracker.protocol_state<http::StateWrapper>(), nullptr);
+  EXPECT_TRUE(tracker.protocol_state<http::StateWrapper>()->global.websocket_upgrade_requested);
+
+  tracker.set_current_time(time + std::chrono::seconds(1));
+  tracker.IterationPostTick();
+  EXPECT_TRUE(tracker.send_data().data_buffer().empty());
+  EXPECT_EQ(tracker.protocol_state<http::StateWrapper>(), nullptr);
+  EXPECT_NE(tracker.state(), ConnTracker::State::kDisabled);
+}
+
+// If the parser is stuck on the bytes of one side, they are dropped, and with them what is known
+// about the connection.
+TEST_F(ConnTrackerTest, StateOfAnHTTPConnectionIsResetIfASideIsStuck) {
+  constexpr size_t kSizeLimitBytes = 1024 * 1024;
+  constexpr std::chrono::seconds kExpiry{10};
+  const struct {
+    std::string_view name;
+    std::string_view sent;
+    std::string_view received;
+    bool reset;
+  } kCases[] = {
+      {"none", "", "", false},
+      {"the client", "GET /par", "", true},
+      {"the server", "", "HTTP/1.1 4", true},
+  };
+  for (const auto& c : kCases) {
+    SCOPED_TRACE(c.name);
+    std::chrono::time_point<std::chrono::steady_clock> time{std::chrono::hours(1)};
+    testing::EventGenerator event_gen(&mock_clock_);
+    ConnTracker tracker;
+    tracker.set_current_time(time);
+    tracker.AddControlEvent(event_gen.InitConn());
+    tracker.AddDataEvent(
+        event_gen.InitSendEvent<kProtocolHTTP>(absl::StrCat(kHTTPUpgradeReq, c.sent)));
+    if (!c.received.empty()) {
+      tracker.AddDataEvent(event_gen.InitRecvEvent<kProtocolHTTP>(c.received));
+    }
+    tracker.ProcessToRecords<http::ProtocolTraits>();
+
+    time += 2 * kExpiry;
+    tracker.set_current_time(time);
+    tracker.ProcessToRecords<http::ProtocolTraits>();
+    auto* state = tracker.protocol_state<http::StateWrapper>();
+    ASSERT_NE(state, nullptr);
+    EXPECT_TRUE(state->global.websocket_upgrade_requested);
+
+    tracker.Cleanup<http::ProtocolTraits>(kSizeLimitBytes, kSizeLimitBytes, time - kExpiry,
+                                          time - kExpiry);
+    EXPECT_EQ(state->global.websocket_upgrade_requested, !c.reset);
+    EXPECT_TRUE(tracker.send_data().data_buffer().empty());
+    EXPECT_TRUE(tracker.recv_data().data_buffer().empty());
+  }
+}
+
 TEST_F(ConnTrackerTest, TrackerWebSocketSubprotocolOutlastsAPause) {
   constexpr std::string_view kExecReq =
       "GET /exec/ns/pod/ctr?command=hostname&output=1 HTTP/1.1\r\n"

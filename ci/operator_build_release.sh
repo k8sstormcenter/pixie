@@ -122,8 +122,14 @@ docker buildx use builder
 
 opm alpha bundle generate --package pixie-operator --channels "${channels}" --default "${channel}" --directory manifests
 docker buildx build --platform linux/amd64,linux/arm64 -t "${bundle_image}" --push -f bundle.Dockerfile .
+if [[ -n "${PUBLISHED_IMAGES_FILE:-}" ]]; then
+  echo "${bundle_image}@$(crane digest "${bundle_image}")" >> "${PUBLISHED_IMAGES_FILE}"
+fi
 opm index add --bundles "${bundle_image}" "${from_index_args[@]}" --tag "${index_image}"  --generate --out-dockerfile="${tmp_dir}/index.Dockerfile" -u docker
 docker buildx build --platform linux/amd64,linux/arm64 -t "${index_image}" --push -f "${tmp_dir}/index.Dockerfile" .
+if [[ -n "${PUBLISHED_IMAGES_FILE:-}" ]]; then
+  echo "${index_image}@$(crane digest "${index_image}")" >> "${PUBLISHED_IMAGES_FILE}"
+fi
 
 cd "${repo_path}"
 

@@ -46,7 +46,10 @@ bazel run -c opt \
 while read -r image;
 do
   image_digest=$(crane digest "${image}")
-  cosign sign --key env://COSIGN_PRIVATE_KEY --yes -r "${image}@${image_digest}"
+  cosign sign --tlog-upload=false --key env://COSIGN_PRIVATE_KEY --yes -r "${image}@${image_digest}"
+  if [[ -n "${PUBLISHED_IMAGES_FILE:-}" ]]; then
+    echo "${image}@${image_digest}" >> "${PUBLISHED_IMAGES_FILE}"
+  fi
 done < <(bazel run -c opt \
   --//k8s:image_repository="${image_repo}" \
   --//k8s:image_version="${release_tag}" \

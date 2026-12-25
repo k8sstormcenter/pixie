@@ -423,6 +423,20 @@ class UProbeManagerTest : public ::testing::Test {
   size_t GoBinaryCacheSize() const { return uprobe_mgr_->go_binary_cache_.size(); }
   size_t GoTLSProbedSize() const { return uprobe_mgr_->go_tls_probed_binaries_.size(); }
   size_t GoHTTP2ProbedSize() const { return uprobe_mgr_->go_http2_probed_binaries_.size(); }
+  size_t BinaryUProbesSize() const { return uprobe_mgr_->binary_uprobes_.size(); }
+  size_t UPIDMntNsSize() const { return uprobe_mgr_->upid_mnt_ns_.size(); }
+  size_t MntNsLiveUPIDsSize() const { return uprobe_mgr_->mnt_ns_live_upids_.size(); }
+  void SetFakeMntNs(uint32_t pid, std::string_view ns_name) {
+    const std::filesystem::path ns_dir = tmp_dir_.path() / "mnt_ns";
+    EXPECT_OK(fs::CreateDirectories(ns_dir));
+    const std::filesystem::path ns_file = ns_dir / std::string(ns_name);
+    if (!fs::Exists(ns_file)) {
+      std::ofstream(ns_file) << ns_name;
+    }
+    const std::filesystem::path pid_ns_dir = proc_dir_ / std::to_string(pid) / "ns";
+    EXPECT_OK(fs::CreateDirectories(pid_ns_dir));
+    EXPECT_OK(fs::CreateSymlink(ns_file, pid_ns_dir / "mnt"));
+  }
   void SeedGrpcCVersion(uint32_t pid, uint64_t ver) {
     PX_CHECK_OK(uprobe_mgr_->grpc_c_versions_map_->SetValue(pid, ver));
   }
@@ -833,6 +847,189 @@ TEST_F(UProbeManagerTest, MD5onFileHandlesEmptyAndUnmappableFilesWithoutLeakingF
   EXPECT_NOT_OK(MD5onFile(tmp_dir_.path().string()));
 
   EXPECT_EQ(count_open_fds(), baseline_fds);
+}
+
+TEST_F(UProbeManagerTest,
+       ContainerOpenSSLUProbesStayAttachedForSiblingAndDetachAndReattachAcrossContainers) {
+  SetFakeMntNs(1, "host_mnt");
+  InitManager(/*disable_go_tls_tracing*/ true, /*enable_http2_tracing*/ false);
+
+  const std::filesystem::path bin_dir = rootfs_dir_ / "usr" / "bin";
+  const std::filesystem::path sh_dir = rootfs_dir_ / "bin";
+  const std::filesystem::path lib_dir = rootfs_dir_ / "usr" / "lib";
+  ASSERT_OK(fs::CreateDirectories(bin_dir));
+  ASSERT_OK(fs::CreateDirectories(sh_dir));
+  ASSERT_OK(fs::CreateDirectories(lib_dir));
+
+  WriteMinimalELF64(bin_dir / "worker", ELFIO::SHT_DYNSYM, "SSL_write", /*sym_addr*/ 0,
+                    /*sym_size*/ 0, /*defined_in_text*/ false);
+  WriteMinimalELF64(sh_dir / "sh", ELFIO::SHT_DYNSYM, "main", /*sym_addr*/ 0x401000,
+                    /*sym_size*/ 16, /*defined_in_text*/ true);
+  WriteMinimalELF64(lib_dir / "libssl.so.3", ELFIO::SHT_DYNSYM, "SSL_write", /*sym_addr*/ 0x401000,
+                    /*sym_size*/ 32, /*defined_in_text*/ true);
+  WriteMinimalELF64(lib_dir / "libcrypto.so.3", ELFIO::SHT_DYNSYM, "OPENSSL_init_crypto",
+                    /*sym_addr*/ 0x401000, /*sym_size*/ 32, /*defined_in_text*/ true);
+
+  const std::vector<std::string> libs = {"/usr/lib/libssl.so.3", "/usr/lib/libcrypto.so.3"};
+  const md::UPID upid_worker = CreateFakeProcess(7001, 100, "/usr/bin/worker", libs);
+  const md::UPID upid_sibling = CreateFakeProcess(7002, 110, "/bin/sh");
+  SetFakeMntNs(7001, "container_a_mnt");
+  SetFakeMntNs(7002, "container_a_mnt");
+
+  DeployUProbes({upid_worker, upid_sibling});
+
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(ExpectedOpenSSLUProbeCount()));
+  EXPECT_THAT(bcc_.detached_probes(), IsEmpty());
+  EXPECT_EQ(OpenSSLProbedBinariesSize(), 1U);
+  EXPECT_EQ(BinaryUProbesSize(), 1U);
+  EXPECT_EQ(UPIDMntNsSize(), 2U);
+  EXPECT_EQ(MntNsLiveUPIDsSize(), 1U);
+  ASSERT_TRUE(openssl_sources_.contains(7001));
+  EXPECT_EQ(openssl_sources_.at(7001), kLibSSL_3_Source);
+
+  // Worker 7001 exits (and /proc/7001 vanishes) while non-TLS sibling 7002 stays alive in the same
+  // container mount namespace: uprobes must remain attached.
+  PX_UNUSED(fs::RemoveAll(proc_dir_ / "7001"));
+  DeployUProbes({upid_sibling});
+
+  EXPECT_THAT(bcc_.detached_probes(), IsEmpty());
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(ExpectedOpenSSLUProbeCount()));
+  EXPECT_FALSE(openssl_sources_.contains(7001));
+  EXPECT_EQ(OpenSSLProbedBinariesSize(), 1U);
+
+  // Last process 7002 in container_a_mnt exits: all uprobes detach and caches are reclaimed.
+  PX_UNUSED(fs::RemoveAll(proc_dir_ / "7002"));
+  DeployUProbes({});
+
+  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
+  EXPECT_THAT(bcc_.detached_probes(), SizeIs(ExpectedOpenSSLUProbeCount()));
+  EXPECT_EQ(OpenSSLProbedBinariesSize(), 0U);
+  EXPECT_EQ(StaticTLSBinariesSize(), 0U);
+  EXPECT_EQ(BinaryUProbesSize(), 0U);
+  EXPECT_EQ(UPIDMntNsSize(), 0U);
+  EXPECT_EQ(MntNsLiveUPIDsSize(), 0U);
+
+  // A new container later runs the same binary and libssl.so.3: uprobes re-attach cleanly.
+  bcc_.ClearAttachedProbes();
+  const md::UPID upid_new = CreateFakeProcess(7003, 200, "/usr/bin/worker", libs);
+  SetFakeMntNs(7003, "container_b_mnt");
+  DeployUProbes({upid_new});
+
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(ExpectedOpenSSLUProbeCount()));
+  EXPECT_THAT(bcc_.attached_probes(),
+              Each(Field(&bpf_tools::UProbeSpec::binary_path,
+                         Eq((proc_dir_ / "7003/root/usr/lib/libssl.so.3").string()))));
+  ASSERT_TRUE(openssl_sources_.contains(7003));
+  EXPECT_EQ(openssl_sources_.at(7003), kLibSSL_3_Source);
+  EXPECT_EQ(OpenSSLProbedBinariesSize(), 1U);
+}
+
+TEST_F(UProbeManagerTest, ContainerGoUProbesDetachOnNamespaceExitAndReattachCleanly) {
+  FLAGS_stirling_trace_static_tls_binaries = false;
+  SetFakeMntNs(1, "host_mnt");
+  InitManager(/*disable_go_tls_tracing*/ false, /*enable_http2_tracing*/ true);
+
+  const std::filesystem::path app_dir = rootfs_dir_ / "app";
+  const std::filesystem::path sh_dir = rootfs_dir_ / "bin";
+  ASSERT_OK(fs::CreateDirectories(app_dir));
+  ASSERT_OK(fs::CreateDirectories(sh_dir));
+  const std::filesystem::path go_src = ::px::testing::BazelRunfilePath(
+      "src/stirling/testing/demo_apps/go_grpc_tls_pl/server/golang_1_24_grpc_tls_server_binary");
+  ASSERT_OK(fs::Copy(go_src, app_dir / "go_grpc_server"));
+  WriteMinimalELF64(sh_dir / "sh", ELFIO::SHT_DYNSYM, "main", /*sym_addr*/ 0x401000,
+                    /*sym_size*/ 16, /*defined_in_text*/ true);
+
+  const md::UPID upid_go = CreateFakeProcess(7101, 100, "/app/go_grpc_server");
+  const md::UPID upid_sibling = CreateFakeProcess(7102, 110, "/bin/sh");
+  SetFakeMntNs(7101, "container_go_a");
+  SetFakeMntNs(7102, "container_go_a");
+
+  DeployUProbes({upid_go, upid_sibling});
+
+  const size_t initial_probe_count = bcc_.attached_probes().size();
+  ASSERT_GT(initial_probe_count, 0U);
+  EXPECT_EQ(GoBinaryCacheSize(), 2U);
+  EXPECT_EQ(GoTLSProbedSize(), 1U);
+  EXPECT_EQ(GoHTTP2ProbedSize(), 1U);
+  EXPECT_EQ(BinaryUProbesSize(), 1U);
+  EXPECT_TRUE(go_common_symaddrs_.contains(7101));
+  EXPECT_TRUE(go_tls_symaddrs_.contains(7101));
+  EXPECT_TRUE(go_http2_symaddrs_.contains(7101));
+
+  // Go server exits while sibling process in container_go_a stays alive: uprobes remain attached.
+  PX_UNUSED(fs::RemoveAll(proc_dir_ / "7101"));
+  DeployUProbes({upid_sibling});
+
+  EXPECT_THAT(bcc_.detached_probes(), IsEmpty());
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(initial_probe_count));
+  EXPECT_FALSE(go_common_symaddrs_.contains(7101));
+  EXPECT_FALSE(go_tls_symaddrs_.contains(7101));
+  EXPECT_FALSE(go_http2_symaddrs_.contains(7101));
+
+  // Sibling exits so container_go_a has zero live processes: Go TLS + HTTP2 uprobes detach.
+  PX_UNUSED(fs::RemoveAll(proc_dir_ / "7102"));
+  DeployUProbes({});
+
+  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
+  EXPECT_THAT(bcc_.detached_probes(), SizeIs(initial_probe_count));
+  EXPECT_EQ(GoTLSProbedSize(), 0U);
+  EXPECT_EQ(GoHTTP2ProbedSize(), 0U);
+  EXPECT_EQ(BinaryUProbesSize(), 0U);
+  EXPECT_EQ(GoBinaryCacheSize(), 2U);
+
+  // New container starts with the same Go binary (hitting go_binary_cache_): uprobes re-attach.
+  bcc_.ClearAttachedProbes();
+  const md::UPID upid_reattach = CreateFakeProcess(7103, 200, "/app/go_grpc_server");
+  SetFakeMntNs(7103, "container_go_b");
+  DeployUProbes({upid_reattach});
+
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(initial_probe_count));
+  EXPECT_THAT(bcc_.attached_probes(),
+              Each(Field(&bpf_tools::UProbeSpec::binary_path,
+                         Eq((proc_dir_ / "7103/root/app/go_grpc_server").string()))));
+  EXPECT_EQ(GoTLSProbedSize(), 1U);
+  EXPECT_EQ(GoHTTP2ProbedSize(), 1U);
+  EXPECT_TRUE(go_common_symaddrs_.contains(7103));
+  EXPECT_TRUE(go_tls_symaddrs_.contains(7103));
+  EXPECT_TRUE(go_http2_symaddrs_.contains(7103));
+}
+
+TEST_F(UProbeManagerTest, HostMountNamespaceUProbesRemainAttachedAcrossHostPIDExits) {
+  SetFakeMntNs(1, "host_mnt");
+  InitManager(/*disable_go_tls_tracing*/ true, /*enable_http2_tracing*/ false);
+
+  const std::filesystem::path bin_dir = rootfs_dir_ / "usr" / "local" / "bin";
+  ASSERT_OK(fs::CreateDirectories(bin_dir));
+  WriteMinimalELF64(bin_dir / "host_agent", ELFIO::SHT_SYMTAB, "SSL_write", /*sym_addr*/ 0x401000,
+                    /*sym_size*/ 64, /*defined_in_text*/ true);
+
+  const md::UPID upid_host1 = CreateFakeProcess(8001, 100, "/usr/local/bin/host_agent");
+  SetFakeMntNs(8001, "host_mnt");
+  DeployUProbes({upid_host1});
+
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(ExpectedOpenSSLUProbeCount()));
+  ASSERT_TRUE(openssl_sources_.contains(8001));
+  EXPECT_EQ(openssl_sources_.at(8001), kStaticallyLinkedSource);
+  EXPECT_EQ(StaticTLSBinariesSize(), 1U);
+
+  // Individual host PID 8001 exits: host mount-namespace uprobes must stay attached.
+  PX_UNUSED(fs::RemoveAll(proc_dir_ / "8001"));
+  DeployUProbes({});
+
+  EXPECT_THAT(bcc_.detached_probes(), IsEmpty());
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(ExpectedOpenSSLUProbeCount()));
+  EXPECT_FALSE(openssl_sources_.contains(8001));
+  EXPECT_EQ(StaticTLSBinariesSize(), 1U);
+
+  // Subsequent host PID 8002 reuses the already-attached uprobes and updates openssl_source_map.
+  bcc_.ClearAttachedProbes();
+  const md::UPID upid_host2 = CreateFakeProcess(8002, 200, "/usr/local/bin/host_agent");
+  SetFakeMntNs(8002, "host_mnt");
+  DeployUProbes({upid_host2});
+
+  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
+  ASSERT_TRUE(openssl_sources_.contains(8002));
+  EXPECT_EQ(openssl_sources_.at(8002), kStaticallyLinkedSource);
 }
 
 }  // namespace stirling

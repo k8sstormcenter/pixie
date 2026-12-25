@@ -473,7 +473,7 @@ class UProbeManager {
   // We hash grpc-c libraries to know its version.
   // For further explanation see the definition of kGrpcCMD5HashToVersion.
   StatusOr<std::string> MD5onFile(const std::string& file);
-  StatusOr<int> AttachGrpcCUProbesOnDynamicPythonLib(uint32_t pid);
+  StatusOr<int> AttachGrpcCUProbesOnDynamicPythonLib(const md::UPID& upid);
 
   static StatusOr<std::array<UProbeTmpl, 6>> GetNodeOpensslUProbeTmpls(const SemVer& ver);
 
@@ -732,48 +732,49 @@ class UProbeManager {
   /**
    * Attaches the required probes for OpenSSL tracing to the specified PID, if it uses OpenSSL.
    *
-   * @param pid The PID of the process whose mount namespace is examined for OpenSSL dynamic library
-   * files.
-   * @param map_entries Parsed /proc/<pid>/maps entries for pid.
+   * @param upid The UPID of the process whose mount namespace is examined for OpenSSL dynamic
+   *             library files.
+   * @param map_entries Parsed /proc/<pid>/maps entries for upid.
    * @param matched_dynamic_lib Optional output set to true if a dynamic OpenSSL-compatible library
-   *                            matched for pid (even if its inode already had uprobes attached).
+   *                            matched for upid (even if its inode already had uprobes attached).
    * @return The number of uprobes deployed. It is not an error if the binary
    *         does not use OpenSSL; instead the return value will be zero.
    */
   StatusOr<int> AttachOpenSSLUProbesOnDynamicLib(
-      uint32_t pid, const std::vector<system::ProcParser::MapEntry>& map_entries,
+      const md::UPID& upid, const std::vector<system::ProcParser::MapEntry>& map_entries,
       bool* matched_dynamic_lib = nullptr);
 
   /**
-   * Attaches the required probes for WolfSSL tracing to the specified PID, if it maps libwolfssl.
+   * Attaches the required probes for WolfSSL tracing to the specified UPID, if it maps libwolfssl.
    */
   StatusOr<int> AttachWolfSSLUProbesOnDynamicLib(
-      uint32_t pid, const std::vector<system::ProcParser::MapEntry>& map_entries,
+      const md::UPID& upid, const std::vector<system::ProcParser::MapEntry>& map_entries,
       bool* matched_dynamic_lib = nullptr);
 
   /**
-   * Attaches the required probes for OpenSSL tracing the executable of the specified PID.
+   * Attaches the required probes for OpenSSL tracing the executable of the specified UPID.
    * The OpenSSL library is assumed to be statically linked into the executable.
    *
-   * @param pid The PID of the process whose executable is attached with the probes.
+   * @param upid The UPID of the process whose executable is attached with the probes.
    * @return The number of uprobes deployed. It is not an error if the binary
    * does not use OpenSSL; instead the return value will be zero.
    */
-  StatusOr<int> AttachNodeJsOpenSSLUprobes(uint32_t pid, const std::filesystem::path& binary_path,
+  StatusOr<int> AttachNodeJsOpenSSLUprobes(const md::UPID& upid,
+                                           const std::filesystem::path& binary_path,
                                            bool* matched_node = nullptr);
 
   /**
-   * Attaches the required probes for TLS tracing to the specified PID if the binary is
+   * Attaches the required probes for TLS tracing to the specified UPID if the binary is
    * statically linked with the necessary OpenSSL compatible symbols. This will only capture
    * data if the binary uses the OpenSSL API in a BIO native way -- where OpenSSL IO primitives
    * are used rather than just its encryption functionality.
    *
-   * @param pid The PID of the process whose binary is examined for OpenSSL symbols statically
+   * @param upid The UPID of the process whose binary is examined for OpenSSL symbols statically
    * linked.
    * @return The number of uprobes deployed. It is not an error if the binary
    *         does not contain the necessary symbols to probe; instead the return value will be zero.
    */
-  StatusOr<int> AttachOpenSSLUProbesOnStaticBinary(uint32_t pid,
+  StatusOr<int> AttachOpenSSLUProbesOnStaticBinary(const md::UPID& upid,
                                                    const std::filesystem::path& binary_path);
 
   /**
@@ -790,11 +791,13 @@ class UProbeManager {
    * @param probe_tmpls Array of probe templates to process.
    * @param binary The binary to uprobe.
    * @param elf_reader Pointer to an elf reader for the binary. Used to find symbol matches.
+   * @param attached_specs Optional output vector to append committed UProbeSpecs to.
    * @return Number of uprobes deployed, or error if uprobes failed to deploy. Zero uprobes
    *         deploying because there are no symbol matches is not considered an error.
    */
   StatusOr<int> AttachUProbeTmpl(const ArrayView<UProbeTmpl>& probe_tmpls,
-                                 const std::string& binary, obj_tools::ElfReader* elf_reader);
+                                 const std::string& binary, obj_tools::ElfReader* elf_reader,
+                                 std::vector<bpf_tools::UProbeSpec>* attached_specs = nullptr);
 
   // Returns set of PIDs that have had mmap called on them since the last call.
   absl::flat_hash_set<md::UPID> PIDsToRescanForUProbes();
@@ -808,10 +811,18 @@ class UProbeManager {
   StatusOr<struct node_tlswrap_symaddrs_t> UpdateNodeTLSWrapSymAddrs(
       int32_t pid, const std::filesystem::path& node_exe, const SemVer& ver);
 
-  // Clean-up various BPF maps used to communicate symbol addresses per PID.
-  // Once the PID has terminated, the information is not required anymore.
-  // Note that BPF maps can fill up if this is not done.
+  // Clean-up various BPF maps used to communicate symbol addresses per PID, and reclaim uprobes
+  // for container binaries whose referencing UPIDs and mount namespaces have all exited.
   void CleanupPIDMaps(const absl::flat_hash_set<md::UPID>& deleted_upids);
+
+  void RefreshLiveUPIDMountNamespaces();
+  void ReleaseExecedUPIDBinaries(const absl::flat_hash_set<md::UPID>& new_upids);
+  uint64_t LookupOrResolveUPIDMntNs(const md::UPID& upid);
+  void RecordBinaryForUPID(const std::string& binary_key, const md::UPID& upid);
+  void PruneEmptyMountNamespace(uint64_t mnt_ns_inum,
+                                absl::flat_hash_set<std::string>* candidate_binaries);
+  bool CanReclaimBinary(const std::string& binary_key);
+  void ReclaimBinaryUProbes(const std::string& binary_key);
 
   bpf_tools::BCCWrapper* bcc_;
 
@@ -855,6 +866,23 @@ class UProbeManager {
   absl::flat_hash_set<std::string> go_tls_probed_binaries_;
   absl::flat_hash_map<std::string, struct node_tlswrap_symaddrs_t> nodejs_binaries_;
   absl::flat_hash_map<std::string, enum grpc_c_version_t> grpc_c_probed_binaries_;
+
+  // Host PID 1 mount namespace inode cached at initialization (0 if unavailable).
+  // Binaries referenced from the host mount namespace (or an unresolvable namespace == 0) are
+  // never detached during individual PID cleanup.
+  uint64_t host_mnt_ns_inum_ = 0;
+
+  // Live UPID <-> mount namespace tracking across all tracked processes so container mount
+  // namespaces stay pinned as long as any sibling process in that container remains alive.
+  absl::flat_hash_map<md::UPID, uint64_t> upid_mnt_ns_;
+  absl::flat_hash_map<uint64_t, absl::flat_hash_set<md::UPID>> mnt_ns_live_upids_;
+
+  // Committed UProbeSpecs and UPID / mount-namespace refcounts keyed by binary_key.
+  absl::flat_hash_map<std::string, std::vector<bpf_tools::UProbeSpec>> binary_uprobes_;
+  absl::flat_hash_map<std::string, absl::flat_hash_set<md::UPID>> binary_upids_;
+  absl::flat_hash_map<md::UPID, absl::flat_hash_set<std::string>> upid_binaries_;
+  absl::flat_hash_map<std::string, absl::flat_hash_set<uint64_t>> binary_mnt_namespaces_;
+  absl::flat_hash_map<uint64_t, absl::flat_hash_set<std::string>> mnt_ns_binaries_;
 
   static constexpr size_t kGoBinaryCacheCapacity = 2048;
   GoBinaryCache go_binary_cache_{kGoBinaryCacheCapacity};

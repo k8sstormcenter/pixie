@@ -1160,7 +1160,7 @@ func TestUpdateResourceConfiguration_UnstructuredDeepCopy(t *testing.T) {
 		}
 	}
 
-	t.Run("daemonset with nil tolerations preserves existing template tolerations and excludes nodeSelector", func(t *testing.T) {
+	t.Run("daemonset with nil tolerations writes untyped nil matching legacy JSON and excludes nodeSelector", func(t *testing.T) {
 		existing := []interface{}{
 			map[string]interface{}{"operator": "Exists"},
 		}
@@ -1189,15 +1189,29 @@ func TestUpdateResourceConfiguration_UnstructuredDeepCopy(t *testing.T) {
 
 		require.NoError(t, updateResourceConfiguration(res, vz))
 
+		podSpec, found, err := unstructured.NestedMap(res.Object.Object, "spec", "template", "spec")
+		require.NoError(t, err)
+		require.True(t, found)
+		rawTol, hasTol := podSpec["tolerations"]
+		require.True(t, hasTol, "tolerations key should remain present with untyped nil")
+		assert.Nil(t, rawTol, "tolerations must be untyped nil rather than typed ([]v1.Toleration)(nil)")
+
 		var cloned *unstructured.Unstructured
 		require.NotPanics(t, func() {
 			cloned = res.Object.DeepCopy()
 		})
 
-		gotTolerations, found, err := unstructured.NestedSlice(cloned.Object, "spec", "template", "spec", "tolerations")
+		gotJSON, err := cloned.MarshalJSON()
 		require.NoError(t, err)
-		require.True(t, found)
-		assert.Equal(t, existing, gotTolerations)
+		assert.Contains(t, string(gotJSON), `"tolerations":null`)
+
+		// Verify byte-for-byte parity with legacy typed ([]v1.Toleration)(nil) JSON output.
+		legacy := res.Object.DeepCopy()
+		legacySpec := legacy.Object["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{})
+		legacySpec["tolerations"] = ([]v1.Toleration)(nil)
+		legacyJSON, err := legacy.MarshalJSON()
+		require.NoError(t, err)
+		assert.Equal(t, legacyJSON, gotJSON)
 
 		gotLabels, found, err := unstructured.NestedStringMap(cloned.Object, "metadata", "labels")
 		require.NoError(t, err)

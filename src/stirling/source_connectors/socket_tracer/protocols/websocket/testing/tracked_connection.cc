@@ -118,15 +118,20 @@ std::vector<Chunk> WithHandshake(const Connection& conn, const std::vector<Chunk
 
 TrackedConnection::TrackedConnection(endpoint_role_t role) : role_(role) {
   tracker_.set_current_time(time_);
-  socket_control_event_t open = ControlEvent(kConnOpen, 0);
+  socket_control_event_t open = ControlEvent(kConnOpen, EventTime(0));
   open.open.raddr.sa.sa_family = AF_INET;
   open.open.role = role;
   tracker_.AddControlEvent(open);
 }
 
+uint64_t TrackedConnection::EventTime(uint64_t sent_at) const {
+  return std::chrono::nanoseconds(time_.time_since_epoch()).count() + sent_at;
+}
+
 void TrackedConnection::Add(const Chunk& chunk) {
   auto event = std::make_unique<SocketDataEvent>();
-  event->attr.timestamp_ns = chunk.timestamp_ns;
+  event->attr.timestamp_ns = EventTime(chunk.timestamp_ns);
+  sent_at_[event->attr.timestamp_ns] = chunk.timestamp_ns;
   // The probes go by the first bytes of the connection. They do not learn of its upgrade.
   event->attr.protocol = kProtocolHTTP;
   event->attr.role = role_;
@@ -141,7 +146,7 @@ void TrackedConnection::Add(const Chunk& chunk) {
   // The stream copies the bytes.
   event->msg = chunk.bytes;
   event->filler = chunk.filler;
-  timestamp_ns_ = std::max(timestamp_ns_, chunk.timestamp_ns);
+  last_sent_at_ = std::max(last_sent_at_, chunk.timestamp_ns);
   tracker_.AddDataEvent(std::move(event));
 }
 
@@ -167,13 +172,16 @@ std::vector<Record> TrackedConnection::Iterate(std::chrono::milliseconds passed)
     tracker_.MaybeUpgradeToWebSocket();
   } else if (tracker_.protocol() == kProtocolWebSocket) {
     records = Transfer<ProtocolTraits>();
+    for (Record& record : records) {
+      record.msg.timestamp_ns = sent_at_.at(record.msg.timestamp_ns);
+    }
   }
   tracker_.IterationPostTick();
   return records;
 }
 
 std::vector<Record> TrackedConnection::Close() {
-  tracker_.AddControlEvent(ControlEvent(kConnClose, timestamp_ns_ + 1));
+  tracker_.AddControlEvent(ControlEvent(kConnClose, EventTime(last_sent_at_ + 1)));
   std::vector<Record> records;
   for (int64_t i = 0; i < ConnTracker::kDeathCountdownIters; ++i) {
     Append(Iterate(), &records);

@@ -19,6 +19,7 @@
 #pragma once
 
 #include <chrono>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -76,9 +77,15 @@ class TrackedConnection : public NotCopyMoveable {
   template <typename TProtocolTraits>
   std::vector<typename TProtocolTraits::record_type> Transfer();
 
+  // When an event takes place on the clock of the tracer, which goes on from one iteration to the
+  // next and drops what is old. The records have the time that the test gave the event.
+  uint64_t EventTime(uint64_t sent_at) const;
+
   const endpoint_role_t role_;
   std::chrono::time_point<std::chrono::steady_clock> time_{std::chrono::hours(1)};
-  uint64_t timestamp_ns_ = 0;
+  // The times that the test gave the events, by the ones on the clock of the tracer.
+  std::map<uint64_t, uint64_t> sent_at_;
+  uint64_t last_sent_at_ = 0;
   size_t http_records_ = 0;
   ConnTracker tracker_;
 };

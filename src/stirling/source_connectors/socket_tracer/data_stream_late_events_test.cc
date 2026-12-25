@@ -571,25 +571,28 @@ TYPED_TEST(LateEventsTest, AreParsedLikeEventsInTime) {
 
     std::vector<Events> iterations = {first, late};
     iterations[0].insert(iterations[0].end(), early.begin(), early.end());
+    Events in_time = first;
+    for (const Events& part : {late, early}) {
+      in_time.insert(in_time.end(), part.begin(), part.end());
+    }
+    std::vector<Events> iterations_in_time = {in_time};
     switch (Uniform(&rng, 0, 2)) {
       case 0:
         iterations[1].insert(iterations[1].begin(), rest.begin(), rest.end());
+        iterations_in_time[0].insert(iterations_in_time[0].end(), rest.begin(), rest.end());
         break;
       case 1:
         iterations[1].insert(iterations[1].end(), rest.begin(), rest.end());
+        iterations_in_time[0].insert(iterations_in_time[0].end(), rest.begin(), rest.end());
         break;
       default:
         iterations.push_back(rest);
+        iterations_in_time.push_back(rest);
         break;
     }
 
-    Events in_time = first;
-    for (const Events& part : {late, early, rest}) {
-      in_time.insert(in_time.end(), part.begin(), part.end());
-    }
-
     ASSERT_EQ(Run<TypeParam>(iterations, kAllowBeforeGapSize).frames,
-              Run<TypeParam>({in_time}, kAllowBeforeGapSize).frames)
+              Run<TypeParam>(iterations_in_time, kAllowBeforeGapSize).frames)
         << "seed " << seed << "\n"
         << DebugString(iterations);
     ++num_checked;
@@ -765,6 +768,10 @@ Pairs RunConnection(const std::vector<Events>& iterations, uint32_t allow_before
   for (const Events& events : iterations) {
     for (const Event& event : events) {
       tracker.AddDataEvent(ToDataEvent(event, TExchange::kProtocol));
+    }
+    if (tracker.role() == kRoleUnknown) {
+      // No event has arrived yet.
+      continue;
     }
     for (const auto& record : tracker.ProcessToRecords<Traits>()) {
       const std::string tag = TagOf(record.req.ToString());

@@ -1128,7 +1128,7 @@ spec: {}
 }
 
 func TestUpdateResourceConfiguration_UnstructuredDeepCopy(t *testing.T) {
-	newDaemonSet := func(existingTolerations []interface{}) *k8s.Resource {
+	newWorkload := func(kind string, existingTolerations []interface{}) *k8s.Resource {
 		podSpec := map[string]interface{}{
 			"containers": []interface{}{
 				map[string]interface{}{
@@ -1144,7 +1144,7 @@ func TestUpdateResourceConfiguration_UnstructuredDeepCopy(t *testing.T) {
 			Object: &unstructured.Unstructured{
 				Object: map[string]interface{}{
 					"apiVersion": "apps/v1",
-					"kind":       "DaemonSet",
+					"kind":       kind,
 					"metadata": map[string]interface{}{
 						"name":      "vizier-pem",
 						"namespace": "pl",
@@ -1160,11 +1160,11 @@ func TestUpdateResourceConfiguration_UnstructuredDeepCopy(t *testing.T) {
 		}
 	}
 
-	t.Run("nil tolerations preserves existing template tolerations and deep copies", func(t *testing.T) {
+	t.Run("daemonset with nil tolerations preserves existing template tolerations and excludes nodeSelector", func(t *testing.T) {
 		existing := []interface{}{
 			map[string]interface{}{"operator": "Exists"},
 		}
-		res := newDaemonSet(existing)
+		res := newWorkload("DaemonSet", existing)
 		vz := &v1alpha1.Vizier{
 			Spec: v1alpha1.VizierSpec{
 				Pod: &v1alpha1.PodPolicy{
@@ -1209,10 +1209,9 @@ func TestUpdateResourceConfiguration_UnstructuredDeepCopy(t *testing.T) {
 		require.True(t, found)
 		assert.Equal(t, "val", gotAnnos["example.com/anno"])
 
-		gotNS, found, err := unstructured.NestedStringMap(cloned.Object, "spec", "template", "spec", "nodeSelector")
+		_, found, err = unstructured.NestedStringMap(cloned.Object, "spec", "template", "spec", "nodeSelector")
 		require.NoError(t, err)
-		require.True(t, found)
-		assert.Equal(t, "linux", gotNS["kubernetes.io/os"])
+		assert.False(t, found, "DaemonSet is in nodeSelectorExcludedKinds")
 
 		gotSC, found, err := unstructured.NestedMap(cloned.Object, "spec", "template", "spec", "securityContext")
 		require.NoError(t, err)
@@ -1222,9 +1221,9 @@ func TestUpdateResourceConfiguration_UnstructuredDeepCopy(t *testing.T) {
 		assert.Equal(t, int64(1002), gotSC["runAsGroup"])
 	})
 
-	t.Run("non-empty tolerations convert to unstructured and deep copy", func(t *testing.T) {
+	t.Run("deployment with non-empty tolerations converts to unstructured and deep copies", func(t *testing.T) {
 		tolerationSeconds := int64(300)
-		res := newDaemonSet(nil)
+		res := newWorkload("Deployment", nil)
 		vz := &v1alpha1.Vizier{
 			Spec: v1alpha1.VizierSpec{
 				Pod: &v1alpha1.PodPolicy{
@@ -1264,6 +1263,11 @@ func TestUpdateResourceConfiguration_UnstructuredDeepCopy(t *testing.T) {
 		require.NotPanics(t, func() {
 			cloned = res.Object.DeepCopy()
 		})
+
+		gotNS, found, err := unstructured.NestedStringMap(cloned.Object, "spec", "template", "spec", "nodeSelector")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, "worker", gotNS["node-role"])
 
 		gotTolerations, found, err := unstructured.NestedSlice(cloned.Object, "spec", "template", "spec", "tolerations")
 		require.NoError(t, err)

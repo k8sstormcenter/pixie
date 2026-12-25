@@ -20,6 +20,8 @@
 
 #include <string>
 
+#include <absl/strings/str_cat.h>
+
 #include "src/common/testing/testing.h"
 
 namespace px {
@@ -122,6 +124,31 @@ TEST(ContentInflaterTest, TextBetweenTheMessagesOfAStreamIsLeftAlone) {
   Message second = Binary(kStreamSecond);
   ASSERT_TRUE(inflater.Inflate(kLimit, &second));
   EXPECT_EQ(second.payload, kStreamSecondText);
+}
+
+TEST(ContentInflaterTest, EmptyMessageLeavesAStreamWhereItIs) {
+  ContentInflater inflater;
+  Message first = Binary(kStreamFirst);
+  ASSERT_TRUE(inflater.Inflate(kLimit, &first));
+
+  Message empty = Binary("");
+  EXPECT_FALSE(inflater.Inflate(kLimit, &empty));
+  EXPECT_FALSE(empty.compressed);
+
+  Message second = Binary(kStreamSecond);
+  ASSERT_TRUE(inflater.Inflate(kLimit, &second));
+  EXPECT_EQ(second.payload, kStreamSecondText);
+}
+
+TEST(ContentInflaterTest, BytesAfterTheEndOfTheContentAreNotDropped) {
+  ContentInflater inflater;
+  for (const std::string& payload :
+       {absl::StrCat(kGzip, "more"), absl::StrCat(kGzip, kGzip), absl::StrCat(kZlib, "more")}) {
+    Message msg = Binary(payload);
+    EXPECT_FALSE(inflater.Inflate(kLimit, &msg));
+    EXPECT_EQ(msg.payload, payload);
+    EXPECT_FALSE(msg.compressed);
+  }
 }
 
 TEST(ContentInflaterTest, StreamEndsWithAMessageThatDoesNotContinueIt) {

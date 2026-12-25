@@ -60,8 +60,8 @@ class StreamInflater : public NotCopyMoveable {
    *        is dropped, but still becomes part of the state of the stream.
    * @param out Where the result goes.
    * @return The size that the piece inflated to. An error if the piece does not continue the
-   *         stream, or if it inflates to more than max_size. After an error, no piece is inflated
-   *         until Reset() is called.
+   *         stream, if it goes on after the end of the stream, or if it inflates to more than
+   *         max_size. After an error, no piece is inflated until Reset() is called.
    */
   StatusOr<size_t> Inflate(std::string_view in, size_t max_size, size_t room, std::string* out);
 

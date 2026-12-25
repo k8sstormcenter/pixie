@@ -232,6 +232,20 @@ TEST(StreamInflaterTest, AStreamInTheZlibFormatEnds) {
   EXPECT_EQ(out, "HelloHello");
 }
 
+TEST(StreamInflaterTest, BytesAfterTheEndOfAStreamAreAnError) {
+  Deflater deflater(MAX_WBITS);
+  const std::string deflated = deflater.Deflate("Hello", Z_FINISH);
+
+  StreamInflater inflater(StreamInflater::Format::kZlib);
+  std::string out;
+  EXPECT_NOT_OK(inflater.Inflate(deflated + "x", kNoLimit, kNoLimit, &out));
+  EXPECT_FALSE(inflater.ended());
+
+  inflater.Reset();
+  EXPECT_OK_AND_EQ(inflater.Inflate(deflated, kNoLimit, kNoLimit, &out), 5U);
+  EXPECT_TRUE(inflater.ended());
+}
+
 TEST(StreamInflaterTest, AStreamThatIsFlushedDoesNotEnd) {
   Deflater deflater(MAX_WBITS);
   const std::string deflated = deflater.Deflate("Hello");

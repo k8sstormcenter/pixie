@@ -106,6 +106,9 @@ StatusOr<size_t> StreamInflater::Inflate(std::string_view in, size_t max_size, s
       // A raw stream can go on after a block that is marked as its last one, with the window
       // that it had (RFC 7692, section 7.2.3.4).
       if (format_ != Format::kRaw) {
+        if (zs->avail_in != 0) {
+          return Fail("bytes follow the end of the stream");
+        }
         ended_ = true;
         ok_ = false;
         break;

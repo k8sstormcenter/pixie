@@ -85,6 +85,11 @@ bool ContentInflater::Inflate(size_t payload_limit, Message* msg) {
     return false;
   }
 
+  // A message without a payload leaves a stream where it is.
+  if (msg->payload.empty()) {
+    return false;
+  }
+
   StreamInflater* inflater = nullptr;
   if (in_zlib_stream_) {
     inflater = zlib_.get();

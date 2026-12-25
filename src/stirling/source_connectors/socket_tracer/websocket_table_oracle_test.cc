@@ -689,7 +689,7 @@ TEST(WebSocketTableScenariosTest, AllScenariosAreRun) {
 class WebSocketTableRandomTest : public WebSocketTableTest,
                                  public ::testing::WithParamInterface<std::tuple<uint64_t, bool>> {
  protected:
-  static constexpr uint64_t kSessions = 60;
+  static constexpr uint64_t kSessions = 600;
 
   // The seeds of a test, which are not the ones of its other instances.
   static uint64_t Seed(uint64_t i) { return 700000 + std::get<0>(GetParam()) * kSessions + i; }

@@ -104,8 +104,8 @@ class SpdyReader {
   // The bytes of the header of the next frame that arrived.
   std::string header_;
 
-  // The frame that the reader is in: how many of its bytes are still to come, and what its header
-  // said.
+  // The frame that the reader is in: how many of its bytes are still to come (none while its header
+  // is read), and what its header said.
   size_t left_ = 0;
   bool control_ = false;
   uint16_t type_ = 0;
@@ -117,7 +117,7 @@ class SpdyReader {
   bool body_kept_ = false;
   std::string body_;
 
-  // The zlib stream of the headers, and whether it can still be followed.
+  // The zlib stream of the headers, and whether all of it was taken so far.
   zlib::StreamInflater inflater_;
   InflationAllowance allowance_;
   bool headers_ok_ = true;

@@ -109,10 +109,7 @@ void SpdyDecoder::Decode(std::vector<Message> messages, std::vector<Record>* rec
   }
 }
 
-void SpdyDecoder::Finish(std::vector<Record>* records) {
-  FlushAll(records);
-  streams_.clear();
-}
+void SpdyDecoder::Finish(std::vector<Record>* records) { FlushAll(records); }
 
 void SpdyDecoder::Handle(const Message& msg, const SpdyEvent& event, std::vector<Record>* records) {
   const bool client = msg.type == message_type_t::kRequest;

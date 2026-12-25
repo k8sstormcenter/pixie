@@ -163,11 +163,11 @@ void SpdyReader::Read(std::string_view bytes, const Callback& callback) {
 }
 
 void SpdyReader::Lose(size_t size, const Callback& callback) {
-  if (!synced_ || size == 0) {
+  if (size == 0) {
     return;
   }
   // Behind bytes that held a header, or a part of one, there is no telling where a frame begins.
-  if (!header_.empty() || size > left_) {
+  if (size > left_) {
     LoseTrack();
     return;
   }
@@ -182,7 +182,6 @@ void SpdyReader::LoseTrack() {
   synced_ = false;
   header_.clear();
   left_ = 0;
-  body_.clear();
   // The lost bytes can have held headers, which the headers after them build on.
   headers_ok_ = false;
 }
@@ -278,7 +277,6 @@ void SpdyReader::FinishControlFrame(const Callback& callback) {
     }
     case kRstStream:
       event.type = SpdyEvent::Type::kReset;
-      event.fin = false;
       callback(event);
       break;
     default:
@@ -297,8 +295,8 @@ bool SpdyReader::ReadHeaders(std::string_view block, std::map<std::string, std::
   const size_t max_size = std::min(kMaxHeadersSize, allowance_.left());
   const bool inflated = inflater_.Inflate(block, max_size, kMaxHeadersSize, &plain).ok();
   allowance_.Spend(inflater_.last_size());
+  // The inflater does not go on after an error: the headers after these are not read either.
   if (!inflated) {
-    headers_ok_ = false;
     return false;
   }
 

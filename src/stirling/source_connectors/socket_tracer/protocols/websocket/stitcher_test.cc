@@ -199,6 +199,19 @@ TEST_F(WebSocketStitcherTest, ContinuationWithoutStartIsAnError) {
   EXPECT_TRUE(req_frames_.empty());
 }
 
+TEST_F(WebSocketStitcherTest, LostBytesDoNotExplainAnErrorAfterTheNextMessage) {
+  Frame after_gap = MakeFrame(Opcode::kText, true, "whole", 1);
+  after_gap.after_gap = true;
+  req_frames_.push_back(std::move(after_gap));
+  req_frames_.push_back(MakeFrame(Opcode::kContinuation, true, "lo", 2));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, "whole");
+  EXPECT_EQ(result.error_count, 1);
+}
+
 TEST_F(WebSocketStitcherTest, NewMessageBeforeLastFragmentIsAnError) {
   req_frames_.push_back(MakeFrame(Opcode::kText, false, "lost", 1));
   req_frames_.push_back(MakeFrame(Opcode::kBinary, true, "next", 2));
@@ -1045,6 +1058,50 @@ TEST_F(WebSocketReconstructionTest, BytesThatAreNotDeflatedAreRemoved) {
   ASSERT_EQ(result.records.size(), 1U);
   EXPECT_EQ(result.records[0].msg.payload, kRemoved);
   EXPECT_EQ(result.records[0].msg.payload_size, 3U);
+}
+
+TEST_F(WebSocketReconstructionTest, MessageThatEndsInsideADeflateBlockIsRemoved) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  // A block of five bytes that are not compressed (RFC 1951, section 3.2.4), of which three are
+  // there. All that is there can be inflated.
+  const std::string payload("\x00\x05\x00\xfa\xffHel", 8);
+  req_frames_.push_back(Compressed(payload, 1));
+  req_frames_.push_back(Compressed(kHello, 2));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.records[0].msg.payload, kRemoved);
+  EXPECT_EQ(result.records[0].msg.payload_size, payload.size());
+  EXPECT_EQ(result.records[1].msg.payload, kRemoved);
+}
+
+TEST_F(WebSocketReconstructionTest, MessagesAfterAFrameWithoutAMessageAreNotInflated) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  // Whether the message that the frame belongs to was compressed is not known.
+  req_frames_.push_back(MakeFrame(Opcode::kContinuation, true, "lo", 1));
+  req_frames_.push_back(Compressed(kHello, 2));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, kRemoved);
+  EXPECT_EQ(result.error_count, 1);
+}
+
+TEST_F(WebSocketReconstructionTest, MessagesAfterOneWithoutAnEndAreNotInflated) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  // What there is of the first message ends where a block of deflate does.
+  const std::string first = std::string(kHello) + std::string("\x00\x00\xff\xff", 4);
+  req_frames_.push_back(MakeFrame(Opcode::kText, false, first, 1, kRsv1));
+  req_frames_.push_back(Compressed(kHelloAgain, 2));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.payload, kRemoved);
+  EXPECT_TRUE(result.records[0].msg.after_gap);
+  EXPECT_EQ(result.error_count, 1);
 }
 
 TEST_F(WebSocketReconstructionTest, InflatedPayloadIsCappedAtLimit) {

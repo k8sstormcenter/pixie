@@ -465,7 +465,7 @@ def _paired_surface(clickhouse_dsn: str, namespace: str, workload: str, containe
 def _alerts(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
     df = px.DataFrame(
         'kubescape_logs',
-        select=['RuleID', 'RuntimeK8sDetails', 'BaseRuntimeMetadata', 'RuntimeProcessDetails', 'message'],
+        select=['event_time', 'RuleID', 'RuntimeK8sDetails', 'BaseRuntimeMetadata', 'RuntimeProcessDetails', 'message'],
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
     )
@@ -741,12 +741,13 @@ def residual_detail(start_time: str, clickhouse_dsn: str, namespace: str, worklo
 def alert_detail(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
     df = _alerts(start_time, clickhouse_dsn, namespace, workload, container)
     df = df.head(500)
+    df.time_ = px.int64_to_time(df.event_time)
     df.rule = px.script_reference(df.RuleID, 'dx/rule_detail', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
         'rule_id': df.RuleID,
     })
-    return df[['event_time', 'rule', 'surface', 'sev', 'profile', 'workload', 'container',
+    return df[['time_', 'rule', 'surface', 'sev', 'profile', 'workload', 'container',
                'pod', 'comm', 'message']]
 
 

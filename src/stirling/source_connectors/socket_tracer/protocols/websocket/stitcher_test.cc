@@ -224,6 +224,69 @@ TEST_F(WebSocketStitcherTest, DecodedMessagesOfBothDirectionsAreInTheOrderInWhic
   EXPECT_EQ(result.records[3].msg.payload, "d");
 }
 
+TEST_F(WebSocketStitcherTest, MessageAfterLostBytesSaysSo) {
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "before", 1));
+  Frame after = MakeFrame(Opcode::kText, true, "after", 2);
+  after.after_gap = true;
+  req_frames_.push_back(after);
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "next", 3));
+  resp_frames_.push_back(MakeFrame(Opcode::kText, true, "other side", 4));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 4U);
+  EXPECT_FALSE(result.records[0].msg.after_gap);
+  EXPECT_EQ(result.records[1].msg.payload, "after");
+  EXPECT_TRUE(result.records[1].msg.after_gap);
+  EXPECT_FALSE(result.records[2].msg.after_gap);
+  EXPECT_FALSE(result.records[3].msg.after_gap);
+}
+
+TEST_F(WebSocketStitcherTest, MessageThatLostBytesCutShortSaysSo) {
+  req_frames_.push_back(MakeFrame(Opcode::kText, false, "Hel", 1));
+  Frame after = MakeFrame(Opcode::kText, true, "next", 2);
+  after.after_gap = true;
+  req_frames_.push_back(after);
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_TRUE(result.records[0].msg.removed);
+  EXPECT_TRUE(result.records[0].msg.after_gap);
+  EXPECT_EQ(result.records[1].msg.payload, "next");
+  EXPECT_TRUE(result.records[1].msg.after_gap);
+}
+
+TEST_F(WebSocketStitcherTest, LostBytesAreToldByTheNextMessageThatCarriesData) {
+  Frame ping = MakeFrame(Opcode::kPing, true, "p", 1);
+  ping.after_gap = true;
+  req_frames_.push_back(ping);
+  req_frames_.push_back(MakeFrame(Opcode::kBinary, true, "data", 2));
+  req_frames_.push_back(MakeFrame(Opcode::kBinary, true, "more", 3));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 3U);
+  EXPECT_EQ(result.records[0].msg.opcode, Opcode::kPing);
+  EXPECT_FALSE(result.records[0].msg.after_gap);
+  EXPECT_TRUE(result.records[1].msg.after_gap);
+  EXPECT_FALSE(result.records[2].msg.after_gap);
+}
+
+TEST_F(WebSocketStitcherTest, LostBytesAreToldEvenIfTheNextMessageComesLater) {
+  // The rest of a message whose first frame was lost: it is not shown.
+  Frame rest = MakeFrame(Opcode::kContinuation, true, "rest", 1);
+  rest.after_gap = true;
+  req_frames_.push_back(rest);
+  ASSERT_TRUE(Stitch().records.empty());
+
+  req_frames_.push_back(MakeFrame(Opcode::kBinary, true, "data", 2));
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_TRUE(result.records[0].msg.after_gap);
+}
+
 TEST_F(WebSocketStitcherTest, MessagesThatAreNotDecodedAreInTheOrderOfTheirDirections) {
   req_frames_.push_back(MakeFrame(Opcode::kText, true, "b", 2));
   req_frames_.push_back(MakeFrame(Opcode::kText, true, "d", 4));

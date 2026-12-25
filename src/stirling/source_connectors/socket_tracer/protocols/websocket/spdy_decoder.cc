@@ -55,32 +55,39 @@ std::string HeaderLines(const std::map<std::string, std::string>& headers) {
 
 void SpdyDecoder::Decode(std::vector<Message> messages, std::vector<Record>* records) {
   for (Message& msg : messages) {
-    if (msg.opcode != Opcode::kBinary) {
-      records->push_back(FrameRecord(std::move(msg)));
-      continue;
-    }
-    FlushOld(msg.timestamp_ns, records);
-
+    const bool binary = msg.opcode == Opcode::kBinary;
     SpdyReader& reader = msg.type == message_type_t::kRequest ? client_ : server_;
     const bool was_synced = reader.synced();
-    const SpdyReader::Callback handle = [&](const SpdyEvent& event) {
-      Handle(msg, event, records);
-    };
-    if (msg.removed && msg.compressed) {
-      // How many bytes a message held that was not inflated is not known.
+    // Messages that carried bytes of the connection can have been among the bytes that were
+    // lost, whatever the message is that comes after them.
+    if (msg.after_gap) {
       reader.LoseTrack();
-    } else if (msg.removed) {
-      reader.Lose(msg.payload_size, handle);
-    } else {
-      reader.Read(msg.payload, handle);
-      // The end of a long message is not kept.
-      reader.Lose(msg.payload_size - std::min(msg.payload_size, msg.payload.size()), handle);
+    }
+    if (binary) {
+      FlushOld(msg.timestamp_ns, records);
+
+      const SpdyReader::Callback handle = [&](const SpdyEvent& event) {
+        Handle(msg, event, records);
+      };
+      if (msg.removed && msg.compressed) {
+        // How many bytes a message held that was not inflated is not known.
+        reader.LoseTrack();
+      } else if (msg.removed) {
+        reader.Lose(msg.payload_size, handle);
+      } else {
+        reader.Read(msg.payload, handle);
+        // The end of a long message is not kept.
+        reader.Lose(msg.payload_size - std::min(msg.payload_size, msg.payload.size()), handle);
+      }
     }
 
     // What comes after lost frames does not go on where an exchange stopped.
     const bool lost_frames = was_synced && !reader.synced();
     if (lost_frames || kept_bytes_ > kMaxKeptBytes) {
       FlushAll(records);
+    }
+    if (!binary) {
+      records->push_back(FrameRecord(std::move(msg)));
     }
   }
 }

@@ -144,6 +144,47 @@ TEST(ContentInflaterTest, StreamEndsWithAMessageThatDoesNotContinueIt) {
   EXPECT_EQ(again.payload, kStreamFirstText);
 }
 
+TEST(ContentInflaterTest, StreamIsNotFollowedOverLostBytes) {
+  ContentInflater inflater;
+  Message first = Binary(kStreamFirst);
+  ASSERT_TRUE(inflater.Inflate(kLimit, &first));
+
+  // Messages of the stream were among the bytes that were lost before this one.
+  Message second = Binary(kStreamSecond);
+  second.after_gap = true;
+  EXPECT_FALSE(inflater.Inflate(kLimit, &second));
+  EXPECT_EQ(second.payload, kStreamSecond);
+}
+
+TEST(ContentInflaterTest, LostBytesBeforeATextMessageEndAStreamToo) {
+  ContentInflater inflater;
+  Message first = Binary(kStreamFirst);
+  ASSERT_TRUE(inflater.Inflate(kLimit, &first));
+
+  Message text = Binary("note");
+  text.opcode = Opcode::kText;
+  text.after_gap = true;
+  EXPECT_FALSE(inflater.Inflate(kLimit, &text));
+  Message second = Binary(kStreamSecond);
+  EXPECT_FALSE(inflater.Inflate(kLimit, &second));
+  EXPECT_EQ(second.payload, kStreamSecond);
+}
+
+TEST(ContentInflaterTest, RemovedMessageEndsAStream) {
+  ContentInflater inflater;
+  Message first = Binary(kStreamFirst);
+  ASSERT_TRUE(inflater.Inflate(kLimit, &first));
+
+  // A message of the stream of which not all bytes were captured, and that had as many bytes
+  // as what stands in the place of its payload.
+  Message removed = Binary("<removed: incomplete>");
+  removed.removed = true;
+  EXPECT_FALSE(inflater.Inflate(kLimit, &removed));
+  EXPECT_EQ(removed.payload, "<removed: incomplete>");
+  Message second = Binary(kStreamSecond);
+  EXPECT_FALSE(inflater.Inflate(kLimit, &second));
+}
+
 TEST(ContentInflaterTest, KeepsAsMuchAsTheLimitAllows) {
   ContentInflater inflater;
   Message msg = Binary(kGzip);

@@ -326,6 +326,45 @@ TEST_F(SpdyDecoderTest, MessageThatWasNotInflatedLosesTheFrames) {
   EXPECT_EQ(records_[0].msg.payload_size, 5U);
 }
 
+TEST_F(SpdyDecoderTest, MessageAfterLostBytesIsNotReadAsWhatFollowsTheLastOne) {
+  OpenStreams();
+  // The first 4 of the 16 bytes of a data frame. The rest of the frame was lost, and messages
+  // after it.
+  Decode({Client(SpdyDataFrame(3, "GET / HTTP/1.1\r\n").substr(0, 12), 5)});
+  // What comes next is from the middle of the connection.
+  Message after = Client(SpdyDataFrame(9, "not the rest"), 6);
+  after.after_gap = true;
+  Decode({after});
+
+  ASSERT_EQ(records_.size(), 1U);
+  EXPECT_EQ(records_[0].kind, RecordKind::kData);
+  EXPECT_EQ(records_[0].msg.payload, "GET ");
+  EXPECT_EQ(records_[0].msg.payload_size, 4U);
+
+  // The connection is followed again from a message that begins with a control frame.
+  records_.clear();
+  Decode({Client(SpdyPing(1) + SpdyDataFrame(3, "again"), 7)});
+  decoder_.Finish(&records_);
+  ASSERT_EQ(records_.size(), 1U);
+  EXPECT_EQ(records_[0].msg.payload, "again");
+}
+
+TEST_F(SpdyDecoderTest, LostBytesBeforeAMessageThatIsNotBinaryLoseTheFramesToo) {
+  OpenStreams();
+  Decode({Client(SpdyDataFrame(3, "GET / HTTP/1.1\r\n").substr(0, 12), 5)});
+  Message text = Client("note", 6);
+  text.opcode = Opcode::kText;
+  text.after_gap = true;
+  Decode({text, Client(std::string(12, 'x'), 7)});
+  decoder_.Finish(&records_);
+
+  ASSERT_EQ(records_.size(), 2U);
+  EXPECT_EQ(records_[0].kind, RecordKind::kData);
+  EXPECT_EQ(records_[0].msg.payload, "GET ");
+  EXPECT_EQ(records_[1].kind, RecordKind::kFrame);
+  EXPECT_EQ(records_[1].msg.payload, "note");
+}
+
 TEST_F(SpdyDecoderTest, StreamOpenedAfterLostFramesHasNoHeaders) {
   Decode({Client(SpdySynStream(1, kErrorStreamHeaders), 1),
           Removed(message_type_t::kRequest, 20, 2),

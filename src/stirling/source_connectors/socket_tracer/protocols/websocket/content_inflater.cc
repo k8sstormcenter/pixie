@@ -72,11 +72,15 @@ StreamInflater* Ready(StreamInflater::Format format, std::unique_ptr<StreamInfla
 }  // namespace
 
 bool ContentInflater::Inflate(size_t payload_limit, Message* msg) {
+  // A stream is not followed over bytes that were lost, whatever the message after them is.
+  if (msg->after_gap) {
+    in_zlib_stream_ = false;
+  }
   if (msg->opcode != Opcode::kBinary || msg->compressed) {
     return false;
   }
-  // A payload that was cut is not all of the compressed bytes.
-  if (msg->payload.size() != msg->payload_size) {
+  // A payload that was removed or cut is not all of the compressed bytes.
+  if (msg->removed || msg->payload.size() != msg->payload_size) {
     in_zlib_stream_ = false;
     return false;
   }

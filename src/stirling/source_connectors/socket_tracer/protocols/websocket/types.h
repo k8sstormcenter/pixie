@@ -82,6 +82,9 @@ struct Message {
   size_t payload_size = 0;
   // Whether the payload was removed. It then says why, in the place of the bytes that were sent.
   bool removed = false;
+  // Whether bytes of the side were lost between the message before this one and the end of this
+  // one, without it being known how many.
+  bool after_gap = false;
 
   std::string ToString() const {
     return absl::Substitute(
@@ -231,6 +234,8 @@ struct DirectionState {
   std::optional<PartialMessage> partial;
   // Whether the direction is in the middle of a message whose first frame was lost.
   bool message_start_lost = false;
+  // Whether bytes of the stream were lost since the last message of the direction began.
+  bool gap_before_message = false;
   // Inflates the compressed messages of the direction, if messages are reconstructed.
   std::shared_ptr<zlib::StreamInflater> inflater;
   // Whether compressed bytes of the direction were lost. The messages that follow can then only

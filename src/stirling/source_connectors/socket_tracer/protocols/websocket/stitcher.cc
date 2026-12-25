@@ -107,8 +107,10 @@ void StartMessage(message_type_t type, const Frame& frame, const StateWrapper& s
   partial.msg.type = type;
   partial.msg.opcode = frame.opcode;
   partial.msg.compressed = frame.rsv & kRsv1;
+  partial.msg.after_gap = direction->gap_before_message;
   partial.inflating = partial.msg.compressed && StartInflating(type, state, direction);
   direction->partial = std::move(partial);
+  direction->gap_before_message = false;
 }
 
 // Adds a frame to the message that a direction is in the middle of.
@@ -199,10 +201,12 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
       // the rest of a message whose first frame was among the lost bytes.
       if (direction->partial.has_value()) {
         MarkIncomplete(direction);
+        direction->partial->msg.after_gap = true;
         messages->push_back(FinishMessage(payload_limit, direction));
       }
       direction->deflate_stream_broken = true;
       direction->message_start_lost = true;
+      direction->gap_before_message = true;
     }
 
     if (IsControl(frame.opcode)) {

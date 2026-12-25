@@ -34,6 +34,7 @@ using ::testing::ElementsAre;
 using ::testing::IsEmpty;
 using testing::kDataStreamHeaders;
 using testing::kErrorStreamHeaders;
+using testing::kHeadersThatEndEarly;
 using testing::kReplyHeaders;
 using testing::kSpdyFlagFin;
 using testing::kSpdyFlagUnidirectional;
@@ -100,6 +101,17 @@ TEST_F(SpdyReaderTest, HeadersOfAStreamBuildOnTheHeadersBeforeThem) {
   EXPECT_TRUE(found_[1].has_headers);
   EXPECT_THAT(found_[1].headers,
               ElementsAre(Pair("port", "80"), Pair("requestid", "0"), Pair("streamtype", "data")));
+}
+
+TEST_F(SpdyReaderTest, HeadersThatEndEarlyAreNotShownInPart) {
+  Read(SpdySynStream(1, kHeadersThatEndEarly));
+
+  ASSERT_EQ(found_.size(), 1U);
+  EXPECT_EQ(found_[0].type, SpdyEvent::Type::kOpen);
+  EXPECT_EQ(found_[0].stream_id, 1U);
+  EXPECT_FALSE(found_[0].has_headers);
+  EXPECT_THAT(found_[0].headers, IsEmpty());
+  EXPECT_TRUE(reader_.synced());
 }
 
 TEST_F(SpdyReaderTest, HeadersThatDoNotFollowTheOnesBeforeThemAreNotRead) {

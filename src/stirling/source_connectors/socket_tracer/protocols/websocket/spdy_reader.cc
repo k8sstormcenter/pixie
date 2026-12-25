@@ -265,6 +265,8 @@ bool SpdyReader::ReadHeaders(std::string_view block, std::map<std::string, std::
 
   // The number of headers, and for each one the length of its name, the name, the length of its
   // value and the value. The numbers have 32 bits (section 2.6.10).
+  // Headers that end before the last of them are not shown in part.
+  std::map<std::string, std::string> found;
   BinaryDecoder decoder(plain);
   PX_ASSIGN_OR(const uint32_t count, decoder.ExtractBEInt<uint32_t>(), return false);
   for (uint32_t i = 0; i < count; ++i) {
@@ -272,8 +274,9 @@ bool SpdyReader::ReadHeaders(std::string_view block, std::map<std::string, std::
     PX_ASSIGN_OR(std::string_view name, decoder.ExtractString(name_size), return false);
     PX_ASSIGN_OR(const uint32_t value_size, decoder.ExtractBEInt<uint32_t>(), return false);
     PX_ASSIGN_OR(std::string_view value, decoder.ExtractString(value_size), return false);
-    (*headers)[std::string(name)] = std::string(value);
+    found[std::string(name)] = std::string(value);
   }
+  *headers = std::move(found);
   return true;
 }
 

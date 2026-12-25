@@ -43,6 +43,12 @@ constexpr std::string_view kReplyHeaders(
     "\x78\xf9\xe3\xc6\xa7\xc2\x02\xa6\x23\x06\x00\x00\x00\x00\xff\xff", 16);
 constexpr std::string_view kSecondReplyHeaders("\x02\x01\x00\x00\x00\x00\xff\xff", 8);
 
+// Headers that say that there are two of them, and that end after "port: 80".
+constexpr std::string_view kHeadersThatEndEarly(
+    "\x78\xf9\xe3\xc6\xa7\xc2\x02\xe5\x0e\x48\xf9\x5b\x04\x4a\xab\x4c\x16\x06\x00\x00"
+    "\x00\x00\xff\xff",
+    24);
+
 constexpr uint8_t kSpdyFlagFin = 0x01;
 constexpr uint8_t kSpdyFlagUnidirectional = 0x02;
 

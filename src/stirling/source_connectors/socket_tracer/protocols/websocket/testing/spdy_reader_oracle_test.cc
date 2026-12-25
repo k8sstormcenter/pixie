@@ -1106,8 +1106,6 @@ std::vector<HeaderBlockCase> HeaderBlockCases() {
   };
 }
 
-// Headers that are not what the draft says inflate like any others. They are shown only if all
-// of them can be read, and the headers of the frames after them can be read in any case.
 // Headers that each inflate to as much as headers may, from frames of a few hundred bytes at most.
 // Reading them costs as much as reading long frames, so that this goes on for a short time only.
 TEST(SpdyReaderHostileTest, HeadersThatInflateToMuchMoreInEachFrame) {
@@ -1138,6 +1136,59 @@ TEST(SpdyReaderHostileTest, HeadersThatInflateToMuchMoreInEachFrame) {
   EXPECT_TRUE(reader.synced());
 }
 
+// Headers that do not shrink much are read however many came before them, also if there is little
+// left of what headers may cost.
+TEST(SpdyReaderHostileTest, HeadersAfterOnesThatInflatedToMuchMore) {
+  constexpr size_t kLarge = InflationAllowance::kMax / kMaxHeadersSize - 50;
+  constexpr size_t kLargeSize = kMaxHeadersSize - 100;
+  // Together, these are more than what the large ones leave.
+  constexpr size_t kUsual = 1000;
+  constexpr size_t kUsualSize = 8000;
+  static_assert(kUsual * kUsualSize > InflationAllowance::kMax - kLarge * kLargeSize);
+
+  Rng rng(1);
+  spdy::Writer writer;
+  SpdyReader reader;
+  size_t read = 0;
+  const SpdyReader::Callback count = [&](const SpdyEvent& event) { read += event.has_headers; };
+  for (size_t i = 0; i < kLarge; ++i) {
+    reader.Read(writer.SynStream(1, {{"x", std::string(kLargeSize, 'v')}}), count);
+  }
+  ASSERT_EQ(read, kLarge);
+  for (size_t i = 0; i < kUsual; ++i) {
+    reader.Read(writer.SynStream(1, {{"x", rng.Bytes(kUsualSize)}}), count);
+  }
+  EXPECT_EQ(read, kLarge + kUsual);
+}
+
+// All of the headers can be read before it shows that the bytes behind them cannot be inflated, or
+// inflate to too much. A block that was not read in full is not shown.
+TEST(SpdyReaderHostileTest, HeadersBeforeBytesThatCannotBeInflated) {
+  const std::string headers = spdy::HeaderBlock(ErrorStream());
+  // A block of deflate has no type 3 (RFC 1951, section 3.2.3).
+  constexpr std::string_view kNoBlock = "\xff";
+  const std::pair<std::string, std::string> blocks[] = {
+      {"no block after a few bytes", spdy::Writer().Deflate(headers).append(kNoBlock)},
+      {"no block after many bytes",
+       spdy::Writer().Deflate(headers + std::string(kMaxHeadersSize / 2, 'x')).append(kNoBlock)},
+      {"too many bytes", spdy::Writer().Deflate(headers + std::string(kMaxHeadersSize, 'x'))},
+  };
+  for (const auto& [name, block] : blocks) {
+    spdy::Writer writer;
+    SpdyReader reader;
+    Collector collector;
+    reader.Read(spdy::SynStreamFrame(1, block) + NextFrames(&writer), collector.callback());
+    EXPECT_TRUE(reader.synced()) << name;
+    ASSERT_EQ(collector.entries().size(), 3U) << name;
+    for (const Entry& entry : collector.entries()) {
+      EXPECT_FALSE(entry.has_headers) << name << ": " << Line(entry);
+    }
+    EXPECT_EQ(Line(collector.entries().back()), Line(DataEntry(9, true, "next", 0, true))) << name;
+  }
+}
+
+// Headers that are not what the draft says inflate like any others. They are shown only if all
+// of them can be read, and the headers of the frames after them can be read in any case.
 TEST(SpdyReaderHostileTest, HeadersThatAreNotWellFormed) {
   for (const HeaderBlockCase& c : HeaderBlockCases()) {
     spdy::Writer writer;

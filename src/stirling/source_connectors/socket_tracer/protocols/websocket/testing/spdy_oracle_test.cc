@@ -804,6 +804,33 @@ TEST_F(SpdyOracleTest, MoreKeptThanTheLimit) {
   }
 }
 
+// The exchanges go on as long as they hold no more together than the limit, to the byte.
+TEST_F(SpdyOracleTest, ExchangesThatHoldAsMuchAsTheLimitAllows) {
+  constexpr size_t kFrames = 4;
+  const size_t limit = CurrentLimits().reconstruction_limit;
+  const uint32_t full = spdy::kMaxKeptBytes / limit;
+  ASSERT_EQ(full * limit, spdy::kMaxKeptBytes);
+  for (const message_type_t side : kSides) {
+    for (const size_t more : {0, 1}) {
+      Tunnel tunnel(spdy::PortForwardConnection());
+      for (uint32_t i = 0; i <= full; ++i) {
+        tunnel.Open(kClient, 2 * i + 1, PortForwardHeaders("data", 80, i));
+      }
+      for (uint32_t i = 0; i < full; ++i) {
+        for (size_t frame = 0; frame < kFrames; ++frame) {
+          tunnel.DataOfSize(side, 2 * i + 1, limit / kFrames);
+        }
+      }
+      tunnel.DataOfSize(side, 2 * full + 1, more);
+      // The first exchange ends here if it went on until now.
+      tunnel.DataOfSize(side, 1, 100);
+      const std::vector<Record> expected = spdy::ExpectedRecords(tunnel, CurrentLimits());
+      EXPECT_EQ(Count(expected, RecordKind::kData), full + 2 * more);
+      EXPECT_TRUE(Delivers(tunnel)) << Name(side) << " side sends " << more << " more";
+    }
+  }
+}
+
 // Once the tracer lost track of a side, a very long data frame is a sign that it went on in a wrong
 // place. The other side is not concerned, and neither is a side before it was lost.
 TEST_F(SpdyOracleTest, LongDataFramesOnceFramesWereLost) {

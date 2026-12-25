@@ -2005,20 +2005,18 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   const size_t body_limit = FLAGS_stirling_websocket_reconstruct_messages
                                 ? FLAGS_websocket_reconstruction_limit_bytes
                                 : FLAGS_max_body_bytes;
-  // The messages of a call are of the same kind.
+  // The two messages of a call are of the same kind. A record that is no message is binary.
+  const bool text = msg.opcode == protocols::websocket::Opcode::kText;
   using protocols::websocket::RecordKind;
   const bool message = record.kind == RecordKind::kFrame || record.kind == RecordKind::kCall;
-  const bool exec = record.kind == RecordKind::kExec || record.kind == RecordKind::kInput ||
-                    record.kind == RecordKind::kExit;
-  const bool text = message && msg.opcode == protocols::websocket::Opcode::kText;
-  // A binary message that was reconstructed can be text that an application compressed, or JSON.
-  const bool redacted = text || (message && FLAGS_stirling_websocket_reconstruct_messages);
+  const bool terminal = record.kind == RecordKind::kInput || record.kind == RecordKind::kExit;
   auto shown = [&](std::string_view data, size_t size) {
     // The parser can have cut the data before. The size that an exec session gives is the one of
     // what its terminal got, of which only the text is shown.
-    bool cut = data.size() > body_limit || (!exec && !msg.removed && size > data.size());
+    bool cut = data.size() > body_limit || (!terminal && !msg.removed && size > data.size());
     data = data.substr(0, body_limit);
-    std::string body = redacted ? protocols::http::RedactCredentialBody(data) : std::string(data);
+    // A binary message can hold text too, such as JSON.
+    std::string body = message ? protocols::http::RedactCredentialBody(data) : std::string(data);
     if (!text) {
       body = protocols::websocket::Printable(body);
       cut = cut || body.size() > body_limit;

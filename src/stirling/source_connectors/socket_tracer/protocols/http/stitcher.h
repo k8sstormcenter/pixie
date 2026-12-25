@@ -68,9 +68,7 @@ inline RecordsWithErrorCount<http::Record> StitchFrames(std::deque<http::Message
   // NOTE: This cannot handle HTTP pipelining if there is any missing message.
   RecordsWithErrorCount<http::Record> result =
       StitchMessagesWithTimestampOrder<http::Record>(req_messages, resp_messages);
-  if (state != nullptr) {
-    http::HandleRefusedUpgrade(result.records, *req_messages, &state->global);
-  }
+  http::HandleRefusedUpgrade(result.records, *req_messages, &state->global);
   return result;
 }
 

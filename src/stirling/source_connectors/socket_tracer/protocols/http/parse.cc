@@ -166,7 +166,6 @@ ParseState HandleSwitchingProtocols(const Message& response, State* state) {
     state->websocket_subprotocol = subprotocol_iter->second;
   }
   // The list of extensions can be spread over several headers (RFC 6455, section 9.1).
-  state->websocket_extensions.clear();
   const auto extensions = response.headers.equal_range(kSecWebSocketExtensions);
   for (auto iter = extensions.first; iter != extensions.second; ++iter) {
     if (!state->websocket_extensions.empty()) {

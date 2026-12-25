@@ -671,6 +671,14 @@ TEST_F(SocketTraceConnectorWebSocketTest, TextPayloadCredentialsAreRedacted) {
               ElementsAre(AllOf(HasSubstr("<cred:sha256="), Not(HasSubstr("cs-canary")))));
 }
 
+TEST_F(SocketTraceConnectorWebSocketTest, BinaryPayloadCredentialsAreRedacted) {
+  RecordBatch records =
+      TransferUpgradedServerFrames(absl::StrCat("\x82\x18", R"({"token":"cs-canary-26"})"));
+  ASSERT_THAT(records, RecordBatchSizeIs(1));
+  EXPECT_THAT(ToStringVector(records[kWebSocketPayloadIdx]),
+              ElementsAre(AllOf(HasSubstr("<cred:sha256="), Not(HasSubstr("cs-canary")))));
+}
+
 TEST_F(SocketTraceConnectorWebSocketTest, NonTextPayloadsAreEscaped) {
   using std::string_view_literals::operator""sv;
   constexpr std::string_view kServerStdout = "\x82\x04\x01hi\n"sv;

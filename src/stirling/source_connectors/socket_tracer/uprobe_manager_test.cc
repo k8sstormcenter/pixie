@@ -214,21 +214,6 @@ void WriteMinimalELF64(const std::filesystem::path& path, ELFIO::Elf_Word sym_se
   CHECK(writer.save(path.string()));
 }
 
-void OverwriteHeaderPreserveInode(const std::filesystem::path& path) {
-  std::filesystem::permissions(path, std::filesystem::perms::owner_write,
-                               std::filesystem::perm_options::add);
-  const int fd = open(path.c_str(), O_WRONLY);
-  ASSERT_GE(fd, 0);
-  struct stat st = {};
-  ASSERT_EQ(fstat(fd, &st), 0);
-  const char kCorruptMagic[4] = {'X', 'X', 'X', 'X'};
-  ASSERT_EQ(pwrite(fd, kCorruptMagic, sizeof(kCorruptMagic), 0),
-            static_cast<ssize_t>(sizeof(kCorruptMagic)));
-  const struct timespec times[2] = {st.st_atim, st.st_mtim};
-  ASSERT_EQ(futimens(fd, times), 0);
-  close(fd);
-}
-
 void CopyPreservingMtime(const std::filesystem::path& src, const std::filesystem::path& dst) {
   ASSERT_OK(fs::Copy(src, dst));
   struct stat st = {};

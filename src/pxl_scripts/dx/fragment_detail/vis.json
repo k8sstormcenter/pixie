@@ -530,7 +530,7 @@
       "globalFuncOutputName": "metadata"
     },
     {
-      "name": "Fragment Lines (Bound vs Residual)",
+      "name": "Fragment Lines (Bound vs Residual, up to 3,000 lines)",
       "position": {
         "x": 0,
         "y": 6,

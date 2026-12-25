@@ -34,7 +34,6 @@
 #include "src/common/testing/testing.h"
 #include "src/stirling/source_connectors/socket_tracer/conn_tracker.h"
 #include "src/stirling/source_connectors/socket_tracer/metrics.h"
-#include "src/stirling/source_connectors/socket_tracer/protocols/amqp/parse.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/event_parser.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/cql/parse.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/dns/parse.h"
@@ -572,8 +571,17 @@ TYPED_TEST(LateEventsTest, AreParsedLikeEventsInTime) {
 
     std::vector<Events> iterations = {first, late};
     iterations[0].insert(iterations[0].end(), early.begin(), early.end());
-    iterations[1].insert(iterations[1].begin() + Uniform(&rng, 0, 1) * late.size(), rest.begin(),
-                         rest.end());
+    switch (Uniform(&rng, 0, 2)) {
+      case 0:
+        iterations[1].insert(iterations[1].begin(), rest.begin(), rest.end());
+        break;
+      case 1:
+        iterations[1].insert(iterations[1].end(), rest.begin(), rest.end());
+        break;
+      default:
+        iterations.push_back(rest);
+        break;
+    }
 
     Events in_time = first;
     for (const Events& part : {late, early, rest}) {
@@ -866,6 +874,24 @@ TEST(LateHTTPEventsTest, AreIgnoredBehindWhatWasConsumedOrDropped) {
   EXPECT_THAT(RequestPaths({{a1, c1}, {a2, b}, {c2}}), ElementsAre("/c"));
   // Data that cannot be parsed is kept for one iteration only.
   EXPECT_THAT(RequestPaths({{a2}, {}, {a1}, {b}}), ElementsAre("/b"));
+}
+
+TEST(LateHTTPEventsTest, KeepDataThatCannotBeParsedOnlyBehindAGap) {
+  for (const bool behind_gap : {false, true}) {
+    protocols::http::StateWrapper state{};
+    DataStream stream;
+    stream.set_protocol(kProtocolHTTP);
+    const size_t pos = behind_gap ? 10 : 0;
+    auto process = [&] {
+      stream.ProcessBytesToFrames<protocols::http::stream_id_t, protocols::http::Message>(
+          message_type_t::kRequest, &state);
+    };
+    stream.AddData(ToDataEvent({pos, 1, "not a request\r\n\r\n"}, kProtocolHTTP));
+    process();
+    EXPECT_EQ(stream.data_buffer().empty(), !behind_gap);
+    process();
+    EXPECT_TRUE(stream.data_buffer().empty());
+  }
 }
 
 }  // namespace stirling

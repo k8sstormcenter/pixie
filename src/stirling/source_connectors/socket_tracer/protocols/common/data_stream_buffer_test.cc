@@ -353,6 +353,34 @@ TEST(OpenGapTest, CanBeClosed) {
   EXPECT_TRUE(buffer.HasOpenGap());
 }
 
+TEST(OpenGapTest, IsNeverOpenIfNoLateDataIsAllowed) {
+  AlwaysContiguousDataStreamBufferImpl buffer(64, 64, 0);
+  buffer.Add(8, "ijkl", 8);
+  buffer.Trim();
+  EXPECT_FALSE(buffer.HasOpenGap());
+  buffer.Add(4, "efgh", 4);
+  EXPECT_EQ(buffer.Head(), "ijkl");
+  EXPECT_EQ(buffer.position(), 8);
+}
+
+TEST(OpenGapTest, IsClosedByALargeGap) {
+  constexpr size_t kMaxGapSize = 32;
+  constexpr size_t kAllowBeforeGapSize = 16;
+  AlwaysContiguousDataStreamBufferImpl buffer(256, kMaxGapSize, kAllowBeforeGapSize);
+  buffer.Add(8, "ijkl", 8);
+  buffer.Trim();
+  EXPECT_TRUE(buffer.HasOpenGap());
+
+  buffer.Add(100, "abcd", 100);
+  EXPECT_FALSE(buffer.HasOpenGap());
+  EXPECT_EQ(buffer.position(), 100 - kAllowBeforeGapSize);
+  buffer.Add(80, "wxyz", 80);
+  EXPECT_EQ(buffer.position(), 100 - kAllowBeforeGapSize);
+  buffer.Add(96, "wxyz", 96);
+  buffer.Trim();
+  EXPECT_EQ(buffer.Head(), "wxyzabcd");
+}
+
 TEST(OpenGapTest, TakesNoMoreThanFits) {
   constexpr size_t kCapacity = 16;
   constexpr size_t kAllowBeforeGapSize = 8;

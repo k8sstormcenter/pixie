@@ -553,6 +553,48 @@ TEST_F(ConnTrackerTest, TrackerWebSocketUpgradeOnAConnectionThatWasUsedBefore) {
   EXPECT_EQ(records[0].msg.payload, "hi");
 }
 
+// The tracer gives up on a connection if much of it cannot be parsed. That does not count what
+// could not be parsed before the upgrade.
+TEST_F(ConnTrackerTest, TrackerWebSocketUpgradeForgetsWhatWasNotHTTP) {
+  constexpr std::string_view kNotAResponse = "the rest of a body";
+  constexpr std::string_view kRequest = "GET /page HTTP/1.1\r\nHost: example.com\r\n\r\n";
+  constexpr std::string_view kOK = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+  constexpr std::string_view kServerText = "\x81\x02hi";
+  // With the two responses, one more than it takes to judge the connection.
+  constexpr int kInvalid = 4;
+
+  ConnTracker tracker;
+  tracker.InitProtocolState<http::StateWrapper>();
+  tracker.AddControlEvent(event_gen_.InitConn());
+  tracker.AddDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kRequest));
+  tracker.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kOK));
+  EXPECT_THAT(tracker.ProcessToRecords<http::ProtocolTraits>(), SizeIs(1));
+  tracker.IterationPostTick();
+  for (int i = 0; i < kInvalid; ++i) {
+    tracker.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kNotAResponse));
+    tracker.ProcessToRecords<http::ProtocolTraits>();
+    tracker.IterationPostTick();
+  }
+  EXPECT_EQ(tracker.recv_data().stat_invalid_frames(), kInvalid);
+
+  tracker.AddDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(kHTTPUpgradeReq));
+  tracker.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kHTTPUpgradeResp));
+  tracker.ProcessToRecords<http::ProtocolTraits>();
+  EXPECT_GT(tracker.recv_data().ParseFailureRate(), 0.5);
+  ASSERT_TRUE(tracker.MaybeUpgradeToWebSocket());
+  EXPECT_EQ(tracker.recv_data().stat_invalid_frames(), 0);
+  EXPECT_EQ(tracker.recv_data().stat_valid_frames(), 0);
+  EXPECT_EQ(tracker.GetStat(ConnTracker::StatKey::kValidRecords), 0);
+  tracker.IterationPostTick();
+  ASSERT_NE(tracker.state(), ConnTracker::State::kDisabled);
+
+  tracker.AddDataEvent(event_gen_.InitRecvEvent<kProtocolHTTP>(kServerText));
+  const std::vector<websocket::Record> records =
+      tracker.ProcessToRecords<websocket::ProtocolTraits>();
+  ASSERT_THAT(records, SizeIs(1));
+  EXPECT_EQ(records[0].msg.payload, "hi");
+}
+
 TEST_F(ConnTrackerTest, TrackerWebSocketUpgradeKeepsSubprotocol) {
   constexpr std::string_view kExecReq =
       "GET /exec/ns/pod/ctr?command=hostname&output=1 HTTP/1.1\r\n"

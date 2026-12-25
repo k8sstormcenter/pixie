@@ -238,6 +238,10 @@ class DataStream : NotCopyMoveable {
     frames_ = std::monostate();
     last_parse_state_ = ParseState::kInvalid;
     has_new_events_ = true;
+    // What could not be parsed as the last protocol says nothing about this one.
+    stat_valid_frames_ = 0;
+    stat_invalid_frames_ = 0;
+    stat_raw_data_gaps_ = 0;
   }
 
   /**

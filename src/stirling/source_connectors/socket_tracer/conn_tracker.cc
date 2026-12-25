@@ -957,6 +957,8 @@ bool ConnTracker::MaybeUpgradeToWebSocket() {
   protocol_state_ = std::move(ws_state);
   send_data_.SwitchProtocol(protocol_);
   recv_data_.SwitchProtocol(protocol_);
+  stats_.Reset(StatKey::kValidRecords);
+  stats_.Reset(StatKey::kInvalidRecords);
   return true;
 }
 

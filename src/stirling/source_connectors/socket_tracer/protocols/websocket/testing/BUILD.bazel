@@ -150,3 +150,11 @@ pl_cc_test(
     shard_count = 4,
     deps = [":cc_library"],
 )
+
+pl_cc_test(
+    name = "exec_oracle_test",
+    timeout = "long",
+    srcs = ["exec_oracle_test.cc"],
+    shard_count = 6,
+    deps = [":cc_library"],
+)

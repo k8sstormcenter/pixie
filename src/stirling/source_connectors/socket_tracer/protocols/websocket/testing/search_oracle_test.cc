@@ -171,7 +171,7 @@ TEST_P(SearchOracleTest, FindsWhatASearchOfAllTheBytesFinds) {
           << "\n  actual:   " << Describe(outcome) << "\n  expected: " << Describe(expected);
       ASSERT_EQ(direction.searching, other->searching) << "seed " << seed;
       ASSERT_EQ(direction.search_from_event, other->search_from_event) << "seed " << seed;
-      ASSERT_LE(direction.searched, outcome.left) << "seed " << seed;
+      ASSERT_TRUE(!direction.searching || direction.searched <= outcome.left) << "seed " << seed;
       begin = end - outcome.left;
 
       // A stream drops the bytes that are not frames, and tells the parser.

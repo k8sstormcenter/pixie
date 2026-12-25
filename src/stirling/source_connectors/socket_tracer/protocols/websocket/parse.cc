@@ -177,13 +177,6 @@ void LoseFrame(DirectionState* direction, bool search_from_event) {
   direction->undecided.clear();
 }
 
-// Goes on after a search that found a frame.
-void EndSearch(DirectionState* direction) {
-  direction->searching = false;
-  direction->searched = 0;
-  direction->undecided.clear();
-}
-
 size_t MoreHeaders(size_t new_bytes) { return kMinMoreHeaders + kMoreHeadersPerByte * new_bytes; }
 
 // Parses what is there of the rest of the frame that a direction is in the middle of.
@@ -333,7 +326,7 @@ ParseState SearchFrame(message_type_t type, std::string_view* buf, DirectionStat
     const Search search = SearchAt(type, buf->substr(pos), *direction, may_set_rsv1, from_event,
                                    &more_headers, &start);
     if (search == Search::kFound) {
-      EndSearch(direction);
+      direction->searching = false;
       buf->remove_prefix(pos + start);
       return pos + start == 0 ? ParseState::kSuccess : ParseState::kIgnored;
     }
@@ -536,7 +529,7 @@ size_t FindFrameBoundary<websocket::Frame>(message_type_t type, std::string_view
     size_t start = 0;
     if (websocket::SearchAt(type, buf.substr(pos), *direction, may_set_rsv1, /*from_event=*/false,
                             &more_headers, &start) == websocket::Search::kFound) {
-      websocket::EndSearch(direction);
+      direction->searching = false;
       return pos + start;
     }
   }

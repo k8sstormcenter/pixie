@@ -237,8 +237,8 @@ struct DirectionState {
   // and whether the bytes to look for it in start where a data event does.
   bool searching = false;
   bool search_from_event = false;
-  // How many of the bytes that the parser has were searched before, and the places among them
-  // where a frame may start, which the bytes that follow will tell.
+  // During a search: how many of the bytes that the parser has were searched before, and the
+  // places among them where a frame may start, which the bytes that follow will tell.
   size_t searched = 0;
   std::vector<size_t> undecided;
   // How many bytes the parser was last given, and where they have zeros in the place of bytes

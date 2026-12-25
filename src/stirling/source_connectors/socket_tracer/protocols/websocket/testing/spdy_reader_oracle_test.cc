@@ -1106,6 +1106,36 @@ std::vector<HeaderBlockCase> HeaderBlockCases() {
 
 // Headers that are not what the draft says inflate like any others. They are shown only if all
 // of them can be read, and the headers of the frames after them can be read in any case.
+// Headers that each inflate to as much as headers may, from frames of a few hundred bytes at most.
+// Reading them costs as much as reading long frames, so that this goes on for a short time only.
+TEST(SpdyReaderHostileTest, HeadersThatInflateToMuchMoreInEachFrame) {
+  // The number of headers, and the lengths of a name and of a value.
+  constexpr size_t kWords = 3 * 4;
+  constexpr size_t kAtFirst = InflationAllowance::kMax / kMaxHeadersSize;
+  const std::string name = "x";
+  const std::string value(kMaxHeadersSize - kWords - name.size(), 'v');
+
+  spdy::Writer writer;
+  SpdyReader reader;
+  size_t frames = 0;
+  size_t read = 0;
+  bool all_read = true;
+  const SpdyReader::Callback count = [&](const SpdyEvent& event) {
+    ++frames;
+    // Once headers were not read, the ones after them cannot be read either.
+    EXPECT_TRUE(all_read || !event.has_headers);
+    all_read = all_read && event.has_headers;
+    read += event.has_headers;
+  };
+  for (size_t i = 0; i < 2 * kAtFirst; ++i) {
+    reader.Read(writer.SynStream(2 * i + 1, {{name, value}}), count);
+  }
+  EXPECT_EQ(frames, 2 * kAtFirst);
+  EXPECT_GE(read, kAtFirst);
+  EXPECT_LT(read, kAtFirst * 5 / 4);
+  EXPECT_TRUE(reader.synced());
+}
+
 TEST(SpdyReaderHostileTest, HeadersThatAreNotWellFormed) {
   for (const HeaderBlockCase& c : HeaderBlockCases()) {
     spdy::Writer writer;

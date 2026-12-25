@@ -192,6 +192,29 @@ TEST(StreamInflaterTest, FailsIfThePieceInflatesToMoreThanAllowed) {
   EXPECT_EQ(out, text);
 }
 
+TEST(StreamInflaterTest, SaysWhatALastPieceInflatedToAlsoIfItFailed) {
+  constexpr size_t kSize = 100000;
+  // zlib gives its result in blocks of this size.
+  constexpr size_t kBlockSize = 16384;
+  Deflater deflater(-MAX_WBITS);
+  const std::string deflated = deflater.Deflate(std::string(kSize, 'x'));
+
+  StreamInflater inflater(StreamInflater::Format::kRaw);
+  std::string out;
+  EXPECT_EQ(inflater.last_size(), 0U);
+  EXPECT_OK_AND_EQ(inflater.Inflate(deflated, kNoLimit, /*room=*/0, &out), kSize);
+  EXPECT_EQ(inflater.last_size(), kSize);
+
+  inflater.Reset();
+  EXPECT_NOT_OK(inflater.Inflate(deflated, kSize / 2, /*room=*/0, &out));
+  EXPECT_GT(inflater.last_size(), kSize / 2);
+  EXPECT_LE(inflater.last_size(), kSize / 2 + kBlockSize);
+
+  // Nothing is inflated after an error.
+  EXPECT_NOT_OK(inflater.Inflate(deflated, kNoLimit, /*room=*/0, &out));
+  EXPECT_EQ(inflater.last_size(), 0U);
+}
+
 TEST(StreamInflaterTest, FailsOnBytesThatAreNotAStream) {
   StreamInflater inflater(StreamInflater::Format::kRaw);
   std::string out;

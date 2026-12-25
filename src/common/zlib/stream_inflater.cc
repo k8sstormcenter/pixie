@@ -65,6 +65,7 @@ Status StreamInflater::Fail(std::string_view reason) {
 
 StatusOr<size_t> StreamInflater::Inflate(std::string_view in, size_t max_size, size_t room,
                                          std::string* out) {
+  last_size_ = 0;
   if (!ok_) {
     return error::FailedPrecondition("The stream cannot be continued.");
   }
@@ -74,7 +75,6 @@ StatusOr<size_t> StreamInflater::Inflate(std::string_view in, size_t max_size, s
   zs->avail_in = in.size();
 
   char block[kBlockSize];
-  size_t size = 0;
   while (true) {
     zs->next_out = reinterpret_cast<Bytef*>(block);
     zs->avail_out = kBlockSize;
@@ -94,8 +94,8 @@ StatusOr<size_t> StreamInflater::Inflate(std::string_view in, size_t max_size, s
     }
 
     const size_t produced = kBlockSize - zs->avail_out;
-    size += produced;
-    if (size > max_size) {
+    last_size_ += produced;
+    if (last_size_ > max_size) {
       return Fail("the result is too large");
     }
     const size_t kept = std::min(produced, room);
@@ -127,7 +127,7 @@ StatusOr<size_t> StreamInflater::Inflate(std::string_view in, size_t max_size, s
       break;
     }
   }
-  return size;
+  return last_size_;
 }
 
 }  // namespace zlib

@@ -68,8 +68,15 @@ constexpr size_t kMaskingKeySize = 4;
 // places among random bytes reads as a header, or one in 43 if messages may be compressed, and
 // it takes this many headers, each where the frame before it ends, to tell frames from bytes.
 constexpr int kEnoughHeaders = 5;
-// How many headers are looked at for that. Not all of them count.
+// How many headers are looked at for that from one place. Not all of them count.
 constexpr int kMaxHeaders = 32;
+// How many headers after the first ones from each place a search looks at in total: so many, and
+// so many more for each byte that is new to it. Few bytes read as more, unless they were made up
+// to keep a tracer busy.
+constexpr size_t kMinMoreHeaders = 16384;
+constexpr size_t kMoreHeadersPerByte = 4;
+// How many places a search comes back to when more bytes arrive.
+constexpr size_t kMaxUndecided = 4096;
 // A frame that is longer than what a stream holds never arrives in one piece, and a place in the
 // middle of a payload often reads as the header of a very long frame.
 constexpr uint64_t kMaxSearchedPayloadLength = 1024 * 1024;
@@ -174,7 +181,18 @@ void LoseFrame(DirectionState* direction, bool search_from_event) {
   direction->gap = true;
   direction->searching = true;
   direction->search_from_event = search_from_event;
+  direction->searched = 0;
+  direction->undecided.clear();
 }
+
+// Goes on after a search that found a frame.
+void EndSearch(DirectionState* direction) {
+  direction->searching = false;
+  direction->searched = 0;
+  direction->undecided.clear();
+}
+
+size_t MoreHeaders(size_t new_bytes) { return kMinMoreHeaders + kMoreHeadersPerByte * new_bytes; }
 
 // Parses what is there of the rest of the frame that a direction is in the middle of.
 ParseState ParseFrameRest(std::string_view* buf, Frame* frame, DirectionState* direction) {
@@ -226,8 +244,11 @@ bool StartsUncaptured(const DirectionState* direction, std::string_view buf) {
 // Sets `start` to where the first frame starts that is sure to be one. That is the second one if
 // the first one is short and does not start with an event: a place just before a frame that reads
 // as a header with the length that is left until the frame is not rare enough.
+//
+// Takes the headers that it looks at, but for the first ones, from `more_headers`, and gives up
+// if none are left.
 Search SearchAt(message_type_t type, std::string_view buf, const DirectionState* direction,
-                bool may_set_rsv1, bool from_event, size_t* start) {
+                bool may_set_rsv1, bool from_event, size_t* more_headers, size_t* start) {
   *start = 0;
   int count = 0;
   // Whether the last data frame leaves its message open. Not known before the first one.
@@ -242,6 +263,12 @@ Search SearchAt(message_type_t type, std::string_view buf, const DirectionState*
         return Search::kFound;
       }
       return uncaptured || count == 0 ? Search::kNotFound : Search::kUndecided;
+    }
+    if (i >= kEnoughHeaders) {
+      if (*more_headers == 0) {
+        return Search::kNotFound;
+      }
+      --*more_headers;
     }
 
     BinaryDecoder decoder(buf);
@@ -300,31 +327,45 @@ Search SearchAt(message_type_t type, std::string_view buf, const DirectionState*
 // at the first of the bytes, and kIgnored if bytes were passed.
 ParseState SearchFrame(message_type_t type, std::string_view* buf, DirectionState* direction,
                        bool may_set_rsv1) {
-  if (buf->empty()) {
+  // What was not a frame before is none now. This looks at the places that were left open, and at
+  // the new ones.
+  const size_t first_new = std::min(direction->searched, buf->size());
+  if (first_new == buf->size()) {
     return ParseState::kNeedsMoreData;
   }
-  // The first place where a frame may start.
-  std::optional<size_t> undecided;
-  for (size_t pos = 0; pos < buf->size(); ++pos) {
+  std::vector<size_t> places = std::exchange(direction->undecided, {});
+  const size_t open_places = places.size();
+  size_t more_headers = MoreHeaders(buf->size() - first_new);
+
+  for (size_t i = 0; i < open_places + buf->size() - first_new; ++i) {
+    const size_t pos = i < open_places ? places[i] : first_new + i - open_places;
     const bool from_event = pos == 0 && direction->search_from_event;
     size_t start = 0;
-    const Search search =
-        SearchAt(type, buf->substr(pos), direction, may_set_rsv1, from_event, &start);
+    const Search search = SearchAt(type, buf->substr(pos), direction, may_set_rsv1, from_event,
+                                   &more_headers, &start);
     if (search == Search::kFound) {
-      direction->searching = false;
+      EndSearch(direction);
       buf->remove_prefix(pos + start);
       return pos + start == 0 ? ParseState::kSuccess : ParseState::kIgnored;
     }
-    if (search == Search::kUndecided && !undecided.has_value()) {
-      undecided = pos;
+    if (search == Search::kUndecided && direction->undecided.size() < kMaxUndecided) {
+      direction->undecided.push_back(pos);
     }
   }
-  if (undecided == 0) {
+
+  // The first place where a frame may start is the first of the bytes from now on. If there is
+  // none, the next bytes are those of another event.
+  const bool none = direction->undecided.empty();
+  const size_t passed = none ? buf->size() : direction->undecided.front();
+  direction->searched = buf->size() - passed;
+  if (passed == 0) {
     return ParseState::kNeedsMoreData;
   }
-  // If all of the bytes are passed, the next ones are those of another event.
-  direction->search_from_event = !undecided.has_value();
-  buf->remove_prefix(undecided.value_or(buf->size()));
+  for (size_t& pos : direction->undecided) {
+    pos -= passed;
+  }
+  direction->search_from_event = none;
+  buf->remove_prefix(passed);
   return ParseState::kIgnored;
 }
 
@@ -515,16 +556,18 @@ size_t FindFrameBoundary<websocket::Frame>(message_type_t type, std::string_view
   websocket::DirectionState* direction = websocket::Direction(type, state);
   // A stream also asks for a boundary if its parser made no progress for a while, which can be
   // because nothing had it parse. No frame is passed for that if it is known where one starts.
-  if (direction != nullptr && !direction->searching) {
+  // Nor are bytes searched that the parser searched itself.
+  if (direction != nullptr && (!direction->searching || direction->searched > 0)) {
     return std::string_view::npos;
   }
   const bool may_set_rsv1 = websocket::MaySetRsv1(state);
+  size_t more_headers = websocket::MoreHeaders(buf.size());
   for (size_t pos = start_pos; pos < buf.size(); ++pos) {
     size_t start = 0;
     if (websocket::SearchAt(type, buf.substr(pos), direction, may_set_rsv1, /*from_event=*/false,
-                            &start) == websocket::Search::kFound) {
+                            &more_headers, &start) == websocket::Search::kFound) {
       if (direction != nullptr) {
-        direction->searching = false;
+        websocket::EndSearch(direction);
       }
       return pos + start;
     }

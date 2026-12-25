@@ -142,3 +142,11 @@ pl_cc_test(
     shard_count = 4,
     deps = [":cc_library"],
 )
+
+pl_cc_test(
+    name = "search_oracle_test",
+    timeout = "long",
+    srcs = ["search_oracle_test.cc"],
+    shard_count = 4,
+    deps = [":cc_library"],
+)

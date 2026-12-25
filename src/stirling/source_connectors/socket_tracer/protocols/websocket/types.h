@@ -28,6 +28,7 @@
 #include "src/common/base/base.h"
 #include "src/common/zlib/stream_inflater.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/event_parser.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/inflation_allowance.h"
 
 namespace px {
 namespace stirling {
@@ -233,6 +234,10 @@ struct DirectionState {
   // and whether the bytes to look for it in start where a data event does.
   bool searching = false;
   bool search_from_event = false;
+  // How many of the bytes that the parser has were searched before, and the places among them
+  // where a frame may start, which the bytes that follow will tell.
+  size_t searched = 0;
+  std::vector<size_t> undecided;
   // How many bytes the parser was last given, and where they have zeros in the place of bytes
   // that were not captured: the offsets from the first of the bytes at which these begin and end.
   size_t parse_size = 0;
@@ -251,6 +256,7 @@ struct DirectionState {
   bool gap_before_message = false;
   // Inflates the compressed messages of the direction, if messages are reconstructed.
   std::shared_ptr<zlib::StreamInflater> inflater;
+  InflationAllowance inflation_allowance;
   // Whether compressed bytes of the direction were lost. The messages that follow can then only
   // be inflated if each of them starts with an empty window.
   bool deflate_stream_broken = false;

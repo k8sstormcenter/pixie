@@ -107,6 +107,28 @@ TEST(WorstCasePerfTest, SearchForAFrame) {
                 long_response + Repeat(std::string("\x01\x02\x00\x00\x00\x02", 6), size));
 }
 
+// The same bytes in events of a few bytes each: what the first bytes are is not known until the
+// last ones arrive, and the tracer looks for a frame each time.
+TEST(WorstCasePerfTest, SearchForAFrameInManyIterations) {
+  constexpr size_t kEventSize = 1000;
+  constexpr message_type_t kType = message_type_t::kResponse;
+  const std::string long_response("\x82\x7f\x00\x00\x00\x00\x00\x0f\xff\xff", 10);
+  Rng rng(1);
+  const std::string bytes = long_response + rng.Bytes(kStreamSize - 100);
+  Measure("search, random bytes of a server in many iterations", bytes.size(), [&] {
+    StateWrapper state;
+    HandleStreamGap(kType, &state, /*size=*/0);
+    size_t begin = 0;
+    for (size_t end = kEventSize; end < bytes.size(); end += kEventSize) {
+      std::string_view buf = std::string_view(bytes).substr(begin, end - begin);
+      Frame frame;
+      EXPECT_NE(ParseFrame(kType, &buf, &frame, &state), ParseState::kSuccess);
+      begin = end - buf.size();
+    }
+    return absl::StrCat(begin, " bytes passed");
+  });
+}
+
 // Gives the tracer what a side sent in events as large as they get.
 std::string Trace(const Connection& conn, message_type_t type, std::string_view bytes) {
   constexpr size_t kEventSize = 30720;

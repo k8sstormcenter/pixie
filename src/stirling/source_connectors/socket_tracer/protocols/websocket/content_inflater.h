@@ -21,6 +21,7 @@
 #include <memory>
 
 #include "src/common/zlib/stream_inflater.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/inflation_allowance.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/types.h"
 
 namespace px {
@@ -41,6 +42,7 @@ class ContentInflater {
  private:
   std::unique_ptr<zlib::StreamInflater> gzip_;
   std::unique_ptr<zlib::StreamInflater> zlib_;
+  InflationAllowance allowance_;
   // Whether the next message continues the zlib stream of the messages before it.
   bool in_zlib_stream_ = false;
 };

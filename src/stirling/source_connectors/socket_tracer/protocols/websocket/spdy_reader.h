@@ -24,6 +24,7 @@
 #include <string_view>
 
 #include "src/common/zlib/stream_inflater.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/inflation_allowance.h"
 
 namespace px {
 namespace stirling {
@@ -114,6 +115,7 @@ class SpdyReader {
 
   // The zlib stream of the headers, and whether it can still be followed.
   zlib::StreamInflater inflater_;
+  InflationAllowance allowance_;
   bool headers_ok_ = true;
 };
 

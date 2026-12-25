@@ -72,7 +72,7 @@ constexpr uint32_t kReconstructionLimits[] = {0, 1, 1024, 65536, 256 * 1024, 4 *
 // The limits of the tracer that no flag sets.
 //
 // A compressed message, and content that an application compressed itself, is not inflated
-// beyond this (kMaxInflatedSize of stitcher.cc and of content_inflater.cc).
+// beyond this (kMaxInflatedSize of inflation_allowance.h).
 constexpr size_t kMaxInflatedSize = 64 * kMiB;
 // The requests that wait for their responses: how many they are, how large their payloads are
 // together, and how long one waits (kMaxPendingCalls, kMaxPendingBytes and kMaxPendingNs of
@@ -1541,11 +1541,9 @@ TEST_F(InflationTest, ContentOfTheLargestSize) {
             << " inflated_bytes=" << kMaxInflatedSize;
 }
 
-// What one message may inflate to is bounded, and nothing bounds what the messages of one
-// iteration inflate to together: a peer that sends a few small messages has the tracer inflate
-// several times kMaxInflatedSize before it makes a record. This test asks for a bound for a
-// connection in one iteration, of twice the bound for a message, and it fails for as long as
-// there is none. A message beyond the bound is still a record, of a message that was not
+// A peer that sends a few small messages could have the tracer inflate many times
+// kMaxInflatedSize before it makes a record. What the messages of a side inflate to together is
+// bounded for that reason. A message beyond the bound is still a record, of a message that was not
 // inflated.
 TEST_F(InflationTest, OneIterationInflatesNoMoreThanABudget) {
   constexpr size_t kMessages = 8;
@@ -1584,6 +1582,148 @@ TEST_F(InflationTest, OneIterationInflatesNoMoreThanABudget) {
   EXPECT_EQ(records.size(), kMessages);
   EXPECT_LE(inflated, kBudget) << kMessages << " messages of " << wire.size()
                                << " bytes each were inflated in one iteration";
+}
+
+// Messages that are inflated each on its own: by a connection without context takeover, or since
+// the application compressed them itself.
+class AllowanceTest : public InflationTest, public ::testing::WithParamInterface<bool> {
+ protected:
+  struct Timed {
+    message_type_t type;
+    uint64_t seconds;
+    // The payload as it is sent.
+    std::string body;
+  };
+
+  static bool ByTheApplication() { return GetParam(); }
+
+  static std::string Body(std::string_view plain) {
+    if (ByTheApplication()) {
+      return ZlibStream(plain);
+    }
+    Deflater::Options options;
+    options.context_takeover = false;
+    return Deflater(options).Deflate(plain);
+  }
+
+  static std::string Largest() { return Body(std::string(kMaxInflatedSize, '\0')); }
+
+  // Says which of the messages were inflated.
+  static std::vector<bool> Inflated(const std::vector<Timed>& messages) {
+    constexpr uint64_t kSecond = 1000ULL * 1000 * 1000;
+    std::vector<Chunk> chunks;
+    for (const Timed& message : messages) {
+      WireFrame frame;
+      frame.rsv = ByTheApplication() ? 0 : kRsv1;
+      frame.opcode = kOpBinary;
+      if (message.type == message_type_t::kRequest) {
+        frame.masking_key = "\x01\x02\x03\x04";
+      }
+      frame.payload = message.body;
+      Chunk chunk;
+      chunk.type = message.type;
+      chunk.timestamp_ns = message.seconds * kSecond + chunks.size();
+      chunk.pos = StreamSize(chunks, message.type);
+      chunk.bytes = Encode(frame);
+      chunks.push_back(std::move(chunk));
+    }
+
+    Pipeline pipeline(ByTheApplication() ? PlainConn() : NoTakeoverConn());
+    std::vector<bool> inflated;
+    for (const Chunk& chunk : CutEvery(chunks, kMaxEventSize)) {
+      pipeline.Add(chunk);
+      for (const Record& record : pipeline.Process()) {
+        inflated.push_back(record.msg.compressed && !record.msg.removed);
+      }
+    }
+    return inflated;
+  }
+};
+
+TEST_P(AllowanceTest, IsSpentAndGrowsWithTheTime) {
+  constexpr message_type_t kServer = message_type_t::kResponse;
+  const std::string largest = Largest();
+  // The allowance is worth two messages of the largest size, and it takes more than eight seconds
+  // until it is worth another one.
+  EXPECT_EQ(Inflated({{kServer, 100, largest},
+                      {kServer, 100, largest},
+                      {kServer, 100, largest},
+                      {kServer, 101, largest},
+                      {kServer, 112, largest},
+                      {kServer, 112, largest},
+                      {kServer, 200, largest},
+                      {kServer, 200, largest},
+                      {kServer, 200, largest}}),
+            (std::vector<bool>{true, true, false, false, true, false, true, true, false}));
+}
+
+TEST_P(AllowanceTest, IsTheOneOfASide) {
+  constexpr message_type_t kClient = message_type_t::kRequest;
+  constexpr message_type_t kServer = message_type_t::kResponse;
+  const std::string largest = Largest();
+  EXPECT_EQ(Inflated({{kServer, 100, largest},
+                      {kServer, 100, largest},
+                      {kServer, 100, largest},
+                      {kClient, 100, largest},
+                      {kClient, 100, largest},
+                      {kClient, 100, largest}}),
+            (std::vector<bool>{true, true, false, true, true, false}));
+}
+
+// Messages that shrink as far as text does are inflated whatever came before them: they pay for
+// themselves.
+TEST_P(AllowanceTest, DoesNotMatterToMessagesThatShrinkAsTextDoes) {
+  constexpr message_type_t kServer = message_type_t::kResponse;
+  constexpr size_t kMessages = 100;
+  std::vector<Timed> messages(4, Timed{kServer, 100, Largest()});
+  std::vector<bool> expected = {true, true, false, false};
+  Rng rng(1);
+  for (size_t i = 0; i < kMessages; ++i) {
+    messages.push_back(Timed{kServer, 100, Body(rng.Text(rng.Between(1, 20000)))});
+    expected.push_back(true);
+  }
+  EXPECT_EQ(Inflated(messages), expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(Compression, AllowanceTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "ByTheApplication" : "ByTheConnection";
+                         });
+
+// What was inflated of a message counts, also if the message turns out not to be a valid one.
+TEST_F(InflationTest, WhatIsInflatedOfABrokenMessageCounts) {
+  constexpr message_type_t kServer = message_type_t::kResponse;
+  constexpr size_t kMessages = 4;
+  const Connection conn = NoTakeoverConn();
+  // An invalid block (its type is 3) follows the zeros.
+  Deflater::Options options;
+  options.context_takeover = false;
+  Deflater deflater(options);
+  const std::string zeros = deflater.Deflate(std::string(kMaxInflatedSize - 1, '\0'));
+  const std::string broken = zeros + std::string("\x00\x00\xff\xff\xff", 5);
+
+  Pipeline pipeline(conn);
+  Chunk chunk;
+  chunk.type = kServer;
+  const auto send = [&](const std::string& body) {
+    WireFrame frame;
+    frame.rsv = kRsv1;
+    frame.opcode = kOpBinary;
+    frame.payload = body;
+    chunk.pos += chunk.bytes.size();
+    chunk.bytes = Encode(frame);
+    ++chunk.timestamp_ns;
+    pipeline.Add(chunk);
+    const std::vector<Record> records = pipeline.Process();
+    EXPECT_EQ(records.size(), 1U);
+    return !records.empty() && !records[0].msg.removed;
+  };
+  EXPECT_TRUE(send(zeros));
+  for (size_t i = 0; i < kMessages; ++i) {
+    EXPECT_FALSE(send(broken));
+  }
+  EXPECT_LT(pipeline.state().recv.inflation_allowance.left(), kMaxInflatedSize);
+  EXPECT_FALSE(send(zeros));
 }
 
 }  // namespace

@@ -58,6 +58,12 @@ pl_cc_test(
 )
 
 pl_cc_test(
+    name = "inflation_allowance_test",
+    srcs = ["inflation_allowance_test.cc"],
+    deps = [":cc_library"],
+)
+
+pl_cc_test(
     name = "json_call_test",
     srcs = ["json_call_test.cc"],
     deps = [":cc_library"],

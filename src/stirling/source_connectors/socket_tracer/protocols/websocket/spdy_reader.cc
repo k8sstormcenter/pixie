@@ -280,7 +280,12 @@ bool SpdyReader::ReadHeaders(std::string_view block, std::map<std::string, std::
     return false;
   }
   std::string plain;
-  if (!inflater_.Inflate(block, kMaxHeadersSize, kMaxHeadersSize, &plain).ok()) {
+  // The time is not known here: the allowance grows with the bytes alone.
+  allowance_.Grow(/*timestamp_ns=*/0, block.size());
+  const size_t max_size = std::min(kMaxHeadersSize, allowance_.left());
+  const bool inflated = inflater_.Inflate(block, max_size, kMaxHeadersSize, &plain).ok();
+  allowance_.Spend(inflater_.last_size());
+  if (!inflated) {
     headers_ok_ = false;
     return false;
   }

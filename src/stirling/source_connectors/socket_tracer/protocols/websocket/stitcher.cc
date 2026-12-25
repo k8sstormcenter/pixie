@@ -45,10 +45,6 @@ constexpr std::string_view kIncompletePlaceholder = "<removed: incomplete>";
 // back there before the message is inflated (RFC 7692, section 7.2).
 constexpr std::string_view kDeflateTail("\x00\x00\xff\xff", 4);
 
-// A compressed message is not inflated beyond this size. Deflate shrinks data to as little as a
-// thousandth of its size, so a small message can stand for a very large one.
-constexpr size_t kMaxInflatedSize = 64 * 1024 * 1024;
-
 // Whether a compressed message that starts in a direction is inflated. If it is, the inflater of
 // the direction is ready for it.
 bool StartInflating(message_type_t type, const StateWrapper& state, DirectionState* direction) {
@@ -68,17 +64,19 @@ bool StartInflating(message_type_t type, const StateWrapper& state, DirectionSta
 
 // Inflates the next piece of the message that a direction is in the middle of. Returns false if
 // the piece cannot be inflated.
-bool InflatePiece(std::string_view piece, size_t payload_limit, DirectionState* direction) {
+bool InflatePiece(std::string_view piece, uint64_t timestamp_ns, size_t payload_limit,
+                  DirectionState* direction) {
   PartialMessage& partial = direction->partial.value();
   std::string* payload = &partial.msg.payload;
   const size_t room = payload_limit - std::min(payload_limit, payload->size());
-  const size_t max_size = kMaxInflatedSize - std::min(kMaxInflatedSize, partial.inflated_size);
-  StatusOr<size_t> size = direction->inflater->Inflate(piece, max_size, room, payload);
-  if (!size.ok()) {
-    return false;
-  }
-  partial.inflated_size += size.ValueOrDie();
-  return true;
+  InflationAllowance* allowance = &direction->inflation_allowance;
+  allowance->Grow(timestamp_ns, piece.size());
+  const size_t max_size = std::min(
+      kMaxInflatedSize - std::min(kMaxInflatedSize, partial.inflated_size), allowance->left());
+  const bool inflated = direction->inflater->Inflate(piece, max_size, room, payload).ok();
+  allowance->Spend(direction->inflater->last_size());
+  partial.inflated_size += direction->inflater->last_size();
+  return inflated;
 }
 
 // Gives up on inflating the message that a direction is in the middle of.
@@ -122,7 +120,8 @@ void StartFrame(const Frame& frame, DirectionState* direction) {
 }
 
 // Adds payload of the last frame of the message that a direction is in the middle of.
-void AddPayload(std::string* payload, size_t payload_limit, DirectionState* direction) {
+void AddPayload(Frame* frame, size_t payload_limit, DirectionState* direction) {
+  std::string* payload = &frame->payload;
   PartialMessage& partial = direction->partial.value();
   Message& msg = partial.msg;
   partial.frame_size += payload->size();
@@ -130,7 +129,7 @@ void AddPayload(std::string* payload, size_t payload_limit, DirectionState* dire
     return;
   }
   if (partial.inflating) {
-    if (!InflatePiece(*payload, payload_limit, direction)) {
+    if (!InflatePiece(*payload, frame->timestamp_ns, payload_limit, direction)) {
       StopInflating(direction);
     }
   } else if (!msg.compressed) {
@@ -155,7 +154,8 @@ void FinishFrame(const Frame& frame, DirectionState* direction) {
 // Ends the message that a direction is in the middle of.
 Message FinishMessage(size_t payload_limit, DirectionState* direction) {
   PartialMessage& partial = direction->partial.value();
-  if (partial.inflating && !InflatePiece(kDeflateTail, payload_limit, direction)) {
+  if (partial.inflating &&
+      !InflatePiece(kDeflateTail, partial.msg.timestamp_ns, payload_limit, direction)) {
     StopInflating(direction);
   }
   Message msg = std::move(partial.msg);
@@ -268,7 +268,7 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
     if (frame.incomplete) {
       MarkIncomplete(direction);
     }
-    AddPayload(&frame.payload, payload_limit, direction);
+    AddPayload(&frame, payload_limit, direction);
     if (frame.last) {
       FinishFrame(frame, direction);
       if (frame.fin) {

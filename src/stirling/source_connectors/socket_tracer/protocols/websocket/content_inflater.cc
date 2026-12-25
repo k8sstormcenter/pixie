@@ -18,6 +18,7 @@
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/content_inflater.h"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -32,9 +33,6 @@ namespace websocket {
 namespace {
 
 using zlib::StreamInflater;
-
-// A message is not inflated beyond this size, however little of the result is kept.
-constexpr size_t kMaxInflatedSize = 64 * 1024 * 1024;
 
 // How a gzip member starts: two bytes that identify it, and the one method of compression that
 // there is (RFC 1952, section 2.3.1).
@@ -102,8 +100,10 @@ bool ContentInflater::Inflate(size_t payload_limit, Message* msg) {
   }
 
   std::string inflated;
-  StatusOr<size_t> size =
-      inflater->Inflate(msg->payload, kMaxInflatedSize, payload_limit, &inflated);
+  allowance_.Grow(msg->timestamp_ns, msg->payload.size());
+  StatusOr<size_t> size = inflater->Inflate(
+      msg->payload, std::min(kMaxInflatedSize, allowance_.left()), payload_limit, &inflated);
+  allowance_.Spend(inflater->last_size());
   // A message holds a whole stream, or a part of a stream that was flushed at the end of the
   // message. Other bytes that happen to inflate are not taken for compressed content.
   const bool flushed = inflater == zlib_.get() && absl::EndsWith(msg->payload, kSyncFlushTail);

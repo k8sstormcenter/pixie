@@ -66,6 +66,12 @@ class StreamInflater : public NotCopyMoveable {
   StatusOr<size_t> Inflate(std::string_view in, size_t max_size, size_t room, std::string* out);
 
   /**
+   * The size that the last piece inflated to, also if it could not be inflated in full. This is
+   * what inflating it cost.
+   */
+  size_t last_size() const { return last_size_; }
+
+  /**
    * Whether the stream came to its end. A stream in the zlib or in the gzip format says where it
    * ends, and no piece is inflated after that until Reset() is called. A raw stream has no end.
    */
@@ -85,6 +91,7 @@ class StreamInflater : public NotCopyMoveable {
   // Whether the next piece can be inflated.
   bool ok_ = false;
   bool ended_ = false;
+  size_t last_size_ = 0;
 };
 
 }  // namespace zlib

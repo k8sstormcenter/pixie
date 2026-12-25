@@ -16,7 +16,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-export type EntityKind = 'workload' | 'job' | 'node' | 'external' | 'sbob';
+export type EntityKind =
+  | 'workload'
+  | 'job'
+  | 'node'
+  | 'external'
+  | 'sbob'
+  | 'file'
+  | 'program'
+  | 'address'
+  | 'name'
+  | 'right'
+  | 'other';
 
 /**
  * CoverageState — how a topology edge relates DECLARED allowlist rules to OBSERVED flows
@@ -137,6 +148,12 @@ export const ENTITY_META: Record<EntityKind, { label: string; color: string }> =
   node: { label: 'Node', color: '#8b5cf6' },
   external: { label: 'External', color: '#60a5fa' },
   sbob: { label: 'SBoB peer', color: '#2dd4bf' },
+  file: { label: 'Files', color: '#f59e0b' },
+  program: { label: 'Programs', color: '#a78bfa' },
+  address: { label: 'Addresses', color: '#f472b6' },
+  name: { label: 'Names asked', color: '#34d399' },
+  right: { label: 'Rights', color: '#fb7185' },
+  other: { label: 'Other', color: '#94a3b8' },
 };
 
 export const PROTOCOL_COLORS: Record<string, string> = {
@@ -605,6 +622,12 @@ function computeLayout(nodes: TopologyNode[], edges: TopologyEdge[]): void {
     workload: 1,
     job: 1.5,
     node: 2,
+    file: 2,
+    program: 2,
+    address: 2,
+    name: 2,
+    right: 2,
+    other: 2,
   };
   const groups = new Map<string, TopologyNode[]>();
   for (const nd of nodes) {

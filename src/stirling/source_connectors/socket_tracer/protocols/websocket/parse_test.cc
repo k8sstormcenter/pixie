@@ -450,6 +450,16 @@ TEST_F(WebSocketParseTest, FindFrameBoundaryRequiresEnoughFrames) {
       std::string_view::npos);
 }
 
+TEST_F(WebSocketParseTest, FindFrameBoundaryLeavesBytesThatTheParserSearched) {
+  LosePlace(message_type_t::kRequest);
+  const std::string data = "xxxx" + MaskedFrames(4);
+  state_.send.searched = 1;
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kRequest, data, 1, &state_),
+            std::string_view::npos);
+  state_.send.searched = 0;
+  EXPECT_EQ(FindFrameBoundary<Frame>(message_type_t::kRequest, data, 1, &state_), 4U);
+}
+
 TEST_F(WebSocketParseTest, FindFrameBoundaryRequiresNothingBehindEnoughFrames) {
   // The first frame is short and does not start with an event: the boundary is the second one.
   constexpr size_t kFrameSize = 15;

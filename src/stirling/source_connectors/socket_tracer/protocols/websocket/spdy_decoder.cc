@@ -112,6 +112,8 @@ void SpdyDecoder::Handle(const Message& msg, const SpdyEvent& event, std::vector
       record.msg.fragments = 1;
       record.msg.payload = HeaderLines(event.headers);
       record.msg.payload_size = record.msg.payload.size();
+      record.msg.payload.resize(
+          std::min(record.msg.payload.size(), PayloadLimitBytes(/*state=*/nullptr)));
       records->push_back(std::move(record));
 
       Stream* stream = GetStream(event.stream_id, records);

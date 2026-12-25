@@ -114,6 +114,15 @@ TEST_F(SpdyDecoderTest, StreamBecomesARecordWithItsHeaders) {
   EXPECT_EQ(records_[1].msg.payload, kDataStreamHeaderLines);
 }
 
+TEST_F(SpdyDecoderTest, HeadersAreKeptUpToTheLimit) {
+  PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, 8);
+  Decode({Client(SpdySynStream(1, kErrorStreamHeaders), 1)});
+
+  ASSERT_EQ(records_.size(), 1U);
+  EXPECT_EQ(records_[0].msg.payload, "port: 80");
+  EXPECT_EQ(records_[0].msg.payload_size, kErrorStreamHeaderLines.size());
+}
+
 TEST_F(SpdyDecoderTest, ExchangeBecomesOneRecord) {
   OpenStreams();
   const std::string request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";

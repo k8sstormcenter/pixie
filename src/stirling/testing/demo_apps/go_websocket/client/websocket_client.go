@@ -39,6 +39,8 @@ const (
 	echoSubprotocol   = "echo.pixie"
 	callSubprotocol   = "call.pixie"
 	tunnelSubprotocol = "SPDY/3.1+portforward.k8s.io"
+	pushSubprotocol   = "push.pixie"
+	execSubprotocol   = "v5.channel.k8s.io"
 )
 
 type request struct {
@@ -90,6 +92,7 @@ func dial(url string, subprotocol string, compress bool) *gorilla.Conn {
 	dialer := gorilla.Dialer{
 		Subprotocols:      []string{subprotocol},
 		EnableCompression: compress,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
 	}
 	ws, _, err := dialer.Dial(url, nil)
 	if err != nil {
@@ -188,25 +191,44 @@ func forward(url string, iters int) {
 	}
 }
 
+// receive reads a number of messages that the server sends without being asked.
+func receive(url string, subprotocol string, messages int) {
+	ws := dial(url, subprotocol, false)
+	defer ws.Close()
+
+	for i := 0; i < messages; i++ {
+		if _, _, err := ws.ReadMessage(); err != nil {
+			log.Fatal(err)
+		}
+	}
+}
+
 func main() {
 	address := flag.String("address", "127.0.0.1", "Server address.")
 	wsPort := flag.Int("ws_port", 50200, "Port of the plaintext WebSocket listener.")
 	wssPort := flag.Int("wss_port", 50201, "Port of the TLS WebSocket listener.")
 	iters := flag.Int("iters", 3, "Number of text messages per connection.")
-	mode := flag.String("mode", "echo", "What to send: echo, deflate, call or tunnel.")
+	mode := flag.String("mode", "echo", "What to do: echo, deflate, call, tunnel, push or copy.")
 	flag.Parse()
 
 	wsURL := fmt.Sprintf("ws://%s:%d", *address, *wsPort)
+	wssURL := fmt.Sprintf("wss://%s:%d", *address, *wssPort)
 	switch *mode {
 	case "echo":
 		exchange(wsURL+"/echo", *iters)
-		exchange(fmt.Sprintf("wss://%s:%d/echo", *address, *wssPort), *iters)
+		exchange(wssURL+"/echo", *iters)
 	case "deflate":
 		exchangeCompressed(wsURL+"/deflate", *iters)
 	case "call":
 		call(wsURL+"/call", *iters)
 	case "tunnel":
 		forward(wsURL+"/tunnel", *iters)
+	case "push":
+		receive(wsURL+"/push", pushSubprotocol, 3)
+		receive(wssURL+"/push", pushSubprotocol, 3)
+	case "copy":
+		receive(wsURL+"/exec?command=tar", execSubprotocol, 4)
+		receive(wssURL+"/exec?command=tar", execSubprotocol, 4)
 	default:
 		log.Fatalf("unknown mode %q", *mode)
 	}

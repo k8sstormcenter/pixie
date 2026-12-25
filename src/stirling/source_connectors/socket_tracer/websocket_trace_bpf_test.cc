@@ -36,9 +36,12 @@ namespace px {
 namespace stirling {
 
 using ::px::stirling::testing::FindRecordIdxMatchesPID;
+using ::testing::AnyOf;
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::IsSupersetOf;
+using ::testing::SizeIs;
+using ::testing::StartsWith;
 
 class WebSocketTraceTest
     : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {
@@ -211,6 +214,103 @@ TEST_F(WebSocketTraceTest, SpdyConnectionIsDecodedWhenReconstructed) {
                   "payload=forwarded-hello-1 output=forwarded-hello-1",
               }));
 }
+
+// What the server sent of one connection of the "push" mode, as payloads and their sizes.
+class WebSocketPushTest : public WebSocketTraceTest {
+ protected:
+  // The size of the long message, of which the kernel program captures the beginning only.
+  static constexpr int64_t kLongSize = 200000;
+
+  struct Pushed {
+    std::vector<std::string> payloads;
+    std::vector<int64_t> sizes;
+  };
+
+  Pushed Trace(bool encrypted) {
+    Pushed pushed;
+    for (size_t i : FindRecordIdxMatchesPID(records_, kWebSocketUPIDIdx, server_.process_pid())) {
+      if (records_[kWebSocketEncryptedIdx]->Get<types::BoolValue>(i).val == encrypted &&
+          records_[kWebSocketOpcodeIdx]->Get<types::Int64Value>(i).val == 1) {
+        pushed.payloads.push_back(records_[kWebSocketPayloadIdx]->Get<types::StringValue>(i));
+        pushed.sizes.push_back(records_[kWebSocketPayloadSizeIdx]->Get<types::Int64Value>(i).val);
+      }
+    }
+    return pushed;
+  }
+
+  void TracePush() {
+    TraceClient("push");
+    std::vector<TaggedRecordBatch> tablets =
+        ConsumeRecords(SocketTraceConnector::kWebSocketTableNum);
+    ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& records, tablets);
+    records_ = records;
+  }
+
+  types::ColumnWrapperRecordBatch records_;
+};
+
+// The messages come with the response that opens the connection, and what follows a message that
+// was not captured in full is not lost.
+TEST_F(WebSocketPushTest, MessagesThatComeWithTheHandshake) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_conn_trace_pid, server_.process_pid());
+  ASSERT_NO_FATAL_FAILURE(TracePush());
+
+  for (const bool encrypted : {false, true}) {
+    const Pushed pushed = Trace(encrypted);
+    // The part of the long message that is shown was captured.
+    EXPECT_THAT(pushed.payloads,
+                ElementsAre("pushed-first", StartsWith("long-long-"), "pushed-last"))
+        << "encrypted " << encrypted;
+    EXPECT_THAT(pushed.sizes, ElementsAre(12, kLongSize, 11)) << "encrypted " << encrypted;
+  }
+}
+
+TEST_F(WebSocketPushTest, MessagesThatComeWithTheHandshakeWhenReconstructed) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
+  PX_SET_FOR_SCOPE(FLAGS_stirling_conn_trace_pid, server_.process_pid());
+  ASSERT_NO_FATAL_FAILURE(TracePush());
+
+  constexpr std::string_view kIncomplete = "<removed: incomplete>";
+  for (const bool encrypted : {false, true}) {
+    const Pushed pushed = Trace(encrypted);
+    ASSERT_THAT(pushed.payloads, SizeIs(3)) << "encrypted " << encrypted;
+    EXPECT_EQ(pushed.payloads[0], "pushed-first");
+    // The kernel can take a long write in parts that are each captured in full. A write to a TLS
+    // library is always one.
+    if (encrypted) {
+      EXPECT_EQ(pushed.payloads[1], kIncomplete);
+    } else {
+      EXPECT_THAT(pushed.payloads[1], AnyOf(kIncomplete, StartsWith("long-long-")));
+    }
+    EXPECT_EQ(pushed.payloads[2], "pushed-last");
+    EXPECT_THAT(pushed.sizes, ElementsAre(12, kLongSize, 11)) << "encrypted " << encrypted;
+  }
+}
+
+class WebSocketCopyTest : public WebSocketTraceTest, public ::testing::WithParamInterface<bool> {};
+
+// The list of the files goes on behind the content that was not captured.
+TEST_P(WebSocketCopyTest, FilesAreListed) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, GetParam());
+  PX_SET_FOR_SCOPE(FLAGS_stirling_conn_trace_pid, server_.process_pid());
+
+  TraceClient("copy");
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kWebSocketTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& record_batch, tablets);
+  const std::string exec = "kind=exec direction=1 compressed=false payload=tar output=";
+  const std::string exit =
+      "kind=exit direction=2 compressed=false "
+      R"(payload={"metadata":{},"status":"Success"} )"
+      "output=long.txt mode=0640 size=200000 "
+      "head=\"0123456789012345678901234567890123456789012345678901234567890123\"\n"
+      "short.txt mode=0640 size=5 head=\"short\"\n";
+  // One connection without TLS, and one with it.
+  EXPECT_THAT(DecodedRows(record_batch, server_.process_pid()),
+              ElementsAre(exec, exit, exec, exit));
+}
+
+INSTANTIATE_TEST_SUITE_P(Reconstruct, WebSocketCopyTest, ::testing::Bool());
 
 }  // namespace stirling
 }  // namespace px

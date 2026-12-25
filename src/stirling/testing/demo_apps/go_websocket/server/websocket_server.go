@@ -19,6 +19,8 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -38,6 +40,17 @@ const (
 	echoSubprotocol   = "echo.pixie"
 	callSubprotocol   = "call.pixie"
 	tunnelSubprotocol = "SPDY/3.1+portforward.k8s.io"
+	pushSubprotocol   = "push.pixie"
+	execSubprotocol   = "v5.channel.k8s.io"
+
+	// More bytes than what is captured of one write.
+	longSize = 200000
+)
+
+// The channels of a command that Kubernetes runs in a container.
+const (
+	stdoutChannel = 1
+	statusChannel = 3
 )
 
 type request struct {
@@ -131,6 +144,86 @@ func mirrorStreams(w http.ResponseWriter, r *http.Request) {
 	conn.Serve(spdystream.MirrorStreamHandler)
 }
 
+// push sends messages as soon as the connection is open. One of them is a write of which not all is
+// captured.
+func push(w http.ResponseWriter, r *http.Request) {
+	ws := upgrade(w, r, pushSubprotocol, false)
+	if ws == nil {
+		return
+	}
+	defer ws.Close()
+	long := bytes.Repeat([]byte("long-"), longSize/len("long-"))
+	for _, data := range [][]byte{[]byte("pushed-first"), long, []byte("pushed-last")} {
+		if err := ws.WriteMessage(gorilla.TextMessage, data); err != nil {
+			log.Printf("push: %v", err)
+			return
+		}
+	}
+	// The client closes the connection once it read the messages.
+	if _, _, err := ws.ReadMessage(); err == nil {
+		log.Print("push: the client sent a message")
+	}
+}
+
+// makeArchive returns an archive of a long file and of a short one after it.
+func makeArchive() ([]byte, error) {
+	files := []struct {
+		name    string
+		content []byte
+	}{
+		{"long.txt", bytes.Repeat([]byte("0123456789"), longSize/10)},
+		{"short.txt", []byte("short")},
+	}
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	for _, file := range files {
+		header := &tar.Header{Name: file.name, Mode: 0o640, Size: int64(len(file.content))}
+		if err := writer.WriteHeader(header); err != nil {
+			return nil, err
+		}
+		if _, err := writer.Write(file.content); err != nil {
+			return nil, err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	return archive.Bytes(), nil
+}
+
+// copyFiles sends an archive the way a command that Kubernetes runs in a container does. The second
+// message holds most of the long file, in a write of which not all is captured.
+func copyFiles(w http.ResponseWriter, r *http.Request) {
+	ws := upgrade(w, r, execSubprotocol, false)
+	if ws == nil {
+		return
+	}
+	defer ws.Close()
+	archive, err := makeArchive()
+	if err != nil {
+		log.Printf("copy: %v", err)
+		return
+	}
+	const firstCut = 1000
+	const secondCut = longSize
+	messages := [][]byte{
+		append([]byte{stdoutChannel}, archive[:firstCut]...),
+		append([]byte{stdoutChannel}, archive[firstCut:secondCut]...),
+		append([]byte{stdoutChannel}, archive[secondCut:]...),
+		append([]byte{statusChannel}, `{"metadata":{},"status":"Success"}`...),
+	}
+	for _, data := range messages {
+		if err := ws.WriteMessage(gorilla.BinaryMessage, data); err != nil {
+			log.Printf("copy: %v", err)
+			return
+		}
+	}
+	// The client closes the connection once it read the messages.
+	if _, _, err := ws.ReadMessage(); err == nil {
+		log.Print("copy: the client sent a message")
+	}
+}
+
 func main() {
 	wsPort := flag.Int("ws_port", 50200, "Port of the plaintext WebSocket listener.")
 	wssPort := flag.Int("wss_port", 50201, "Port of the TLS WebSocket listener.")
@@ -142,6 +235,8 @@ func main() {
 	http.HandleFunc("/deflate", echoCompressed)
 	http.HandleFunc("/call", answerCalls)
 	http.HandleFunc("/tunnel", mirrorStreams)
+	http.HandleFunc("/push", push)
+	http.HandleFunc("/exec", copyFiles)
 
 	wsListener, err := net.Listen("tcp", fmt.Sprintf(":%d", *wsPort))
 	if err != nil {

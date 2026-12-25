@@ -1,0 +1,115 @@
+{
+  "variables": [
+    {
+      "name": "start_time",
+      "type": "PX_STRING",
+      "description": "Relative start time.",
+      "defaultValue": "-1h"
+    },
+    {
+      "name": "clickhouse_dsn",
+      "type": "PX_STRING",
+      "description": "ClickHouse DSN using TLS client certificate.",
+      "defaultValue": "forensic_analyst@clickhouse-forensic-soc-db.clickhouse.svc.cluster.local:9440/forensic_db"
+    },
+    {
+      "name": "incident",
+      "type": "PX_STRING",
+      "description": "The incident to draw. Pick one from the list.",
+      "defaultValue": ""
+    }
+  ],
+  "globalFuncs": [
+    {
+      "outputName": "incidents",
+      "func": {
+        "name": "incidents",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "topology",
+      "func": {
+        "name": "topology",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "incident",
+            "variable": "incident"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "facts",
+      "func": {
+        "name": "facts",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "incident",
+            "variable": "incident"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "alerts",
+      "func": {
+        "name": "alerts",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "incident",
+            "variable": "incident"
+          }
+        ]
+      }
+    }
+  ],
+  "widgets": [
+    {
+      "name": "Incident Topology — EXPERIMENTAL, DO NOT USE",
+      "position": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 10
+      },
+      "globalFuncOutputName": "topology",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      }
+    }
+  ]
+}

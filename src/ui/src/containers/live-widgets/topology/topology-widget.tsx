@@ -22,7 +22,10 @@ import { Theme } from '@mui/material/styles';
 import { makeStyles, createStyles } from '@mui/styles';
 
 import { LiveRouteContext } from 'app/containers/App/live-routing';
+import { ResultsContext } from 'app/context/results-context';
 
+import { isIncidentTopologyRows } from './incident-topology-model';
+import { IncidentTopologyView } from './incident-topology-view';
 import {
   buildTopologyModel, COVERAGE_META, CoverageState, ENTITY_META, EntityKind,
   PROTOCOL_COLORS, PROTOCOL_SYMBOLS, TopologyEdge, TopologyNode,
@@ -240,7 +243,7 @@ export interface TopologyWidgetProps {
   propagatedArgs?: Record<string, any>;
 }
 
-export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data, propagatedArgs }) => {
+const SbobTopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data, propagatedArgs }) => {
   const classes = useStyles();
   const routeCtx = React.useContext(LiveRouteContext);
   const clusterName = routeCtx?.clusterName || '';
@@ -983,4 +986,20 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
   );
 });
 
+SbobTopologyWidget.displayName = 'SbobTopologyWidget';
+
+export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data, propagatedArgs }) => {
+  const resultsCtx = React.useContext(ResultsContext);
+  const isIncidentMode = React.useMemo(
+    () => isIncidentTopologyRows(data || [])
+      || Boolean(resultsCtx?.tables?.has('facts'))
+      || Boolean(resultsCtx?.tables?.has('incidents'))
+      || Boolean(resultsCtx?.tables?.has('all_edges')),
+    [data, resultsCtx?.tables],
+  );
+  if (isIncidentMode) {
+    return <IncidentTopologyView data={data || []} propagatedArgs={propagatedArgs} />;
+  }
+  return <SbobTopologyWidget data={data} propagatedArgs={propagatedArgs} />;
+});
 TopologyWidget.displayName = 'TopologyWidget';

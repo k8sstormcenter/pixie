@@ -19,6 +19,7 @@ To update this README, run `make update_readme` in this directory.
 - dx/[external_contacts](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/external_contacts): External contacts
 - dx/[fragment_detail](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/fragment_detail): Full content of a selected host or container fragment split into bound and residual
 - dx/[fullchain](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/fullchain): SOC Full-Chain
+- dx/[incident_topology](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/incident_topology): EXPERIMENTAL, DO NOT USE. One incident as a graph of what was proven, with the requests that set it off.
 - dx/[kpi_case](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kpi_case): SOC KPI Cases
 - dx/[kpi_proof](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kpi_proof): SOC KPI Proof
 - dx/[kube_api](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kube_api): Shows the requests served by the Kubernetes API server and the kubelets.

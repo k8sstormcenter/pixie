@@ -844,12 +844,16 @@ class SocketTraceConnectorWebSocketCredentialsTest : public SocketTraceConnector
 TEST_F(SocketTraceConnectorWebSocketCredentialsTest, MessagesAndCallsInAnyEncoding) {
   PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
 
-  using Encode = std::string (*)(std::string_view);
-  // The content as the application sends it: as it is, or compressed by the application.
-  const Encode kPlain = [](std::string_view content) { return std::string(content); };
-  const Encode kGzip = [](std::string_view content) { return ws::Gzip(content); };
-  const Encode kZlib = [](std::string_view content) {
-    return ws::Packer(ws::kZlibFormat).Pack(content, Z_SYNC_FLUSH);
+  // The content as the application sends it: as it is, or compressed by the application, each
+  // message by itself, or all the messages of a side in one stream.
+  using Encode = std::string (*)(ws::Packer*, std::string_view);
+  const Encode kPlain = [](ws::Packer*, std::string_view content) { return std::string(content); };
+  const Encode kGzip = [](ws::Packer*, std::string_view content) { return ws::Gzip(content); };
+  const Encode kZlib = [](ws::Packer*, std::string_view content) {
+    return ws::Packer(ws::kZlibFormat).Pack(content, Z_FINISH);
+  };
+  const Encode kZlibStream = [](ws::Packer* side, std::string_view content) {
+    return side->Pack(content, Z_SYNC_FLUSH);
   };
   struct Encoding {
     std::string_view name;
@@ -863,7 +867,9 @@ TEST_F(SocketTraceConnectorWebSocketCredentialsTest, MessagesAndCallsInAnyEncodi
       {"binary", ws::kOpBinary, kPlain, false},
       {"deflated binary", ws::kOpBinary, kPlain, true},
       {"gzip in binary", ws::kOpBinary, kGzip, false},
+      {"deflated gzip in binary", ws::kOpBinary, kGzip, true},
       {"zlib in binary", ws::kOpBinary, kZlib, false},
+      {"zlib stream in binary", ws::kOpBinary, kZlibStream, false},
   };
   constexpr std::string_view kFields[] = {"access_token", "id_token", "refresh_token", "token",
                                           "api_key",      "apikey",   "client_secret", "password",
@@ -879,17 +885,16 @@ TEST_F(SocketTraceConnectorWebSocketCredentialsTest, MessagesAndCallsInAnyEncodi
         };
         ws::Session session({"/", "", encoding.deflated ? "permessage-deflate" : ""});
         const ws::Shape shape{encoding.deflated, frame_sizes};
-        session.Request(encoding.opcode,
-                        encoding.encode(absl::Substitute(
-                            R"({"id":7,"method":"login","params":{$0}})", member("request"))),
-                        shape);
-        session.Response(
-            encoding.opcode,
-            encoding.encode(absl::Substitute(R"({"id":7,"result":{$0}})", member("response"))),
-            shape);
-        session.Response(encoding.opcode,
-                         encoding.encode(absl::Substitute(R"({"event":1,$0})", member("event"))),
-                         shape);
+        ws::Packer client(ws::kZlibFormat);
+        ws::Packer server(ws::kZlibFormat);
+        const std::string request =
+            absl::Substitute(R"({"id":7,"method":"login","params":{$0}})", member("request"));
+        const std::string response =
+            absl::Substitute(R"({"id":7,"result":{$0}})", member("response"));
+        const std::string event = absl::Substitute(R"({"event":1,$0})", member("event"));
+        session.Request(encoding.opcode, encoding.encode(&client, request), shape);
+        session.Response(encoding.opcode, encoding.encode(&server, response), shape);
+        session.Response(encoding.opcode, encoding.encode(&server, event), shape);
 
         const std::vector<Row> rows = Trace(session);
 
@@ -915,22 +920,25 @@ TEST_F(SocketTraceConnectorWebSocketCredentialsTest, SecretsThatTheLimitCuts) {
   PX_SET_FOR_SCOPE(FLAGS_websocket_payload_limit_bytes, kLimit);
   PX_SET_FOR_SCOPE(FLAGS_websocket_reconstruction_limit_bytes, kLimit);
 
-  for (const uint8_t opcode : {ws::kOpText, ws::kOpBinary}) {
-    for (const bool compressed : {false, true}) {
-      for (size_t padding = 0; padding <= kLimit; ++padding) {
-        SCOPED_TRACE(absl::StrCat("opcode ", opcode, ", gzip ", compressed, ", at ", padding));
-        const std::string content = absl::Substitute(R"({"p":"$0","token":"$1-of-many-bytes"})",
-                                                     std::string(padding, 'x'), kCanary);
-        ws::Session session(ws::Connection{});
-        session.Response(opcode, compressed ? ws::Gzip(content) : content);
+  // Compressed content is only looked for in binary messages: a text message is UTF-8.
+  const struct {
+    uint8_t opcode;
+    bool compressed;
+  } kCases[] = {{ws::kOpText, false}, {ws::kOpBinary, false}, {ws::kOpBinary, true}};
+  for (const auto& c : kCases) {
+    for (size_t padding = 0; padding <= kLimit; ++padding) {
+      SCOPED_TRACE(absl::StrCat("opcode ", c.opcode, ", gzip ", c.compressed, ", at ", padding));
+      const std::string content = absl::Substitute(R"({"p":"$0","token":"$1-of-many-bytes"})",
+                                                   std::string(padding, 'x'), kCanary);
+      ws::Session session(ws::Connection{});
+      session.Response(c.opcode, c.compressed ? ws::Gzip(content) : content);
 
-        const std::vector<Row> rows = Trace(session);
+      const std::vector<Row> rows = Trace(session);
 
-        ASSERT_EQ(rows.size(), 1U);
-        // Not even the first bytes of a secret may be left.
-        EXPECT_THAT(rows[0].payload,
-                    AllOf(HasSubstr(R"("p":")"), Not(HasSubstr(kCanary.substr(0, 3)))));
-      }
+      ASSERT_EQ(rows.size(), 1U);
+      // Not even the first bytes of a secret may be left.
+      EXPECT_THAT(rows[0].payload,
+                  AllOf(HasSubstr(R"("p":")"), Not(HasSubstr(kCanary.substr(0, 3)))));
     }
   }
 }

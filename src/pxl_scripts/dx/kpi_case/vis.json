@@ -25,15 +25,27 @@
       "defaultValue": "dx_src__kpi_case"
     },
     {
+      "name": "case_rows_table",
+      "type": "PX_STRING",
+      "description": "",
+      "defaultValue": "dx_src__kpi_case_rows"
+    },
+    {
       "name": "orders_table",
       "type": "PX_STRING",
       "description": "",
       "defaultValue": "dx_anomaly_orders"
     },
     {
+      "name": "slim_logs_table",
+      "type": "PX_STRING",
+      "description": "narrow kubescape alert view",
+      "defaultValue": "dx_src__kubescape_logs"
+    },
+    {
       "name": "logs_table",
       "type": "PX_STRING",
-      "description": "raw kubescape alerts",
+      "description": "raw kubescape alerts (single-alert detail)",
       "defaultValue": "kubescape_logs"
     },
     {
@@ -46,6 +58,12 @@
       "name": "kpi_version",
       "type": "PX_STRING",
       "description": "hash of the loaded kpi.json; empty = all",
+      "defaultValue": ""
+    },
+    {
+      "name": "alert_uid",
+      "type": "PX_STRING",
+      "description": "uniqueID for single-alert full text detail; empty = none",
       "defaultValue": ""
     }
   ],
@@ -75,8 +93,8 @@
             "variable": "clickhouse_dsn"
           },
           {
-            "name": "logs_table",
-            "variable": "logs_table"
+            "name": "slim_logs_table",
+            "variable": "slim_logs_table"
           },
           {
             "name": "case_table",
@@ -89,6 +107,10 @@
           {
             "name": "pod",
             "variable": "pod"
+          },
+          {
+            "name": "alert_uid",
+            "variable": "alert_uid"
           }
         ]
       },
@@ -102,7 +124,7 @@
         "x": 0,
         "y": 8,
         "w": 12,
-        "h": 10
+        "h": 8
       },
       "func": {
         "name": "cases",
@@ -128,8 +150,8 @@
             "variable": "orders_table"
           },
           {
-            "name": "logs_table",
-            "variable": "logs_table"
+            "name": "slim_logs_table",
+            "variable": "slim_logs_table"
           },
           {
             "name": "pod",
@@ -138,6 +160,96 @@
           {
             "name": "kpi_version",
             "variable": "kpi_version"
+          },
+          {
+            "name": "alert_uid",
+            "variable": "alert_uid"
+          }
+        ]
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      }
+    },
+    {
+      "name": "Proven Checks",
+      "position": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 6
+      },
+      "func": {
+        "name": "proven_checks",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "end_time",
+            "variable": "end_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "case_table",
+            "variable": "case_table"
+          },
+          {
+            "name": "case_rows_table",
+            "variable": "case_rows_table"
+          },
+          {
+            "name": "orders_table",
+            "variable": "orders_table"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
+          },
+          {
+            "name": "alert_uid",
+            "variable": "alert_uid"
+          }
+        ]
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      }
+    },
+    {
+      "name": "Alert Detail",
+      "position": {
+        "x": 0,
+        "y": 22,
+        "w": 12,
+        "h": 6
+      },
+      "func": {
+        "name": "alert_detail",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "end_time",
+            "variable": "end_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "logs_table",
+            "variable": "logs_table"
+          },
+          {
+            "name": "alert_uid",
+            "variable": "alert_uid"
           }
         ]
       },
@@ -149,9 +261,9 @@
       "name": "Runs",
       "position": {
         "x": 0,
-        "y": 18,
+        "y": 28,
         "w": 12,
-        "h": 3
+        "h": 4
       },
       "func": {
         "name": "suites",
@@ -171,6 +283,10 @@
           {
             "name": "case_table",
             "variable": "case_table"
+          },
+          {
+            "name": "alert_uid",
+            "variable": "alert_uid"
           }
         ]
       },

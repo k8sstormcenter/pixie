@@ -34,7 +34,9 @@ DEFINE_uint32(
 DEFINE_uint32(datastream_buffer_allow_before_gap_size,
               gflags::Uint32FromEnv("PL_DATASTREAM_BUFFER_ALLOW_BEFORE_GAP_SIZE", 1 * 1024 * 1024),
               "After a PL_DATASTREAM_BUFFER_MAX_GAP_SIZE gap occurs, we allow for this amount of "
-              "data to come in before (byte position wise) the event that caused the large gap.");
+              "data to come in before (byte position wise) the event that caused the large gap. "
+              "It is also how far before the head of the buffer late data is still taken; with 0, "
+              "late data is ignored.");
 
 DEFINE_uint32(buffer_resync_duration_secs, 5,
               "The duration, in seconds, after which a buffer resync will happen if there has been "

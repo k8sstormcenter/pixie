@@ -93,6 +93,25 @@ class SourceConnector : public NotCopyable {
    */
   bool stopped() const { return state_ == State::kStopped || state_ == State::kErrors; }
 
+  /**
+   * Returns true when this connector drains and pushes records on its own worker thread
+   * rather than on Stirling's shared RunCore sampling loop.
+   */
+  virtual bool HasDedicatedWorker() const { return false; }
+
+  /**
+   * Starts the connector's dedicated worker thread if HasDedicatedWorker() is true.
+   * Implementations must be idempotent.
+   */
+  virtual void StartDedicatedWorker(DataPushCallback /*agent_callback*/,
+                                    TableReadyCallback /*table_ready_callback*/ = nullptr) {}
+
+  /**
+   * Returns true when a time-sliced TransferData operation has yielded mid-sweep and needs
+   * follow-up TransferData slices to finish emitting buffered work.
+   */
+  virtual bool HasPendingTransferWork() const { return false; }
+
   const std::string& name() const { return source_name_; }
 
   const ArrayView<DataTableSchema>& table_schemas() const { return table_schemas_; }

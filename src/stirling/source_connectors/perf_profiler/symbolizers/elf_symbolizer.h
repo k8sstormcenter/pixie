@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -36,6 +37,8 @@ class ElfSymbolizer : public Symbolizer, public NotCopyMoveable {
 
   profiler::SymbolizerFn GetSymbolizerFn(const struct upid_t& upid) override;
   void IterationPreTick() override {}
+  void ResetSweepStats() override { sweep_stats_ = {}; }
+  SymbolizerSweepStats GetSweepStats() const override { return sweep_stats_; }
   void DeleteUPID(const struct upid_t& upid) override;
   bool Uncacheable(const struct upid_t& /*upid*/) override { return false; }
 
@@ -53,9 +56,11 @@ class ElfSymbolizer : public Symbolizer, public NotCopyMoveable {
 
  private:
   ElfSymbolizer() = default;
+  std::string_view Lookup(const SymbolizerWithConverter* symbolizer_with_converter, uintptr_t addr);
 
   // A symbolizer per UPID.
   absl::flat_hash_map<struct upid_t, std::unique_ptr<SymbolizerWithConverter>> symbolizers_;
+  SymbolizerSweepStats sweep_stats_;
 };
 
 }  // namespace stirling

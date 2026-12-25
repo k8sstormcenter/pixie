@@ -35,6 +35,15 @@ class BCCSymbolizer : public Symbolizer, public NotCopyMoveable {
   profiler::SymbolizerFn GetSymbolizerFn(const struct upid_t& upid) override;
   void IterationPreTick() override {}
   void IterationPostTick() override;
+  void ResetSweepStats() override { bcc_symbolizer_.ResetSweepStats(); }
+  SymbolizerSweepStats GetSweepStats() const override {
+    return {
+        .symbolizers_created = bcc_symbolizer_.sweep_symbolizers_created(),
+        .create_ns = bcc_symbolizer_.sweep_create_ns(),
+        .lookup_ns = bcc_symbolizer_.sweep_lookup_ns(),
+        .max_lookup_ns = bcc_symbolizer_.sweep_max_lookup_ns(),
+    };
+  }
   void DeleteUPID(const struct upid_t& upid) override;
   bool Uncacheable(const struct upid_t& /*upid*/) override { return false; }
 

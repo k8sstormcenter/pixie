@@ -18,13 +18,18 @@
 
 #include "src/stirling/source_connectors/dynamic_bpftrace/dynamic_bpftrace_connector.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#include <absl/time/time.h>
 
 #include "src/common/metrics/metrics.h"
 #include "src/common/testing/testing.h"
@@ -46,13 +51,21 @@ class TestableDynamicBPFTraceConnector final : public DynamicBPFTraceConnector {
   using DynamicBPFTraceConnector::HandleEventAt;
   using DynamicBPFTraceConnector::kRateWindowNS;
   using DynamicBPFTraceConnector::set_data_table_for_testing;
+  using SourceConnector::RecordPerfBufferEventsLost;
 
   void set_poll_fn(std::function<void()> poll_fn) { poll_fn_ = std::move(poll_fn); }
-  int poll_calls() const { return poll_calls_; }
+  int poll_calls() const { return poll_calls_.load(); }
 
  protected:
+  Status InitImpl() override {
+    sampling_freq_mgr_.set_period(
+        EffectiveSamplingPeriod(FLAGS_stirling_dynamic_bpftrace_sampling_period_ms));
+    push_freq_mgr_.set_period(kPushPeriod);
+    return Status::OK();
+  }
+
   void PollPerfBuffers() override {
-    ++poll_calls_;
+    poll_calls_.fetch_add(1);
     if (poll_fn_ != nullptr) {
       poll_fn_();
     }
@@ -60,7 +73,7 @@ class TestableDynamicBPFTraceConnector final : public DynamicBPFTraceConnector {
 
  private:
   std::function<void()> poll_fn_;
-  int poll_calls_ = 0;
+  std::atomic<int> poll_calls_{0};
 };
 
 struct PackedTestEvent {
@@ -273,6 +286,226 @@ TEST(DynamicBPFTraceConnectorRuntimeIsolationTest,
   auto records_b = table_b.ConsumeRecords();
   ASSERT_EQ(1U, records_b.size());
   EXPECT_EQ(2U, records_b[0].records[0]->Size());
+}
+
+namespace {
+
+double GetPerfBufferLostMetric(const std::string& connector_name, const std::string& buffer_name) {
+  for (const auto& family : GetMetricsRegistry().Collect()) {
+    if (family.name != "stirling_perf_buffer_events_lost_total") {
+      continue;
+    }
+    for (const auto& metric : family.metric) {
+      bool connector_match = false;
+      bool buffer_match = false;
+      for (const auto& label : metric.label) {
+        if (label.name == "connector" && label.value == connector_name) {
+          connector_match = true;
+        }
+        if (label.name == "buffer" && label.value == buffer_name) {
+          buffer_match = true;
+        }
+      }
+      if (connector_match && buffer_match) {
+        return metric.counter.value;
+      }
+    }
+  }
+  return 0.0;
+}
+
+}  // namespace
+
+TEST(BPFTraceWrapperPerfRBPagesTest, ClampsAndRoundsUpToPowerOfTwo) {
+  gflags::FlagSaver flag_saver;
+
+  EXPECT_EQ(256U, FLAGS_stirling_bpftrace_perf_rb_pages);
+  EXPECT_EQ(256U, bpf_tools::BPFTraceWrapper().perf_rb_pages());
+
+  FLAGS_stirling_bpftrace_perf_rb_pages = 0;
+  EXPECT_EQ(1U, bpf_tools::NormalizeBPFTracePerfRBPages(0));
+  EXPECT_EQ(1U, bpf_tools::BPFTraceWrapper().perf_rb_pages());
+
+  FLAGS_stirling_bpftrace_perf_rb_pages = 100;
+  EXPECT_EQ(128U, bpf_tools::NormalizeBPFTracePerfRBPages(100));
+  EXPECT_EQ(128U, bpf_tools::BPFTraceWrapper().perf_rb_pages());
+
+  FLAGS_stirling_bpftrace_perf_rb_pages = 256;
+  EXPECT_EQ(256U, bpf_tools::NormalizeBPFTracePerfRBPages(256));
+  EXPECT_EQ(256U, bpf_tools::BPFTraceWrapper().perf_rb_pages());
+
+  FLAGS_stirling_bpftrace_perf_rb_pages = 99999;
+  EXPECT_EQ(16384U, bpf_tools::NormalizeBPFTracePerfRBPages(99999));
+  EXPECT_EQ(16384U, bpf_tools::BPFTraceWrapper().perf_rb_pages());
+}
+
+TEST(DynamicBPFTraceConnectorConfigTest, DefaultsAndSamplingPeriodClamping) {
+  EXPECT_EQ(0, FLAGS_stirling_dynamic_bpftrace_poll_timeout_ms);
+  EXPECT_EQ(100, FLAGS_stirling_dynamic_bpftrace_sampling_period_ms);
+  EXPECT_TRUE(FLAGS_stirling_dynamic_bpftrace_own_thread);
+  EXPECT_EQ(10, FLAGS_stirling_dynamic_bpftrace_worker_period_ms);
+
+  EXPECT_EQ(std::chrono::milliseconds{100},
+            DynamicBPFTraceConnector::EffectiveSamplingPeriod(
+                FLAGS_stirling_dynamic_bpftrace_sampling_period_ms));
+  EXPECT_EQ(std::chrono::milliseconds{1}, DynamicBPFTraceConnector::EffectiveSamplingPeriod(0));
+  EXPECT_EQ(std::chrono::milliseconds{1}, DynamicBPFTraceConnector::EffectiveSamplingPeriod(-5));
+  EXPECT_EQ(std::chrono::milliseconds{25}, DynamicBPFTraceConnector::EffectiveSamplingPeriod(25));
+}
+
+TEST(DynamicBPFTraceConnectorConfigTest, RecordsPerfBufferEventsLostWithTapTableName) {
+  BackedDataElements cols(2);
+  cols.emplace_back("time_", "", types::DataType::TIME64NS);
+  cols.emplace_back("comm", "", types::DataType::STRING);
+
+  const std::string kTableName = "dyn_bpftrace_loss_metric_test";
+  auto dyn_schema =
+      DynamicDataTableSchema::Create(kTableName, "test dynamic table", std::move(cols));
+  TestableDynamicBPFTraceConnector connector("dt_loss_metric", std::move(dyn_schema), {});
+
+  const double baseline_lost = GetPerfBufferLostMetric("dynamic_bpftrace", kTableName);
+  const uint64_t baseline_atomic = connector.perf_buffer_events_lost();
+
+  connector.RecordPerfBufferEventsLost("dynamic_bpftrace", kTableName, 0);
+  EXPECT_EQ(baseline_atomic, connector.perf_buffer_events_lost());
+  EXPECT_DOUBLE_EQ(baseline_lost, GetPerfBufferLostMetric("dynamic_bpftrace", kTableName));
+
+  connector.RecordPerfBufferEventsLost("dynamic_bpftrace", kTableName, 7);
+  connector.RecordPerfBufferEventsLost("dynamic_bpftrace", kTableName, 3);
+  EXPECT_EQ(baseline_atomic + 10U, connector.perf_buffer_events_lost());
+  EXPECT_DOUBLE_EQ(baseline_lost + 10.0, GetPerfBufferLostMetric("dynamic_bpftrace", kTableName));
+}
+
+TEST(DynamicBPFTraceConnectorDedicatedWorkerTest,
+     BurstDrainsPushesImmediatelyAndFlushesBufferedRowsOnFastStop) {
+  gflags::FlagSaver flag_saver;
+  FLAGS_stirling_dynamic_bpftrace_own_thread = true;
+  FLAGS_stirling_dynamic_bpftrace_worker_period_ms = 5000;
+
+  BackedDataElements cols(2);
+  cols.emplace_back("time_", "", types::DataType::TIME64NS);
+  cols.emplace_back("comm", "", types::DataType::STRING);
+  auto dyn_schema =
+      DynamicDataTableSchema::Create("dyn_bpftrace_worker_test", "worker test", std::move(cols));
+  DataTable data_table(/*id*/ 42, dyn_schema->Get());
+
+  bpftrace::Field time_field;
+  time_field.name = "time_";
+  time_field.type = bpftrace::CreateUInt64();
+  time_field.offset = offsetof(PackedTestEvent, time_ns);
+  time_field.is_bitfield = false;
+
+  bpftrace::Field comm_field;
+  comm_field.name = "comm";
+  comm_field.type = bpftrace::CreateString(sizeof(PackedTestEvent::comm));
+  comm_field.offset = offsetof(PackedTestEvent, comm);
+  comm_field.is_bitfield = false;
+
+  TestableDynamicBPFTraceConnector connector("dt_worker", std::move(dyn_schema),
+                                             {time_field, comm_field});
+  EXPECT_TRUE(connector.HasDedicatedWorker());
+  connector.set_data_tables({&data_table});
+  ASSERT_OK(connector.Init());
+
+  std::atomic<int> poll_iter{0};
+  uint64_t next_ts = 1000;
+  connector.set_poll_fn([&]() {
+    const int iter = poll_iter.fetch_add(1);
+    PackedTestEvent ev{};
+    std::snprintf(ev.comm, sizeof(ev.comm), "worker");
+    if (iter == 0) {
+      // Emit a 1024-event burst: worker must push immediately and burst-poll iter 1 without
+      // sleeping for the 5000 ms worker period!
+      for (size_t i = 0; i < DynamicBPFTraceConnector::kBurstDrainEventsThreshold; ++i) {
+        ev.time_ns = next_ts++;
+        connector.HandleEventAt(reinterpret_cast<uint8_t*>(&ev), ev.time_ns);
+      }
+    } else if (iter == 1) {
+      // Emit 5 trailing events below threshold: buffered until Stop() flushes them on exit.
+      for (int i = 0; i < 5; ++i) {
+        ev.time_ns = next_ts++;
+        connector.HandleEventAt(reinterpret_cast<uint8_t*>(&ev), ev.time_ns);
+      }
+    }
+  });
+
+  std::atomic<size_t> pushed_rows{0};
+  std::atomic<int> push_batches{0};
+  connector.StartDedicatedWorker(
+      [&](uint64_t table_id, types::TabletID /*tablet_id*/,
+          std::unique_ptr<types::ColumnWrapperRecordBatch> batch) {
+        EXPECT_EQ(42U, table_id);
+        pushed_rows.fetch_add((*batch)[0]->Size());
+        push_batches.fetch_add(1);
+        return Status::OK();
+      },
+      nullptr);
+
+  // Wait for both poll iterations (burst iter 0 + immediate follow-up iter 1) to complete.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (poll_iter.load() < 2 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_GE(poll_iter.load(), 2);
+  EXPECT_EQ(DynamicBPFTraceConnector::kBurstDrainEventsThreshold, pushed_rows.load());
+
+  // Stop() must wake AwaitWithTimeout(5000 ms) immediately and flush the 5 trailing rows.
+  const auto stop_start = std::chrono::steady_clock::now();
+  ASSERT_OK(connector.Stop());
+  const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - stop_start)
+                           .count();
+  EXPECT_LT(stop_ms, 1000);
+  EXPECT_EQ(DynamicBPFTraceConnector::kBurstDrainEventsThreshold + 5U, pushed_rows.load());
+  EXPECT_GE(push_batches.load(), 2);
+}
+
+TEST(DynamicBPFTraceConnectorDedicatedWorkerTest,
+     IsolatesWorkerRuntimeExceptionWithoutSelfJoinDeadlock) {
+  gflags::FlagSaver flag_saver;
+  FLAGS_stirling_dynamic_bpftrace_own_thread = true;
+  FLAGS_stirling_dynamic_bpftrace_worker_period_ms = 10;
+
+  BackedDataElements cols(2);
+  cols.emplace_back("time_", "", types::DataType::TIME64NS);
+  cols.emplace_back("comm", "", types::DataType::STRING);
+  auto dyn_schema =
+      DynamicDataTableSchema::Create("dyn_bpftrace_worker_err_test", "worker err", std::move(cols));
+  DataTable data_table(/*id*/ 7, dyn_schema->Get());
+
+  TestableDynamicBPFTraceConnector connector("dt_worker_err", std::move(dyn_schema), {});
+  connector.set_data_tables({&data_table});
+  ASSERT_OK(connector.Init());
+
+  absl::Mutex cb_mu;
+  bool failed = false;
+  Status captured_err = Status::OK();
+  int cb_calls = 0;
+  connector.set_runtime_failure_callback([&](const Status& err) {
+    absl::MutexLock lock(&cb_mu);
+    ++cb_calls;
+    captured_err = err;
+    failed = true;
+  });
+  connector.set_poll_fn([]() { throw std::runtime_error("simulated worker poll crash"); });
+
+  connector.StartDedicatedWorker(
+      [](uint64_t, types::TabletID, std::unique_ptr<types::ColumnWrapperRecordBatch>) {
+        return Status::OK();
+      },
+      nullptr);
+
+  {
+    absl::MutexLock lock(&cb_mu);
+    ASSERT_TRUE(cb_mu.AwaitWithTimeout(absl::Condition(&failed), absl::Seconds(5)));
+    EXPECT_EQ(1, cb_calls);
+    EXPECT_EQ(statuspb::Code::INTERNAL, captured_err.code());
+    EXPECT_THAT(captured_err.msg(), ::testing::HasSubstr("simulated worker poll crash"));
+  }
+
+  EXPECT_EQ(statuspb::Code::INTERNAL, connector.runtime_status().code());
+  ASSERT_OK(connector.Stop());
+  EXPECT_EQ(1, connector.poll_calls());
 }
 
 }  // namespace stirling

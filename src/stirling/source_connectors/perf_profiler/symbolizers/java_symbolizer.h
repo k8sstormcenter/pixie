@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -73,6 +75,8 @@ class JavaSymbolizer : public Symbolizer {
   profiler::SymbolizerFn GetSymbolizerFn(const struct upid_t& upid) override;
   void IterationPreTick() override;
   void IterationPostTick() override;
+  void ResetSweepStats() override;
+  SymbolizerSweepStats GetSweepStats() const override;
   void DeleteUPID(const struct upid_t& upid) override;
   bool Uncacheable(const struct upid_t& upid) override;
 
@@ -81,6 +85,8 @@ class JavaSymbolizer : public Symbolizer {
   explicit JavaSymbolizer(std::string&& agent_libs);
   Status CreateNewJavaSymbolizationContext(const struct upid_t& upid);
   std::string_view Symbolize(JavaSymbolizationContext* ctx, const uintptr_t addr);
+  void RecordCreateElapsed(std::chrono::steady_clock::time_point start,
+                           uint64_t native_create_ns_before);
 
   std::unique_ptr<Symbolizer> native_symbolizer_;
   absl::flat_hash_map<struct upid_t, profiler::SymbolizerFn> symbolizer_functions_;
@@ -90,6 +96,9 @@ class JavaSymbolizer : public Symbolizer {
   const std::string agent_libs_;
   StirlingMonitor& monitor_ = *StirlingMonitor::GetInstance();
   uint32_t num_attaches_remaining_this_iteration_ = 0;
+  uint64_t own_create_ns_ = 0;
+  uint64_t own_lookup_ns_ = 0;
+  uint64_t own_max_lookup_ns_ = 0;
 };
 
 }  // namespace stirling

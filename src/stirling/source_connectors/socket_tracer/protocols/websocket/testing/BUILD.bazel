@@ -110,3 +110,35 @@ pl_cc_test(
     shard_count = 8,
     deps = [":cc_library"],
 )
+
+pl_cc_test(
+    name = "limits_test",
+    timeout = "long",
+    srcs = ["limits_test.cc"],
+    shard_count = 12,
+    deps = [":cc_library"],
+)
+
+pl_cc_test(
+    name = "robustness_test",
+    timeout = "long",
+    srcs = ["robustness_test.cc"],
+    shard_count = 8,
+    deps = [":cc_library"],
+)
+
+pl_cc_test(
+    name = "spdy_oracle_test",
+    timeout = "long",
+    srcs = ["spdy_oracle_test.cc"],
+    shard_count = 8,
+    deps = [":cc_library"],
+)
+
+pl_cc_test(
+    name = "spdy_reader_oracle_test",
+    timeout = "long",
+    srcs = ["spdy_reader_oracle_test.cc"],
+    shard_count = 4,
+    deps = [":cc_library"],
+)

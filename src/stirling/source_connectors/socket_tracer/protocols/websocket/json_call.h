@@ -38,7 +38,8 @@ struct JsonCall {
   };
 
   Role role = Role::kNone;
-  // The id, after a letter that tells a number (n) from a string (s).
+  // The id, after a letter that tells a number (n) from a string (s). Two numbers are the same id
+  // if they are equal, however each of them is written.
   std::string id;
 };
 

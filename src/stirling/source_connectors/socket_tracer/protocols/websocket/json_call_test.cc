@@ -19,6 +19,9 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/json_call.h"
 
 #include <string>
+#include <string_view>
+
+#include <absl/strings/substitute.h>
 
 #include "src/common/testing/testing.h"
 
@@ -95,6 +98,45 @@ TEST(JsonCallTest, PayloadThatWasCut) {
   EXPECT_EQ(call.role, Role::kNone);
   call = ParseJsonCall(R"({"method":"m","params":{"id":1,"x":"y)");
   EXPECT_EQ(call.role, Role::kNone);
+}
+
+TEST(JsonCallTest, NumberIsTheSameIdHoweverItIsWritten) {
+  const auto id = [](std::string_view number) {
+    return ParseJsonCall(absl::Substitute(R"({"id":$0,"method":"m"})", number)).id;
+  };
+  EXPECT_EQ(id("1000000"), "n1000000");
+  EXPECT_EQ(id("1e6"), "n1000000");
+  EXPECT_EQ(id("1000000.0"), "n1000000");
+  EXPECT_EQ(id("0.10E7"), "n1000000");
+  EXPECT_EQ(id("-0"), "n0");
+  EXPECT_EQ(id("0.00"), "n0");
+  EXPECT_EQ(id("-2.50"), "n-25e-1");
+  EXPECT_EQ(id("1234567.5"), "n12345675e-1");
+  EXPECT_EQ(id("1234568.5"), "n12345685e-1");
+  // More digits than a number of the machine holds.
+  EXPECT_EQ(id("123456789012345678901234567891"), "n123456789012345678901234567891e0");
+  EXPECT_EQ(id("123456789012345678901234567892"), "n123456789012345678901234567892e0");
+}
+
+TEST(JsonCallTest, NumberThatWasCutIsNoId) {
+  EXPECT_EQ(ParseJsonCall(R"({"method":"m","id":12)").role, JsonCall::Role::kNone);
+  EXPECT_EQ(ParseJsonCall(R"({"method":"m","id":12,)").id, "n12");
+  EXPECT_EQ(ParseJsonCall(R"({"method":"m","id":12})").id, "n12");
+}
+
+TEST(JsonCallTest, ResultIsThereOnceItBegins) {
+  EXPECT_EQ(ParseJsonCall(R"({"id":1,"result":"a long str)").role, JsonCall::Role::kResponse);
+  EXPECT_EQ(ParseJsonCall(R"({"id":1,"result" : tr)").role, JsonCall::Role::kResponse);
+  EXPECT_EQ(ParseJsonCall(R"({"id":1,"error":-)").role, JsonCall::Role::kResponse);
+  EXPECT_EQ(ParseJsonCall(R"({"id":1,"result": )").role, JsonCall::Role::kNone);
+  EXPECT_EQ(ParseJsonCall(R"({"id":1,"result")").role, JsonCall::Role::kNone);
+  EXPECT_EQ(ParseJsonCall(R"({"id":1,"result":})").role, JsonCall::Role::kNone);
+}
+
+TEST(JsonCallTest, NameOfAMemberCanHaveEscapes) {
+  const JsonCall call = ParseJsonCall(R"({"\u0069\u0064":7,"m\u0065thod":"m"})");
+  EXPECT_EQ(call.role, JsonCall::Role::kRequest);
+  EXPECT_EQ(call.id, "n7");
 }
 
 TEST(JsonCallTest, NotJSON) {

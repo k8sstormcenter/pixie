@@ -264,8 +264,9 @@ TEST(StreamInflaterTest, AStreamInTheZlibFormatEnds) {
   std::string out;
   EXPECT_OK_AND_EQ(inflater.Inflate(deflated, kNoLimit, kNoLimit, &out), 5U);
   EXPECT_TRUE(inflater.ended());
-  EXPECT_NOT_OK(inflater.Inflate(deflated, kNoLimit, kNoLimit, &out));
+  // Not even a piece without bytes goes on after the end.
   EXPECT_NOT_OK(inflater.Inflate("", kNoLimit, kNoLimit, &out));
+  EXPECT_NOT_OK(inflater.Inflate(deflated, kNoLimit, kNoLimit, &out));
 
   inflater.Reset();
   EXPECT_FALSE(inflater.ended());

@@ -165,6 +165,9 @@ TEST(K8sExecTest, TTYSessionBecomesOneRowPerCommand) {
   EXPECT_EQ(records[1].msg.timestamp_ns, 4U);
   EXPECT_EQ(records[2].msg.timestamp_ns, 12U);
   EXPECT_EQ(records[4].msg.timestamp_ns, 25U);
+  for (const Record& record : records) {
+    EXPECT_EQ(record.msg.end_timestamp_ns, record.msg.timestamp_ns);
+  }
 }
 
 TEST(K8sExecTest, LineEditingIsApplied) {

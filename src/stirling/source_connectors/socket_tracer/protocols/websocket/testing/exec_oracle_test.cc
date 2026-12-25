@@ -314,6 +314,13 @@ Connection ExecConnection() {
   return conn;
 }
 
+// When the tracer sees the first message of a session, the first input, and the status.
+struct Times {
+  uint64_t begin_ns = 0;
+  uint64_t input_ns = 0;
+  uint64_t end_ns = 0;
+};
+
 // A session in which each side can copy an archive, and what became of each of its messages.
 struct Transfer {
   explicit Transfer(uint64_t seed) : session(ExecConnection(), seed) {}
@@ -357,34 +364,58 @@ struct Transfer {
     return chunks;
   }
 
+  Times SeenAt() const {
+    Times times;
+    for (size_t i = 0; i < session.sent().size(); ++i) {
+      const Sent& sent = session.sent()[i];
+      if (fates[i] == Fate::kMissing) {
+        continue;
+      }
+      if (times.begin_ns == 0) {
+        times.begin_ns = sent.timestamp_ns;
+      }
+      // The first byte says which channel the rest is for.
+      if (times.input_ns == 0 && sent.type == kClient && sent.payload.size() > 1) {
+        times.input_ns = sent.timestamp_ns;
+      }
+      times.end_ns = sent.timestamp_ns;
+    }
+    return times;
+  }
+
   Session session;
   std::vector<Fate> fates;
 };
 
 // What is compared of a record.
-std::string Line(RecordKind kind, std::string_view payload, size_t payload_size,
-                 std::string_view output, size_t output_size) {
-  return absl::StrCat(magic_enum::enum_name(kind), " payload_size=", payload_size, " payload=\"",
-                      absl::CEscape(payload), "\" output_size=", output_size, " output=\"",
-                      absl::CEscape(output), "\"");
+std::string Line(RecordKind kind, uint64_t begin_ns, uint64_t end_ns, std::string_view payload,
+                 size_t payload_size, std::string_view output, size_t output_size) {
+  return absl::StrCat(magic_enum::enum_name(kind), " t=", begin_ns, " to ", end_ns,
+                      " payload_size=", payload_size, " payload=\"", absl::CEscape(payload),
+                      "\" output_size=", output_size, " output=\"", absl::CEscape(output), "\"");
 }
 
 std::vector<std::string> Lines(const std::vector<Record>& records) {
   std::vector<std::string> lines;
   for (const Record& record : records) {
-    lines.push_back(Line(record.kind, record.msg.payload, record.msg.payload_size, record.output,
+    lines.push_back(Line(record.kind, record.msg.timestamp_ns, record.msg.end_timestamp_ns,
+                         record.msg.payload, record.msg.payload_size, record.output,
                          record.output_size));
   }
   return lines;
 }
 
-std::vector<std::string> ExpectedLines(const Shown& input, const Shown& output) {
+std::vector<std::string> ExpectedLines(const Times& times, const Shown& input,
+                                       const Shown& output) {
   constexpr std::string_view kCommand = "tar";
-  std::vector<std::string> lines = {Line(RecordKind::kExec, kCommand, kCommand.size(), "", 0)};
+  std::vector<std::string> lines = {
+      Line(RecordKind::kExec, times.begin_ns, times.begin_ns, kCommand, kCommand.size(), "", 0)};
   if (input.size > 0) {
-    lines.push_back(Line(RecordKind::kInput, input.text, input.size, "", 0));
+    lines.push_back(
+        Line(RecordKind::kInput, times.input_ns, times.input_ns, input.text, input.size, "", 0));
   }
-  lines.push_back(Line(RecordKind::kExit, kSuccess, kSuccess.size(), output.text, output.size));
+  lines.push_back(Line(RecordKind::kExit, times.end_ns, times.end_ns, kSuccess, kSuccess.size(),
+                       output.text, output.size));
   return lines;
 }
 
@@ -474,7 +505,7 @@ TEST_P(ExecOracleTest, ArchivesInMessagesOfAnySize) {
     transfer.Finish();
 
     const std::vector<std::string> expected =
-        ExpectedLines(copies[0].Expected(), copies[1].Expected());
+        ExpectedLines(transfer.SeenAt(), copies[0].Expected(), copies[1].Expected());
     const std::vector<Chunk> chunks =
         CutAtRandom(transfer.Events(&rng), rng.Between(1000, 30720), &rng);
     Pipeline pipeline(transfer.session.conn());
@@ -512,7 +543,7 @@ TEST_P(ExecOracleTest, ArchivesOfWhichMessagesAreLost) {
     transfer.Finish();
 
     const std::vector<std::string> expected =
-        ExpectedLines(copies[0].Expected(), copies[1].Expected());
+        ExpectedLines(transfer.SeenAt(), copies[0].Expected(), copies[1].Expected());
     const std::vector<Chunk> chunks = transfer.Events(&rng);
     for (const Pipeline::Processing processing : kProcessings) {
       Pipeline pipeline(transfer.session.conn());
@@ -553,7 +584,8 @@ TEST(ExecOracleLossTest, EveryRunOfLostMessages) {
 
             const Shown shown = copy.Expected();
             const std::vector<std::string> expected =
-                side == kClient ? ExpectedLines(shown, {}) : ExpectedLines({}, shown);
+                side == kClient ? ExpectedLines(transfer.SeenAt(), shown, {})
+                                : ExpectedLines(transfer.SeenAt(), {}, shown);
             const std::vector<Chunk> chunks = transfer.Events(&rng);
             for (const Pipeline::Processing processing : kProcessings) {
               Pipeline pipeline(transfer.session.conn());
@@ -591,7 +623,8 @@ TEST(ExecOracleLossTest, ErrorsOfTheCommandAmongTheArchive) {
   shown.text = errors + shown.text;
   shown.size += errors.size();
   Pipeline pipeline(transfer.session.conn());
-  EXPECT_EQ(Lines(pipeline.Run(transfer.Events(&rng))), ExpectedLines({}, shown));
+  EXPECT_EQ(Lines(pipeline.Run(transfer.Events(&rng))),
+            ExpectedLines(transfer.SeenAt(), {}, shown));
 }
 
 }  // namespace testing

@@ -16,6 +16,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
+#include <chrono>
 #include <memory>
 #include <utility>
 
@@ -72,17 +74,35 @@ profiler::SymbolizerFn ElfSymbolizer::GetSymbolizerFn(const struct upid_t& upid)
 
   std::unique_ptr<SymbolizerWithConverter>& symbolizer_with_converter = symbolizers_[upid];
   if (symbolizer_with_converter == nullptr) {
+    ++sweep_stats_.symbolizers_created;
+    const auto create_start = std::chrono::steady_clock::now();
     auto upid_symbolizer_status = CreateUPIDSymbolizer(upid);
+    sweep_stats_.create_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - create_start)
+                                  .count();
     if (!upid_symbolizer_status.ok()) {
       VLOG(1) << absl::Substitute("Failed to create Symbolizer function for $0 [error=$1]",
                                   upid.pid, upid_symbolizer_status.ToString());
-      return profiler::SymbolizerFn(&(EmptySymbolizerFn));
+      return absl::bind_front(&ElfSymbolizer::Lookup, this, nullptr);
     }
     symbolizer_with_converter = upid_symbolizer_status.ConsumeValueOrDie();
   }
 
-  return absl::bind_front(&ElfSymbolizer::SymbolizerWithConverter::Lookup,
-                          symbolizer_with_converter.get());
+  return absl::bind_front(&ElfSymbolizer::Lookup, this, symbolizer_with_converter.get());
+}
+
+std::string_view ElfSymbolizer::Lookup(const SymbolizerWithConverter* symbolizer_with_converter,
+                                       const uintptr_t addr) {
+  const auto lookup_start = std::chrono::steady_clock::now();
+  const std::string_view sym = (symbolizer_with_converter != nullptr)
+                                   ? symbolizer_with_converter->Lookup(addr)
+                                   : EmptySymbolizerFn(addr);
+  const uint64_t lookup_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - lookup_start)
+                                 .count();
+  sweep_stats_.lookup_ns += lookup_ns;
+  sweep_stats_.max_lookup_ns = std::max(sweep_stats_.max_lookup_ns, lookup_ns);
+  return sym;
 }
 
 std::string_view ElfSymbolizer::SymbolizerWithConverter::Lookup(uint64_t virtual_addr) const {

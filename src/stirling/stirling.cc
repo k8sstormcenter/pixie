@@ -71,6 +71,10 @@ DEFINE_string(stirling_sources, gflags::StringFromEnv("PL_STIRLING_SOURCES", "kP
               "Choose sources to enable. [kAll|kProd|kMetrics|kTracers|kProfiler|kTCPStats] or "
               "comma separated list of "
               "sources (find them the header files of source connector classes).");
+DEFINE_int32(stirling_slow_transfer_warn_ms,
+             gflags::Int32FromEnv("PL_STIRLING_SLOW_TRANSFER_WARN_MS", 1000),
+             "Threshold in milliseconds above which Stirling RunCore logs a slow TransferData "
+             "warning (<= 0 disables per-pass warnings; default 1000 ms).");
 
 namespace px {
 namespace stirling {
@@ -235,6 +239,11 @@ class StirlingImpl final : public Stirling {
   void SetDebugLevel(int level);
   void EnablePIDTrace(int pid);
   void DisablePIDTrace(int pid);
+
+ protected:
+  Status RemoveSourceForTesting(std::string_view source_name) override {
+    return RemoveSource(source_name);
+  }
 
  private:
   struct DynamicTraceInfo {
@@ -502,48 +511,64 @@ std::unique_ptr<ConnectorContext> StirlingImpl::GetContext() {
 Status StirlingImpl::AddSource(std::unique_ptr<SourceConnector> source) {
   PX_RETURN_IF_ERROR(source->Init());
 
-  absl::base_internal::SpinLockHolder lock(&info_class_mgrs_lock_);
+  SourceConnector* added_source = nullptr;
+  {
+    absl::base_internal::SpinLockHolder lock(&info_class_mgrs_lock_);
 
-  std::vector<DataTable*> data_tables;
+    std::vector<DataTable*> data_tables;
 
-  for (const DataTableSchema& schema : source->table_schemas()) {
-    LOG(INFO) << absl::Substitute("Adding info class: [$0/$1]", source->name(), schema.name());
-    auto mgr = std::make_unique<InfoClassManager>(schema);
-    mgr->SetSourceConnector(source.get());
-    data_tables.push_back(mgr->data_table());
-    info_class_mgrs_.push_back(std::move(mgr));
+    for (const DataTableSchema& schema : source->table_schemas()) {
+      LOG(INFO) << absl::Substitute("Adding info class: [$0/$1]", source->name(), schema.name());
+      auto mgr = std::make_unique<InfoClassManager>(schema);
+      mgr->SetSourceConnector(source.get());
+      data_tables.push_back(mgr->data_table());
+      info_class_mgrs_.push_back(std::move(mgr));
+    }
+
+    source->set_data_tables(std::move(data_tables));
+    added_source = source.get();
+    sources_.push_back(std::move(source));
   }
 
-  source->set_data_tables(std::move(data_tables));
-  sources_.push_back(std::move(source));
+  if (run_enable_.load() && data_push_callback_ != nullptr && added_source->HasDedicatedWorker()) {
+    added_source->StartDedicatedWorker(data_push_callback_, table_ready_callback_);
+  }
 
   return Status::OK();
 }
 
 Status StirlingImpl::RemoveSource(std::string_view source_name) {
-  absl::base_internal::SpinLockHolder lock(&info_class_mgrs_lock_);
+  std::vector<std::unique_ptr<InfoClassManager>> removed_mgrs;
+  std::unique_ptr<SourceConnector> source;
+  {
+    absl::base_internal::SpinLockHolder lock(&info_class_mgrs_lock_);
 
-  // Find the source.
-  auto source_iter = std::find_if(sources_.begin(), sources_.end(),
-                                  [&source_name](const std::unique_ptr<SourceConnector>& s) {
-                                    return s->name() == source_name;
-                                  });
-  if (source_iter == sources_.end()) {
-    return error::NotFound("RemoveSource(): could not find source with name=$0", source_name);
+    // Find the source.
+    auto source_iter = std::find_if(sources_.begin(), sources_.end(),
+                                    [&source_name](const std::unique_ptr<SourceConnector>& s) {
+                                      return s->name() == source_name;
+                                    });
+    if (source_iter == sources_.end()) {
+      return error::NotFound("RemoveSource(): could not find source with name=$0", source_name);
+    }
+    source = std::move(*source_iter);
+    sources_.erase(source_iter);
+
+    // Move all info class managers that point back to the source out before releasing the lock.
+    for (auto it = info_class_mgrs_.begin(); it != info_class_mgrs_.end();) {
+      if ((*it)->source() == source.get()) {
+        removed_mgrs.push_back(std::move(*it));
+        it = info_class_mgrs_.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
-  std::unique_ptr<SourceConnector>& source = *source_iter;
 
-  // Remove all info class managers that point back to the source.
-  info_class_mgrs_.erase(std::remove_if(info_class_mgrs_.begin(), info_class_mgrs_.end(),
-                                        [&source](std::unique_ptr<InfoClassManager>& mgr) {
-                                          return mgr->source() == source.get();
-                                        }),
-                         info_class_mgrs_.end());
-
-  // Now perform the removal.
-  PX_RETURN_IF_ERROR(source->Stop());
-  sources_.erase(source_iter);
-
+  Status stop_status = source->Stop();
+  source.reset();
+  removed_mgrs.clear();
+  PX_RETURN_IF_ERROR(stop_status);
   return Status::OK();
 }
 
@@ -998,7 +1023,7 @@ std::chrono::milliseconds StirlingImpl::TimeUntilNextTick(const time_point now)
   constexpr std::chrono::milliseconds kMaxSleepDuration{1000};
   auto wakeup_time = now + kMaxSleepDuration;
   for (const auto& source : sources_) {
-    if (source->stopped()) {
+    if (source->stopped() || source->HasDedicatedWorker()) {
       continue;
     }
     wakeup_time = std::min(wakeup_time, source->sampling_freq_mgr().next());
@@ -1043,6 +1068,9 @@ void StirlingImpl::RunCore() {
     std::unique_ptr<ConnectorContext> initial_context = GetContext();
     for (const auto& s : sources_) {
       s->InitContext(initial_context.get());
+      if (!s->stopped() && s->HasDedicatedWorker()) {
+        s->StartDedicatedWorker(data_push_callback_, table_ready_callback_);
+      }
     }
   }
   // TODO(oazizi): We need to call InitContext on dynamic sources too. Fix.
@@ -1067,6 +1095,10 @@ void StirlingImpl::RunCore() {
   ctx_freq_mgr.set_period(std::chrono::milliseconds{200});
   std::unique_ptr<ConnectorContext> ctx = GetContext();
 
+  absl::flat_hash_map<std::string, int64_t> max_transfer_ms_by_source;
+  absl::flat_hash_map<std::string, uint64_t> prev_lost_by_source;
+  auto last_max_transfer_log = now;
+
   while (run_enable_) {
     // To batch up work, i.e. to do more work per wakeup, we want to run our data
     // transfer or push data if its desired run time is anywhere between
@@ -1086,11 +1118,12 @@ void StirlingImpl::RunCore() {
 
       // Run through every SourceConnector and InfoClassManager being managed.
       for (auto& source : sources_) {
-        if (source->stopped()) {
+        if (source->stopped() || source->HasDedicatedWorker()) {
           continue;
         }
         // Phase 1: Probe each source for its data.
         if (source->sampling_freq_mgr().Expired(now_plus_run_window)) {
+          const auto transfer_start = std::chrono::steady_clock::now();
           try {
             source->TransferData(ctx.get());
           } catch (const std::exception& ex) {
@@ -1111,6 +1144,19 @@ void StirlingImpl::RunCore() {
 
           // TransferData() is normally a significant amount of work: update "time now".
           now = std::chrono::steady_clock::now();
+          const int64_t transfer_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(now - transfer_start).count();
+          if (FLAGS_stirling_slow_transfer_warn_ms > 0 &&
+              transfer_ms > FLAGS_stirling_slow_transfer_warn_ms) {
+            LOG(WARNING) << absl::Substitute(
+                "Stirling RunCore slow TransferData: source=$0 duration_ms=$1", source->name(),
+                transfer_ms);
+          }
+          auto [max_it, inserted] =
+              max_transfer_ms_by_source.try_emplace(std::string(source->name()), transfer_ms);
+          if (!inserted && transfer_ms > max_it->second) {
+            max_it->second = transfer_ms;
+          }
           source->sampling_freq_mgr().Reset(now);
           run_core_stats_.IncrementTransferDataCount();
         }
@@ -1149,6 +1195,69 @@ void StirlingImpl::RunCore() {
       // Did not sleep, but we still update the histograms in run core stats
       // *and* trigger a periodic printout of the same.
       run_core_stats_.EndIter(std::chrono::milliseconds::zero());
+    }
+
+    if (now - last_max_transfer_log >= std::chrono::minutes{1}) {
+      std::vector<std::pair<std::string, int64_t>> sorted_sources(max_transfer_ms_by_source.begin(),
+                                                                  max_transfer_ms_by_source.end());
+      std::sort(sorted_sources.begin(), sorted_sources.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) {
+          return a.second > b.second;
+        }
+        return a.first < b.first;
+      });
+
+      std::vector<std::pair<std::string, uint64_t>> lost_snapshot;
+      {
+        absl::base_internal::SpinLockHolder lock(&info_class_mgrs_lock_);
+        lost_snapshot.reserve(sources_.size());
+        for (const auto& s : sources_) {
+          if (s->stopped()) {
+            continue;
+          }
+          lost_snapshot.emplace_back(std::string(s->name()), s->perf_buffer_events_lost());
+        }
+      }
+
+      uint64_t total_lost_delta = 0;
+      std::vector<std::pair<std::string, uint64_t>> nonzero_lost_deltas;
+      absl::flat_hash_map<std::string, uint64_t> cur_lost_by_source;
+      cur_lost_by_source.reserve(lost_snapshot.size());
+      for (const auto& [name, lost] : lost_snapshot) {
+        const auto prev_it = prev_lost_by_source.find(name);
+        const uint64_t prev_lost = prev_it == prev_lost_by_source.end() ? 0 : prev_it->second;
+        const uint64_t delta = lost >= prev_lost ? (lost - prev_lost) : lost;
+        if (delta > 0) {
+          nonzero_lost_deltas.emplace_back(name, delta);
+          total_lost_delta += delta;
+        }
+        cur_lost_by_source[name] = lost;
+      }
+      prev_lost_by_source = std::move(cur_lost_by_source);
+
+      std::sort(nonzero_lost_deltas.begin(), nonzero_lost_deltas.end(),
+                [](const auto& a, const auto& b) {
+                  if (a.second != b.second) {
+                    return a.second > b.second;
+                  }
+                  return a.first < b.first;
+                });
+
+      const std::string lost_summary =
+          nonzero_lost_deltas.empty()
+              ? "none"
+              : absl::StrJoin(nonzero_lost_deltas, ", ", [](std::string* out, const auto& entry) {
+                  absl::StrAppend(out, entry.first, "=", entry.second);
+                });
+      LOG(INFO) << absl::Substitute(
+          "Stirling RunCore 1m summary: max_transfer_ms=[$0] lost_delta=[$1] total_lost_delta=$2",
+          absl::StrJoin(sorted_sources, ", ",
+                        [](std::string* out, const auto& entry) {
+                          absl::StrAppend(out, entry.first, "=", entry.second);
+                        }),
+          lost_summary, total_lost_delta);
+      max_transfer_ms_by_source.clear();
+      last_max_transfer_log = now;
     }
   }
   running_ = false;

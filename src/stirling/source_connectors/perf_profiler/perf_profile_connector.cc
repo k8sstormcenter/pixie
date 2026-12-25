@@ -26,11 +26,18 @@
 #include <utility>
 #include <vector>
 
+#include <absl/container/flat_hash_set.h>
+
 #include "src/stirling/bpf_tools/macros.h"
 #include "src/stirling/source_connectors/perf_profiler/symbolizers/java_symbolizer.h"
 
 OBJ_STRVIEW(profiler_bcc_script, profiler);
 
+DEFINE_bool(stirling_enable_perf_profiler,
+            gflags::BoolFromEnv("PL_STIRLING_ENABLE_PERF_PROFILER", true),
+            "Whether to attach continuous CPU stack-trace profiling probes and run "
+            "symbolization sweeps in PerfProfileConnector (when false, the stack_traces "
+            "table remains registered and empty without BPF attachment or symbolization).");
 DEFINE_string(stirling_profiler_symbolizer, "bcc",
               "Choice of which symbolizer to use. Options: bcc, elf");
 DEFINE_bool(stirling_profiler_cache_symbols, true, "Whether to cache symbols");
@@ -62,6 +69,11 @@ DEFINE_uint32(stirling_profiler_max_stack_traces, 0,
 // for hash table collisions.
 DEFINE_double(stirling_profiler_perf_buffer_size_factor, 1.2,
               "Scaling factor to apply to Profiler's eBPF perf buffer sizes");
+DEFINE_int32(stirling_profiler_max_sweep_ms,
+             gflags::Int32FromEnv("PL_STIRLING_PROFILER_MAX_SWEEP_MS", 200),
+             "Maximum wall-clock milliseconds per TransferData slice spent symbolizing stack "
+             "traces in PerfProfileConnector before yielding back to Stirling::RunCore() and "
+             "continuing on a short follow-up tick (<= 0 disables slicing).");
 
 namespace px {
 namespace stirling {
@@ -115,6 +127,12 @@ PerfProfileConnector::StackTraceMapParams PerfProfileConnector::ComputeStackTrac
 Status PerfProfileConnector::InitImpl() {
   sampling_freq_mgr_.set_period(sampling_period_);
   push_freq_mgr_.set_period(push_period_);
+
+  if (!FLAGS_stirling_enable_perf_profiler) {
+    LOG(INFO) << "PerfProfileConnector disabled via PL_STIRLING_ENABLE_PERF_PROFILER=false; "
+                 "keeping stack_traces table empty.";
+    return Status::OK();
+  }
 
   const size_t ncpus = get_nprocs_conf();
 
@@ -205,14 +223,28 @@ Status PerfProfileConnector::InitImpl() {
     PX_ASSIGN_OR_RETURN(k_symbolizer_, CachingSymbolizer::Create(std::move(k_symbolizer_)));
   }
 
+  bpf_initialized_ = true;
   return Status::OK();
 }
 
 Status PerfProfileConnector::StopImpl() {
+  active_stringifier_.reset();
+  pending_symbolic_histo_.clear();
+  pending_k_stack_ids_to_remove_.clear();
+  pending_looked_up_upids_.clear();
+  raw_histo_data_.clear();
+  raw_histo_cursor_ = 0;
+  active_stack_traces_ = nullptr;
+  sweep_in_progress_ = false;
+
+  if (!bpf_initialized_ || bcc_ == nullptr) {
+    return Status::OK();
+  }
   // Must call Close() after attach_uprobes_thread_ has joined,
   // otherwise the two threads will cause concurrent accesses to BCC,
   // that will cause races and undefined behavior.
   bcc_->Close();
+  bpf_initialized_ = false;
   return Status::OK();
 }
 
@@ -268,68 +300,100 @@ void PerfProfileConnector::CleanupSymbolizers(const absl::flat_hash_set<md::UPID
   }
 }
 
-PerfProfileConnector::StackTraceHisto PerfProfileConnector::AggregateStackTraces(
-    ConnectorContext* ctx, WrappedBCCStackTable* stack_traces) {
-  // TODO(jps): switch from using get_table_offline() to directly stepping through
-  // the histogram data structure. Inline populating our own data structures with this.
-  // Avoid an unnecessary copy of the information in local stack_trace_keys_and_counts.
-  StackTraceHisto symbolic_histogram;
-  uint64_t cum_sum_count = 0;
-
-  const uint32_t asid = ctx->GetASID();
+void PerfProfileConnector::BeginSweep(WrappedBCCStackTable* stack_traces,
+                                      uint64_t sweep_timestamp_ns) {
+  active_stack_traces_ = stack_traces;
+  active_sweep_timestamp_ns_ = sweep_timestamp_ns;
+  raw_histo_cursor_ = 0;
+  active_cum_sum_count_ = 0;
+  active_sweep_work_ms_ = 0;
+  active_sweep_slices_ = 0;
+  last_raw_keys_count_ = raw_histo_data_.size();
+  last_symbolic_histo_count_ = 0;
+  last_upids_looked_up_ = 0;
+  last_symbolizers_created_ = 0;
+  last_symbolizer_create_ms_ = 0;
+  last_symbol_lookup_ms_ = 0;
+  last_max_symbol_lookup_ms_ = 0;
+  last_sweep_slices_ = 0;
+  pending_symbolic_histo_.clear();
+  pending_k_stack_ids_to_remove_.clear();
+  pending_looked_up_upids_.clear();
 
   // Cause symbolizers to perform any necessary updates before we put them to work.
+  u_symbolizer_->ResetSweepStats();
   u_symbolizer_->IterationPreTick();
   k_symbolizer_->IterationPreTick();
 
   // Create a new stringifier for this iteration of the continuous perf profiler.
-  Stringifier stringifier(u_symbolizer_.get(), k_symbolizer_.get(), stack_traces);
+  active_stringifier_ =
+      std::make_unique<Stringifier>(u_symbolizer_.get(), k_symbolizer_.get(), active_stack_traces_);
+  sweep_in_progress_ = true;
+}
 
-  absl::flat_hash_set<int> k_stack_ids_to_remove;
+bool PerfProfileConnector::AdvanceSweepSlice(ConnectorContext* ctx, int32_t max_sweep_ms) {
+  const auto slice_start = std::chrono::steady_clock::now();
+  ++active_sweep_slices_;
 
-  for (const auto& stack_trace_key : raw_histo_data_) {
+  const uint32_t asid = ctx->GetASID();
+  const auto slice_budget = std::chrono::milliseconds{max_sweep_ms};
+
+  while (raw_histo_cursor_ < raw_histo_data_.size()) {
+    const auto& stack_trace_key = raw_histo_data_[raw_histo_cursor_++];
     std::string stack_trace_str;
 
     const md::UPID upid(asid, stack_trace_key.upid.pid, stack_trace_key.upid.start_time_ticks);
 
     if (ctx->UPIDIsInContext(upid)) {
+      pending_looked_up_upids_.insert(upid);
       // The stringifier clears stack-ids out of the stack traces table when it
       // first encounters them. If a stack-id is reused by a different stack-trace-key,
       // the stringifier returns its memoized stack trace string. Because the stack-ids
-      // are not stable across profiler iterations, we create and destroy a stringifer
+      // are not stable across profiler iterations, we create and destroy a stringifier
       // on each profiler iteration.
-      stack_trace_str = stringifier.FoldedStackTraceString(stack_trace_key);
+      stack_trace_str = active_stringifier_->FoldedStackTraceString(stack_trace_key);
     } else {
-      // If we do not stringifiy this stack trace, we still need to clear
+      // If we do not stringify this stack trace, we still need to clear
       // its entry from the stack traces table. It is safe to do so immediately
       // for the user stack-id, but we need to allow the kernel stack-id to remain
       // in the stack-traces table in case it gets used by a stack trace that we
       // have not yet encountered on this iteration, but will need to symbolize.
       if (stack_trace_key.user_stack_id >= 0) {
-        stack_traces->ClearStackID(stack_trace_key.user_stack_id);
+        active_stack_traces_->ClearStackID(stack_trace_key.user_stack_id);
       }
       if (stack_trace_key.kernel_stack_id >= 0) {
-        k_stack_ids_to_remove.insert(stack_trace_key.kernel_stack_id);
+        pending_k_stack_ids_to_remove_.insert(stack_trace_key.kernel_stack_id);
       }
       stack_trace_str = std::string(profiler::kNotSymbolizedMessage);
     }
 
     profiler::SymbolicStackTrace symbolic_stack_trace = {upid, std::move(stack_trace_str)};
+    ++pending_symbolic_histo_[symbolic_stack_trace];
+    ++active_cum_sum_count_;
 
-    ++symbolic_histogram[symbolic_stack_trace];
-    ++cum_sum_count;
-
-    // TODO(jps): If we see a perf. issue with having two maps keyed by symbolic-stack-trace,
-    // refactor such that creating/finding symoblic-stack-trace-id and count aggregation
-    // are both done here, in AggregateStackTraces().
-    // One possible implementation:
-    // make the histogram a map from "symbolic-track-trace" => "count & stack-trace-id"
-    // e.g.:
-    // ... auto& count_and_id = symbolic_histogram[symbolic_stack_trace];
-    // ... count_and_id.id = id;
-    // ... count_and_id.count += count;
-    // alternate impl. is a map from "stack-trace-id" => "count & symbolic-stack-trace"
+    if (max_sweep_ms > 0 && raw_histo_cursor_ < raw_histo_data_.size()) {
+      if (std::chrono::steady_clock::now() - slice_start >= slice_budget) {
+        break;
+      }
+    }
   }
+
+  const auto slice_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - slice_start)
+                            .count();
+  active_sweep_work_ms_ += static_cast<uint64_t>(std::max<int64_t>(0, slice_ms));
+
+  if (raw_histo_cursor_ < raw_histo_data_.size()) {
+    return false;
+  }
+
+  const Symbolizer::SymbolizerSweepStats u_sweep_stats = u_symbolizer_->GetSweepStats();
+  last_upids_looked_up_ = pending_looked_up_upids_.size();
+  last_symbolizers_created_ = u_sweep_stats.symbolizers_created;
+  last_symbolizer_create_ms_ = u_sweep_stats.create_ns / 1'000'000ULL;
+  last_symbol_lookup_ms_ = u_sweep_stats.lookup_ns / 1'000'000ULL;
+  last_max_symbol_lookup_ms_ = u_sweep_stats.max_lookup_ns / 1'000'000ULL;
+  last_sweep_slices_ = active_sweep_slices_;
 
   if (FLAGS_stirling_profiler_cache_symbols) {
     if (FLAGS_stirling_profiler_release_user_symcaches_after_iter) {
@@ -342,76 +406,105 @@ PerfProfileConnector::StackTraceHisto PerfProfileConnector::AggregateStackTraces
 
   // Clear any kernel stack-ids, that were potentially not already cleared,
   // out of the stack traces table.
-  for (const int k_stack_id : k_stack_ids_to_remove) {
-    stack_traces->ClearStackID(k_stack_id);
+  for (const int k_stack_id : pending_k_stack_ids_to_remove_) {
+    active_stack_traces_->ClearStackID(k_stack_id);
   }
 
+  active_stringifier_.reset();
+  pending_k_stack_ids_to_remove_.clear();
+  pending_looked_up_upids_.clear();
   raw_histo_data_.clear();
+  raw_histo_cursor_ = 0;
+  last_symbolic_histo_count_ = pending_symbolic_histo_.size();
 
-  VLOG(1) << "PerfProfileConnector::AggregateStackTraces(): cum_sum_count: " << cum_sum_count;
-  stats_.Increment(StatKey::kCumulativeSumOfAllStackTraces, cum_sum_count);
+  VLOG(1) << "PerfProfileConnector::AggregateStackTraces(): cum_sum_count: "
+          << active_cum_sum_count_;
+  stats_.Increment(StatKey::kCumulativeSumOfAllStackTraces, active_cum_sum_count_);
+  return true;
+}
+
+PerfProfileConnector::StackTraceHisto PerfProfileConnector::AggregateStackTraces(
+    ConnectorContext* ctx, WrappedBCCStackTable* stack_traces) {
+  BeginSweep(stack_traces, /*sweep_timestamp_ns=*/0);
+  const bool finished = AdvanceSweepSlice(ctx, /*max_sweep_ms=*/0);
+  DCHECK(finished);
+  StackTraceHisto symbolic_histogram = std::move(pending_symbolic_histo_);
+  pending_symbolic_histo_.clear();
+  active_stack_traces_ = nullptr;
+  sweep_in_progress_ = false;
   return symbolic_histogram;
 }
 
-void PerfProfileConnector::CreateRecords(WrappedBCCStackTable* stack_traces, ConnectorContext* ctx,
-                                         DataTable* data_table) {
+void PerfProfileConnector::EmitSweepRecords(DataTable* data_table) {
   constexpr size_t kMaxSymbolSize = 512;
   constexpr size_t kMaxStackDepth = 64;
   constexpr size_t kMaxStackTraceSize = kMaxStackDepth * kMaxSymbolSize;
 
-  const uint64_t timestamp_ns = AdjustedSteadyClockNowNS();
-
-  // Stack traces from kernel/BPF are ordered lists of instruction pointers (addresses).
-  // AggregateStackTraces() will collapse some of those into identical symbolic stack traces;
-  // for example, consider the following two stack traces from BPF:
-  // p0, p1, p2 => main;qux;baz   # both p2 & p3 point into baz.
-  // p0, p1, p3 => main;qux;baz
-
-  StackTraceHisto stack_trace_histogram = AggregateStackTraces(ctx, stack_traces);
-
-  constexpr auto age_tick_period = std::chrono::minutes(5);
-  if (sampling_freq_mgr_.count() % (age_tick_period / sampling_period_) == 0) {
+  constexpr auto kAgeTickPeriod = std::chrono::minutes(5);
+  const int64_t sweeps_per_age_tick = std::max<int64_t>(1, kAgeTickPeriod / sampling_period_);
+  if ((++completed_sweeps_count_) % static_cast<uint64_t>(sweeps_per_age_tick) == 0) {
     stack_trace_ids_.AgeTick();
   }
 
-  for (const auto& [key, count] : stack_trace_histogram) {
-    DataTable::RecordBuilder<&kStackTraceTable> r(data_table, timestamp_ns);
+  for (const auto& [key, count] : pending_symbolic_histo_) {
+    DataTable::RecordBuilder<&kStackTraceTable> r(data_table, active_sweep_timestamp_ns_);
 
-    r.Append<r.ColIndex("time_")>(timestamp_ns);
+    r.Append<r.ColIndex("time_")>(active_sweep_timestamp_ns_);
     r.Append<r.ColIndex("upid")>(key.upid.value());
     r.Append<r.ColIndex("stack_trace_id")>(stack_trace_ids_.Lookup(key));
     r.Append<r.ColIndex("stack_trace")>(key.stack_trace_str, kMaxStackTraceSize);
     r.Append<r.ColIndex("count")>(count);
   }
+  pending_symbolic_histo_.clear();
+  active_stack_traces_ = nullptr;
+  sweep_in_progress_ = false;
 }
 
 void PerfProfileConnector::ProcessBPFStackTraces(ConnectorContext* ctx, DataTable* data_table) {
-  // Choose the maps to consume.
-  const bool using_map_set_a = transfer_count_ % 2 == 0;
-  auto& stack_traces = using_map_set_a ? stack_traces_a_ : stack_traces_b_;
-  auto& perfbuf_name = using_map_set_a ? kHistogramAName : kHistogramBName;
-  const uint32_t sample_count_idx = using_map_set_a ? kSampleCountAIdx : kSampleCountBIdx;
+  if (!sweep_in_progress_) {
+    // Choose the maps to consume.
+    const bool using_map_set_a = transfer_count_ % 2 == 0;
+    auto& stack_traces = using_map_set_a ? stack_traces_a_ : stack_traces_b_;
+    const auto& perfbuf_name = using_map_set_a ? kHistogramAName : kHistogramBName;
+    active_sample_count_idx_ = using_map_set_a ? kSampleCountAIdx : kSampleCountBIdx;
 
-  // Read out the perf buffer that contains the histogram for this iteration.
-  // TODO(jps): change PollPerfBuffer() to use std::chrono.
-  constexpr int kPollTimeoutMS = 0;
-  const auto poll_status = bcc_->PollPerfBuffer(perfbuf_name, kPollTimeoutMS);
-  LOG_IF(ERROR, !poll_status.ok()) << poll_status.msg();
+    const auto setup_start = std::chrono::steady_clock::now();
 
-  ++transfer_count_;
+    // Read out the perf buffer that contains the histogram for this iteration.
+    // TODO(jps): change PollPerfBuffer() to use std::chrono.
+    constexpr int kPollTimeoutMS = 0;
+    const auto poll_status = bcc_->PollPerfBuffer(perfbuf_name, kPollTimeoutMS);
+    LOG_IF(ERROR, !poll_status.ok()) << poll_status.msg();
 
-  // First, tell BPF to switch the maps it writes to.
-  const auto map_status = profiler_state_->SetValue(kTransferCountIdx, transfer_count_);
-  LOG_IF(ERROR, !map_status.ok()) << "Error writing transfer_count_: " << map_status.msg();
+    ++transfer_count_;
 
-  // Read BPF stack traces & histogram, build records, incorporate records to data table.
-  CreateRecords(stack_traces.get(), ctx, data_table);
+    // Tell BPF to switch to the other map set immediately; continuation slices read/clear
+    // active_stack_traces_ without incrementing transfer_count_ again until sweep completion.
+    const auto map_status = profiler_state_->SetValue(kTransferCountIdx, transfer_count_);
+    LOG_IF(ERROR, !map_status.ok()) << "Error writing transfer_count_: " << map_status.msg();
 
-  const uint64_t num_stack_traces_sampled = profiler_state_->GetValue(sample_count_idx).ValueOr(0);
-  CheckProfilerState(num_stack_traces_sampled);
+    active_num_stack_traces_sampled_ =
+        profiler_state_->GetValue(active_sample_count_idx_).ValueOr(0);
+    CheckProfilerState(active_num_stack_traces_sampled_);
 
-  // Now that we've consumed the data, reset the sample count in BPF.
-  PX_UNUSED(profiler_state_->SetValue(sample_count_idx, 0));
+    // Reset the sample count for the consumed map set in BPF.
+    PX_UNUSED(profiler_state_->SetValue(active_sample_count_idx_, 0));
+
+    BeginSweep(stack_traces.get(), AdjustedSteadyClockNowNS());
+    const auto setup_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - setup_start)
+                              .count();
+    active_sweep_work_ms_ += static_cast<uint64_t>(std::max<int64_t>(0, setup_ms));
+  }
+
+  if (!AdvanceSweepSlice(ctx, FLAGS_stirling_profiler_max_sweep_ms)) {
+    constexpr auto kContinuationPeriod = std::chrono::milliseconds{10};
+    sampling_freq_mgr_.set_period(kContinuationPeriod);
+    return;
+  }
+
+  sampling_freq_mgr_.set_period(sampling_period_);
+  EmitSweepRecords(data_table);
 }
 
 void PerfProfileConnector::CheckProfilerState(const uint64_t num_stack_traces) {
@@ -458,6 +551,10 @@ void PerfProfileConnector::CheckProfilerState(const uint64_t num_stack_traces) {
 }
 
 void PerfProfileConnector::TransferDataImpl(ConnectorContext* ctx) {
+  if (!FLAGS_stirling_enable_perf_profiler || !bpf_initialized_) {
+    return;
+  }
+
   DCHECK_EQ(data_tables_.size(), 1U);
 
   auto* data_table = data_tables_[0];
@@ -467,6 +564,9 @@ void PerfProfileConnector::TransferDataImpl(ConnectorContext* ctx) {
   }
 
   ProcessBPFStackTraces(ctx, data_table);
+  if (sweep_in_progress_) {
+    return;
+  }
 
   // Cleanup the symbolizer so we don't leak memory.
   proc_tracker_.Update(ctx->GetUPIDs());
@@ -481,7 +581,16 @@ void PerfProfileConnector::TransferDataImpl(ConnectorContext* ctx) {
 
   stats_.Increment(StatKey::kBPFMapSwitchoverEvent, 1);
 
-  if (sampling_freq_mgr_.count() % stats_log_interval_ == 0) {
+  LOG(INFO) << absl::Substitute(
+      "PerfProfileConnector sweep finished in $0 ms (slices=$1, raw_keys=$2, "
+      "symbolic_stacks=$3, upids_looked_up=$4, symbolizers_created=$5, create_ms=$6, "
+      "lookup_ms=$7, max_lookup_ms=$8, release_user_symcaches=$9)",
+      active_sweep_work_ms_, last_sweep_slices_, last_raw_keys_count_, last_symbolic_histo_count_,
+      last_upids_looked_up_, last_symbolizers_created_, last_symbolizer_create_ms_,
+      last_symbol_lookup_ms_, last_max_symbol_lookup_ms_,
+      FLAGS_stirling_profiler_release_user_symcaches_after_iter);
+
+  if (completed_sweeps_count_ % std::max<uint32_t>(1U, stats_log_interval_) == 0) {
     PrintStats();
   }
 }

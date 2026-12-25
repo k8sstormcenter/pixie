@@ -32,9 +32,14 @@
 
 #include "src/common/base/base.h"
 
+DECLARE_uint32(stirling_bpftrace_perf_rb_pages);
+
 namespace px {
 namespace stirling {
 namespace bpf_tools {
+
+// Clamps perf ring buffer page count to [1, 16384] and rounds up to a power of two.
+uint64_t NormalizeBPFTracePerfRBPages(uint32_t pages);
 
 // Dump the bpftrace program's syntax data and other relevant internal process data.
 std::string DumpDriver(const bpftrace::Driver& driver);
@@ -60,6 +65,8 @@ class BPFTraceWrapper {
   void SetLostEventsCallback(LostEventsCallback cb) { lost_events_cb_ = std::move(cb); }
 
   uint64_t events_lost() const { return lost_events_->load(std::memory_order_relaxed); }
+
+  uint64_t perf_rb_pages() const { return bpftrace_.perf_rb_pages_; }
 
   ~BPFTraceWrapper() { Stop(); }
 

@@ -18,6 +18,9 @@
 
 #pragma once
 
+#include <gtest/gtest_prod.h>
+
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -39,7 +42,10 @@
 #include "src/stirling/upid/upid.h"
 #include "src/stirling/utils/stat_counter.h"
 
+DECLARE_bool(stirling_enable_perf_profiler);
+DECLARE_bool(stirling_profiler_release_user_symcaches_after_iter);
 DECLARE_uint32(stirling_profiler_max_stack_traces);
+DECLARE_int32(stirling_profiler_max_sweep_ms);
 
 namespace px {
 namespace stirling {
@@ -73,6 +79,7 @@ class PerfProfileConnector : public BCCSourceConnector {
   Status InitImpl() override;
   Status StopImpl() override;
   void TransferDataImpl(ConnectorContext* ctx) override;
+  bool HasPendingTransferWork() const override { return sweep_in_progress_; }
 
   std::chrono::milliseconds SamplingPeriod() const { return sampling_period_; }
   std::chrono::milliseconds StackTraceSamplingPeriod() const {
@@ -88,6 +95,10 @@ class PerfProfileConnector : public BCCSourceConnector {
   utils::StatCounter<StatKey> stats() const { return stats_; }
 
  private:
+  FRIEND_TEST(PerfProfileConnectorTest, AggregateStackTracesRecordsSweepStats);
+  FRIEND_TEST(PerfProfileConnectorTest, TimeSlicedSweepYieldsContinuesAndMatchesUnslicedSweep);
+  FRIEND_TEST(PerfProfileConnectorTest, StopMidSweepResetsContinuationStateCleanly);
+
   // The time interval between stack trace samples, i.e. the sample rate used inside of BPF.
   const std::chrono::milliseconds stack_trace_sampling_period_;
 
@@ -107,9 +118,9 @@ class PerfProfileConnector : public BCCSourceConnector {
 
   void ProcessBPFStackTraces(ConnectorContext* ctx, DataTable* data_table);
 
-  // Read BPF data structures, build & incorporate records to the table.
-  void CreateRecords(WrappedBCCStackTable* stack_traces, ConnectorContext* ctx,
-                     DataTable* data_table);
+  void BeginSweep(WrappedBCCStackTable* stack_traces, uint64_t sweep_timestamp_ns);
+  bool AdvanceSweepSlice(ConnectorContext* ctx, int32_t max_sweep_ms);
+  void EmitSweepRecords(DataTable* data_table);
 
   StackTraceHisto AggregateStackTraces(ConnectorContext* ctx, WrappedBCCStackTable* stack_traces);
 
@@ -141,6 +152,31 @@ class PerfProfileConnector : public BCCSourceConnector {
 
   // The raw histogram from BPF; it is populated on each iteration by a call to PollPerfBuffer().
   RawHistoData raw_histo_data_;
+  size_t last_raw_keys_count_ = 0;
+  size_t last_symbolic_histo_count_ = 0;
+  size_t last_upids_looked_up_ = 0;
+  uint64_t last_symbolizers_created_ = 0;
+  uint64_t last_symbolizer_create_ms_ = 0;
+  uint64_t last_symbol_lookup_ms_ = 0;
+  uint64_t last_max_symbol_lookup_ms_ = 0;
+  uint32_t last_sweep_slices_ = 0;
+  uint64_t completed_sweeps_count_ = 0;
+  bool bpf_initialized_ = false;
+
+  // Incremental sweep continuation state when FLAGS_stirling_profiler_max_sweep_ms > 0.
+  bool sweep_in_progress_ = false;
+  WrappedBCCStackTable* active_stack_traces_ = nullptr;
+  uint32_t active_sample_count_idx_ = 0;
+  uint64_t active_num_stack_traces_sampled_ = 0;
+  uint64_t active_sweep_timestamp_ns_ = 0;
+  size_t raw_histo_cursor_ = 0;
+  uint64_t active_cum_sum_count_ = 0;
+  uint64_t active_sweep_work_ms_ = 0;
+  uint32_t active_sweep_slices_ = 0;
+  StackTraceHisto pending_symbolic_histo_;
+  absl::flat_hash_set<int> pending_k_stack_ids_to_remove_;
+  absl::flat_hash_set<md::UPID> pending_looked_up_upids_;
+  std::unique_ptr<Stringifier> active_stringifier_;
 
   // For converting stack trace addresses to symbols.
   std::unique_ptr<Symbolizer> k_symbolizer_;

@@ -77,10 +77,31 @@ TYPED_TEST(SymbolizerTest, UserSymbols) {
   this_upid.pid = static_cast<uint32_t>(getpid());
   this_upid.start_time_ticks = 0;
 
+  this->symbolizer_->ResetSweepStats();
   auto symbolize = this->symbolizer_->GetSymbolizerFn(this_upid);
 
   EXPECT_EQ(symbolize(kFooAddr), "test::foo()");
   EXPECT_EQ(symbolize(kBarAddr), "test::bar()");
+
+  const Symbolizer::SymbolizerSweepStats stats = this->symbolizer_->GetSweepStats();
+  EXPECT_EQ(stats.symbolizers_created, 1U);
+  EXPECT_GT(stats.create_ns, 0ULL);
+  EXPECT_GT(stats.lookup_ns, 0ULL);
+
+  // Resetting sweep stats preserves the underlying per-PID symbolizer so a subsequent lookup
+  // does not recreate it.
+  this->symbolizer_->ResetSweepStats();
+  const Symbolizer::SymbolizerSweepStats zero_stats = this->symbolizer_->GetSweepStats();
+  EXPECT_EQ(zero_stats.symbolizers_created, 0U);
+  EXPECT_EQ(zero_stats.create_ns, 0ULL);
+  EXPECT_EQ(zero_stats.lookup_ns, 0ULL);
+
+  auto symbolize_again = this->symbolizer_->GetSymbolizerFn(this_upid);
+  EXPECT_EQ(symbolize_again(kFooAddr), "test::foo()");
+  const Symbolizer::SymbolizerSweepStats second_stats = this->symbolizer_->GetSweepStats();
+  EXPECT_EQ(second_stats.symbolizers_created, 0U);
+  EXPECT_EQ(second_stats.create_ns, 0ULL);
+  EXPECT_GT(second_stats.lookup_ns, 0ULL);
 }
 
 TEST_F(BCCSymbolizerTest, KernelSymbols) {
@@ -124,6 +145,7 @@ TEST_F(BCCSymbolizerTest, JavaSymbols) {
   }
   ASSERT_TRUE(fs::Exists(symbol_file_path)) << "Symbol file was not created in time.";
 
+  symbolizer->ResetSweepStats();
   symbolizer->IterationPreTick();
   symbolizer->GetSymbolizerFn(child_upid);
 
@@ -155,6 +177,11 @@ TEST_F(BCCSymbolizerTest, JavaSymbols) {
     constexpr std::string_view kExpected = "[j] long qux.foo::compute(double)";
     EXPECT_EQ(kExpected, symbolize(i));
   }
+  const Symbolizer::SymbolizerSweepStats java_stats = symbolizer->GetSweepStats();
+  // Addresses 400..499 fall back to native BCCSymbolizer for child_upid, creating 1 BCC symcache.
+  EXPECT_EQ(java_stats.symbolizers_created, 1U);
+  EXPECT_GT(java_stats.create_ns, 0ULL);
+  EXPECT_GT(java_stats.lookup_ns, 0ULL);
   const auto artifacts_path = java::AgentArtifactsPath(child_upid);
   EXPECT_TRUE(fs::Exists(artifacts_path));
   symbolizer->DeleteUPID(child_upid);
@@ -508,11 +535,16 @@ TEST_F(BCCSymbolizerTest, IterationPostTickReleasesUnderlyingSymCaches) {
     EXPECT_EQ(symbolizer.stat_hits(), 0);
     EXPECT_EQ(symbolizer.GetNumberOfSymbolsCached(), 2U);
     EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 2U);
+    const Symbolizer::SymbolizerSweepStats stats = symbolizer.GetSweepStats();
+    EXPECT_EQ(stats.symbolizers_created, 2U);
+    EXPECT_GT(stats.create_ns, 0ULL);
+    EXPECT_GT(stats.lookup_ns, 0ULL);
   }
 
   symbolizer.IterationPostTick();
   EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 0U);
   EXPECT_EQ(symbolizer.GetNumberOfSymbolsCached(), 2U);
+  symbolizer.ResetSweepStats();
 
   // Cached user and kernel symbol hits are served from CachingSymbolizer without reloading
   // BCCSymbolizer.
@@ -524,6 +556,10 @@ TEST_F(BCCSymbolizerTest, IterationPostTickReleasesUnderlyingSymCaches) {
     EXPECT_EQ(symbolizer.stat_accesses(), 4);
     EXPECT_EQ(symbolizer.stat_hits(), 2);
     EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 0U);
+    const Symbolizer::SymbolizerSweepStats stats = symbolizer.GetSweepStats();
+    EXPECT_EQ(stats.symbolizers_created, 0U);
+    EXPECT_EQ(stats.create_ns, 0ULL);
+    EXPECT_GT(stats.lookup_ns, 0ULL);
   }
 
   // An uncached address lazily reloads BCCSymbolizer, populates CachingSymbolizer, and is released

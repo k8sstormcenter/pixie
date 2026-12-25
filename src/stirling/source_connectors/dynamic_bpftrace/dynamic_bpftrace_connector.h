@@ -30,6 +30,8 @@
 #include "src/stirling/source_connectors/dynamic_tracer/dynamic_tracing/ir/logicalpb/logical.pb.h"
 
 DECLARE_int64(stirling_dynamic_bpftrace_max_events_per_min);
+DECLARE_int32(stirling_dynamic_bpftrace_poll_timeout_ms);
+DECLARE_int32(stirling_dynamic_bpftrace_sampling_period_ms);
 
 namespace px {
 namespace stirling {
@@ -48,6 +50,8 @@ class DynamicBPFTraceConnector : public SourceConnector {
 
   uint64_t throttled_events_total() const { return throttled_events_total_; }
   const Status& runtime_status() const { return runtime_status_; }
+
+  static std::chrono::milliseconds EffectiveSamplingPeriod(int32_t configured_ms);
 
  protected:
   static constexpr uint64_t kRateWindowNS = 60ULL * 1000ULL * 1000ULL * 1000ULL;
@@ -79,6 +83,7 @@ class DynamicBPFTraceConnector : public SourceConnector {
   uint64_t rate_window_start_ns_ = 0;
   uint64_t events_in_window_ = 0;
   uint64_t throttled_events_total_ = 0;
+  uint64_t prev_events_lost_ = 0;
 
   // The types according to the BPFTrace printf format.
   std::vector<bpftrace::Field> output_fields_;

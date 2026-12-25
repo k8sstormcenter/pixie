@@ -32,14 +32,21 @@
 #include <output.h>
 #include <tracepoint_format_parser.h>
 
+#include <algorithm>
 #include <limits>
 #include <sstream>
 #include <utility>
 
 #include "src/common/base/base.h"
+#include "src/common/base/utils.h"
 #include "src/common/perf/tcmalloc.h"
 #include "src/common/system/config.h"
 #include "src/stirling/utils/linux_headers.h"
+
+DEFINE_uint32(stirling_bpftrace_perf_rb_pages,
+              gflags::Uint32FromEnv("PL_STIRLING_BPFTRACE_PERF_RB_PAGES", 64),
+              "Per-CPU perf ring buffer size in pages for BPFTrace programs "
+              "(clamped to [1, 16384] and rounded up to a power of two).");
 
 namespace px {
 namespace stirling {
@@ -47,6 +54,10 @@ namespace bpf_tools {
 
 using ::bpftrace::Driver;
 using ::bpftrace::ast::Printer;
+
+uint64_t NormalizeBPFTracePerfRBPages(uint32_t pages) {
+  return IntRoundUpToPow2<uint64_t>(std::clamp<uint32_t>(pages, 1U, 16384U));
+}
 
 std::string DumpDriver(const Driver& driver) {
   std::ostringstream oss;
@@ -108,6 +119,7 @@ BPFTraceWrapper::BPFTraceWrapper()
     : bpftrace_(std::make_unique<CountingTextOutput>(lost_events_, &lost_events_cb_)) {
   bpftrace_.ast_max_nodes_ = std::numeric_limits<uint64_t>::max();
   bpftrace_.boottime_ = GetBootTime();
+  bpftrace_.perf_rb_pages_ = NormalizeBPFTracePerfRBPages(FLAGS_stirling_bpftrace_perf_rb_pages);
 
   // Change these values for debug
   // bpftrace::bt_verbose = true;

@@ -46,6 +46,7 @@ class TestableDynamicBPFTraceConnector final : public DynamicBPFTraceConnector {
   using DynamicBPFTraceConnector::HandleEventAt;
   using DynamicBPFTraceConnector::kRateWindowNS;
   using DynamicBPFTraceConnector::set_data_table_for_testing;
+  using SourceConnector::RecordPerfBufferEventsLost;
 
   void set_poll_fn(std::function<void()> poll_fn) { poll_fn_ = std::move(poll_fn); }
   int poll_calls() const { return poll_calls_; }
@@ -273,6 +274,92 @@ TEST(DynamicBPFTraceConnectorRuntimeIsolationTest,
   auto records_b = table_b.ConsumeRecords();
   ASSERT_EQ(1U, records_b.size());
   EXPECT_EQ(2U, records_b[0].records[0]->Size());
+}
+
+namespace {
+
+double GetPerfBufferLostMetric(const std::string& connector_name, const std::string& buffer_name) {
+  for (const auto& family : GetMetricsRegistry().Collect()) {
+    if (family.name != "stirling_perf_buffer_events_lost_total") {
+      continue;
+    }
+    for (const auto& metric : family.metric) {
+      bool connector_match = false;
+      bool buffer_match = false;
+      for (const auto& label : metric.label) {
+        if (label.name == "connector" && label.value == connector_name) {
+          connector_match = true;
+        }
+        if (label.name == "buffer" && label.value == buffer_name) {
+          buffer_match = true;
+        }
+      }
+      if (connector_match && buffer_match) {
+        return metric.counter.value;
+      }
+    }
+  }
+  return 0.0;
+}
+
+}  // namespace
+
+TEST(BPFTraceWrapperPerfRBPagesTest, ClampsAndRoundsUpToPowerOfTwo) {
+  gflags::FlagSaver flag_saver;
+
+  EXPECT_EQ(64U, FLAGS_stirling_bpftrace_perf_rb_pages);
+  EXPECT_EQ(64U, bpf_tools::BPFTraceWrapper().perf_rb_pages());
+
+  FLAGS_stirling_bpftrace_perf_rb_pages = 0;
+  EXPECT_EQ(1U, bpf_tools::NormalizeBPFTracePerfRBPages(0));
+  EXPECT_EQ(1U, bpf_tools::BPFTraceWrapper().perf_rb_pages());
+
+  FLAGS_stirling_bpftrace_perf_rb_pages = 100;
+  EXPECT_EQ(128U, bpf_tools::NormalizeBPFTracePerfRBPages(100));
+  EXPECT_EQ(128U, bpf_tools::BPFTraceWrapper().perf_rb_pages());
+
+  FLAGS_stirling_bpftrace_perf_rb_pages = 256;
+  EXPECT_EQ(256U, bpf_tools::NormalizeBPFTracePerfRBPages(256));
+  EXPECT_EQ(256U, bpf_tools::BPFTraceWrapper().perf_rb_pages());
+
+  FLAGS_stirling_bpftrace_perf_rb_pages = 99999;
+  EXPECT_EQ(16384U, bpf_tools::NormalizeBPFTracePerfRBPages(99999));
+  EXPECT_EQ(16384U, bpf_tools::BPFTraceWrapper().perf_rb_pages());
+}
+
+TEST(DynamicBPFTraceConnectorConfigTest, DefaultsAndSamplingPeriodClamping) {
+  EXPECT_EQ(0, FLAGS_stirling_dynamic_bpftrace_poll_timeout_ms);
+  EXPECT_EQ(100, FLAGS_stirling_dynamic_bpftrace_sampling_period_ms);
+
+  EXPECT_EQ(std::chrono::milliseconds{100},
+            DynamicBPFTraceConnector::EffectiveSamplingPeriod(
+                FLAGS_stirling_dynamic_bpftrace_sampling_period_ms));
+  EXPECT_EQ(std::chrono::milliseconds{1}, DynamicBPFTraceConnector::EffectiveSamplingPeriod(0));
+  EXPECT_EQ(std::chrono::milliseconds{1}, DynamicBPFTraceConnector::EffectiveSamplingPeriod(-5));
+  EXPECT_EQ(std::chrono::milliseconds{25}, DynamicBPFTraceConnector::EffectiveSamplingPeriod(25));
+}
+
+TEST(DynamicBPFTraceConnectorConfigTest, RecordsPerfBufferEventsLostWithTapTableName) {
+  BackedDataElements cols(2);
+  cols.emplace_back("time_", "", types::DataType::TIME64NS);
+  cols.emplace_back("comm", "", types::DataType::STRING);
+
+  const std::string kTableName = "dyn_bpftrace_loss_metric_test";
+  auto dyn_schema =
+      DynamicDataTableSchema::Create(kTableName, "test dynamic table", std::move(cols));
+  TestableDynamicBPFTraceConnector connector("dt_loss_metric", std::move(dyn_schema), {});
+
+  const double baseline_lost = GetPerfBufferLostMetric("dynamic_bpftrace", kTableName);
+  const uint64_t baseline_atomic = connector.perf_buffer_events_lost();
+
+  connector.RecordPerfBufferEventsLost("dynamic_bpftrace", kTableName, 0);
+  EXPECT_EQ(baseline_atomic, connector.perf_buffer_events_lost());
+  EXPECT_DOUBLE_EQ(baseline_lost, GetPerfBufferLostMetric("dynamic_bpftrace", kTableName));
+
+  connector.RecordPerfBufferEventsLost("dynamic_bpftrace", kTableName, 7);
+  connector.RecordPerfBufferEventsLost("dynamic_bpftrace", kTableName, 3);
+  EXPECT_EQ(baseline_atomic + 10U, connector.perf_buffer_events_lost());
+  EXPECT_DOUBLE_EQ(baseline_lost + 10.0, GetPerfBufferLostMetric("dynamic_bpftrace", kTableName));
 }
 
 }  // namespace stirling

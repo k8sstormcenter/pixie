@@ -20,6 +20,7 @@
 
 #include <ast/async_event_types.h>
 
+#include <algorithm>
 #include <exception>
 #include <utility>
 #include <vector>
@@ -36,6 +37,17 @@ DEFINE_int64(stirling_dynamic_bpftrace_max_events_per_min,
              "Maximum events per 60-second window accepted by a single DynamicBPFTraceConnector "
              "(<= 0 disables rate cap; default 0 so high-rate probes like dentry_cache rely on "
              "TableStore ring aging unless explicitly capped).");
+
+DEFINE_int32(stirling_dynamic_bpftrace_poll_timeout_ms,
+             gflags::Int32FromEnv("PL_STIRLING_DYNAMIC_BPFTRACE_POLL_TIMEOUT_MS", 0),
+             "Timeout in milliseconds passed to epoll_wait when polling BPFTrace perf buffers "
+             "in DynamicBPFTraceConnector (default 0 so idle tracepoints do not stall "
+             "Stirling's single-threaded sampling loop).");
+
+DEFINE_int32(stirling_dynamic_bpftrace_sampling_period_ms,
+             gflags::Int32FromEnv("PL_STIRLING_DYNAMIC_BPFTRACE_SAMPLING_PERIOD_MS", 100),
+             "Sampling period in milliseconds for DynamicBPFTraceConnector perf buffer polling "
+             "(clamped to >= 1 ms).");
 
 namespace px {
 namespace stirling {
@@ -231,8 +243,14 @@ Status CheckOutputFields(const std::vector<bpftrace::Field>& fields,
 
 }  // namespace
 
+std::chrono::milliseconds DynamicBPFTraceConnector::EffectiveSamplingPeriod(int32_t configured_ms) {
+  return std::chrono::milliseconds{std::max<int32_t>(1, configured_ms)};
+}
+
 Status DynamicBPFTraceConnector::InitImpl() {
-  sampling_freq_mgr_.set_period(kSamplingPeriod);
+  const auto sampling_period =
+      EffectiveSamplingPeriod(FLAGS_stirling_dynamic_bpftrace_sampling_period_ms);
+  sampling_freq_mgr_.set_period(sampling_period);
   push_freq_mgr_.set_period(kPushPeriod);
 
   auto callback_fn = absl::bind_front(&DynamicBPFTraceConnector::HandleEvent, this);
@@ -251,7 +269,9 @@ Status DynamicBPFTraceConnector::StopImpl() {
   return Status::OK();
 }
 
-void DynamicBPFTraceConnector::PollPerfBuffers() { bpftrace_->PollPerfBuffers(); }
+void DynamicBPFTraceConnector::PollPerfBuffers() {
+  bpftrace_->PollPerfBuffers(std::max<int32_t>(0, FLAGS_stirling_dynamic_bpftrace_poll_timeout_ms));
+}
 
 void DynamicBPFTraceConnector::TransferDataImpl(ConnectorContext* /* ctx */) {
   if (!runtime_status_.ok()) {
@@ -266,6 +286,15 @@ void DynamicBPFTraceConnector::TransferDataImpl(ConnectorContext* /* ctx */) {
   // Store data_table_ so the Handle function has the appropriate context.
   try {
     PollPerfBuffers();
+    if (bpftrace_ != nullptr) {
+      const uint64_t total_lost = bpftrace_->events_lost();
+      if (total_lost > prev_events_lost_) {
+        LOG(WARNING) << absl::Substitute(
+            "BPFTrace perf buffer lost $0 event(s) on table '$1' (total_lost=$2, perf_rb_pages=$3)",
+            total_lost - prev_events_lost_, table_name_, total_lost, bpftrace_->perf_rb_pages());
+        prev_events_lost_ = total_lost;
+      }
+    }
   } catch (const std::exception& e) {
     data_table_ = nullptr;
     Status err = error::Internal("Dynamic BPFTrace tap '$0' runtime failure: $1", name_, e.what());

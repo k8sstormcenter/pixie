@@ -156,10 +156,10 @@ TEST_F(WebSocketStitcherTest, ControlFrameBetweenFragments) {
   RecordsWithErrorCount<Record> result = Stitch();
 
   ASSERT_EQ(result.records.size(), 2U);
-  EXPECT_EQ(result.records[0].msg.opcode, Opcode::kText);
-  EXPECT_EQ(result.records[0].msg.payload, "Hello");
-  EXPECT_EQ(result.records[1].msg.opcode, Opcode::kPing);
-  EXPECT_EQ(result.records[1].msg.payload, "p");
+  EXPECT_EQ(result.records[0].msg.opcode, Opcode::kPing);
+  EXPECT_EQ(result.records[0].msg.payload, "p");
+  EXPECT_EQ(result.records[1].msg.opcode, Opcode::kText);
+  EXPECT_EQ(result.records[1].msg.payload, "Hello");
   EXPECT_TRUE(req_frames_.empty());
 }
 

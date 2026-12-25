@@ -132,6 +132,46 @@ TEST_P(TrackerOracleTest, ClosedAfterAnyNumberOfIterations) {
   }
 }
 
+// The probes send the events of the bytes and the one of the close through different buffers: the
+// close can arrive first, and the last events in the same iteration or in the one after it.
+TEST_P(TrackerOracleTest, LastEventsArriveBehindTheClose) {
+  const uint64_t closed_at = chunks_.back().timestamp_ns + 1;
+  std::vector<size_t> counts = {chunks_.size()};
+  for (size_t count = 1; count <= std::min<size_t>(chunks_.size(), 8); ++count) {
+    counts.push_back(count);
+  }
+  for (const size_t count : counts) {
+    const auto first_late = chunks_.end() - count;
+    for (const bool seen : {false, true}) {
+      for (const bool one_iteration_later : {false, true}) {
+        TrackedConnection connection(role_);
+        std::vector<Record> records;
+        for (auto iter = chunks_.begin(); iter != first_late; ++iter) {
+          connection.Add(*iter);
+          if (seen) {
+            Append(connection.Iterate(), &records);
+          }
+        }
+        connection.AddClose(closed_at);
+        int64_t iterations_left = ConnTracker::kDeathCountdownIters;
+        if (one_iteration_later) {
+          Append(connection.Iterate(), &records);
+          --iterations_left;
+        }
+        for (auto iter = first_late; iter != chunks_.end(); ++iter) {
+          connection.Add(*iter);
+        }
+        for (; iterations_left > 0; --iterations_left) {
+          Append(connection.Iterate(), &records);
+        }
+        ASSERT_TRUE(Followed(connection, records))
+            << count << " events behind the close, " << (one_iteration_later ? "one" : "no")
+            << " iteration later, the others " << (seen ? "" : "not ") << "seen before";
+      }
+    }
+  }
+}
+
 // What one side sent is recorded also if the other side never sent anything, or only accepted the
 // connection.
 TEST_P(TrackerOracleTest, OnlyOneSideSends) {

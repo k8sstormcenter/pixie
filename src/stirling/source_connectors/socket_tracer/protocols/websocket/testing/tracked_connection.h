@@ -56,6 +56,9 @@ class TrackedConnection : public NotCopyMoveable {
   // an iteration.
   std::vector<Record> Iterate(std::chrono::milliseconds passed = std::chrono::milliseconds(1));
 
+  // The connection is closed at the given time. Events from before that can still arrive.
+  void AddClose(uint64_t timestamp_ns);
+
   // Closes the connection, and iterates as many times as the tracer still does after that.
   std::vector<Record> Close();
 

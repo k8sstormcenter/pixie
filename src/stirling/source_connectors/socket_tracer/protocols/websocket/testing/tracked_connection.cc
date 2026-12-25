@@ -180,8 +180,12 @@ std::vector<Record> TrackedConnection::Iterate(std::chrono::milliseconds passed)
   return records;
 }
 
+void TrackedConnection::AddClose(uint64_t timestamp_ns) {
+  tracker_.AddControlEvent(ControlEvent(kConnClose, EventTime(timestamp_ns)));
+}
+
 std::vector<Record> TrackedConnection::Close() {
-  tracker_.AddControlEvent(ControlEvent(kConnClose, EventTime(last_sent_at_ + 1)));
+  AddClose(last_sent_at_ + 1);
   std::vector<Record> records;
   for (int64_t i = 0; i < ConnTracker::kDeathCountdownIters; ++i) {
     Append(Iterate(), &records);

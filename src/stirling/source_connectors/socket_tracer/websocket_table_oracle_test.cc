@@ -129,6 +129,8 @@ struct Endpoints {
 // A row, whose time is given from the first events on.
 struct Row {
   uint64_t time = 0;
+  // The earliest time that a row can have that is expected at the time above.
+  uint64_t earliest = 0;
   // The other columns.
   std::string columns;
 };
@@ -268,16 +270,9 @@ Row ExpectedRow(const Record& record, const Endpoints& endpoints) {
 
   Row row;
   row.time = msg.end_timestamp_ns;
+  row.earliest = row.time;
   row.columns = ToString(columns);
   return row;
-}
-
-std::vector<Row> ExpectedRows(const std::vector<Record>& records, const Endpoints& endpoints) {
-  std::vector<Row> rows;
-  for (const Record& record : records) {
-    rows.push_back(ExpectedRow(record, endpoints));
-  }
-  return rows;
 }
 
 // The rows that the table gave out at one time.
@@ -324,6 +319,63 @@ std::vector<Row> ReadRows(const types::ColumnWrapperRecordBatch& records) {
   return rows;
 }
 
+// The rows that are expected and that the table did not give out yet.
+class MissingRows {
+ public:
+  explicit MissingRows(const std::vector<Row>& expected) {
+    for (const Row& row : expected) {
+      times_[row.columns].emplace(row.time, row.earliest);
+    }
+  }
+
+  // Takes away a row that has the time of the given one, or a later one if it can be as early.
+  bool Take(const Row& row) { return Take(row, times_[row.columns].lower_bound(row.time)); }
+
+  // Takes away a row that is expected no later than the given one.
+  bool TakeOlder(const Row& row) { return Take(row, times_[row.columns].begin()); }
+
+  // Says when the rows are expected that differ from the given one only in their time.
+  std::string TimesOf(const Row& row) const {
+    std::string times;
+    const auto same = times_.find(row.columns);
+    if (same != times_.end()) {
+      for (const auto& [time, earliest] : same->second) {
+        absl::StrAppend(&times, " ", earliest, "-", time);
+      }
+    }
+    return times.empty() ? " never" : times;
+  }
+
+  // Says which rows are left.
+  std::string ToString() const {
+    std::string rows;
+    for (const auto& [columns, times] : times_) {
+      if (!times.empty()) {
+        absl::StrAppend(&rows, "\n  ", times.size(), ", the first one of ", times.begin()->first,
+                        ": ", columns);
+      }
+    }
+    return rows;
+  }
+
+ private:
+  // The times and the earliest times of rows, in the order of the times.
+  using Times = std::multimap<uint64_t, uint64_t>;
+
+  bool Take(const Row& row, Times::iterator first) {
+    Times& times = times_[row.columns];
+    const auto found = std::find_if(
+        first, times.end(), [&](const auto& expected) { return expected.second <= row.time; });
+    if (found == times.end()) {
+      return false;
+    }
+    times.erase(found);
+    return true;
+  }
+
+  std::map<std::string, Times> times_;
+};
+
 // Whether the rows that the table gave out, some at a time, are the expected ones:
 //
 // - The rows are in the order of their times, over all that the table gave out.
@@ -332,11 +384,12 @@ std::vector<Row> ReadRows(const types::ColumnWrapperRecordBatch& records) {
 //   row came, it has the time of that one.
 ::testing::AssertionResult SameRows(const std::vector<std::vector<Row>>& batches,
                                     const std::vector<Row>& expected) {
-  std::map<std::string, std::multiset<uint64_t>> missing;
-  for (const Row& row : expected) {
-    missing[row.columns].insert(row.time);
-  }
+  const auto not_expected = [](const Row& row, const MissingRows& missing) {
+    return ::testing::AssertionFailure() << "a row of " << row.time << " that is expected at"
+                                         << missing.TimesOf(row) << ":\n  " << row.columns;
+  };
 
+  MissingRows missing(expected);
   uint64_t last = 0;
   std::vector<Row> late;
   for (const std::vector<Row>& batch : batches) {
@@ -349,36 +402,21 @@ std::vector<Row> ReadRows(const types::ColumnWrapperRecordBatch& records) {
       last = row.time;
       if (row.time == given_out) {
         late.push_back(row);
-        continue;
+      } else if (!missing.Take(row)) {
+        return not_expected(row, missing);
       }
-      std::multiset<uint64_t>& times = missing[row.columns];
-      const auto time = times.find(row.time);
-      if (time == times.end()) {
-        return ::testing::AssertionFailure()
-               << "a row of " << row.time << " that is not expected"
-               << (times.empty() ? "" : absl::StrCat(", but at ", *times.begin())) << ":\n  "
-               << row.columns;
-      }
-      times.erase(time);
     }
   }
-
-  // The times of these rows only grow: the earliest one that is expected goes with the first.
+  // The times of these rows only grow: the first one goes with the earliest that is expected.
   for (const Row& row : late) {
-    std::multiset<uint64_t>& times = missing[row.columns];
-    if (times.empty() || *times.begin() > row.time) {
-      return ::testing::AssertionFailure()
-             << "a row with the time " << row.time << " of the last one that was given out, which "
-             << (times.empty() ? "is not expected" : "is expected later") << ":\n  " << row.columns;
+    if (!missing.TakeOlder(row)) {
+      return not_expected(row, missing);
     }
-    times.erase(times.begin());
   }
 
-  for (const auto& [columns, times] : missing) {
-    if (!times.empty()) {
-      return ::testing::AssertionFailure() << times.size() << " rows are missing, the first one of "
-                                           << *times.begin() << ":\n  " << columns;
-    }
+  const std::string left = missing.ToString();
+  if (!left.empty()) {
+    return ::testing::AssertionFailure() << "rows are missing:" << left;
   }
   return ::testing::AssertionSuccess();
 }
@@ -473,7 +511,21 @@ struct Traced {
   Endpoints endpoints;
   std::vector<Chunk> chunks;
   std::vector<Record> records;
+  // The earliest times that the rows of the records can have, if these are not the ones at which
+  // the records end.
+  std::vector<uint64_t> earliest;
 };
+
+std::vector<Row> ExpectedRows(const Traced& traced) {
+  std::vector<Row> rows;
+  for (const Record& record : traced.records) {
+    rows.push_back(ExpectedRow(record, traced.endpoints));
+    if (!traced.earliest.empty()) {
+      rows.back().earliest = traced.earliest[rows.size() - 1];
+    }
+  }
+  return rows;
+}
 
 // How often the tracer iterates, and how often the table is asked for its rows: once in so many
 // events, and once in so many iterations.
@@ -496,7 +548,7 @@ constexpr Pace kPaces[] = {{1, 1}, {1, 4}, {5, 1}, {kNever, 1}};
   size_t events = 0;
   for (const Traced& traced : connections) {
     upids.insert(md::UPID(/*asid=*/0, traced.endpoints.pid, kStartTimeTicks));
-    for (Row& row : ExpectedRows(traced.records, traced.endpoints)) {
+    for (Row& row : ExpectedRows(traced)) {
       expected.push_back(std::move(row));
     }
     events += traced.chunks.size();
@@ -693,7 +745,18 @@ uint64_t ArrivalOf(const std::vector<Chunk>& chunks, message_type_t type, size_t
   return chunk->timestamp_ns;
 }
 
-// A message that arrives in many events has the time of the last one.
+// Where the last byte is of a message that the tracer keeps, from the beginning of the message on.
+// It keeps the first bytes of each frame, or all of them if it inflates the message.
+size_t LastKept(const Sent& sent, const Limits& limits) {
+  const ws::FrameSpan& last = sent.frame_spans.back();
+  if (sent.compressed && limits.reconstruct) {
+    return last.end - 1;
+  }
+  return std::min(last.payload + limits.kept(), last.end) - 1;
+}
+
+// A message that arrives in many events has the time of the last one. The tracer does not wait for
+// what it does not keep: a message can have the time at which all arrived that is kept of it.
 TEST_P(WebSocketTableRandomTest, MessagesThatArriveOverTime) {
   for (uint64_t i = 0; i < kSessions; ++i) {
     const uint64_t seed = Seed(i);
@@ -713,6 +776,8 @@ TEST_P(WebSocketTableRandomTest, MessagesThatArriveOverTime) {
     size_t server_pos = 0;
     for (const Sent& sent : scenario.messages) {
       size_t* pos = sent.type == kClient ? &client_pos : &server_pos;
+      traced.earliest.push_back(
+          ArrivalOf(chunks, sent.type, *pos + LastKept(sent, ws::CurrentLimits())));
       *pos += sent.wire.size();
       Record record = ws::FrameRecord(sent, scenario.conn, ws::CurrentLimits());
       record.msg.end_timestamp_ns = ArrivalOf(chunks, sent.type, *pos - 1);
@@ -904,7 +969,7 @@ TEST_F(WebSocketTableTest, ConnectionsWithTheSameDescriptor) {
     for (Record& record : traced.records) {
       record.msg.end_timestamp_ns += number * kLaterNs;
     }
-    for (Row& row : ExpectedRows(traced.records, traced.endpoints)) {
+    for (Row& row : ExpectedRows(traced)) {
       expected.push_back(std::move(row));
     }
     tracer.Open(traced.endpoints);

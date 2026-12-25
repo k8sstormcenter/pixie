@@ -312,19 +312,6 @@ void Append(std::vector<Record> more, std::vector<Record>* records) {
   }
 }
 
-// The records of the messages of a session. FrameRecords() shows all of the payload of a control
-// frame, of which the tracer keeps no more than of any other payload.
-std::vector<Record> ExpectedRecords(const std::vector<Sent>& sent, const Connection& conn,
-                                    const Limits& limits) {
-  std::vector<Record> records = FrameRecords(sent, conn, limits);
-  for (Record& record : records) {
-    if (IsControl(record.msg.opcode) && record.msg.payload.size() > limits.kept()) {
-      record.msg.payload.resize(limits.kept());
-    }
-  }
-  return records;
-}
-
 // A record that is made of what messages carry.
 Record CarriedRecord(RecordKind kind, const Connection& conn, message_type_t type,
                      uint64_t timestamp_ns, size_t frames, std::string payload, size_t payload_size,
@@ -334,6 +321,7 @@ Record CarriedRecord(RecordKind kind, const Connection& conn, message_type_t typ
   record.subprotocol = conn.subprotocol;
   record.req_path = conn.path;
   record.msg.timestamp_ns = timestamp_ns;
+  record.msg.end_timestamp_ns = timestamp_ns;
   record.msg.type = type;
   record.msg.opcode = Opcode::kBinary;
   record.msg.fragments = frames;
@@ -341,6 +329,12 @@ Record CarriedRecord(RecordKind kind, const Connection& conn, message_type_t typ
   record.msg.payload_size = payload_size;
   record.output = std::move(output);
   record.output_size = output_size;
+  return record;
+}
+
+// The record of messages of which the last one arrived at the given time.
+Record Until(uint64_t end_timestamp_ns, Record record) {
+  record.msg.end_timestamp_ns = end_timestamp_ns;
   return record;
 }
 
@@ -638,7 +632,7 @@ TEST_P(LimitsTest, MessagesAroundTheLimits) {
     session.Response(kOpPong, TextOf(kMaxControlPayloadSize));
     session.Response(kOpClose, std::string("\x03\xe8", 2));
 
-    ASSERT_TRUE(Shows(conn, session.sent(), ExpectedRecords(session.sent(), conn, limits_)))
+    ASSERT_TRUE(Shows(conn, session.sent(), FrameRecords(session.sent(), conn, limits_)))
         << "messages of " << size << " bytes";
   }
 }
@@ -708,7 +702,7 @@ TEST_P(LimitsTest, ResponsesAroundTheLimit) {
     call.kind = RecordKind::kCall;
     call.output = response.substr(0, kept);
     call.output_size = response.size();
-    expected.push_back(call);
+    expected.push_back(Until(session.sent().back().timestamp_ns, call));
   }
   EXPECT_TRUE(Shows(conn, session.sent(), expected));
 }
@@ -920,7 +914,7 @@ TEST_F(WaitingTest, ARequestWaitsForItsResponse) {
       if (note) {
         expected.push_back(frames[1]);
       }
-      expected.push_back(call);
+      expected.push_back(Until(sent.back().timestamp_ns, call));
     } else {
       // The record of the request is made when the first message arrives that is too late.
       const bool ended_by_note = note && c.note_ns > kMaxPendingNs;
@@ -960,10 +954,12 @@ TEST_F(WaitingTest, AnExchangeWaitsForMore) {
       const bool same_exchange = later_ns <= kMaxExchangeNs;
       if (same_exchange && type == client_side) {
         expected.push_back(
-            CarriedRecord(RecordKind::kData, conn, client_side, kStartNs, 2, "abcdef", 6));
+            Until(kStartNs + later_ns,
+                  CarriedRecord(RecordKind::kData, conn, client_side, kStartNs, 2, "abcdef", 6)));
       } else if (same_exchange) {
-        expected.push_back(
-            CarriedRecord(RecordKind::kData, conn, client_side, kStartNs, 1, "abc", 3, "def", 3));
+        expected.push_back(Until(
+            kStartNs + later_ns,
+            CarriedRecord(RecordKind::kData, conn, client_side, kStartNs, 1, "abc", 3, "def", 3)));
       } else {
         expected.push_back(
             CarriedRecord(RecordKind::kData, conn, client_side, kStartNs, 1, "abc", 3));
@@ -1006,10 +1002,12 @@ TEST_F(WaitingTest, ExchangesAreLookedAtOnceASecond) {
                                                   1, headers, headers.size())};
     if (last_ns < kFlushPeriodNs) {
       expected.push_back(
-          CarriedRecord(RecordKind::kData, conn, client_side, kStartNs, 3, "abcdefghi", 9));
+          Until(sent[2].timestamp_ns,
+                CarriedRecord(RecordKind::kData, conn, client_side, kStartNs, 3, "abcdefghi", 9)));
     } else {
       expected.push_back(
-          CarriedRecord(RecordKind::kData, conn, client_side, kStartNs, 2, "abcdef", 6));
+          Until(sent[1].timestamp_ns,
+                CarriedRecord(RecordKind::kData, conn, client_side, kStartNs, 2, "abcdef", 6)));
       expected.push_back(
           CarriedRecord(RecordKind::kData, conn, client_side, sent[2].timestamp_ns, 1, "ghi", 3));
     }

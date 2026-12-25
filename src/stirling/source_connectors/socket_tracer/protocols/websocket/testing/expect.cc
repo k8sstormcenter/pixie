@@ -137,7 +137,7 @@ Record FrameRecord(const Sent& sent, const Connection& conn, const Limits& limit
   msg.opcode = static_cast<Opcode>(sent.opcode);
   msg.fragments = sent.frames;
   if (IsControlOpcode(sent.opcode)) {
-    msg.payload = sent.payload;
+    msg.payload = sent.payload.substr(0, limits.kept());
     msg.payload_size = sent.payload.size();
     return record;
   }

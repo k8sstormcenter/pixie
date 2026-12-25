@@ -77,8 +77,8 @@ struct Frame : public FrameBase {
 };
 
 struct Message {
-  // When the message began, and when all of it had arrived. In a record that is about several
-  // messages: when the first of them began, and when all of the last one had arrived.
+  // When the message began, and when all had arrived that is kept of it. In a record that is about
+  // several messages: when the first of them began, and when the last one had arrived.
   uint64_t timestamp_ns = 0;
   uint64_t end_timestamp_ns = 0;
   message_type_t type = message_type_t::kUnknown;

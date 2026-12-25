@@ -32,7 +32,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -61,18 +60,30 @@ const (
 	tunnelSubprotocol = "SPDY/3.1+portforward.k8s.io"
 )
 
-// recorder writes the lines of the output.
+// recorder keeps the lines of the output for one session.
 type recorder struct {
-	mu  sync.Mutex
-	out *bufio.Writer
+	mu    sync.Mutex
+	lines []string
+	ended bool
 }
 
+// line adds a line, unless the session has ended.
 func (r *recorder) line(fields ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, err := r.out.WriteString(strings.Join(fields, " ") + "\n"); err != nil {
-		log.Fatal(err)
+	if !r.ended {
+		r.lines = append(r.lines, strings.Join(fields, " ")+"\n")
 	}
+}
+
+// end ends the session and returns its lines. The libraries can still write after that: the end
+// of a stream takes several writes, of which the last one is empty, and the other side has read
+// the end before that one.
+func (r *recorder) end() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ended = true
+	return strings.Join(r.lines, "") + "end\n"
 }
 
 func encode(s string) string {
@@ -411,23 +422,16 @@ func main() {
 	}
 	for i := 0; i < *sessions; i++ {
 		// A recorder of its own keeps a session free of what the one before it still writes.
-		var session strings.Builder
-		r := &recorder{out: bufio.NewWriter(&session)}
+		r := &recorder{}
 		rng := rand.New(rand.NewSource(*seed + int64(i)))
 		if *useTunnel {
 			recordTunnel(r, rng, i)
 		} else {
 			recordMessages(r, rng, i)
 		}
-		r.line("end")
-		r.mu.Lock()
-		if err := r.out.Flush(); err != nil {
+		if _, err := file.WriteString(r.end()); err != nil {
 			log.Fatal(err)
 		}
-		if _, err := file.WriteString(session.String()); err != nil {
-			log.Fatal(err)
-		}
-		r.mu.Unlock()
 	}
 	if err := file.Close(); err != nil {
 		log.Fatal(err)

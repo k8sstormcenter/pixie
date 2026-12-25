@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <absl/strings/escaping.h>
+#include <absl/strings/match.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_split.h>
@@ -115,6 +116,10 @@ void RecordSessions(int seed, bool tunnel, std::vector<RecordedSession>* session
   RecordedSession session;
   for (const std::string_view line : absl::StrSplit(content, '\n', absl::SkipEmpty())) {
     if (line == "end") {
+      // A session is recorded from its beginning on.
+      ASSERT_FALSE(session.writes.empty());
+      ASSERT_EQ(session.writes[0].type, message_type_t::kRequest);
+      ASSERT_TRUE(absl::StartsWith(session.writes[0].bytes, "GET "));
       sessions->push_back(std::move(session));
       session = RecordedSession();
       continue;

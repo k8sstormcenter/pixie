@@ -378,7 +378,13 @@ bool DynamicBPFTraceConnector::DrainPerfBuffersOnce(bool from_worker) {
 }
 
 void DynamicBPFTraceConnector::RunDedicatedWorker() {
-  auto next_push = std::chrono::steady_clock::now() + kPushPeriod;
+  auto last_drain_time = std::chrono::steady_clock::now();
+  auto last_summary_time = last_drain_time;
+  auto next_push = last_drain_time + kPushPeriod;
+  int64_t max_drain_gap_ms = 0;
+  uint64_t polls_in_window = 0;
+  uint64_t events_in_window = 0;
+  uint64_t prev_summary_lost = perf_buffer_events_lost();
 
   while (!stopped()) {
     {
@@ -388,17 +394,41 @@ void DynamicBPFTraceConnector::RunDedicatedWorker() {
       }
     }
 
+    const int64_t gap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - last_drain_time)
+                               .count();
+    max_drain_gap_ms = std::max(max_drain_gap_ms, gap_ms);
+
     if (!DrainPerfBuffersOnce(/*from_worker=*/true)) {
       break;
     }
 
-    const auto now = std::chrono::steady_clock::now();
+    last_drain_time = std::chrono::steady_clock::now();
+    ++polls_in_window;
+    events_in_window += events_handled_in_poll_;
+
+    const auto now = last_drain_time;
     if (data_tables_.size() == 1 && data_tables_[0] != nullptr &&
         (now >= next_push || events_handled_in_poll_ >= kBurstDrainEventsThreshold ||
          data_tables_[0]->Occupancy() > kBurstDrainEventsThreshold ||
          data_tables_[0]->OccupancyPct() >= 1.0)) {
       PushData(worker_push_cb_, worker_ready_cb_);
       next_push = std::chrono::steady_clock::now() + kPushPeriod;
+    }
+
+    if (now - last_summary_time >= std::chrono::minutes{1}) {
+      const uint64_t cur_lost = perf_buffer_events_lost();
+      const uint64_t lost_delta =
+          cur_lost >= prev_summary_lost ? (cur_lost - prev_summary_lost) : cur_lost;
+      LOG(INFO) << absl::Substitute(
+          "DynamicBPFTrace worker 1m summary: table=$0 polls=$1 events=$2 max_drain_gap_ms=$3 "
+          "lost_delta=$4",
+          table_name_, polls_in_window, events_in_window, max_drain_gap_ms, lost_delta);
+      polls_in_window = 0;
+      events_in_window = 0;
+      max_drain_gap_ms = 0;
+      prev_summary_lost = cur_lost;
+      last_summary_time = now;
     }
 
     if (events_handled_in_poll_ >= kBurstDrainEventsThreshold) {

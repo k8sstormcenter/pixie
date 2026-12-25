@@ -71,6 +71,10 @@ DEFINE_string(stirling_sources, gflags::StringFromEnv("PL_STIRLING_SOURCES", "kP
               "Choose sources to enable. [kAll|kProd|kMetrics|kTracers|kProfiler|kTCPStats] or "
               "comma separated list of "
               "sources (find them the header files of source connector classes).");
+DEFINE_int32(stirling_slow_transfer_warn_ms,
+             gflags::Int32FromEnv("PL_STIRLING_SLOW_TRANSFER_WARN_MS", 1000),
+             "Threshold in milliseconds above which Stirling RunCore logs a slow TransferData "
+             "warning (<= 0 disables per-pass warnings; default 1000 ms).");
 
 namespace px {
 namespace stirling {
@@ -1092,6 +1096,7 @@ void StirlingImpl::RunCore() {
   std::unique_ptr<ConnectorContext> ctx = GetContext();
 
   absl::flat_hash_map<std::string, int64_t> max_transfer_ms_by_source;
+  absl::flat_hash_map<std::string, uint64_t> prev_lost_by_source;
   auto last_max_transfer_log = now;
 
   while (run_enable_) {
@@ -1141,7 +1146,8 @@ void StirlingImpl::RunCore() {
           now = std::chrono::steady_clock::now();
           const int64_t transfer_ms =
               std::chrono::duration_cast<std::chrono::milliseconds>(now - transfer_start).count();
-          if (transfer_ms > 200) {
+          if (FLAGS_stirling_slow_transfer_warn_ms > 0 &&
+              transfer_ms > FLAGS_stirling_slow_transfer_warn_ms) {
             LOG(WARNING) << absl::Substitute(
                 "Stirling RunCore slow TransferData: source=$0 duration_ms=$1", source->name(),
                 transfer_ms);
@@ -1200,11 +1206,56 @@ void StirlingImpl::RunCore() {
         }
         return a.first < b.first;
       });
+
+      std::vector<std::pair<std::string, uint64_t>> lost_snapshot;
+      {
+        absl::base_internal::SpinLockHolder lock(&info_class_mgrs_lock_);
+        lost_snapshot.reserve(sources_.size());
+        for (const auto& s : sources_) {
+          if (s->stopped()) {
+            continue;
+          }
+          lost_snapshot.emplace_back(std::string(s->name()), s->perf_buffer_events_lost());
+        }
+      }
+
+      uint64_t total_lost_delta = 0;
+      std::vector<std::pair<std::string, uint64_t>> nonzero_lost_deltas;
+      absl::flat_hash_map<std::string, uint64_t> cur_lost_by_source;
+      cur_lost_by_source.reserve(lost_snapshot.size());
+      for (const auto& [name, lost] : lost_snapshot) {
+        const auto prev_it = prev_lost_by_source.find(name);
+        const uint64_t prev_lost = prev_it == prev_lost_by_source.end() ? 0 : prev_it->second;
+        const uint64_t delta = lost >= prev_lost ? (lost - prev_lost) : lost;
+        if (delta > 0) {
+          nonzero_lost_deltas.emplace_back(name, delta);
+          total_lost_delta += delta;
+        }
+        cur_lost_by_source[name] = lost;
+      }
+      prev_lost_by_source = std::move(cur_lost_by_source);
+
+      std::sort(nonzero_lost_deltas.begin(), nonzero_lost_deltas.end(),
+                [](const auto& a, const auto& b) {
+                  if (a.second != b.second) {
+                    return a.second > b.second;
+                  }
+                  return a.first < b.first;
+                });
+
+      const std::string lost_summary =
+          nonzero_lost_deltas.empty()
+              ? "none"
+              : absl::StrJoin(nonzero_lost_deltas, ", ", [](std::string* out, const auto& entry) {
+                  absl::StrAppend(out, entry.first, "=", entry.second);
+                });
       LOG(INFO) << absl::Substitute(
-          "Stirling RunCore 1m max TransferData ms by source: [$0]",
-          absl::StrJoin(sorted_sources, ", ", [](std::string* out, const auto& entry) {
-            absl::StrAppend(out, entry.first, "=", entry.second);
-          }));
+          "Stirling RunCore 1m summary: max_transfer_ms=[$0] lost_delta=[$1] total_lost_delta=$2",
+          absl::StrJoin(sorted_sources, ", ",
+                        [](std::string* out, const auto& entry) {
+                          absl::StrAppend(out, entry.first, "=", entry.second);
+                        }),
+          lost_summary, total_lost_delta);
       max_transfer_ms_by_source.clear();
       last_max_transfer_log = now;
     }

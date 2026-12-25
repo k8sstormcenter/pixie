@@ -127,8 +127,8 @@ func (l *oneConnListener) Accept() (net.Conn, error) {
 func (l *oneConnListener) Close() error   { return nil }
 func (l *oneConnListener) Addr() net.Addr { return l.addr }
 
-// connect opens a WebSocket connection between a client and a server.
-func connect(r *recorder, rng *rand.Rand, path, subprotocol string, compress bool) (client, server *websocket.Conn) {
+// connect opens a WebSocket connection, and returns its client and its server.
+func connect(r *recorder, rng *rand.Rand, path, subprotocol string, compress bool) (*websocket.Conn, *websocket.Conn) {
 	// A message that does not fit in the buffer is sent in several frames.
 	bufferSizes := []int{0, 64, 500, 4096, 40000}
 	clientEnd, serverEnd := net.Pipe()
@@ -171,7 +171,7 @@ func connect(r *recorder, rng *rand.Rand, path, subprotocol string, compress boo
 	if err != nil {
 		log.Fatalf("dial: %v", err)
 	}
-	server = <-accepted
+	server := <-accepted
 	r.line("open", encode(path), encode(client.Subprotocol()),
 		encode(resp.Header.Get("Sec-Websocket-Extensions")))
 	return client, server

@@ -26,6 +26,11 @@ Everything is read from what the PEMs record on the nodes; the gateway itself is
     a small JSON object ({"p2":1,"req":..,"refused":..,"red":..,"cls":{..}}); the kubelet asks
     every few seconds and the PEM records the answer.
 
+The gateway is the Deployment and Service of exactly the given name, not whatever contains it: a
+test gateway next to it, or a workload that calls itself something similar, is a sender like any
+other. With no gateway running no sender reaches it, whether it sends out of the cluster or to a
+collector inside it, and the counts are empty.
+
 Counts are differences inside the window. Bytes of a route that was seen only once in the
 window show as 0.
 '''
@@ -75,6 +80,53 @@ _COLS = [
 ]
 
 
+def _workload(pod):
+    # namespace/name of the Deployment a pod belongs to, from the pod's name. Kubernetes makes the
+    # two suffixes of these letters only, so '-verify-x7k2p' is not mistaken for them.
+    return px.replace('-[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$',
+                      pod, '')
+
+
+def _is(name, gateway: str):
+    # An empty setting is no gateway. It must not match the empty name of an address outside.
+    return px.select(gateway == '', False, name == gateway)
+
+
+def _keys(df, column: str):
+    df = df[[column, 'reach']]
+    df.key = df[column]
+    return df[['key', 'reach']]
+
+
+def _forwarders(routes):
+    # The workloads, by their own name and by their Service's, all of whose OTLP reaches the
+    # gateway: what is sent to them is on its way there.
+    df = routes[['work', 'svc', 'reach']]
+    df = df.groupby(['work', 'svc']).agg(reach=('reach', px.min))
+    # A pod with several Services has them as a JSON list in one string; an operator gives a
+    # collector three.
+    df.svc0 = px.pluck_array(df.svc, 0)
+    df.svc1 = px.pluck_array(df.svc, 1)
+    df.svc2 = px.pluck_array(df.svc, 2)
+    df.svc3 = px.pluck_array(df.svc, 3)
+    keys = _keys(df, 'work').append(_keys(df, 'svc'))
+    keys = keys.append(_keys(df, 'svc0')).append(_keys(df, 'svc1'))
+    keys = keys.append(_keys(df, 'svc2')).append(_keys(df, 'svc3'))
+    keys = keys[keys.key != '']
+    # The lowest of all pods behind a name: one that sends elsewhere is enough, since a sender may
+    # be given any of them.
+    keys = keys.groupby('key').agg(fwd=('reach', px.min))
+    return keys[keys.fwd == 1]
+
+
+def _reach(routes):
+    # One hop further: a route to a workload that forwards to the gateway reaches it as well.
+    fwd = _forwarders(routes)
+    df = routes.merge(fwd, how='left', left_on='peer_work', right_on='key', suffixes=['', '_f'])
+    df.reach = px.select((df.route == 'inside the cluster') and (df.fwd == 1), 1, df.reach)
+    return df.drop(['key', 'fwd'])
+
+
 def _routes(start_time: str, namespace: str, gateway: str, backend: str, backend_port: int):
     df = px.DataFrame(table='conn_stats', start_time=start_time)
     df = df[df.trace_role == 1]
@@ -82,10 +134,12 @@ def _routes(start_time: str, namespace: str, gateway: str, backend: str, backend
     df = df[df.pod != '']
     df = df[df.remote_addr != '127.0.0.1']
     df = df[df.remote_addr != '::1']
-    df.is_gateway = px.contains(df.pod, gateway)
+    df.svc = df.ctx['service']
+    df.is_gateway = _is(_workload(df.pod), gateway)
     df.otlp_port = (df.remote_port == _GRPC_PORT) or (df.remote_port == _HTTP_PORT)
-    df = df[df.otlp_port or (df.is_gateway and (df.remote_port == backend_port))]
-    df = df.groupby(['pod', 'upid', 'remote_addr', 'remote_port', 'is_gateway']).agg(
+    df = df[df.otlp_port or (df.remote_port == backend_port)]
+    df = df.groupby(['pod', 'svc', 'upid', 'remote_addr', 'remote_port', 'is_gateway',
+                     'otlp_port']).agg(
         sent_hi=('bytes_sent', px.max),
         sent_lo=('bytes_sent', px.min),
         recv_hi=('bytes_recv', px.max),
@@ -105,27 +159,40 @@ def _routes(start_time: str, namespace: str, gateway: str, backend: str, backend
     df.pod_ns = px.pluck_array(px.split(df.pod, '/'), 0)
     df.pod_name = px.pluck_array(px.split(df.pod, '/'), 1)
     df.peer_ns = px.select(df.in_cluster, px.pluck_array(px.split(df.peer, '/'), 0), '')
-    df.to_gateway = px.contains(df.peer, gateway)
-    df.to_backend = df.is_gateway and px.contains(df.peer, backend)
-    # A gateway pod is shown whatever the namespace filter says: it is the other end of the
-    # routes that are.
-    df = df[px.select(namespace == '', True, (df.pod_ns == namespace) or df.is_gateway)]
+    df.work = _workload(df.pod)
+    df.peer_work = _workload(df.peer)
+    df.to_gateway = _is(df.r_svc, gateway) or _is(_workload(df.r_pod), gateway)
+    df.to_backend = (df.remote_port == backend_port) and px.contains(df.peer, backend)
+    # On a port that is not OTLP's own, 443 for instance, only a given backend tells telemetry from
+    # anything else.
+    df.to_named_backend = px.select(backend == '', False, df.to_backend)
+    df = df[df.otlp_port or (df.is_gateway or df.to_named_backend)]
     df.route = px.select(
         df.is_gateway,
         px.select(df.to_backend, 'gateway to backend', 'gateway to somewhere else'),
         px.select(
             df.to_gateway, 'through the gateway',
-            px.select(df.in_cluster, 'inside the cluster', 'past the gateway')
+            px.select(df.in_cluster and not df.to_named_backend,
+                      'inside the cluster', 'past the gateway')
         )
     )
-    df = df.groupby(['pod', 'pod_ns', 'pod_name', 'is_gateway', 'peer', 'peer_ns',
-                     'in_cluster', 'remote_port', 'route']).agg(
+    df = df.groupby(['pod', 'pod_ns', 'pod_name', 'work', 'svc', 'is_gateway', 'peer', 'peer_ns',
+                     'peer_work', 'in_cluster', 'remote_port', 'route']).agg(
         bytes_sent=('bytes_sent', px.sum),
         bytes_recv=('bytes_recv', px.sum),
         conns=('conns', px.sum),
         tls=('tls', px.any),
     )
-    return df
+    # A hop inside the cluster is right only if the pod it goes to sends on through the gateway.
+    # Two collectors in a row are followed: an agent on the node and one behind it.
+    df.reach = px.select(
+        (df.route == 'through the gateway') or (df.route == 'gateway to backend'), 1, 0)
+    df = _reach(_reach(df))
+    df.route = px.select((df.route == 'inside the cluster') and (df.reach == 0),
+                         'does not reach the gateway', df.route)
+    # Last, because a collector may be in another namespace than those who send to it. A gateway pod
+    # is shown whatever the filter says: it is the other end of the routes that are.
+    return df[px.select(namespace == '', True, (df.pod_ns == namespace) or df.is_gateway)]
 
 
 def _blank(df):
@@ -170,16 +237,21 @@ def topology(start_time: str, namespace: str, gateway: str, backend: str, backen
     obs.direction = 'egress'
     obs = _blank(obs)
 
+    # A declared row makes the widget draw its pod with a green border, whatever else the pod does.
+    # A pod that sends anything elsewhere therefore gets none: the pod and its routes are drawn in
+    # red.
+    pods = routes.groupby('pod').agg(all_reach=('reach', px.min))
+    pods = pods[pods.all_reach == 1]
+    good = routes.merge(pods, how='inner', left_on='pod', right_on='pod', suffixes=['', '_p'])
+
     # Where a pod that sends OTLP out is expected to send it: to the gateway, on the OTLP ports.
-    # One row a pod, drawn dashed if the pod did not use it.
-    want = routes[(routes.route == 'through the gateway') or (routes.route == 'past the gateway')]
+    want = good[good.route == 'through the gateway']
     want = want.groupby(['pod', 'pod_ns', 'pod_name']).agg(n=('peer', px.count))
     want.gw = gateway
     want.src_egress = 'service:' + want.gw + ' 4317/TCP,4318/TCP'
 
-    # A hop that stays inside the cluster is no exit; the pod it goes to is held to the same
-    # rule. The gateway's own way out is the backend.
-    ok = routes[(routes.route == 'inside the cluster') or (routes.route == 'gateway to backend')]
+    # A hop to a collector that sends on through the gateway, and the gateway's own way out.
+    ok = good[(good.route == 'inside the cluster') or (good.route == 'gateway to backend')]
     ok = ok.groupby(['pod', 'pod_ns', 'pod_name', 'peer', 'remote_port']).agg(
         n=('peer', px.count))
     ok.src_egress = 'address:' + ok.peer + ' ' + px.itoa(ok.remote_port) + '/TCP'
@@ -225,8 +297,7 @@ def kpi_senders(start_time: str, namespace: str, gateway: str, backend: str,
 
 def kpi_past(start_time: str, namespace: str, gateway: str, backend: str, backend_port: int):
     df = _routes(start_time, namespace, gateway, backend, backend_port)
-    df.past = px.select(
-        (df.route == 'past the gateway') or (df.route == 'gateway to somewhere else'), 1, 0)
+    df.past = 1 - df.reach
     df = df.groupby('pod').agg(past=('past', px.max))
     df.one = 'all'
     return df.groupby('one').agg(total=('past', px.sum))[['total']]
@@ -238,7 +309,7 @@ def _answers(start_time: str, gateway: str):
     df = df[df.req_path == '/readyz']
     df = df[df.resp_status == 200]
     df.pod = df.ctx['pod']
-    df = df[px.contains(df.pod, gateway)]
+    df = df[_is(_workload(df.pod), gateway)]
     df.p2 = px.pluck_int64(df.resp_body, 'p2')
     df = df[df.p2 == 1]
     df.version = px.pluck(df.resp_body, 'ver')
@@ -307,77 +378,127 @@ def kpi_requests(start_time: str, gateway: str):
     return df.groupby('one').agg(total=('requests', px.sum))[['total']]
 
 
-def kpi_rules(start_time: str, gateway: str):
-    df = _per_pod(start_time, gateway)
+def kpi_gateways(start_time: str, gateway: str):
+    # Gateway pods that answered in the last minute. None: the gateway is switched off.
+    df = _answers('-1m', gateway)
+    df = df.groupby('pod').agg(n=('req', px.count))
     df.one = 'all'
-    return df.groupby('one').agg(total=('rules', px.max))[['total']]
+    return df.groupby('one').agg(total=('pod', px.count))[['total']]
 
 
-def _class(start_time: str, gateway: str, name: str):
-    df = _answers(start_time, gateway)
-    df.n = px.pluck_int64(df.cls, name)
-    df = df.groupby(['pod', 'upid']).agg(hi=('n', px.max), lo=('n', px.min))
-    df.replaced = df.hi - df.lo
+def _class(df, name: str, column: str):
+    df = df[[column]]
+    df.replaced = df[column]
     df.data_class = name
-    return df.groupby('data_class').agg(replaced=('replaced', px.sum))
-
-
-def _not_listed(start_time: str, gateway: str):
-    # What the classes named in by_class leave of the total: a class of a customer's own rule.
-    df = _answers(start_time, gateway)
-    df.known = px.pluck_int64(df.cls, 'email')
-    df.known = df.known + px.pluck_int64(df.cls, 'phone')
-    df.known = df.known + px.pluck_int64(df.cls, 'name')
-    df.known = df.known + px.pluck_int64(df.cls, 'address')
-    df.known = df.known + px.pluck_int64(df.cls, 'dob')
-    df.known = df.known + px.pluck_int64(df.cls, 'ssn')
-    df.known = df.known + px.pluck_int64(df.cls, 'health')
-    df.known = df.known + px.pluck_int64(df.cls, 'iban')
-    df.known = df.known + px.pluck_int64(df.cls, 'ccn')
-    df.known = df.known + px.pluck_int64(df.cls, 'ipv4')
-    df.known = df.known + px.pluck_int64(df.cls, 'ipv6')
-    df.known = df.known + px.pluck_int64(df.cls, 'loyalty')
-    df.known = df.known + px.pluck_int64(df.cls, 'password')
-    df.known = df.known + px.pluck_int64(df.cls, 'token')
-    df.known = df.known + px.pluck_int64(df.cls, 'api_key')
-    df.known = df.known + px.pluck_int64(df.cls, 'jwt')
-    df.known = df.known + px.pluck_int64(df.cls, 'cookie')
-    df.known = df.known + px.pluck_int64(df.cls, 'private_key')
-    df.known = df.known + px.pluck_int64(df.cls, 'other')
-    df = df.groupby(['pod', 'upid']).agg(
-        red_hi=('red', px.max), red_lo=('red', px.min),
-        known_hi=('known', px.max), known_lo=('known', px.min),
-    )
-    df.replaced = (df.red_hi - df.red_lo) - (df.known_hi - df.known_lo)
-    df.data_class = 'not listed'
     return df.groupby('data_class').agg(replaced=('replaced', px.sum))
 
 
 def by_class(start_time: str, gateway: str):
     # The gateway names its largest classes and sums the rest as 'other'. The names are the
-    # gateway's built-in classes; anything else is shown as 'not listed', so that the bars add
-    # up to the total.
-    df = _class(start_time, gateway, 'email')
-    df = df.append(_class(start_time, gateway, 'phone'))
-    df = df.append(_class(start_time, gateway, 'name'))
-    df = df.append(_class(start_time, gateway, 'address'))
-    df = df.append(_class(start_time, gateway, 'dob'))
-    df = df.append(_class(start_time, gateway, 'ssn'))
-    df = df.append(_class(start_time, gateway, 'health'))
-    df = df.append(_class(start_time, gateway, 'iban'))
-    df = df.append(_class(start_time, gateway, 'ccn'))
-    df = df.append(_class(start_time, gateway, 'ipv4'))
-    df = df.append(_class(start_time, gateway, 'ipv6'))
-    df = df.append(_class(start_time, gateway, 'loyalty'))
-    df = df.append(_class(start_time, gateway, 'password'))
-    df = df.append(_class(start_time, gateway, 'token'))
-    df = df.append(_class(start_time, gateway, 'api_key'))
-    df = df.append(_class(start_time, gateway, 'jwt'))
-    df = df.append(_class(start_time, gateway, 'cookie'))
-    df = df.append(_class(start_time, gateway, 'private_key'))
-    df = df.append(_class(start_time, gateway, 'other'))
-    df = df.append(_not_listed(start_time, gateway))
-    return df[df.replaced > 0]
+    # gateway's built-in classes; anything else, a class of a customer's own rule, is shown as
+    # 'not listed', so that the bars add up to the total. The answers are read once for all.
+    df = _answers(start_time, gateway)
+    df.c_email = px.pluck_int64(df.cls, 'email')
+    df.c_phone = px.pluck_int64(df.cls, 'phone')
+    df.c_name = px.pluck_int64(df.cls, 'name')
+    df.c_address = px.pluck_int64(df.cls, 'address')
+    df.c_dob = px.pluck_int64(df.cls, 'dob')
+    df.c_ssn = px.pluck_int64(df.cls, 'ssn')
+    df.c_health = px.pluck_int64(df.cls, 'health')
+    df.c_iban = px.pluck_int64(df.cls, 'iban')
+    df.c_ccn = px.pluck_int64(df.cls, 'ccn')
+    df.c_ipv4 = px.pluck_int64(df.cls, 'ipv4')
+    df.c_ipv6 = px.pluck_int64(df.cls, 'ipv6')
+    df.c_loyalty = px.pluck_int64(df.cls, 'loyalty')
+    df.c_password = px.pluck_int64(df.cls, 'password')
+    df.c_token = px.pluck_int64(df.cls, 'token')
+    df.c_api_key = px.pluck_int64(df.cls, 'api_key')
+    df.c_jwt = px.pluck_int64(df.cls, 'jwt')
+    df.c_cookie = px.pluck_int64(df.cls, 'cookie')
+    df.c_private_key = px.pluck_int64(df.cls, 'private_key')
+    df.c_other = px.pluck_int64(df.cls, 'other')
+    df = df.groupby(['pod', 'upid']).agg(
+        red_hi=('red', px.max), red_lo=('red', px.min),
+        email_hi=('c_email', px.max), email_lo=('c_email', px.min),
+        phone_hi=('c_phone', px.max), phone_lo=('c_phone', px.min),
+        name_hi=('c_name', px.max), name_lo=('c_name', px.min),
+        address_hi=('c_address', px.max), address_lo=('c_address', px.min),
+        dob_hi=('c_dob', px.max), dob_lo=('c_dob', px.min),
+        ssn_hi=('c_ssn', px.max), ssn_lo=('c_ssn', px.min),
+        health_hi=('c_health', px.max), health_lo=('c_health', px.min),
+        iban_hi=('c_iban', px.max), iban_lo=('c_iban', px.min),
+        ccn_hi=('c_ccn', px.max), ccn_lo=('c_ccn', px.min),
+        ipv4_hi=('c_ipv4', px.max), ipv4_lo=('c_ipv4', px.min),
+        ipv6_hi=('c_ipv6', px.max), ipv6_lo=('c_ipv6', px.min),
+        loyalty_hi=('c_loyalty', px.max), loyalty_lo=('c_loyalty', px.min),
+        password_hi=('c_password', px.max), password_lo=('c_password', px.min),
+        token_hi=('c_token', px.max), token_lo=('c_token', px.min),
+        api_key_hi=('c_api_key', px.max), api_key_lo=('c_api_key', px.min),
+        jwt_hi=('c_jwt', px.max), jwt_lo=('c_jwt', px.min),
+        cookie_hi=('c_cookie', px.max), cookie_lo=('c_cookie', px.min),
+        private_key_hi=('c_private_key', px.max), private_key_lo=('c_private_key', px.min),
+        other_hi=('c_other', px.max), other_lo=('c_other', px.min),
+    )
+    df.n_email = df.email_hi - df.email_lo
+    df.n_phone = df.phone_hi - df.phone_lo
+    df.n_name = df.name_hi - df.name_lo
+    df.n_address = df.address_hi - df.address_lo
+    df.n_dob = df.dob_hi - df.dob_lo
+    df.n_ssn = df.ssn_hi - df.ssn_lo
+    df.n_health = df.health_hi - df.health_lo
+    df.n_iban = df.iban_hi - df.iban_lo
+    df.n_ccn = df.ccn_hi - df.ccn_lo
+    df.n_ipv4 = df.ipv4_hi - df.ipv4_lo
+    df.n_ipv6 = df.ipv6_hi - df.ipv6_lo
+    df.n_loyalty = df.loyalty_hi - df.loyalty_lo
+    df.n_password = df.password_hi - df.password_lo
+    df.n_token = df.token_hi - df.token_lo
+    df.n_api_key = df.api_key_hi - df.api_key_lo
+    df.n_jwt = df.jwt_hi - df.jwt_lo
+    df.n_cookie = df.cookie_hi - df.cookie_lo
+    df.n_private_key = df.private_key_hi - df.private_key_lo
+    df.n_other = df.other_hi - df.other_lo
+    df.named = df.n_email
+    df.named = df.named + df.n_phone
+    df.named = df.named + df.n_name
+    df.named = df.named + df.n_address
+    df.named = df.named + df.n_dob
+    df.named = df.named + df.n_ssn
+    df.named = df.named + df.n_health
+    df.named = df.named + df.n_iban
+    df.named = df.named + df.n_ccn
+    df.named = df.named + df.n_ipv4
+    df.named = df.named + df.n_ipv6
+    df.named = df.named + df.n_loyalty
+    df.named = df.named + df.n_password
+    df.named = df.named + df.n_token
+    df.named = df.named + df.n_api_key
+    df.named = df.named + df.n_jwt
+    df.named = df.named + df.n_cookie
+    df.named = df.named + df.n_private_key
+    df.named = df.named + df.n_other
+    df.unnamed = (df.red_hi - df.red_lo) - df.named
+    out = _class(df, 'not listed', 'unnamed')
+    out = out.append(_class(df, 'email', 'n_email'))
+    out = out.append(_class(df, 'phone', 'n_phone'))
+    out = out.append(_class(df, 'name', 'n_name'))
+    out = out.append(_class(df, 'address', 'n_address'))
+    out = out.append(_class(df, 'dob', 'n_dob'))
+    out = out.append(_class(df, 'ssn', 'n_ssn'))
+    out = out.append(_class(df, 'health', 'n_health'))
+    out = out.append(_class(df, 'iban', 'n_iban'))
+    out = out.append(_class(df, 'ccn', 'n_ccn'))
+    out = out.append(_class(df, 'ipv4', 'n_ipv4'))
+    out = out.append(_class(df, 'ipv6', 'n_ipv6'))
+    out = out.append(_class(df, 'loyalty', 'n_loyalty'))
+    out = out.append(_class(df, 'password', 'n_password'))
+    out = out.append(_class(df, 'token', 'n_token'))
+    out = out.append(_class(df, 'api_key', 'n_api_key'))
+    out = out.append(_class(df, 'jwt', 'n_jwt'))
+    out = out.append(_class(df, 'cookie', 'n_cookie'))
+    out = out.append(_class(df, 'private_key', 'n_private_key'))
+    out = out.append(_class(df, 'other', 'n_other'))
+    return out[out.replaced > 0]
 
 
 def replaced_over_time(start_time: str, gateway: str):

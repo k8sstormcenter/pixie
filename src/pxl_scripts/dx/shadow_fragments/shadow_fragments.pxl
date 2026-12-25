@@ -307,34 +307,22 @@ def container_bars(start_time: str, clickhouse_dsn: str, workload: str, containe
 def host_table(start_time: str, clickhouse_dsn: str, workload: str, container: str):
     df = _profiles(clickhouse_dsn, workload, container)
     df = df[df.scope == 'host']
-    df.class_link = px.select(
-        df.name == '',
-        px.script_reference('', ''),
-        px.script_reference(df.fragment_class, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.name,
-            'exact_match': 'true',
-            'frag_class': df.fragment_class,
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
-    df.name_link = px.select(
-        df.name == '',
-        px.script_reference('', ''),
-        px.script_reference(df.name, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.name,
-            'exact_match': 'true',
-            'frag_class': '',
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
+    df.class_link = px.script_reference(df.fragment_class, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.name,
+        'frag_class': df.fragment_class,
+        'surface': '',
+        'status': '',
+    })
+    df.name_link = px.script_reference(df.name, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.name,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
     df.fragment_class = df.class_link
     df.name = df.name_link
     df.node = df.workload_name
@@ -349,34 +337,22 @@ def host_table(start_time: str, clickhouse_dsn: str, workload: str, container: s
 
 def container_table(start_time: str, clickhouse_dsn: str, workload: str, container: str):
     df = _authored_profiles(clickhouse_dsn, workload, container)
-    df.class_link = px.select(
-        df.name == '',
-        px.script_reference('', ''),
-        px.script_reference(df.fragment_class, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.name,
-            'exact_match': 'true',
-            'frag_class': df.fragment_class,
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
-    df.name_link = px.select(
-        df.name == '',
-        px.script_reference('', ''),
-        px.script_reference(df.name, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.name,
-            'exact_match': 'true',
-            'frag_class': '',
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
+    df.class_link = px.script_reference(df.fragment_class, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.name,
+        'frag_class': df.fragment_class,
+        'surface': '',
+        'status': '',
+    })
+    df.name_link = px.script_reference(df.name, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.name,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
     df.container = px.script_reference(df.workload_container, 'dx/shadow_sbob', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
@@ -419,11 +395,9 @@ def class_summary(start_time: str, clickhouse_dsn: str, workload: str, container
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
         'fragment_name': '',
-        'exact_match': '',
         'frag_class': agg.fragment_class,
         'surface': '',
         'status': '',
-        'entry_filter': '',
     })
     return agg[['scope', 'fragment_type', 'fragment_class', 'profiles', 'signed', 'execs', 'opens',
                 'egress', 'ingress', 'syscalls', 'caps', 'subtracts', 'total']]

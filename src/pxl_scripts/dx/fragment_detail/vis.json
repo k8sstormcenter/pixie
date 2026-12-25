@@ -15,13 +15,7 @@
     {
       "name": "fragment_name",
       "type": "PX_STRING",
-      "description": "Substring, exact name, or comma-separated exact profile list. Empty shows all unless exact_match is 'true'.",
-      "defaultValue": ""
-    },
-    {
-      "name": "exact_match",
-      "type": "PX_STRING",
-      "description": "Set to 'true' for exact fragment name match (or exact comma-list membership). Empty allows substring match.",
+      "description": "Substring or exact match on profile/fragment name. Empty shows all.",
       "defaultValue": ""
     },
     {
@@ -40,12 +34,6 @@
       "name": "status",
       "type": "PX_STRING",
       "description": "Optional line status filter: bound, residual, sbob_entry, or subtract. Empty shows all.",
-      "defaultValue": ""
-    },
-    {
-      "name": "entry_filter",
-      "type": "PX_STRING",
-      "description": "Optional substring filter on entry text or matched rule. Empty shows all.",
       "defaultValue": ""
     }
   ],
@@ -66,10 +54,6 @@
           {
             "name": "fragment_name",
             "variable": "fragment_name"
-          },
-          {
-            "name": "exact_match",
-            "variable": "exact_match"
           },
           {
             "name": "frag_class",
@@ -104,10 +88,6 @@
             "variable": "fragment_name"
           },
           {
-            "name": "exact_match",
-            "variable": "exact_match"
-          },
-          {
             "name": "frag_class",
             "variable": "frag_class"
           },
@@ -138,10 +118,6 @@
           {
             "name": "fragment_name",
             "variable": "fragment_name"
-          },
-          {
-            "name": "exact_match",
-            "variable": "exact_match"
           },
           {
             "name": "frag_class",
@@ -176,10 +152,6 @@
             "variable": "fragment_name"
           },
           {
-            "name": "exact_match",
-            "variable": "exact_match"
-          },
-          {
             "name": "frag_class",
             "variable": "frag_class"
           },
@@ -210,10 +182,6 @@
           {
             "name": "fragment_name",
             "variable": "fragment_name"
-          },
-          {
-            "name": "exact_match",
-            "variable": "exact_match"
           },
           {
             "name": "frag_class",
@@ -248,10 +216,6 @@
             "variable": "fragment_name"
           },
           {
-            "name": "exact_match",
-            "variable": "exact_match"
-          },
-          {
             "name": "frag_class",
             "variable": "frag_class"
           }
@@ -274,10 +238,6 @@
           {
             "name": "fragment_name",
             "variable": "fragment_name"
-          },
-          {
-            "name": "exact_match",
-            "variable": "exact_match"
           },
           {
             "name": "frag_class",
@@ -312,10 +272,6 @@
             "variable": "fragment_name"
           },
           {
-            "name": "exact_match",
-            "variable": "exact_match"
-          },
-          {
             "name": "frag_class",
             "variable": "frag_class"
           },
@@ -346,10 +302,6 @@
           {
             "name": "fragment_name",
             "variable": "fragment_name"
-          },
-          {
-            "name": "exact_match",
-            "variable": "exact_match"
           },
           {
             "name": "frag_class",
@@ -384,10 +336,6 @@
             "variable": "fragment_name"
           },
           {
-            "name": "exact_match",
-            "variable": "exact_match"
-          },
-          {
             "name": "frag_class",
             "variable": "frag_class"
           },
@@ -398,50 +346,6 @@
           {
             "name": "status",
             "variable": "status"
-          },
-          {
-            "name": "entry_filter",
-            "variable": "entry_filter"
-          }
-        ]
-      }
-    },
-    {
-      "outputName": "fragment_lines_status",
-      "func": {
-        "name": "fragment_lines_status",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "fragment_name",
-            "variable": "fragment_name"
-          },
-          {
-            "name": "exact_match",
-            "variable": "exact_match"
-          },
-          {
-            "name": "frag_class",
-            "variable": "frag_class"
-          },
-          {
-            "name": "surface",
-            "variable": "surface"
-          },
-          {
-            "name": "status",
-            "variable": "status"
-          },
-          {
-            "name": "entry_filter",
-            "variable": "entry_filter"
           }
         ]
       }
@@ -462,10 +366,6 @@
           {
             "name": "fragment_name",
             "variable": "fragment_name"
-          },
-          {
-            "name": "exact_match",
-            "variable": "exact_match"
           },
           {
             "name": "frag_class",
@@ -630,23 +530,10 @@
       "globalFuncOutputName": "metadata"
     },
     {
-      "name": "Fragment Lines Summary",
-      "position": {
-        "x": 0,
-        "y": 6,
-        "w": 12,
-        "h": 1
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
-      },
-      "globalFuncOutputName": "fragment_lines_status"
-    },
-    {
       "name": "Fragment Lines (Bound vs Residual)",
       "position": {
         "x": 0,
-        "y": 7,
+        "y": 6,
         "w": 12,
         "h": 7
       },
@@ -659,7 +546,7 @@
       "name": "Trust Rules for Fragment Class",
       "position": {
         "x": 0,
-        "y": 14,
+        "y": 13,
         "w": 12,
         "h": 2
       },

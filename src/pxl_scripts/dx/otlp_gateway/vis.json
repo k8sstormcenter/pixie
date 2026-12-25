@@ -15,13 +15,13 @@
     {
       "name": "gateway",
       "type": "PX_STRING",
-      "description": "Gateway Service as namespace/name (partial match on pod and Service names).",
+      "description": "The gateway as namespace/name of its Deployment and Service, exactly.",
       "defaultValue": "p2-gateway/p2-otlp-gateway"
     },
     {
       "name": "backend",
       "type": "PX_STRING",
-      "description": "Partial match on gateway backend address or name. Empty matches any on backend_port.",
+      "description": "Part of the address or name of the backend the gateway sends to. Needed to see senders that go past the gateway on a port that is not 4317 or 4318.",
       "defaultValue": ""
     },
     {
@@ -193,9 +193,9 @@
       }
     },
     {
-      "outputName": "kpi_rules",
+      "outputName": "kpi_gateways",
       "func": {
-        "name": "kpi_rules",
+        "name": "kpi_gateways",
         "args": [
           {
             "name": "start_time",
@@ -259,9 +259,26 @@
   ],
   "widgets": [
     {
-      "name": "Pods Sending OTLP",
+      "name": "Gateway Pods Running",
       "position": {
         "x": 0,
+        "y": 0,
+        "w": 2,
+        "h": 1
+      },
+      "globalFuncOutputName": "kpi_gateways",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Gateway Pods Running",
+        "stat": {
+          "value": "total"
+        }
+      }
+    },
+    {
+      "name": "Pods Sending OTLP",
+      "position": {
+        "x": 2,
         "y": 0,
         "w": 2,
         "h": 1
@@ -278,7 +295,7 @@
     {
       "name": "Past the Gateway",
       "position": {
-        "x": 2,
+        "x": 4,
         "y": 0,
         "w": 2,
         "h": 1
@@ -295,7 +312,7 @@
     {
       "name": "Values Replaced",
       "position": {
-        "x": 4,
+        "x": 6,
         "y": 0,
         "w": 2,
         "h": 1
@@ -304,23 +321,6 @@
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
         "title": "Values Replaced",
-        "stat": {
-          "value": "total"
-        }
-      }
-    },
-    {
-      "name": "Requests Refused",
-      "position": {
-        "x": 6,
-        "y": 0,
-        "w": 2,
-        "h": 1
-      },
-      "globalFuncOutputName": "kpi_refused",
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.StatChart",
-        "title": "Requests Refused",
         "stat": {
           "value": "total"
         }
@@ -344,17 +344,17 @@
       }
     },
     {
-      "name": "Feedback Rules in Force",
+      "name": "Requests Refused",
       "position": {
         "x": 10,
         "y": 0,
         "w": 2,
         "h": 1
       },
-      "globalFuncOutputName": "kpi_rules",
+      "globalFuncOutputName": "kpi_refused",
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
-        "title": "Feedback Rules in Force",
+        "title": "Requests Refused",
         "stat": {
           "value": "total"
         }

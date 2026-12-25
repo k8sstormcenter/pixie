@@ -603,11 +603,12 @@ TEST_F(SocketTraceConnectorTest, HTTPCredentialsAreRedacted) {
 
 class SocketTraceConnectorWebSocketTest : public SocketTraceConnectorTest {
  protected:
-  RecordBatch TransferUpgradedServerFrames(std::string_view frames) {
+  RecordBatch TransferUpgradedServerFrames(
+      std::string_view frames, std::string_view upgrade_resp = testing::kHTTPUpgradeResp) {
     source_->AcceptControlEvent(event_gen_.InitConn());
     source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolHTTP>(testing::kHTTPUpgradeReq));
     source_->AcceptDataEvent(
-        event_gen_.InitRecvEvent<kProtocolHTTP>(absl::StrCat(testing::kHTTPUpgradeResp, frames)));
+        event_gen_.InitRecvEvent<kProtocolHTTP>(absl::StrCat(upgrade_resp, frames)));
     connector_->TransferData(ctx_.get());
     connector_->TransferData(ctx_.get());
     std::vector<TaggedRecordBatch> tablets = websocket_table_->ConsumeRecords();
@@ -750,12 +751,29 @@ TEST_F(SocketTraceConnectorWebSocketTest, LargeBinaryPayloadIsTruncatedBeforeEsc
 TEST_F(SocketTraceConnectorWebSocketTest, CompressedPayloadIsRemoved) {
   using std::string_view_literals::operator""sv;
   constexpr std::string_view kCompressedText = "\xc1\x07\xf2\x48\xcd\xc9\xc9\x07\x00"sv;
+  // A frame is compressed only on a connection that agreed on an extension (RFC 6455,
+  // section 5.2).
+  constexpr std::string_view kUpgradeRespWithDeflate =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Extensions: permessage-deflate\r\n"
+      "\r\n";
 
-  RecordBatch records = TransferUpgradedServerFrames(kCompressedText);
+  RecordBatch records = TransferUpgradedServerFrames(kCompressedText, kUpgradeRespWithDeflate);
 
   ASSERT_THAT(records, RecordBatchSizeIs(1));
   EXPECT_THAT(ToStringVector(records[kWebSocketPayloadIdx]), ElementsAre("<removed: compressed>"));
   EXPECT_THAT(ToIntVector<types::Int64Value>(records[kWebSocketPayloadSizeIdx]), ElementsAre(7));
+}
+
+TEST_F(SocketTraceConnectorWebSocketTest, CompressedFrameWithoutAnExtensionIsNotAFrame) {
+  using std::string_view_literals::operator""sv;
+  constexpr std::string_view kCompressedText = "\xc1\x07\xf2\x48\xcd\xc9\xc9\x07\x00"sv;
+
+  RecordBatch records = TransferUpgradedServerFrames(kCompressedText);
+
+  EXPECT_TRUE(records.empty());
 }
 
 TEST_F(SocketTraceConnectorTest, HTTPDelayedRespBody) {

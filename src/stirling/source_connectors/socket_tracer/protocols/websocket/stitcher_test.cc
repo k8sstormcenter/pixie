@@ -208,7 +208,8 @@ TEST_F(WebSocketStitcherTest, NewMessageBeforeLastFragmentIsAnError) {
   EXPECT_TRUE(req_frames_.empty());
 }
 
-TEST_F(WebSocketStitcherTest, MessagesOfBothDirectionsAreInTheOrderInWhichTheyBegan) {
+TEST_F(WebSocketStitcherTest, DecodedMessagesOfBothDirectionsAreInTheOrderInWhichTheyBegan) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, true);
   req_frames_.push_back(MakeFrame(Opcode::kText, true, "b", 2));
   req_frames_.push_back(MakeFrame(Opcode::kText, true, "d", 4));
   resp_frames_.push_back(MakeFrame(Opcode::kText, true, "a", 1));
@@ -221,6 +222,21 @@ TEST_F(WebSocketStitcherTest, MessagesOfBothDirectionsAreInTheOrderInWhichTheyBe
   EXPECT_EQ(result.records[1].msg.payload, "b");
   EXPECT_EQ(result.records[2].msg.payload, "c");
   EXPECT_EQ(result.records[3].msg.payload, "d");
+}
+
+TEST_F(WebSocketStitcherTest, MessagesThatAreNotDecodedAreInTheOrderOfTheirDirections) {
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "b", 2));
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "d", 4));
+  resp_frames_.push_back(MakeFrame(Opcode::kText, true, "a", 1));
+  resp_frames_.push_back(MakeFrame(Opcode::kText, true, "c", 3));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 4U);
+  EXPECT_EQ(result.records[0].msg.payload, "b");
+  EXPECT_EQ(result.records[1].msg.payload, "d");
+  EXPECT_EQ(result.records[2].msg.payload, "a");
+  EXPECT_EQ(result.records[3].msg.payload, "c");
 }
 
 TEST_F(WebSocketStitcherTest, MessageWithAGapInItIsIncomplete) {

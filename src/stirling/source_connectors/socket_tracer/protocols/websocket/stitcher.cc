@@ -263,6 +263,13 @@ Decoder* GetDecoder(State* global) {
   return global->decoder.get();
 }
 
+// Puts the messages of both directions in the order in which they began, for what decodes them.
+void SortByTime(std::vector<Message>* messages) {
+  std::stable_sort(messages->begin(), messages->end(), [](const Message& a, const Message& b) {
+    return a.timestamp_ns < b.timestamp_ns;
+  });
+}
+
 }  // namespace
 }  // namespace websocket
 
@@ -282,21 +289,18 @@ RecordsWithErrorCount<websocket::Record> StitchFrames(std::deque<websocket::Fram
       websocket::StitchDirection(message_type_t::kRequest, req_frames, state, &messages);
   result.error_count +=
       websocket::StitchDirection(message_type_t::kResponse, resp_frames, state, &messages);
-  // The messages of both directions, in the order in which they began.
-  std::stable_sort(messages.begin(), messages.end(),
-                   [](const websocket::Message& a, const websocket::Message& b) {
-                     return a.timestamp_ns < b.timestamp_ns;
-                   });
 
   // What was sent last can arrive after the close of the connection.
   const bool finished =
       global->conn_closed && ++global->stitches_since_close >= websocket::kStitchesBeforeCloseFlush;
   if (websocket::IsK8sChannelProtocol(global->subprotocol)) {
+    websocket::SortByTime(&messages);
     websocket::DecodeK8sExec(global->path, std::move(messages), &global->exec, &result.records);
     if (finished) {
       websocket::FinishK8sExec(&global->exec, &result.records);
     }
   } else if (websocket::Decoder* decoder = websocket::GetDecoder(global); decoder != nullptr) {
+    websocket::SortByTime(&messages);
     decoder->Decode(std::move(messages), &result.records);
     if (finished) {
       decoder->Finish(&result.records);

@@ -20,6 +20,8 @@
 
 #include <utility>
 
+#include <absl/strings/match.h>
+
 namespace px {
 namespace stirling {
 namespace protocols {
@@ -100,7 +102,7 @@ std::string HTTPUrlDecode(const std::string_view input) {
     if (c == '+') {
       output.push_back(' ');
       pos += 1;
-    } else if (c == '%' && (end - pos >= 2) && IsHexDigit(input[pos + 1]) &&
+    } else if (c == '%' && (end - pos > 2) && IsHexDigit(input[pos + 1]) &&
                IsHexDigit(input[pos + 2])) {
       output.push_back((unsigned char)(HEX_TO_DEC(input[pos + 1]) << 4) |
                        HEX_TO_DEC(input[pos + 2]));
@@ -122,6 +124,12 @@ bool IsJSONContent(const Message& message) {
     return true;
   }
   return false;
+}
+
+bool IsWebSocketUpgrade(const HeadersMap& headers) {
+  const auto upgrade_iter = headers.find(kUpgrade);
+  return upgrade_iter != headers.end() &&
+         absl::EqualsIgnoreCase(upgrade_iter->second, kWebSocketUpgrade);
 }
 
 }  // namespace http

@@ -20,6 +20,7 @@
 
 #include <absl/container/flat_hash_map.h>
 #include <deque>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -111,6 +112,71 @@ size_t FindFrameBoundary(message_type_t type, std::string_view buf, size_t start
 template <typename TFrameType, typename TStateType = NoState>
 ParseState ParseFrame(message_type_t type, std::string_view* buf, TFrameType* frame,
                       TStateType* state = nullptr);
+
+/**
+ * Tells a protocol that bytes of a stream were lost, so that the bytes that come next do not
+ * continue the bytes that came before. A protocol whose state depends on the bytes that came
+ * before overloads this for its state, in the namespace and in the header of that state.
+ *
+ * @param type Whether the stream carries requests or responses.
+ * @param state The state of the protocol for the connection.
+ * @param size How many bytes were lost between the last byte that the parser took and the byte
+ *        that comes next, or 0 if that is not known.
+ */
+inline void HandleStreamGap(message_type_t /*type*/, void* /*state*/, size_t /*size*/) {}
+
+/**
+ * Whether what a stream still holds is for the protocol that the connection is being upgraded to.
+ * It is then left where it is, also if bytes are missing further on. A protocol that connections
+ * are upgraded from overloads this for its state, in the namespace and in the header of that
+ * state.
+ *
+ * @param type Whether the stream carries requests or responses.
+ * @param state The state of the protocol for the connection.
+ */
+inline bool AwaitsUpgrade(message_type_t /*type*/, const void* /*state*/) { return false; }
+
+/**
+ * Resets the state of a protocol for a connection after one of its streams dropped the bytes
+ * that the parser made no progress on. A protocol whose state holds what lasts for as long as
+ * the connection does overloads this for its state, in the namespace and in the header of that
+ * state.
+ *
+ * @param state The state of the protocol for the connection.
+ * @param direction The part of the state that belongs to the stream.
+ */
+template <typename TStateType, typename TDirectionStateType>
+void HandleStuckStream(TStateType* state, TDirectionStateType* direction) {
+  state->global = {};
+  *direction = {};
+}
+
+/**
+ * Tells a protocol that the parser took a frame from bytes of which some were not captured: the
+ * stream has zeros in their place (see SocketDataEvent::ExtractFillerEvent()). A protocol that
+ * shows the bytes of its frames overloads this for its frame, in the namespace and in the header
+ * of the frame.
+ *
+ * @param frame The frame.
+ * @param offset How many of the bytes that the parser took for the frame come before the first
+ *        one that was not captured.
+ */
+inline void HandleUncapturedBytes(void* /*frame*/, size_t /*offset*/) {}
+
+/**
+ * Tells a protocol where the bytes that it is about to parse have zeros in the place of bytes
+ * that were not captured (see SocketDataEvent::ExtractFillerEvent()). A protocol that could take
+ * such zeros for frames overloads this for its state, in the namespace and in the header of that
+ * state.
+ *
+ * @param type Whether the stream carries requests or responses.
+ * @param state The state of the protocol for the connection.
+ * @param size How many bytes the protocol is about to parse.
+ * @param ranges Where the bytes that were not captured begin and end, as offsets from the first
+ *        of the bytes that the protocol is about to parse.
+ */
+inline void HandleUncapturedRanges(message_type_t /*type*/, void* /*state*/, size_t /*size*/,
+                                   const std::vector<std::pair<size_t, size_t>>& /*ranges*/) {}
 
 /**
  * Returns the stream ID of the given frame.

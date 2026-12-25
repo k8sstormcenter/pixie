@@ -948,6 +948,7 @@ bool ConnTracker::MaybeUpgradeToWebSocket() {
   protocols::websocket::StateWrapper ws_state;
   ws_state.global.path = std::move(state->global.websocket_path);
   ws_state.global.subprotocol = std::move(state->global.websocket_subprotocol);
+  ws_state.global.extensions = std::move(state->global.websocket_extensions);
   ws_state.global.conn_closed = state->global.conn_closed;
 
   CONN_TRACE(1) << "Protocol upgraded: HTTP->WebSocket";
@@ -956,6 +957,8 @@ bool ConnTracker::MaybeUpgradeToWebSocket() {
   protocol_state_ = std::move(ws_state);
   send_data_.SwitchProtocol(protocol_);
   recv_data_.SwitchProtocol(protocol_);
+  stats_.Reset(StatKey::kValidRecords);
+  stats_.Reset(StatKey::kInvalidRecords);
   return true;
 }
 
@@ -1095,7 +1098,11 @@ void ConnTracker::HandleInactivity() {
   if (current_time_ > last_activity_timestamp_ + InactivityDuration()) {
     // Flush the data buffers. Even if connection is still alive,
     // it is unlikely that any new data is a continuation of existing data in any meaningful way.
-    Reset();
+    // A WebSocket connection is the exception: what its two sides agreed on when they opened it
+    // holds for as long as it lasts, and its messages go on from where they were after any pause.
+    if (protocol_ != kProtocolWebSocket) {
+      Reset();
+    }
 
     // Reset timestamp so we don't enter this loop if statement again for some time.
     last_activity_timestamp_ = current_time_;

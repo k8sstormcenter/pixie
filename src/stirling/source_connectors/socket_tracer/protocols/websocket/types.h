@@ -18,12 +18,17 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "src/common/base/base.h"
+#include "src/common/zlib/stream_inflater.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/event_parser.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/inflation_allowance.h"
 
 namespace px {
 namespace stirling {
@@ -49,7 +54,19 @@ struct Frame : public FrameBase {
   Opcode opcode = Opcode::kContinuation;
   bool masked = false;
   uint64_t payload_length = 0;
+  // The size of the header of the frame, in the object that the frame starts with.
+  size_t header_size = 0;
   std::string payload;
+  // The payload of a frame is parsed as it arrives, so that a frame can come as several objects
+  // with the same header fields: whether this is the object that the frame starts with, and
+  // whether it is the one that the kept part of the payload ends with.
+  bool first = true;
+  bool last = true;
+  // Whether bytes of the stream were lost between the frame before this one and this one.
+  bool after_gap = false;
+  // Whether some of the bytes of the object were not captured, or bytes of the frame were lost
+  // just before the ones of the object.
+  bool incomplete = false;
 
   size_t ByteSize() const override { return sizeof(Frame) + payload.size(); }
 
@@ -60,13 +77,22 @@ struct Frame : public FrameBase {
 };
 
 struct Message {
+  // When the message began, and when all had arrived that is kept of it. In a record that is about
+  // several messages: when the first of them began, and when the last one had arrived. A record of
+  // an exec session has the time of the command, the input or the status for both.
   uint64_t timestamp_ns = 0;
+  uint64_t end_timestamp_ns = 0;
   message_type_t type = message_type_t::kUnknown;
   Opcode opcode = Opcode::kContinuation;
   bool compressed = false;
   size_t fragments = 0;
   std::string payload;
   size_t payload_size = 0;
+  // Whether the payload was removed. It then says why, in the place of the bytes that were sent.
+  bool removed = false;
+  // Whether bytes of the side were lost between the message before this one and the end of this
+  // one, without it being known how many, or belong to a message that is not shown.
+  bool after_gap = false;
 
   std::string ToString() const {
     return absl::Substitute(
@@ -76,11 +102,28 @@ struct Message {
   }
 };
 
+// A message whose last frame has not arrived.
+struct PartialMessage {
+  Message msg;
+  // The size of the payloads of the frames of the message, as their headers give it.
+  size_t wire_size = 0;
+  // How much of the payload of the last of these frames arrived.
+  size_t frame_size = 0;
+  // Whether bytes of the message were not captured.
+  bool incomplete = false;
+  // Whether the payloads of the frames are inflated as they arrive, and the size of the result.
+  bool inflating = false;
+  size_t inflated_size = 0;
+};
+
 enum class RecordKind : uint8_t {
   kFrame,
   kExec,
   kInput,
   kExit,
+  kCall,
+  kStream,
+  kData,
 };
 
 inline std::string_view RecordKindName(RecordKind kind) {
@@ -93,6 +136,12 @@ inline std::string_view RecordKindName(RecordKind kind) {
       return "input";
     case RecordKind::kExit:
       return "exit";
+    case RecordKind::kCall:
+      return "call";
+    case RecordKind::kStream:
+      return "stream";
+    case RecordKind::kData:
+      return "data";
   }
   return "unknown";
 }
@@ -157,16 +206,66 @@ struct ExecState {
   TarStream stdin_tar;
 };
 
+class Decoder;
+
 struct State {
   std::string path;
   std::string subprotocol;
+  // The Sec-WebSocket-Extensions header of the response that opened the connection.
+  std::string extensions;
   bool conn_closed = false;
   uint32_t stitches_since_close = 0;
   ExecState exec;
+  // What decodes the messages of the connection, once it was looked for. There may be none.
+  bool decoder_selected = false;
+  std::shared_ptr<Decoder> decoder;
 };
 
 struct DirectionState {
+  // The frame whose payload has not arrived in full: its header fields and its masking key, how
+  // many bytes of its payload arrived, how many are still to come and kept, and how many are
+  // still to come and not kept.
+  Frame frame;
+  std::string masking_key;
+  uint64_t payload_pos = 0;
+  uint64_t keep = 0;
   uint64_t skip = 0;
+  // Whether bytes that are kept of that frame were lost, which the next part of it tells.
+  bool lost = false;
+  // Whether bytes of the stream were lost since the last frame was parsed.
+  bool gap = false;
+  // Whether the lost bytes held a header, so that it is not known where the next frame starts,
+  // and whether the bytes to look for it in start where a data event does.
+  bool searching = false;
+  bool search_from_event = false;
+  // During a search: how many of the bytes that the parser has were searched before, and the
+  // places among them where a frame may start, which the bytes that follow will tell.
+  size_t searched = 0;
+  std::vector<size_t> undecided;
+  // How many bytes the parser was last given, and where they have zeros in the place of bytes
+  // that were not captured: the offsets from the first of the bytes at which these begin and end.
+  // What is left of the bytes ends where they did, which tells the offset that the parser is at.
+  size_t parse_size = 0;
+  std::vector<std::pair<size_t, size_t>> uncaptured;
+  // Whether the message that the last data frame is a part of is compressed.
+  bool compressed = false;
+  // The message that the direction is in the middle of.
+  std::optional<PartialMessage> partial;
+  // The control frame that the direction is in the middle of, which can come between the frames
+  // of a message, and whether bytes of it were lost.
+  std::optional<Message> control;
+  bool control_incomplete = false;
+  // Whether the direction is in the middle of a message whose first frame was lost.
+  bool message_start_lost = false;
+  // Whether bytes of the stream were lost since the last message of the direction began, or were
+  // passed over because they are not a part of a whole message.
+  bool gap_before_message = false;
+  // Inflates the compressed messages of the direction, if messages are reconstructed.
+  std::shared_ptr<zlib::StreamInflater> inflater;
+  InflationAllowance inflation_allowance;
+  // Whether compressed bytes of the direction were lost. The messages that follow can then only
+  // be inflated if each of them starts with an empty window.
+  bool deflate_stream_broken = false;
 };
 
 struct StateWrapper {
@@ -183,8 +282,21 @@ struct ProtocolTraits : public BaseProtocolTraits<Record> {
 
   static void ConvertTimestamps(Record* record, ConvertTimestampsFuncType func) {
     record->msg.timestamp_ns = func(record->msg.timestamp_ns);
+    record->msg.end_timestamp_ns = func(record->msg.end_timestamp_ns);
   }
 };
+
+// Overload protocols::HandleStreamGap(), protocols::HandleUncapturedBytes() and
+// protocols::HandleUncapturedRanges().
+void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size);
+void HandleUncapturedBytes(Frame* frame, size_t offset);
+void HandleUncapturedRanges(message_type_t type, StateWrapper* state, size_t size,
+                            const std::vector<std::pair<size_t, size_t>>& ranges);
+
+// Overloads protocols::HandleStuckStream(). What the two sides of a connection agreed on when
+// they opened it, and what its messages built up since, outlast the bytes that a stream drops:
+// the stream tells the parser of the lost bytes when it goes on.
+inline void HandleStuckStream(StateWrapper* /*state*/, DirectionState* /*direction*/) {}
 
 }  // namespace websocket
 }  // namespace protocols

@@ -52,6 +52,7 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/utils.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/grpc.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/websocket/parse.h"
 #include "src/stirling/utils/linux_headers.h"
 #include "src/stirling/utils/monitor.h"
 #include "src/stirling/utils/proc_path_tools.h"
@@ -1980,8 +1981,12 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   md::UPID upid(ctx->GetASID(), conn_tracker.conn_id().upid.pid,
                 conn_tracker.conn_id().upid.start_time_ticks);
 
-  DataTable::RecordBuilder<&kWebSocketTable> r(data_table, msg.timestamp_ns);
-  r.Append<r.ColIndex("time_")>(msg.timestamp_ns);
+  // A row has the time at which all that it shows had arrived, or at which the input of an exec
+  // session did. Some come even later, such as a request that got no response: they get the time of
+  // the last row that the table gave out, because the table drops what is older than that.
+  const uint64_t time = std::max(msg.end_timestamp_ns, data_table->start_time());
+  DataTable::RecordBuilder<&kWebSocketTable> r(data_table, time);
+  r.Append<r.ColIndex("time_")>(time);
   r.Append<r.ColIndex("upid")>(upid.value());
   r.Append<r.ColIndex("conn_id")>(conn_tracker.conn_id_value());
   r.Append<r.ColIndex("remote_addr")>(conn_tracker.remote_endpoint().AddrStr());
@@ -1996,17 +2001,35 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   r.Append<r.ColIndex("opcode")>(static_cast<uint64_t>(msg.opcode));
   r.Append<r.ColIndex("compressed")>(msg.compressed);
   r.Append<r.ColIndex("fragments")>(msg.fragments);
-  auto printable = [](std::string_view data) {
-    return protocols::websocket::Printable(data.substr(0, FLAGS_max_body_bytes));
+  // A message that was reconstructed is kept up to its own limit.
+  const size_t body_limit = FLAGS_stirling_websocket_reconstruct_messages
+                                ? FLAGS_websocket_reconstruction_limit_bytes
+                                : FLAGS_max_body_bytes;
+  // The two messages of a call are of the same kind. A record that is no message is binary.
+  const bool text = msg.opcode == protocols::websocket::Opcode::kText;
+  using protocols::websocket::RecordKind;
+  const bool message = record.kind == RecordKind::kFrame || record.kind == RecordKind::kCall;
+  const bool terminal = record.kind == RecordKind::kInput || record.kind == RecordKind::kExit;
+  auto shown = [&](std::string_view data, size_t size) {
+    // The parser can have cut the data before. The size that an exec session gives is the one of
+    // what its terminal got, of which only the text is shown.
+    bool cut = data.size() > body_limit || (!terminal && !msg.removed && size > data.size());
+    data = data.substr(0, body_limit);
+    // A binary message can hold text too, such as JSON.
+    std::string body = message ? protocols::http::RedactCredentialBody(data) : std::string(data);
+    if (!text) {
+      body = protocols::websocket::Printable(body);
+      cut = cut || body.size() > body_limit;
+      body.resize(std::min(body.size(), body_limit));
+    }
+    if (cut) {
+      body.append(DataTable::kTruncatedMsg);
+    }
+    return body;
   };
-  if (record.kind == protocols::websocket::RecordKind::kFrame &&
-      msg.opcode == protocols::websocket::Opcode::kText) {
-    r.Append<r.ColIndex("payload")>(RedactedBody(msg.payload), kNoTruncation);
-  } else {
-    r.Append<r.ColIndex("payload")>(printable(msg.payload), FLAGS_max_body_bytes);
-  }
+  r.Append<r.ColIndex("payload")>(shown(msg.payload, msg.payload_size), kNoTruncation);
   r.Append<r.ColIndex("payload_size")>(msg.payload_size);
-  r.Append<r.ColIndex("output")>(printable(record.output), FLAGS_max_body_bytes);
+  r.Append<r.ColIndex("output")>(shown(record.output, record.output_size), kNoTruncation);
   r.Append<r.ColIndex("output_size")>(record.output_size);
   r.Append<r.ColIndex("req_path")>(protocols::http::RedactCredentialPath(record.req_path));
 #ifndef NDEBUG

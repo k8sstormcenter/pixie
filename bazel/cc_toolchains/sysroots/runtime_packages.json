@@ -1,0 +1,70 @@
+{
+  "0f6c8147394c41a5c10715d0859ca2ef6e03d65a52b5959f6e11f1de7513f3a4": {
+    "name": "sysroot_x86_64_glibc2_36_runtime (pl8)",
+    "arch": "amd64",
+    "distro": "debian-12",
+    "evidence": "every file of the sysroot in the image has the checksum of the file in the package of this version",
+    "packages": [
+      {
+        "name": "ca-certificates",
+        "version": "20230311",
+        "sha256": "5308b9bd88eebe2a48be3168cb3d87677aaec5da9c63ad0cf561a29b8219115c"
+      },
+      {
+        "name": "debconf",
+        "version": "1.5.82",
+        "sha256": "74ab14194a3762b2fc717917dcfda42929ab98e3c59295a063344dc551cd7cc8"
+      },
+      {
+        "name": "libc6",
+        "version": "2.36-9",
+        "sha256": "b10216d317590ecbbb52569206bacaf4dbf5e252bc358ade5cdb45fb1cace45e"
+      },
+      {
+        "name": "libelf1",
+        "version": "0.188-2.1",
+        "sha256": "619add379c606b3ac6c1a175853b918e6939598a83d8ebadf3bdfd50d10b3c8c"
+      },
+      {
+        "name": "libgcc-s1",
+        "version": "12.2.0-14",
+        "sha256": "f3d1d48c0599aea85b7f2077a01d285badc42998c1a1e7473935d5cf995c8141"
+      },
+      {
+        "name": "liblzma5",
+        "version": "5.4.1-0.2",
+        "sha256": "d4b7736e58512a2b047f9cb91b71db5a3cf9d3451192fc6da044c77bf51fe869"
+      },
+      {
+        "name": "libssl3",
+        "version": "3.0.9-1",
+        "sha256": "45407e1164813c6473f4c1113d26d2b8d776ed607f88e29169b91b64f4035577"
+      },
+      {
+        "name": "libstdc++6",
+        "version": "12.2.0-14",
+        "sha256": "9b1b269020cec6aced3b39f096f7b67edd1f0d4ab24f412cb6506d0800e19cbf"
+      },
+      {
+        "name": "libtinfo6",
+        "version": "6.4-4",
+        "sha256": "072d908f38f51090ca28ca5afa3b46b2957dc61fe35094c0b851426859a49a51"
+      },
+      {
+        "name": "libunwind8",
+        "version": "1.6.2-3",
+        "sha256": "7b297868682836e4c87be349f17e4a56bc287586e3576503e84a5cb5485ce925"
+      },
+      {
+        "name": "openssl",
+        "version": "3.0.9-1",
+        "sha256": "1625c55cb44fcb2798fcb66e3e5d47dab5112917f8bc2a89ec74d37ea78479bb"
+      },
+      {
+        "name": "zlib1g",
+        "version": "1:1.2.13.dfsg-1",
+        "sha256": "d7dd1d1411fedf27f5e27650a6eff20ef294077b568f4c8c5e51466dc7c08ce4"
+      }
+    ]
+  }
+}

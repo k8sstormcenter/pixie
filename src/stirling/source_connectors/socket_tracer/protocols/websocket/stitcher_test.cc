@@ -487,6 +487,21 @@ TEST_F(WebSocketStitcherTest, ControlFrameWhoseEndWasLostIsForgotten) {
   EXPECT_FALSE(state_.send.control.has_value());
 }
 
+TEST_F(WebSocketStitcherTest, ControlFrameDoesNotGoOnBehindLostBytes) {
+  Frame first = MakeFirstPiece(Opcode::kPing, true, "pi", 4, 1);
+  req_frames_.push_back(first);
+  Frame next = MakeFrame(Opcode::kText, true, "text", 5);
+  next.after_gap = true;
+  req_frames_.push_back(next);
+  req_frames_.push_back(MakeNextPiece(first, "ng", true));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.records[0].msg.opcode, Opcode::kText);
+  EXPECT_EQ(result.records[0].msg.payload, "text");
+}
+
 TEST_F(WebSocketStitcherTest, ControlFrameThatFollowsOneWhoseEndWasLostIsItsOwn) {
   Frame lost = MakeFirstPiece(Opcode::kPing, true, "pi", 4, 1);
   req_frames_.push_back(lost);

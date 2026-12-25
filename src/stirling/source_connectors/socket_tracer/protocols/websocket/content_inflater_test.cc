@@ -151,6 +151,34 @@ TEST(ContentInflaterTest, BytesAfterTheEndOfTheContentAreNotDropped) {
   }
 }
 
+// The bytes that are left can be whole content although the message was longer.
+TEST(ContentInflaterTest, PayloadThatWasCutIsLeftAlone) {
+  ContentInflater inflater;
+  for (const std::string_view payload : {kGzip, kZlib, kStreamFirst}) {
+    Message msg = Binary(payload);
+    msg.payload_size += 1;
+    EXPECT_FALSE(inflater.Inflate(kLimit, &msg));
+    EXPECT_EQ(msg.payload, payload);
+    EXPECT_FALSE(msg.compressed);
+  }
+}
+
+// A message can end like a part of a stream that was flushed without being one.
+TEST(ContentInflaterTest, BytesThatOnlyBeginAndEndLikeAStreamAreLeftAlone) {
+  constexpr std::string_view kBegin("\x78\x9c", 2);
+  constexpr std::string_view kEnd("\x00\x00\xff\xff", 4);
+  ContentInflater inflater;
+  const std::string payload = absl::StrCat(kBegin, "\xff\xff\xff\xff", kEnd);
+  Message msg = Binary(payload);
+  EXPECT_FALSE(inflater.Inflate(kLimit, &msg));
+  EXPECT_EQ(msg.payload, payload);
+  EXPECT_FALSE(msg.compressed);
+
+  Message next = Binary(kStreamFirst);
+  ASSERT_TRUE(inflater.Inflate(kLimit, &next));
+  EXPECT_EQ(next.payload, kStreamFirstText);
+}
+
 TEST(ContentInflaterTest, StreamEndsWithAMessageThatDoesNotContinueIt) {
   ContentInflater inflater;
   Message first = Binary(kStreamFirst);

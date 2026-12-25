@@ -68,6 +68,10 @@ constexpr size_t kMaxShownSize = 4096;
 constexpr size_t kMaxLongNameSize = 4096;
 constexpr std::string_view kTruncated = "[TRUNCATED]\n";
 
+// How many ranges of bytes that were not captured a stream keeps apart for one iteration
+// (DataStream::kMaxUncapturedRanges).
+constexpr size_t kMaxUncapturedRanges = 64;
+
 // The types of an entry: a file, a directory, the name of the entry after it, and attributes of the
 // entries after it.
 constexpr char kFile = '0';
@@ -262,6 +266,13 @@ class ArchiveModel {
   const std::vector<Known>& known_;
 };
 
+// How much of the payload of a message is kept.
+size_t KeptSize() {
+  const Limits limits = CurrentLimits();
+  return limits.reconstruct ? std::max(kK8sChannelPayloadLimitBytes, limits.reconstruction_limit)
+                            : kK8sChannelPayloadLimitBytes;
+}
+
 // An archive in the messages of a side.
 class Copy {
  public:
@@ -290,12 +301,6 @@ class Copy {
   Shown Expected() const { return ArchiveModel(archive_, known_).Show(); }
 
  private:
-  static size_t KeptSize() {
-    const Limits limits = CurrentLimits();
-    return limits.reconstruct ? std::max(kK8sChannelPayloadLimitBytes, limits.reconstruction_limit)
-                              : kK8sChannelPayloadLimitBytes;
-  }
-
   const message_type_t side_;
   const Archive archive_;
   std::vector<Known> known_;
@@ -330,7 +335,7 @@ struct Transfer {
   }
 
   // The events of the messages. Of a message that was not captured, a part of the payload is
-  // missing.
+  // missing, at least the first byte of which would have been kept.
   std::vector<Chunk> Events(Rng* rng) const {
     std::vector<Chunk> chunks = WholeWrites(session.sent());
     size_t client_pos = 0;
@@ -342,7 +347,8 @@ struct Transfer {
         chunks = Drop(chunks, sent.type, pos, pos + sent.wire.size());
       } else if (fates[i] == Fate::kNotCaptured) {
         const FrameSpan& span = sent.frame_spans[0];
-        const size_t begin = rng->Between(span.payload, span.end - 1);
+        const size_t kept_end = std::min(span.end, span.payload + KeptSize());
+        const size_t begin = rng->Between(span.payload, kept_end - 1);
         const size_t end = rng->Between(begin + 1, span.end);
         chunks = Blank(chunks, sent.type, pos + begin, pos + end);
       }
@@ -491,11 +497,16 @@ TEST_P(ExecOracleTest, ArchivesOfWhichMessagesAreLost) {
     const uint64_t missing = rng.Pick(std::vector<uint64_t>{10, 100, 1000000});
 
     Transfer transfer(Seed(i));
+    size_t uncaptured_ranges[] = {0, 0};
     while (!copies[0].done() || !copies[1].done()) {
       const size_t side = copies[0].done() ? 1 : (copies[1].done() ? 0 : rng.Below(2));
-      const Fate fate = rng.OneIn(missing)        ? Fate::kMissing
-                        : rng.OneIn(not_captured) ? Fate::kNotCaptured
-                                                  : Fate::kArrived;
+      Fate fate = Fate::kArrived;
+      if (rng.OneIn(missing)) {
+        fate = Fate::kMissing;
+      } else if (rng.OneIn(not_captured) && uncaptured_ranges[side] < kMaxUncapturedRanges) {
+        fate = Fate::kNotCaptured;
+        ++uncaptured_ranges[side];
+      }
       transfer.Send(&copies[side], rng.Between(1, max_sizes[side]), fate);
     }
     transfer.Finish();

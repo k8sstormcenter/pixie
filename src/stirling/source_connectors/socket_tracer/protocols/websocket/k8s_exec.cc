@@ -19,6 +19,7 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include <absl/strings/escaping.h>
@@ -305,6 +306,14 @@ void FeedTar(TarStream* tar, std::string_view data, uint64_t lost, std::string* 
   LoseTarBytes(tar, lost, out);
 }
 
+// Takes note that messages of a side were lost, and that neither their channel nor their size is
+// known. An archive that the side was sending cannot be followed behind them.
+void LoseMessages(TarStream* tar, std::string* out) {
+  if (tar->checked || !tar->held.empty()) {
+    LoseTarBytes(tar, std::numeric_limits<uint64_t>::max(), out);
+  }
+}
+
 std::string DrainStream(TarStream* tar, std::string* buffer) {
   if (!tar->is_tar) {
     std::string out = std::move(*buffer);
@@ -497,6 +506,12 @@ std::string Printable(std::string_view data) {
 void DecodeK8sExec(std::string_view path, std::vector<Message> messages, ExecState* state,
                    std::vector<Record>* records) {
   for (Message& msg : messages) {
+    const bool client = msg.type == message_type_t::kRequest;
+    // What a message that was not inflated held is not known.
+    if (msg.after_gap || (msg.removed && msg.compressed)) {
+      LoseMessages(client ? &state->stdin_tar : &state->stdout_tar,
+                   client ? &state->stdin_data : &state->output);
+    }
     if (IsControl(msg.opcode) || msg.payload.empty()) {
       continue;
     }
@@ -507,16 +522,25 @@ void DecodeK8sExec(std::string_view path, std::vector<Message> messages, ExecSta
       records->push_back(MakeRecord(RecordKind::kExec, message_type_t::kRequest, msg.timestamp_ns,
                                     K8sExecCommand(path)));
     }
-    const uint8_t channel = msg.payload[0];
+    if (msg.removed && (msg.compressed || state->tty)) {
+      continue;
+    }
+    uint8_t channel = msg.payload[0];
     std::string_view data = std::string_view(msg.payload).substr(1);
-    const uint64_t lost = msg.payload_size - std::min(msg.payload_size, msg.payload.size());
-    if (msg.type == message_type_t::kRequest) {
+    uint64_t lost = msg.payload_size - std::min(msg.payload_size, msg.payload.size());
+    if (msg.removed) {
+      // The channel is not known. Most of what a side sends is on the channel for its data.
+      channel = client ? kStdinChannel : kStdoutChannel;
+      data = {};
+      lost = msg.payload_size - std::min<uint64_t>(msg.payload_size, 1);
+    }
+    if (client) {
       if (channel != kStdinChannel) {
         continue;
       }
       if (state->tty) {
         HandleStdin(msg.timestamp_ns, data, state, records);
-      } else if (!data.empty()) {
+      } else if (data.size() + lost > 0) {
         if (state->stdin_size == 0) {
           state->stdin_timestamp_ns = msg.timestamp_ns;
         }

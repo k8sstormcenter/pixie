@@ -302,12 +302,12 @@ TEST_F(WebSocketParseTest, WithoutAStateAFrameWaitsForItsPayload) {
   Frame frame;
 
   std::string_view head(data.data(), data.size() - 1);
-  EXPECT_EQ(ParseFrame<Frame, StateWrapper>(message_type_t::kRequest, &head, &frame, nullptr),
+  EXPECT_EQ((ParseFrame<Frame, StateWrapper>(message_type_t::kRequest, &head, &frame, nullptr)),
             ParseState::kNeedsMoreData);
   EXPECT_EQ(head.size(), data.size() - 1);
 
   std::string_view whole = data;
-  ASSERT_EQ(ParseFrame<Frame, StateWrapper>(message_type_t::kRequest, &whole, &frame, nullptr),
+  ASSERT_EQ((ParseFrame<Frame, StateWrapper>(message_type_t::kRequest, &whole, &frame, nullptr)),
             ParseState::kSuccess);
   EXPECT_EQ(frame.payload, "Hello");
   EXPECT_TRUE(frame.last);

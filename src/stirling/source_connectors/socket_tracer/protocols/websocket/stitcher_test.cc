@@ -59,6 +59,8 @@ Frame MakeNextPiece(const Frame& prev, std::string payload, bool last) {
   frame.payload = std::move(payload);
   frame.first = false;
   frame.last = last;
+  // Bytes that were lost before the frame are lost before its first object.
+  frame.after_gap = false;
   return frame;
 }
 

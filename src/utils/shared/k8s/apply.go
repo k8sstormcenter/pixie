@@ -300,6 +300,18 @@ func ApplyResources(clientset kubernetes.Interface, config *rest.Config, resourc
 	return errors.Join(applyErrs...)
 }
 
+func cloneUnstructured(desired *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	raw, err := desired.MarshalJSON()
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal unstructured %s %q: %w", desired.GetKind(), desired.GetName(), err)
+	}
+	obj := &unstructured.Unstructured{}
+	if err := obj.UnmarshalJSON(raw); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal unstructured %s %q: %w", desired.GetKind(), desired.GetName(), err)
+	}
+	return obj, nil
+}
+
 func updateExistingResource(ctx context.Context, res dynamic.ResourceInterface, k8sRes string, desired *unstructured.Unstructured) error {
 	if k8sRes == "persistentvolumeclaims" || k8sRes == "jobs" {
 		log.WithFields(log.Fields{"resource": k8sRes, "name": desired.GetName()}).Warn("Skipping update for existing immutable K8s resource")
@@ -313,7 +325,10 @@ func updateExistingResource(ctx context.Context, res dynamic.ResourceInterface, 
 			return getErr
 		}
 
-		obj := desired.DeepCopy()
+		obj, cloneErr := cloneUnstructured(desired)
+		if cloneErr != nil {
+			return cloneErr
+		}
 		obj.SetResourceVersion(existing.GetResourceVersion())
 
 		if k8sRes == "secrets" || k8sRes == "configmaps" {

@@ -1228,7 +1228,18 @@ func updatePodSpec(nodeSelector map[string]string, tolerations []v1.Toleration, 
 		podSpec["nodeSelector"] = castedNodeSelector
 	}
 
-	podSpec["tolerations"] = tolerations
+	if len(tolerations) > 0 {
+		unstructuredTolerations := make([]interface{}, 0, len(tolerations))
+		for i := range tolerations {
+			t, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&tolerations[i])
+			if err != nil {
+				log.WithError(err).Warn("Failed to convert toleration to unstructured object")
+				continue
+			}
+			unstructuredTolerations = append(unstructuredTolerations, t)
+		}
+		podSpec["tolerations"] = unstructuredTolerations
+	}
 
 	// Add securityContext only if enabled.
 	if securityCtx == nil || !securityCtx.Enabled {

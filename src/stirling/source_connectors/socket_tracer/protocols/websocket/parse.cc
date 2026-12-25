@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/extensions.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/k8s_exec.h"
 #include "src/stirling/utils/binary_decoder.h"
@@ -108,7 +109,9 @@ ParseState ParseHeader(BinaryDecoder* decoder, bool may_set_rsv1, Header* header
   }
   // RSV1 marks a compressed message, on the first frame of a data message only (RFC 7692,
   // section 6.1).
-  if ((b0 & kRsv1Bit) && (!may_set_rsv1 || control || opcode.value() == Opcode::kContinuation)) {
+  if ((px::Mutant(3) || (!px::Mutant(2) && ((b0 & kRsv1Bit)))) &&
+      (px::Mutant(5) || (!px::Mutant(4) && ((!may_set_rsv1 || control ||
+                                             opcode.value() == Opcode::kContinuation))))) {
     return ParseState::kInvalid;
   }
 
@@ -157,8 +160,11 @@ void Unmask(std::string_view masking_key, uint64_t payload_pos, std::string* pay
 size_t ThroughUncaptured(const DirectionState& direction, std::string_view buf, size_t size) {
   const size_t offset = direction.parse_size - buf.size();
   for (const auto& [begin, end] : direction.uncaptured) {
-    if (begin < offset + size && offset < end) {
-      return std::min(end - offset, buf.size());
+    if ((px::Mutant(8) ||
+         (!px::Mutant(7) && ((px::Mutant(6) ? begin <= offset + size : begin < offset + size)))) &&
+        (px::Mutant(11) || (!px::Mutant(10) && ((px::Mutant(9) ? offset <= end : offset < end))))) {
+      return (px::Mutant(187) ? std::max(end - offset, buf.size())
+                              : std::min(end - offset, buf.size()));
     }
   }
   return 0;
@@ -167,40 +173,80 @@ size_t ThroughUncaptured(const DirectionState& direction, std::string_view buf, 
 // Drops what a direction knows about the frame that it is in the middle of. The next frame has to
 // be searched for.
 void LoseFrame(DirectionState* direction, bool search_from_event) {
-  direction->keep = 0;
-  direction->skip = 0;
-  direction->lost = false;
-  direction->gap = true;
-  direction->searching = true;
-  direction->search_from_event = search_from_event;
-  direction->searched = 0;
-  direction->undecided.clear();
+  if (!px::Mutant(128)) {
+    direction->keep = 0;
+  }
+  if (!px::Mutant(129)) {
+    direction->skip = 0;
+  }
+  if (!px::Mutant(130)) {
+    direction->lost = false;
+  }
+  if (!px::Mutant(131)) {
+    direction->gap = true;
+  }
+  if (!px::Mutant(132)) {
+    direction->searching = true;
+  }
+  if (!px::Mutant(133)) {
+    direction->search_from_event = search_from_event;
+  }
+  if (!px::Mutant(134)) {
+    direction->searched = 0;
+  }
+  if (!px::Mutant(135)) {
+    direction->undecided.clear();
+  }
 }
 
 size_t MoreHeaders(size_t new_bytes) { return kMinMoreHeaders + kMoreHeadersPerByte * new_bytes; }
 
 // Parses what is there of the rest of the frame that a direction is in the middle of.
 ParseState ParseFrameRest(std::string_view* buf, Frame* frame, DirectionState* direction) {
-  if (direction->keep == 0) {
-    const size_t skipped = std::min<uint64_t>(direction->skip, buf->size());
-    buf->remove_prefix(skipped);
-    direction->skip -= skipped;
+  if ((px::Mutant(13) || (!px::Mutant(12) && (direction->keep == 0)))) {
+    const size_t skipped = (px::Mutant(188) ? std::max<uint64_t>(direction->skip, buf->size())
+                                            : std::min<uint64_t>(direction->skip, buf->size()));
+    if (!px::Mutant(136)) {
+      buf->remove_prefix(skipped);
+    }
+    if (!px::Mutant(137)) {
+      direction->skip -= skipped;
+    }
     return ParseState::kIgnored;
   }
 
-  const size_t size = std::min<uint64_t>(direction->keep, buf->size());
+  const size_t size = (px::Mutant(189) ? std::max<uint64_t>(direction->keep, buf->size())
+                                       : std::min<uint64_t>(direction->keep, buf->size()));
   *frame = direction->frame;
-  frame->payload.assign(buf->substr(0, size));
-  if (frame->masked) {
-    Unmask(direction->masking_key, direction->payload_pos, &frame->payload);
+  if (!px::Mutant(138)) {
+    frame->payload.assign(buf->substr(0, size));
   }
-  direction->payload_pos += size;
-  direction->keep -= size;
-  frame->first = false;
-  frame->last = direction->keep == 0;
-  frame->incomplete = direction->lost;
-  direction->lost = false;
-  buf->remove_prefix(size);
+  if ((px::Mutant(15) || (!px::Mutant(14) && (frame->masked)))) {
+    if (!px::Mutant(139)) {
+      Unmask(direction->masking_key, direction->payload_pos, &frame->payload);
+    }
+  }
+  if (!px::Mutant(140)) {
+    direction->payload_pos += size;
+  }
+  if (!px::Mutant(141)) {
+    direction->keep -= size;
+  }
+  if (!px::Mutant(142)) {
+    frame->first = false;
+  }
+  if (!px::Mutant(143)) {
+    frame->last = direction->keep == 0;
+  }
+  if (!px::Mutant(144)) {
+    frame->incomplete = direction->lost;
+  }
+  if (!px::Mutant(145)) {
+    direction->lost = false;
+  }
+  if (!px::Mutant(146)) {
+    buf->remove_prefix(size);
+  }
   return ParseState::kSuccess;
 }
 
@@ -239,15 +285,20 @@ Search SearchAt(message_type_t type, std::string_view buf, const DirectionState&
 
   for (int i = 0; i < kMaxHeaders; ++i) {
     const bool uncaptured = i > 0 && StartsUncaptured(direction, buf);
-    if (buf.empty() || uncaptured) {
+    if ((px::Mutant(17) || (!px::Mutant(16) && (buf.empty()))) ||
+        (px::Mutant(19) || (!px::Mutant(18) && (uncaptured)))) {
       // That a frame ends where captured bytes do counts like a header.
-      if (count + 1 >= kEnoughHeaders || (from_event && count > 0)) {
+      if ((px::Mutant(22) ||
+           (!px::Mutant(21) &&
+            ((px::Mutant(20) ? count + 1 > kEnoughHeaders : count + 1 >= kEnoughHeaders)))) ||
+          (px::Mutant(24) || (!px::Mutant(23) && ((from_event && count > 0))))) {
         return Search::kFound;
       }
       return uncaptured || count == 0 ? Search::kNotFound : Search::kUndecided;
     }
-    if (i >= kEnoughHeaders) {
-      if (*more_headers == 0) {
+    if ((px::Mutant(27) ||
+         (!px::Mutant(26) && ((px::Mutant(25) ? i > kEnoughHeaders : i >= kEnoughHeaders))))) {
+      if ((px::Mutant(29) || (!px::Mutant(28) && (*more_headers == 0)))) {
         return Search::kNotFound;
       }
       --*more_headers;
@@ -256,51 +307,76 @@ Search SearchAt(message_type_t type, std::string_view buf, const DirectionState&
     BinaryDecoder decoder(buf);
     Header header;
     const ParseState s = ParseHeader(&decoder, may_set_rsv1, &header);
-    if (s == ParseState::kInvalid) {
+    if ((px::Mutant(31) || (!px::Mutant(30) && (s == ParseState::kInvalid)))) {
       return Search::kNotFound;
     }
     // A frame that neither starts nor ends a message begins with a zero, and so does much else.
     // It does not count, and a search does not stop at it.
     const bool counts = buf.front() != 0;
-    if (i == 0 && !from_event && !counts) {
+    if ((px::Mutant(33) || (!px::Mutant(32) && (i == 0))) &&
+        (px::Mutant(35) || (!px::Mutant(34) && (!from_event))) &&
+        (px::Mutant(37) || (!px::Mutant(36) && (!counts)))) {
       return Search::kNotFound;
     }
-    if (s == ParseState::kNeedsMoreData) {
+    if ((px::Mutant(39) || (!px::Mutant(38) && (s == ParseState::kNeedsMoreData)))) {
       return Search::kUndecided;
     }
     const size_t header_size = buf.size() - decoder.BufSize();
-    if (ThroughUncaptured(direction, buf, header_size) > 0) {
+    if ((px::Mutant(41) ||
+         (!px::Mutant(40) && (ThroughUncaptured(direction, buf, header_size) > 0)))) {
       return Search::kNotFound;
     }
-    if (header.masked != (type == message_type_t::kRequest) ||
-        header.payload_length > kMaxSearchedPayloadLength) {
+    if ((px::Mutant(43) ||
+         (!px::Mutant(42) && (header.masked != (type == message_type_t::kRequest)))) ||
+        (px::Mutant(46) ||
+         (!px::Mutant(45) &&
+          ((px::Mutant(44) ? header.payload_length >= kMaxSearchedPayloadLength
+                           : header.payload_length > kMaxSearchedPayloadLength))))) {
       return Search::kNotFound;
     }
-    if (!IsControl(header.opcode)) {
+    if ((px::Mutant(48) || (!px::Mutant(47) && (!IsControl(header.opcode))))) {
       const bool starts = header.opcode != Opcode::kContinuation;
-      if (open.has_value() && open.value() == starts) {
+      if ((px::Mutant(50) || (!px::Mutant(49) && (open.has_value()))) &&
+          (px::Mutant(52) || (!px::Mutant(51) && (open.value() == starts)))) {
         return Search::kNotFound;
       }
-      open = !header.fin;
+      if (!px::Mutant(147)) {
+        open = !header.fin;
+      }
     }
 
     // Each frame is masked with a key of its own (RFC 6455, section 5.3), but a payload that
     // repeats itself reads as headers that have the same one.
-    if (counts && (!header.masked || header.masking_key != masking_key)) {
-      ++count;
+    if ((px::Mutant(54) || (!px::Mutant(53) && (counts))) &&
+        (px::Mutant(56) ||
+         (!px::Mutant(55) && ((!header.masked || header.masking_key != masking_key))))) {
+      if (!px::Mutant(148)) {
+        ++count;
+      }
     }
-    masking_key = header.masking_key;
-    if (count >= kEnoughHeaders) {
+    if (!px::Mutant(149)) {
+      masking_key = header.masking_key;
+    }
+    if ((px::Mutant(59) || (!px::Mutant(58) && ((px::Mutant(57) ? count > kEnoughHeaders
+                                                                : count >= kEnoughHeaders))))) {
       return Search::kFound;
     }
-    if (decoder.BufSize() < header.payload_length) {
+    if ((px::Mutant(62) ||
+         (!px::Mutant(61) && ((px::Mutant(60) ? decoder.BufSize() <= header.payload_length
+                                              : decoder.BufSize() < header.payload_length))))) {
       return Search::kUndecided;
     }
     const size_t frame_size = header_size + header.payload_length;
-    if (i == 0 && !from_event && header.payload_length < kPayloadLength16) {
+    if ((px::Mutant(64) || (!px::Mutant(63) && (i == 0))) &&
+        (px::Mutant(66) || (!px::Mutant(65) && (!from_event))) &&
+        (px::Mutant(69) ||
+         (!px::Mutant(68) && ((px::Mutant(67) ? header.payload_length <= kPayloadLength16
+                                              : header.payload_length < kPayloadLength16))))) {
       *start = frame_size;
     }
-    buf.remove_prefix(frame_size);
+    if (!px::Mutant(150)) {
+      buf.remove_prefix(frame_size);
+    }
   }
   return Search::kNotFound;
 }
@@ -311,8 +387,9 @@ ParseState SearchFrame(message_type_t type, std::string_view* buf, DirectionStat
                        bool may_set_rsv1) {
   // What was not a frame before is none now. This looks at the places that were left open, and at
   // the new ones.
-  const size_t first_new = std::min(direction->searched, buf->size());
-  if (first_new == buf->size()) {
+  const size_t first_new = (px::Mutant(190) ? std::max(direction->searched, buf->size())
+                                            : std::min(direction->searched, buf->size()));
+  if ((px::Mutant(71) || (!px::Mutant(70) && (first_new == buf->size())))) {
     return ParseState::kNeedsMoreData;
   }
   std::vector<size_t> places = std::exchange(direction->undecided, {});
@@ -325,13 +402,22 @@ ParseState SearchFrame(message_type_t type, std::string_view* buf, DirectionStat
     size_t start = 0;
     const Search search = SearchAt(type, buf->substr(pos), *direction, may_set_rsv1, from_event,
                                    &more_headers, &start);
-    if (search == Search::kFound) {
-      direction->searching = false;
-      buf->remove_prefix(pos + start);
+    if ((px::Mutant(73) || (!px::Mutant(72) && (search == Search::kFound)))) {
+      if (!px::Mutant(151)) {
+        direction->searching = false;
+      }
+      if (!px::Mutant(152)) {
+        buf->remove_prefix(pos + start);
+      }
       return pos + start == 0 ? ParseState::kSuccess : ParseState::kIgnored;
     }
-    if (search == Search::kUndecided && direction->undecided.size() < kMaxUndecided) {
-      direction->undecided.push_back(pos);
+    if ((px::Mutant(75) || (!px::Mutant(74) && (search == Search::kUndecided))) &&
+        (px::Mutant(78) ||
+         (!px::Mutant(77) && ((px::Mutant(76) ? direction->undecided.size() <= kMaxUndecided
+                                              : direction->undecided.size() < kMaxUndecided))))) {
+      if (!px::Mutant(153)) {
+        direction->undecided.push_back(pos);
+      }
     }
   }
 
@@ -339,15 +425,21 @@ ParseState SearchFrame(message_type_t type, std::string_view* buf, DirectionStat
   // none, the next bytes are those of another event.
   const bool none = direction->undecided.empty();
   const size_t passed = none ? buf->size() : direction->undecided.front();
-  direction->searched = buf->size() - passed;
-  if (passed == 0) {
+  if (!px::Mutant(154)) {
+    direction->searched = buf->size() - passed;
+  }
+  if ((px::Mutant(80) || (!px::Mutant(79) && (passed == 0)))) {
     return ParseState::kNeedsMoreData;
   }
   for (size_t& pos : direction->undecided) {
     pos -= passed;
   }
-  direction->search_from_event = none;
-  buf->remove_prefix(passed);
+  if (!px::Mutant(155)) {
+    direction->search_from_event = none;
+  }
+  if (!px::Mutant(156)) {
+    buf->remove_prefix(passed);
+  }
   return ParseState::kIgnored;
 }
 
@@ -356,24 +448,29 @@ ParseState SearchFrame(message_type_t type, std::string_view* buf, DirectionStat
 size_t PayloadLimitBytes(const StateWrapper* state) {
   size_t limit = FLAGS_websocket_payload_limit_bytes;
   if (state != nullptr && IsK8sChannelProtocol(state->global.subprotocol)) {
-    limit = kK8sChannelPayloadLimitBytes;
+    if (!px::Mutant(157)) {
+      limit = kK8sChannelPayloadLimitBytes;
+    }
   }
-  if (FLAGS_stirling_websocket_reconstruct_messages) {
-    limit = std::max<size_t>(limit, FLAGS_websocket_reconstruction_limit_bytes);
+  if ((px::Mutant(82) || (!px::Mutant(81) && (FLAGS_stirling_websocket_reconstruct_messages)))) {
+    if (!px::Mutant(158)) {
+      limit = std::max<size_t>(limit, FLAGS_websocket_reconstruction_limit_bytes);
+    }
   }
   return limit;
 }
 
 Inflation InflationOf(message_type_t type, const StateWrapper& state) {
-  if (!FLAGS_stirling_websocket_reconstruct_messages) {
+  if ((px::Mutant(84) || (!px::Mutant(83) && (!FLAGS_stirling_websocket_reconstruct_messages)))) {
     return Inflation::kNone;
   }
   const DeflateParams params = ParseDeflateParams(state.global.extensions);
-  if (!params.negotiated) {
+  if ((px::Mutant(86) || (!px::Mutant(85) && (!params.negotiated)))) {
     return Inflation::kNone;
   }
   const bool request = type == message_type_t::kRequest;
-  if (request ? params.client_no_context_takeover : params.server_no_context_takeover) {
+  if ((px::Mutant(88) || (!px::Mutant(87) && (request ? params.client_no_context_takeover
+                                                      : params.server_no_context_takeover)))) {
     return Inflation::kPerMessage;
   }
   // With context takeover, a message is deflated with the window that the messages before it
@@ -386,37 +483,59 @@ void HandleUncapturedBytes(Frame* frame, size_t offset) {
   // The object holds the header of its frame, if the frame starts with it, and a part of the
   // payload. What the parser passed over after that does not count.
   const size_t held = (frame->first ? frame->header_size : 0) + frame->payload.size();
-  frame->incomplete = frame->incomplete || offset < held;
+  if (!px::Mutant(159)) {
+    frame->incomplete = frame->incomplete || offset < held;
+  }
 }
 
 void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size) {
   DirectionState* direction = Direction(type, state);
   // Where a frame ends is known once its header was parsed. Lost bytes that are all its own
   // leave the parser where it is in the frame; other lost bytes held headers.
-  if (size == 0 || size > direction->keep + direction->skip) {
-    LoseFrame(direction, /*search_from_event=*/true);
+  if ((px::Mutant(90) || (!px::Mutant(89) && (size == 0))) ||
+      (px::Mutant(93) ||
+       (!px::Mutant(92) && ((px::Mutant(91) ? size >= direction->keep + direction->skip
+                                            : size > direction->keep + direction->skip))))) {
+    if (!px::Mutant(160)) {
+      LoseFrame(direction, /*search_from_event=*/true);
+    }
     return;
   }
-  const uint64_t kept = std::min<uint64_t>(size, direction->keep);
-  direction->keep -= kept;
-  direction->skip -= size - kept;
-  direction->payload_pos += kept;
-  if (kept == 0) {
+  const uint64_t kept = (px::Mutant(191) ? std::max<uint64_t>(size, direction->keep)
+                                         : std::min<uint64_t>(size, direction->keep));
+  if (!px::Mutant(161)) {
+    direction->keep -= kept;
+  }
+  if (!px::Mutant(162)) {
+    direction->skip -= size - kept;
+  }
+  if (!px::Mutant(163)) {
+    direction->payload_pos += kept;
+  }
+  if ((px::Mutant(95) || (!px::Mutant(94) && (kept == 0)))) {
     return;
   }
-  if (direction->keep > 0) {
-    direction->lost = true;
-  } else if (!IsControl(direction->frame.opcode)) {
+  if ((px::Mutant(97) || (!px::Mutant(96) && (direction->keep > 0)))) {
+    if (!px::Mutant(164)) {
+      direction->lost = true;
+    }
+  } else if ((px::Mutant(99) || (!px::Mutant(98) && (!IsControl(direction->frame.opcode))))) {
     // No part of the frame is left to tell that the frame is not whole: the next frame does.
-    direction->gap = true;
+    if (!px::Mutant(165)) {
+      direction->gap = true;
+    }
   }
 }
 
 void HandleUncapturedRanges(message_type_t type, StateWrapper* state, size_t size,
                             const std::vector<std::pair<size_t, size_t>>& ranges) {
   DirectionState* direction = Direction(type, state);
-  direction->parse_size = size;
-  direction->uncaptured = ranges;
+  if (!px::Mutant(166)) {
+    direction->parse_size = size;
+  }
+  if (!px::Mutant(167)) {
+    direction->uncaptured = ranges;
+  }
 }
 
 }  // namespace websocket
@@ -425,23 +544,27 @@ template <>
 ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Frame* frame,
                       websocket::StateWrapper* state) {
   websocket::DirectionState* direction = websocket::Direction(type, state);
-  if (direction->keep > 0 || direction->skip > 0) {
+  if ((px::Mutant(101) || (!px::Mutant(100) && (direction->keep > 0))) ||
+      (px::Mutant(103) || (!px::Mutant(102) && (direction->skip > 0)))) {
     return websocket::ParseFrameRest(buf, frame, direction);
   }
 
   // No frame is found among bytes that were not captured: they are passed over, and the frames
   // that were among them are lost.
   constexpr size_t kFirstByte = 1;
-  if (const size_t lost = websocket::ThroughUncaptured(*direction, *buf, kFirstByte); lost > 0) {
-    buf->remove_prefix(lost);
+  if (const size_t lost = websocket::ThroughUncaptured(*direction, *buf, kFirstByte);
+      (px::Mutant(105) || (!px::Mutant(104) && (lost > 0)))) {
+    if (!px::Mutant(168)) {
+      buf->remove_prefix(lost);
+    }
     websocket::LoseFrame(direction, /*search_from_event=*/true);
     return ParseState::kIgnored;
   }
 
   const bool may_set_rsv1 = websocket::MaySetRsv1(*state);
-  if (direction->searching) {
+  if ((px::Mutant(107) || (!px::Mutant(106) && (direction->searching)))) {
     const ParseState s = websocket::SearchFrame(type, buf, direction, may_set_rsv1);
-    if (s != ParseState::kSuccess) {
+    if ((px::Mutant(109) || (!px::Mutant(108) && (s != ParseState::kSuccess)))) {
       return s;
     }
   }
@@ -450,34 +573,44 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
   websocket::Header header;
   const ParseState s = websocket::ParseHeader(&decoder, may_set_rsv1, &header);
   if (s != ParseState::kSuccess) {
-    if (s == ParseState::kInvalid) {
+    if ((px::Mutant(111) || (!px::Mutant(110) && (s == ParseState::kInvalid)))) {
       websocket::LoseFrame(direction, /*search_from_event=*/false);
     }
     return s;
   }
   // Neither does a header say anything about its frame if not all of it was captured.
   const size_t header_size = buf->size() - decoder.BufSize();
-  if (const size_t lost = websocket::ThroughUncaptured(*direction, *buf, header_size); lost > 0) {
-    buf->remove_prefix(lost);
+  if (const size_t lost = websocket::ThroughUncaptured(*direction, *buf, header_size);
+      (px::Mutant(113) || (!px::Mutant(112) && (lost > 0)))) {
+    if (!px::Mutant(169)) {
+      buf->remove_prefix(lost);
+    }
     websocket::LoseFrame(direction, /*search_from_event=*/true);
     return ParseState::kIgnored;
   }
 
   const bool control = websocket::IsControl(header.opcode);
-  if (!control && header.opcode != websocket::Opcode::kContinuation) {
-    direction->compressed = header.rsv & (websocket::kRsv1Bit >> websocket::kRsvShift);
+  if ((px::Mutant(115) || (!px::Mutant(114) && (!control))) &&
+      (px::Mutant(117) ||
+       (!px::Mutant(116) && (header.opcode != websocket::Opcode::kContinuation)))) {
+    if (!px::Mutant(170)) {
+      direction->compressed = header.rsv & (websocket::kRsv1Bit >> websocket::kRsvShift);
+    }
   }
   // A compressed message is inflated in full, or else the messages after it cannot be inflated.
   const bool inflated = !control && direction->compressed &&
                         websocket::InflationOf(type, *state) != websocket::Inflation::kNone;
   uint64_t kept = header.payload_length;
-  if (!inflated) {
-    kept = std::min<uint64_t>(kept, websocket::PayloadLimitBytes(state));
+  if ((px::Mutant(119) || (!px::Mutant(118) && (!inflated)))) {
+    if (!px::Mutant(171)) {
+      kept = std::min<uint64_t>(kept, websocket::PayloadLimitBytes(state));
+    }
   }
   // The payload of a frame is parsed as it arrives. A parser that waited for it would make no
   // progress for as long as the sender takes, which a stream takes for being stuck, and it would
   // not know where the frame ends if bytes of the payload were lost.
-  const size_t size = std::min<uint64_t>(kept, decoder.BufSize());
+  const size_t size = (px::Mutant(192) ? std::max<uint64_t>(kept, decoder.BufSize())
+                                       : std::min<uint64_t>(kept, decoder.BufSize()));
   PX_ASSIGN_OR(std::string_view payload, decoder.ExtractString(size),
                return ParseState::kNeedsMoreData);
 
@@ -486,29 +619,60 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
   frame->opcode = header.opcode;
   frame->masked = header.masked;
   frame->payload_length = header.payload_length;
-  frame->header_size = header_size;
+  if (!px::Mutant(172)) {
+    frame->header_size = header_size;
+  }
   frame->payload.assign(payload);
-  frame->first = true;
-  frame->last = size == kept;
-  frame->after_gap = direction->gap;
-  frame->incomplete = false;
+  if (!px::Mutant(173)) {
+    frame->first = true;
+  }
+  if (!px::Mutant(174)) {
+    frame->last = size == kept;
+  }
+  if (!px::Mutant(175)) {
+    frame->after_gap = direction->gap;
+  }
+  if (!px::Mutant(176)) {
+    frame->incomplete = false;
+  }
   if (header.masked) {
     websocket::Unmask(header.masking_key, 0, &frame->payload);
   }
 
   // What follows the kept part of the payload is not kept.
   const uint64_t not_kept = header.payload_length - kept;
-  const size_t skipped = frame->last ? std::min<uint64_t>(not_kept, decoder.BufSize()) : 0;
-  buf->remove_prefix(buf->size() - decoder.BufSize() + skipped);
-  direction->keep = kept - size;
-  direction->skip = not_kept - skipped;
-  direction->gap = false;
-  if (direction->keep > 0) {
-    direction->frame = *frame;
-    direction->frame.payload.clear();
-    direction->frame.after_gap = false;
-    direction->masking_key.assign(header.masking_key);
-    direction->payload_pos = size;
+  const size_t skipped = frame->last
+                             ? (px::Mutant(193) ? std::max<uint64_t>(not_kept, decoder.BufSize())
+                                                : std::min<uint64_t>(not_kept, decoder.BufSize()))
+                             : 0;
+  if (!px::Mutant(177)) {
+    buf->remove_prefix(buf->size() - decoder.BufSize() + skipped);
+  }
+  if (!px::Mutant(178)) {
+    direction->keep = kept - size;
+  }
+  if (!px::Mutant(179)) {
+    direction->skip = not_kept - skipped;
+  }
+  if (!px::Mutant(180)) {
+    direction->gap = false;
+  }
+  if ((px::Mutant(121) || (!px::Mutant(120) && (direction->keep > 0)))) {
+    if (!px::Mutant(181)) {
+      direction->frame = *frame;
+    }
+    if (!px::Mutant(182)) {
+      direction->frame.payload.clear();
+    }
+    if (!px::Mutant(183)) {
+      direction->frame.after_gap = false;
+    }
+    if (!px::Mutant(184)) {
+      direction->masking_key.assign(header.masking_key);
+    }
+    if (!px::Mutant(185)) {
+      direction->payload_pos = size;
+    }
   }
   return ParseState::kSuccess;
 }
@@ -520,16 +684,21 @@ size_t FindFrameBoundary<websocket::Frame>(message_type_t type, std::string_view
   // A stream also asks for a boundary if its parser made no progress for a while, which can be
   // because nothing had it parse. No frame is passed for that if it is known where one starts.
   // Nor are bytes searched that the parser searched itself.
-  if (!direction->searching || direction->searched > 0) {
+  if ((px::Mutant(123) || (!px::Mutant(122) && (!direction->searching))) ||
+      (px::Mutant(125) || (!px::Mutant(124) && (direction->searched > 0)))) {
     return std::string_view::npos;
   }
   const bool may_set_rsv1 = websocket::MaySetRsv1(*state);
   size_t more_headers = websocket::MoreHeaders(buf.size());
   for (size_t pos = start_pos; pos < buf.size(); ++pos) {
     size_t start = 0;
-    if (websocket::SearchAt(type, buf.substr(pos), *direction, may_set_rsv1, /*from_event=*/false,
-                            &more_headers, &start) == websocket::Search::kFound) {
-      direction->searching = false;
+    if ((px::Mutant(127) ||
+         (!px::Mutant(126) && (websocket::SearchAt(type, buf.substr(pos), *direction, may_set_rsv1,
+                                                   /*from_event=*/false, &more_headers,
+                                                   &start) == websocket::Search::kFound)))) {
+      if (!px::Mutant(186)) {
+        direction->searching = false;
+      }
       return pos + start;
     }
   }

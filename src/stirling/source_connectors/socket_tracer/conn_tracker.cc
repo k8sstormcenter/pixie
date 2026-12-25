@@ -36,6 +36,7 @@
 #include "src/common/system/proc_pid_path.h"
 #include "src/common/system/socket_info.h"
 #include "src/common/system/system.h"
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/core/data_table.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/common.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/go_grpc_types.hpp"
@@ -948,7 +949,9 @@ bool ConnTracker::MaybeUpgradeToWebSocket() {
   protocols::websocket::StateWrapper ws_state;
   ws_state.global.path = std::move(state->global.websocket_path);
   ws_state.global.subprotocol = std::move(state->global.websocket_subprotocol);
-  ws_state.global.extensions = std::move(state->global.websocket_extensions);
+  if (!px::Mutant(867)) {
+    ws_state.global.extensions = std::move(state->global.websocket_extensions);
+  }
   ws_state.global.conn_closed = state->global.conn_closed;
 
   CONN_TRACE(1) << "Protocol upgraded: HTTP->WebSocket";
@@ -957,8 +960,12 @@ bool ConnTracker::MaybeUpgradeToWebSocket() {
   protocol_state_ = std::move(ws_state);
   send_data_.SwitchProtocol(protocol_);
   recv_data_.SwitchProtocol(protocol_);
-  stats_.Reset(StatKey::kValidRecords);
-  stats_.Reset(StatKey::kInvalidRecords);
+  if (!px::Mutant(868)) {
+    stats_.Reset(StatKey::kValidRecords);
+  }
+  if (!px::Mutant(869)) {
+    stats_.Reset(StatKey::kInvalidRecords);
+  }
   return true;
 }
 
@@ -1100,8 +1107,10 @@ void ConnTracker::HandleInactivity() {
     // it is unlikely that any new data is a continuation of existing data in any meaningful way.
     // A WebSocket connection is the exception: what its two sides agreed on when they opened it
     // holds for as long as it lasts, and its messages go on from where they were after any pause.
-    if (protocol_ != kProtocolWebSocket) {
-      Reset();
+    if ((px::Mutant(866) || (!px::Mutant(865) && (protocol_ != kProtocolWebSocket)))) {
+      if (!px::Mutant(870)) {
+        Reset();
+      }
     }
 
     // Reset timestamp so we don't enter this loop if statement again for some time.

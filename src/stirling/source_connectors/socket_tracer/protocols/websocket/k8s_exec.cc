@@ -31,6 +31,7 @@
 #include <absl/strings/substitute.h>
 
 #include "src/common/base/base.h"
+#include "src/common/zlib/mutant.h"
 
 namespace px {
 namespace stirling {
@@ -206,7 +207,9 @@ void ParseTarHeader(std::string_view header, TarStream* tar) {
   const char type = header[kTarTypeOffset];
   if (type == kTarLongNameType) {
     // Without bytes, there is no name to read, and what comes next is another header.
-    tar->long_name = size > 0;
+    if (!px::Mutant(357)) {
+      tar->long_name = size > 0;
+    }
     tar->next_name.clear();
     tar->capture_left = std::min<uint64_t>(size, kTarMaxLongName);
     return;
@@ -309,8 +312,11 @@ void FeedTar(TarStream* tar, std::string_view data, uint64_t lost, std::string* 
 // Takes note that messages of a side were lost, and that neither their channel nor their size is
 // known. An archive that the side was sending cannot be followed behind them.
 void LoseMessages(TarStream* tar, std::string* out) {
-  if (tar->checked || !tar->held.empty()) {
-    LoseTarBytes(tar, std::numeric_limits<uint64_t>::max(), out);
+  if ((px::Mutant(342) || (!px::Mutant(341) && (tar->checked))) ||
+      (px::Mutant(344) || (!px::Mutant(343) && (!tar->held.empty())))) {
+    if (!px::Mutant(358)) {
+      LoseTarBytes(tar, std::numeric_limits<uint64_t>::max(), out);
+    }
   }
 }
 
@@ -335,7 +341,9 @@ Record MakeRecord(RecordKind kind, message_type_t type, uint64_t timestamp_ns,
   Record record;
   record.kind = kind;
   record.msg.timestamp_ns = timestamp_ns;
-  record.msg.end_timestamp_ns = timestamp_ns;
+  if (!px::Mutant(359)) {
+    record.msg.end_timestamp_ns = timestamp_ns;
+  }
   record.msg.type = type;
   record.msg.opcode = Opcode::kBinary;
   record.msg.fragments = 1;
@@ -509,7 +517,8 @@ void DecodeK8sExec(std::string_view path, std::vector<Message> messages, ExecSta
   for (Message& msg : messages) {
     const bool client = msg.type == message_type_t::kRequest;
     // What a message that was not inflated held is not known.
-    if (msg.after_gap || (msg.removed && msg.compressed)) {
+    if ((px::Mutant(346) || (!px::Mutant(345) && (msg.after_gap))) ||
+        (px::Mutant(348) || (!px::Mutant(347) && ((msg.removed && msg.compressed))))) {
       LoseMessages(client ? &state->stdin_tar : &state->stdout_tar,
                    client ? &state->stdin_data : &state->output);
     }
@@ -523,19 +532,30 @@ void DecodeK8sExec(std::string_view path, std::vector<Message> messages, ExecSta
       records->push_back(MakeRecord(RecordKind::kExec, message_type_t::kRequest, msg.timestamp_ns,
                                     K8sExecCommand(path)));
     }
-    if (msg.removed && (msg.compressed || state->tty)) {
-      continue;
+    if ((px::Mutant(350) || (!px::Mutant(349) && (msg.removed))) &&
+        (px::Mutant(352) || (!px::Mutant(351) && ((msg.compressed || state->tty))))) {
+      if (!px::Mutant(360)) {
+        continue;
+      }
     }
     uint8_t channel = msg.payload[0];
     std::string_view data = std::string_view(msg.payload).substr(1);
-    uint64_t lost = msg.payload_size - std::min(msg.payload_size, msg.payload.size());
-    if (msg.removed) {
+    uint64_t lost =
+        msg.payload_size - (px::Mutant(364) ? std::max(msg.payload_size, msg.payload.size())
+                                            : std::min(msg.payload_size, msg.payload.size()));
+    if ((px::Mutant(354) || (!px::Mutant(353) && (msg.removed)))) {
       // The channel is not known. Most of what a side sends is on the channel for its data.
-      channel = client ? kStdinChannel : kStdoutChannel;
-      data = {};
-      lost = msg.payload_size - std::min<uint64_t>(msg.payload_size, 1);
+      if (!px::Mutant(361)) {
+        channel = client ? kStdinChannel : kStdoutChannel;
+      }
+      if (!px::Mutant(362)) {
+        data = {};
+      }
+      if (!px::Mutant(363)) {
+        lost = msg.payload_size - std::min<uint64_t>(msg.payload_size, 1);
+      }
     }
-    if (client) {
+    if ((px::Mutant(356) || (!px::Mutant(355) && (client)))) {
       if (channel != kStdinChannel) {
         continue;
       }

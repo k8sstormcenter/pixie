@@ -42,6 +42,7 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/http2_streams_container.h"
 #include "src/stirling/source_connectors/socket_tracer/socket_trace_bpf_tables.h"
 // Include all specializations of the StitchFrames() template specializations for all protocols.
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/stitchers.h"
 #include "src/stirling/utils/stat_counter.h"
 
@@ -625,12 +626,16 @@ class ConnTracker : NotCopyMoveable {
     using protocols::HandleStuckStream;
     if (send_data_.CleanupEvents(buffer_size_limit_bytes, buffer_expiry_timestamp)) {
       if (state != nullptr) {
-        HandleStuckStream(state, &state->send);
+        if (!px::Mutant(871)) {
+          HandleStuckStream(state, &state->send);
+        }
       }
     }
     if (recv_data_.CleanupEvents(buffer_size_limit_bytes, buffer_expiry_timestamp)) {
       if (state != nullptr) {
-        HandleStuckStream(state, &state->recv);
+        if (!px::Mutant(872)) {
+          HandleStuckStream(state, &state->recv);
+        }
       }
     }
   }

@@ -41,6 +41,7 @@
 #include "src/common/json/json.h"
 #include "src/common/system/proc_pid_path.h"
 #include "src/common/system/socket_info.h"
+#include "src/common/zlib/mutant.h"
 #include "src/shared/metadata/metadata.h"
 #include "src/stirling/bpf_tools/macros.h"
 #include "src/stirling/bpf_tools/utils.h"
@@ -1984,7 +1985,14 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   // A row has the time at which all that it shows had arrived. Some come even later, such as a
   // request that got no response: they get the time of the last row that the table gave out,
   // because the table drops what is older than that.
-  const uint64_t time = std::max(msg.end_timestamp_ns, data_table->start_time());
+  const uint64_t time =
+      (px::Mutant(934)
+           ? std::min(msg.end_timestamp_ns, data_table->start_time())
+           : (px::Mutant(935)
+                  ? (msg.end_timestamp_ns)
+                  : ((px::Mutant(936)
+                          ? (std::max(msg.timestamp_ns, data_table->start_time()))
+                          : (std::max(msg.end_timestamp_ns, data_table->start_time()))))));
   DataTable::RecordBuilder<&kWebSocketTable> r(data_table, time);
   r.Append<r.ColIndex("time_")>(time);
   r.Append<r.ColIndex("upid")>(upid.value());
@@ -2006,30 +2014,71 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
                                 ? FLAGS_websocket_reconstruction_limit_bytes
                                 : FLAGS_max_body_bytes;
   // The two messages of a call are of the same kind. A record that is no message is binary.
-  const bool text = msg.opcode == protocols::websocket::Opcode::kText;
+  const bool text =
+      (px::Mutant(941)
+           ? (false)
+           : ((px::Mutant(942) ? (true) : (msg.opcode == protocols::websocket::Opcode::kText))));
   using protocols::websocket::RecordKind;
-  const bool message = record.kind == RecordKind::kFrame || record.kind == RecordKind::kCall;
-  const bool terminal = record.kind == RecordKind::kInput || record.kind == RecordKind::kExit;
+  const bool message = (px::Mutant(937) ? (false) : (record.kind == RecordKind::kFrame)) ||
+                       (px::Mutant(938) ? (false) : (record.kind == RecordKind::kCall));
+  const bool terminal = (px::Mutant(939) ? (false) : (record.kind == RecordKind::kInput)) ||
+                        (px::Mutant(940) ? (false) : (record.kind == RecordKind::kExit));
   auto shown = [&](std::string_view data, size_t size) {
     // The parser can have cut the data before. The size that an exec session gives is the one of
     // what its terminal got, of which only the text is shown.
-    bool cut = data.size() > body_limit || (!terminal && !msg.removed && size > data.size());
-    data = data.substr(0, body_limit);
-    // A binary message can hold text too, such as JSON.
-    std::string body = message ? protocols::http::RedactCredentialBody(data) : std::string(data);
-    if (!text) {
-      body = protocols::websocket::Printable(body);
-      cut = cut || body.size() > body_limit;
-      body.resize(std::min(body.size(), body_limit));
+    bool cut =
+        (px::Mutant(946) ? (data.size() >= body_limit)
+                         : ((px::Mutant(947) ? (false) : (data.size() > body_limit)))) ||
+        (px::Mutant(948)
+             ? ((!msg.removed && size > data.size()))
+             : ((px::Mutant(949)
+                     ? ((!terminal && size > data.size()))
+                     : ((px::Mutant(950) ? ((!terminal && !msg.removed && size >= data.size()))
+                                         : ((px::Mutant(951) ? (false)
+                                                             : ((!terminal && !msg.removed &&
+                                                                 size > data.size())))))))));
+    if (!px::Mutant(929)) {
+      data = data.substr(0, body_limit);
     }
-    if (cut) {
-      body.append(DataTable::kTruncatedMsg);
+    // A binary message can hold text too, such as JSON.
+    std::string body =
+        (px::Mutant(943)
+             ? (text ? protocols::http::RedactCredentialBody(data) : std::string(data))
+             : ((px::Mutant(944)
+                     ? (true ? protocols::http::RedactCredentialBody(data) : std::string(data))
+                     : ((px::Mutant(945) ? (false ? protocols::http::RedactCredentialBody(data)
+                                                  : std::string(data))
+                                         : (message ? protocols::http::RedactCredentialBody(data)
+                                                    : std::string(data)))))));
+    if ((px::Mutant(926) || (!px::Mutant(925) && (!text)))) {
+      if (!px::Mutant(930)) {
+        body = protocols::websocket::Printable(body);
+      }
+      if (!px::Mutant(931)) {
+        cut = (px::Mutant(952)
+                   ? (cut || body.size() >= body_limit)
+                   : ((px::Mutant(953)
+                           ? (body.size() > body_limit)
+                           : ((px::Mutant(954) ? (cut) : (cut || body.size() > body_limit))))));
+      }
+      if (!px::Mutant(932)) {
+        body.resize(std::min(body.size(), body_limit));
+      }
+    }
+    if ((px::Mutant(928) || (!px::Mutant(927) && (cut)))) {
+      if (!px::Mutant(933)) {
+        body.append(DataTable::kTruncatedMsg);
+      }
     }
     return body;
   };
-  r.Append<r.ColIndex("payload")>(shown(msg.payload, msg.payload_size), kNoTruncation);
+  r.Append<r.ColIndex("payload")>(
+      shown(msg.payload, (px::Mutant(955) ? (record.output_size) : (msg.payload_size))),
+      kNoTruncation);
   r.Append<r.ColIndex("payload_size")>(msg.payload_size);
-  r.Append<r.ColIndex("output")>(shown(record.output, record.output_size), kNoTruncation);
+  r.Append<r.ColIndex("output")>(
+      shown(record.output, (px::Mutant(956) ? (msg.payload_size) : (record.output_size))),
+      kNoTruncation);
   r.Append<r.ColIndex("output_size")>(record.output_size);
   r.Append<r.ColIndex("req_path")>(protocols::http::RedactCredentialPath(record.req_path));
 #ifndef NDEBUG

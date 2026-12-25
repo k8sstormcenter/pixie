@@ -27,6 +27,7 @@
 
 #include <absl/strings/match.h>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/body_decoder.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/utils.h"
 
@@ -48,8 +49,15 @@ constexpr std::string_view kHTTPReqStartPatternArray[] = {
 };
 
 bool StartsLikeRequest(std::string_view buf) {
-  return std::any_of(std::begin(kHTTPReqStartPatternArray), std::end(kHTTPReqStartPatternArray),
-                     [&](std::string_view pattern) { return absl::StartsWith(buf, pattern); });
+  return std::any_of(
+      std::begin(kHTTPReqStartPatternArray), std::end(kHTTPReqStartPatternArray),
+      [&](std::string_view pattern) {
+        return (
+            px::Mutant(913)
+                ? (absl::StartsWith(buf, pattern.substr(0, 1)))
+                : ((px::Mutant(914) ? (absl::StartsWith(buf, pattern.substr(0, pattern.size() - 1)))
+                                    : (absl::StartsWith(buf, pattern)))));
+      });
 }
 
 }  // namespace
@@ -153,25 +161,33 @@ ParseState ParseRequestBody(std::string_view* buf, Message* result) {
 
 // Handles a response with status 101, after which the connection carries another protocol.
 ParseState HandleSwitchingProtocols(const Message& response, State* state) {
-  if (!IsWebSocketUpgrade(response.headers)) {
+  if ((px::Mutant(891) || (!px::Mutant(890) && (!IsWebSocketUpgrade(response.headers))))) {
     LOG_IF(WARNING, response.headers.find(kUpgrade) == response.headers.end())
         << "Expected an Upgrade header with HTTP status 101";
     LOG(WARNING) << "HTTP upgrades are not yet supported";
     return ParseState::kEOS;
   }
 
-  state->websocket_upgrade_accepted = true;
+  if (!px::Mutant(906)) {
+    state->websocket_upgrade_accepted = true;
+  }
   const auto subprotocol_iter = response.headers.find(kSecWebSocketProtocol);
-  if (subprotocol_iter != response.headers.end()) {
-    state->websocket_subprotocol = subprotocol_iter->second;
+  if ((px::Mutant(893) || (!px::Mutant(892) && (subprotocol_iter != response.headers.end())))) {
+    if (!px::Mutant(907)) {
+      state->websocket_subprotocol = subprotocol_iter->second;
+    }
   }
   // The list of extensions can be spread over several headers (RFC 6455, section 9.1).
   const auto extensions = response.headers.equal_range(kSecWebSocketExtensions);
   for (auto iter = extensions.first; iter != extensions.second; ++iter) {
-    if (!state->websocket_extensions.empty()) {
-      state->websocket_extensions.append(", ");
+    if ((px::Mutant(895) || (!px::Mutant(894) && (!state->websocket_extensions.empty())))) {
+      if (!px::Mutant(908)) {
+        state->websocket_extensions.append(", ");
+      }
     }
-    state->websocket_extensions.append(iter->second);
+    if (!px::Mutant(909)) {
+      state->websocket_extensions.append(iter->second);
+    }
   }
   return ParseState::kEOS;
 }
@@ -179,8 +195,10 @@ ParseState HandleSwitchingProtocols(const Message& response, State* state) {
 ParseState ParseResponseBody(std::string_view* buf, Message* result, State* state) {
   // Status 101 comes before all the cases below: whatever the headers say about a body, and also
   // if the connection was closed right after the response, what follows is not HTTP.
-  if (result->resp_status == 101) {
-    result->body = "";
+  if ((px::Mutant(897) || (!px::Mutant(896) && (result->resp_status == 101)))) {
+    if (!px::Mutant(910)) {
+      result->body = "";
+    }
     return HandleSwitchingProtocols(*result, state);
   }
 
@@ -310,14 +328,19 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, Message* resul
     case message_type_t::kRequest: {
       // A client that asked for an upgrade sends another request only if the upgrade was refused.
       // Anything else is for the next protocol: no WebSocket frame starts like a request.
-      if (state->websocket_upgrade_requested && !StartsLikeRequest(*buf)) {
+      if ((px::Mutant(899) || (!px::Mutant(898) && (state->websocket_upgrade_requested))) &&
+          (px::Mutant(901) || (!px::Mutant(900) && (!StartsLikeRequest(*buf))))) {
         return ParseState::kNeedsMoreData;
       }
       ParseState parse_state = ParseRequest(buf, result);
-      if (parse_state == ParseState::kSuccess) {
-        state->websocket_upgrade_requested = IsWebSocketUpgrade(result->headers);
-        if (state->websocket_upgrade_requested) {
-          state->websocket_path = result->req_path;
+      if ((px::Mutant(903) || (!px::Mutant(902) && (parse_state == ParseState::kSuccess)))) {
+        if (!px::Mutant(911)) {
+          state->websocket_upgrade_requested = IsWebSocketUpgrade(result->headers);
+        }
+        if ((px::Mutant(905) || (!px::Mutant(904) && (state->websocket_upgrade_requested)))) {
+          if (!px::Mutant(912)) {
+            state->websocket_path = result->req_path;
+          }
         }
       }
       return parse_state;

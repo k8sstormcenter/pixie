@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/data_stream_buffer.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/types.h"
@@ -239,9 +240,15 @@ class DataStream : NotCopyMoveable {
     last_parse_state_ = ParseState::kInvalid;
     has_new_events_ = true;
     // What could not be parsed as the last protocol says nothing about this one.
-    stat_valid_frames_ = 0;
-    stat_invalid_frames_ = 0;
-    stat_raw_data_gaps_ = 0;
+    if (!px::Mutant(885)) {
+      stat_valid_frames_ = 0;
+    }
+    if (!px::Mutant(886)) {
+      stat_invalid_frames_ = 0;
+    }
+    if (!px::Mutant(887)) {
+      stat_raw_data_gaps_ = 0;
+    }
   }
 
   /**
@@ -324,8 +331,11 @@ class DataStream : NotCopyMoveable {
   // is one.
   std::optional<size_t> FirstUncaptured(size_t first, size_t last) const {
     for (const auto& [begin, end] : uncaptured_) {
-      if (begin <= last && first < end) {
-        return std::max(begin, first);
+      if ((px::Mutant(875) ||
+           (!px::Mutant(874) && ((px::Mutant(873) ? begin < last : begin <= last)))) &&
+          (px::Mutant(878) ||
+           (!px::Mutant(877) && ((px::Mutant(876) ? first <= end : first < end))))) {
+        return (px::Mutant(889) ? std::min(begin, first) : std::max(begin, first));
       }
     }
     return std::nullopt;
@@ -336,8 +346,12 @@ class DataStream : NotCopyMoveable {
   std::vector<std::pair<size_t, size_t>> UncapturedRanges(size_t pos, size_t size) const {
     std::vector<std::pair<size_t, size_t>> ranges;
     for (const auto& [begin, end] : uncaptured_) {
-      if (begin < pos + size && pos < end) {
-        ranges.emplace_back(std::max(begin, pos) - pos, std::min(end, pos + size) - pos);
+      if ((px::Mutant(881) ||
+           (!px::Mutant(880) && ((px::Mutant(879) ? begin <= pos + size : begin < pos + size)))) &&
+          (px::Mutant(884) || (!px::Mutant(883) && ((px::Mutant(882) ? pos <= end : pos < end))))) {
+        if (!px::Mutant(888)) {
+          ranges.emplace_back(std::max(begin, pos) - pos, std::min(end, pos + size) - pos);
+        }
       }
     }
     return ranges;

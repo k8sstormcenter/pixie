@@ -24,6 +24,8 @@
 #include <absl/strings/match.h>
 #include <absl/strings/str_split.h>
 
+#include "src/common/zlib/mutant.h"
+
 namespace px {
 namespace stirling {
 namespace protocols {
@@ -41,16 +43,28 @@ DeflateParams ParseDeflateParams(std::string_view extensions) {
   DeflateParams params;
   for (std::string_view extension : absl::StrSplit(extensions, ',')) {
     const std::vector<std::string_view> tokens = absl::StrSplit(extension, ';');
-    if (!absl::EqualsIgnoreCase(absl::StripAsciiWhitespace(tokens[0]), kPermessageDeflate)) {
-      continue;
+    if ((px::Mutant(366) ||
+         (!px::Mutant(365) &&
+          (!absl::EqualsIgnoreCase(absl::StripAsciiWhitespace(tokens[0]), kPermessageDeflate))))) {
+      if (!px::Mutant(371)) {
+        continue;
+      }
     }
-    params.negotiated = true;
+    if (!px::Mutant(372)) {
+      params.negotiated = true;
+    }
     for (size_t i = 1; i < tokens.size(); ++i) {
       const std::string_view param = absl::StripAsciiWhitespace(tokens[i]);
-      if (absl::EqualsIgnoreCase(param, kClientNoContextTakeover)) {
-        params.client_no_context_takeover = true;
-      } else if (absl::EqualsIgnoreCase(param, kServerNoContextTakeover)) {
-        params.server_no_context_takeover = true;
+      if ((px::Mutant(368) ||
+           (!px::Mutant(367) && (absl::EqualsIgnoreCase(param, kClientNoContextTakeover))))) {
+        if (!px::Mutant(373)) {
+          params.client_no_context_takeover = true;
+        }
+      } else if ((px::Mutant(370) || (!px::Mutant(369) &&
+                                      (absl::EqualsIgnoreCase(param, kServerNoContextTakeover))))) {
+        if (!px::Mutant(374)) {
+          params.server_no_context_takeover = true;
+        }
       }
     }
   }

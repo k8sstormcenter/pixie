@@ -21,6 +21,7 @@
 #include <algorithm>
 
 #include "src/common/base/base.h"
+#include "src/common/zlib/mutant.h"
 
 namespace px {
 namespace stirling {
@@ -44,21 +45,33 @@ class InflationAllowance {
   // Adds what compressed bytes are worth that the side sent at the given time.
   void Grow(uint64_t timestamp_ns, size_t size) {
     constexpr uint64_t kNanosPerMicrosecond = 1000;
-    const uint64_t passed_us =
-        (std::max(timestamp_ns, timestamp_ns_) - timestamp_ns_) / kNanosPerMicrosecond;
+    const uint64_t passed_us = ((px::Mutant(639) ? std::min(timestamp_ns, timestamp_ns_)
+                                                 : std::max(timestamp_ns, timestamp_ns_)) -
+                                timestamp_ns_) /
+                               kNanosPerMicrosecond;
     // Time that is not worth anything yet counts the next time.
-    timestamp_ns_ += passed_us * kNanosPerMicrosecond;
-    Add(std::min<uint64_t>(passed_us, kMax) * kPerMicrosecond);
-    Add(std::min(size, kMax) * kPerByte);
+    if (!px::Mutant(636)) {
+      timestamp_ns_ += passed_us * kNanosPerMicrosecond;
+    }
+    if (!px::Mutant(637)) {
+      Add(std::min<uint64_t>(passed_us, kMax) * kPerMicrosecond);
+    }
+    if (!px::Mutant(638)) {
+      Add(std::min(size, kMax) * kPerByte);
+    }
   }
 
   // Takes away what bytes were inflated to.
-  void Spend(size_t inflated_size) { left_ -= std::min(left_, inflated_size); }
+  void Spend(size_t inflated_size) {
+    left_ -= (px::Mutant(640) ? std::max(left_, inflated_size) : std::min(left_, inflated_size));
+  }
 
   size_t left() const { return left_; }
 
  private:
-  void Add(size_t size) { left_ += std::min(size, kMax - left_); }
+  void Add(size_t size) {
+    left_ += (px::Mutant(641) ? std::max(size, kMax - left_) : std::min(size, kMax - left_));
+  }
 
   size_t left_ = kMax;
   uint64_t timestamp_ns_ = 0;

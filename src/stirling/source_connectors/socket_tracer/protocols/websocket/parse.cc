@@ -92,9 +92,7 @@ struct Header {
 
 // Whether a frame of the connection may set RSV1: the bit has no meaning unless an extension
 // gives it one (RFC 6455, section 5.2).
-bool MaySetRsv1(const StateWrapper* state) {
-  return state == nullptr || !state->global.extensions.empty();
-}
+bool MaySetRsv1(const StateWrapper& state) { return !state.global.extensions.empty(); }
 
 ParseState ParseHeader(BinaryDecoder* decoder, bool may_set_rsv1, Header* header) {
   PX_ASSIGN_OR(uint8_t b0, decoder->ExtractBEInt<uint8_t>(), return ParseState::kNeedsMoreData);
@@ -142,9 +140,6 @@ ParseState ParseHeader(BinaryDecoder* decoder, bool may_set_rsv1, Header* header
 }
 
 DirectionState* Direction(message_type_t type, StateWrapper* state) {
-  if (state == nullptr) {
-    return nullptr;
-  }
   return type == message_type_t::kRequest ? &state->send : &state->recv;
 }
 
@@ -160,9 +155,6 @@ void Unmask(std::string_view masking_key, uint64_t payload_pos, std::string* pay
 // that it parses. This is how many bytes there are from the first of the given bytes to the end
 // of the first such zeros that begin among the first `size` of them, or zero if there are none.
 size_t ThroughUncaptured(const DirectionState& direction, std::string_view buf, size_t size) {
-  if (direction.parse_size < buf.size()) {
-    return 0;
-  }
   const size_t offset = direction.parse_size - buf.size();
   for (const auto& [begin, end] : direction.uncaptured) {
     if (begin < offset + size && offset < end) {
@@ -228,12 +220,9 @@ enum class Search {
 };
 
 // Whether the first of the bytes is the first one of some that were not captured.
-bool StartsUncaptured(const DirectionState* direction, std::string_view buf) {
-  if (direction == nullptr || direction->parse_size < buf.size()) {
-    return false;
-  }
-  const size_t offset = direction->parse_size - buf.size();
-  return std::any_of(direction->uncaptured.begin(), direction->uncaptured.end(),
+bool StartsUncaptured(const DirectionState& direction, std::string_view buf) {
+  const size_t offset = direction.parse_size - buf.size();
+  return std::any_of(direction.uncaptured.begin(), direction.uncaptured.end(),
                      [offset](const auto& range) { return range.first == offset; });
 }
 
@@ -247,7 +236,7 @@ bool StartsUncaptured(const DirectionState* direction, std::string_view buf) {
 //
 // Takes the headers that it looks at, but for the first ones, from `more_headers`, and gives up
 // if none are left.
-Search SearchAt(message_type_t type, std::string_view buf, const DirectionState* direction,
+Search SearchAt(message_type_t type, std::string_view buf, const DirectionState& direction,
                 bool may_set_rsv1, bool from_event, size_t* more_headers, size_t* start) {
   *start = 0;
   int count = 0;
@@ -287,7 +276,7 @@ Search SearchAt(message_type_t type, std::string_view buf, const DirectionState*
       return Search::kUndecided;
     }
     const size_t header_size = buf.size() - decoder.BufSize();
-    if (direction != nullptr && ThroughUncaptured(*direction, buf, header_size) > 0) {
+    if (ThroughUncaptured(direction, buf, header_size) > 0) {
       return Search::kNotFound;
     }
     if (header.masked != (type == message_type_t::kRequest) ||
@@ -341,7 +330,7 @@ ParseState SearchFrame(message_type_t type, std::string_view* buf, DirectionStat
     const size_t pos = i < open_places ? places[i] : first_new + i - open_places;
     const bool from_event = pos == 0 && direction->search_from_event;
     size_t start = 0;
-    const Search search = SearchAt(type, buf->substr(pos), direction, may_set_rsv1, from_event,
+    const Search search = SearchAt(type, buf->substr(pos), *direction, may_set_rsv1, from_event,
                                    &more_headers, &start);
     if (search == Search::kFound) {
       EndSearch(direction);
@@ -409,9 +398,6 @@ void HandleUncapturedBytes(Frame* frame, size_t offset) {
 
 void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size) {
   DirectionState* direction = Direction(type, state);
-  if (direction == nullptr) {
-    return;
-  }
   // Where a frame ends is known once its header was parsed. Lost bytes that are all its own
   // leave the parser where it is in the frame; other lost bytes held headers.
   if (size == 0 || size > direction->keep + direction->skip) {
@@ -436,10 +422,8 @@ void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size) {
 void HandleUncapturedRanges(message_type_t type, StateWrapper* state, size_t size,
                             const std::vector<std::pair<size_t, size_t>>& ranges) {
   DirectionState* direction = Direction(type, state);
-  if (direction != nullptr) {
-    direction->parse_size = size;
-    direction->uncaptured = ranges;
-  }
+  direction->parse_size = size;
+  direction->uncaptured = ranges;
 }
 
 }  // namespace websocket
@@ -448,24 +432,21 @@ template <>
 ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Frame* frame,
                       websocket::StateWrapper* state) {
   websocket::DirectionState* direction = websocket::Direction(type, state);
-  if (direction != nullptr && (direction->keep > 0 || direction->skip > 0)) {
+  if (direction->keep > 0 || direction->skip > 0) {
     return websocket::ParseFrameRest(buf, frame, direction);
   }
 
   // No frame is found among bytes that were not captured: they are passed over, and the frames
   // that were among them are lost.
   constexpr size_t kFirstByte = 1;
-  if (direction != nullptr) {
-    const size_t lost = websocket::ThroughUncaptured(*direction, *buf, kFirstByte);
-    if (lost > 0) {
-      buf->remove_prefix(lost);
-      websocket::LoseFrame(direction, /*search_from_event=*/true);
-      return ParseState::kIgnored;
-    }
+  if (const size_t lost = websocket::ThroughUncaptured(*direction, *buf, kFirstByte); lost > 0) {
+    buf->remove_prefix(lost);
+    websocket::LoseFrame(direction, /*search_from_event=*/true);
+    return ParseState::kIgnored;
   }
 
-  const bool may_set_rsv1 = websocket::MaySetRsv1(state);
-  if (direction != nullptr && direction->searching) {
+  const bool may_set_rsv1 = websocket::MaySetRsv1(*state);
+  if (direction->searching) {
     const ParseState s = websocket::SearchFrame(type, buf, direction, may_set_rsv1);
     if (s != ParseState::kSuccess) {
       return s;
@@ -476,42 +457,33 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
   websocket::Header header;
   const ParseState s = websocket::ParseHeader(&decoder, may_set_rsv1, &header);
   if (s != ParseState::kSuccess) {
-    if (s == ParseState::kInvalid && direction != nullptr) {
+    if (s == ParseState::kInvalid) {
       websocket::LoseFrame(direction, /*search_from_event=*/false);
     }
     return s;
   }
   // Neither does a header say anything about its frame if not all of it was captured.
-  if (direction != nullptr) {
-    const size_t header_size = buf->size() - decoder.BufSize();
-    const size_t lost = websocket::ThroughUncaptured(*direction, *buf, header_size);
-    if (lost > 0) {
-      buf->remove_prefix(lost);
-      websocket::LoseFrame(direction, /*search_from_event=*/true);
-      return ParseState::kIgnored;
-    }
+  const size_t header_size = buf->size() - decoder.BufSize();
+  if (const size_t lost = websocket::ThroughUncaptured(*direction, *buf, header_size); lost > 0) {
+    buf->remove_prefix(lost);
+    websocket::LoseFrame(direction, /*search_from_event=*/true);
+    return ParseState::kIgnored;
   }
 
+  const bool control = websocket::IsControl(header.opcode);
+  if (!control && header.opcode != websocket::Opcode::kContinuation) {
+    direction->compressed = header.rsv & (websocket::kRsv1Bit >> websocket::kRsvShift);
+  }
+  // A compressed message is inflated in full, or else the messages after it cannot be inflated.
+  const bool inflated = !control && direction->compressed &&
+                        websocket::InflationOf(type, *state) != websocket::Inflation::kNone;
   uint64_t kept = header.payload_length;
-  if (direction != nullptr) {
-    const bool control = websocket::IsControl(header.opcode);
-    if (!control && header.opcode != websocket::Opcode::kContinuation) {
-      direction->compressed = header.rsv & (websocket::kRsv1Bit >> websocket::kRsvShift);
-    }
-    // A compressed message is inflated in full, or else the messages after it cannot be inflated.
-    const bool inflated = !control && direction->compressed &&
-                          websocket::InflationOf(type, *state) != websocket::Inflation::kNone;
-    if (!inflated) {
-      kept = std::min<uint64_t>(kept, websocket::PayloadLimitBytes(state));
-    }
+  if (!inflated) {
+    kept = std::min<uint64_t>(kept, websocket::PayloadLimitBytes(state));
   }
   // The payload of a frame is parsed as it arrives. A parser that waited for it would make no
   // progress for as long as the sender takes, which a stream takes for being stuck, and it would
-  // not know where the frame ends if bytes of the payload were lost. Without a state there is
-  // nowhere to keep the place in the frame.
-  if (direction == nullptr && decoder.BufSize() < kept) {
-    return ParseState::kNeedsMoreData;
-  }
+  // not know where the frame ends if bytes of the payload were lost.
   const size_t size = std::min<uint64_t>(kept, decoder.BufSize());
   PX_ASSIGN_OR(std::string_view payload, decoder.ExtractString(size),
                return ParseState::kNeedsMoreData);
@@ -521,11 +493,11 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
   frame->opcode = header.opcode;
   frame->masked = header.masked;
   frame->payload_length = header.payload_length;
-  frame->header_size = buf->size() - decoder.BufSize() - size;
+  frame->header_size = header_size;
   frame->payload.assign(payload);
   frame->first = true;
   frame->last = size == kept;
-  frame->after_gap = direction != nullptr && direction->gap;
+  frame->after_gap = direction->gap;
   frame->incomplete = false;
   if (header.masked) {
     websocket::Unmask(header.masking_key, 0, &frame->payload);
@@ -535,17 +507,15 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
   const uint64_t not_kept = header.payload_length - kept;
   const size_t skipped = frame->last ? std::min<uint64_t>(not_kept, decoder.BufSize()) : 0;
   buf->remove_prefix(buf->size() - decoder.BufSize() + skipped);
-  if (direction != nullptr) {
-    direction->keep = kept - size;
-    direction->skip = not_kept - skipped;
-    direction->gap = false;
-    if (direction->keep > 0) {
-      direction->frame = *frame;
-      direction->frame.payload.clear();
-      direction->frame.after_gap = false;
-      direction->masking_key.assign(header.masking_key);
-      direction->payload_pos = size;
-    }
+  direction->keep = kept - size;
+  direction->skip = not_kept - skipped;
+  direction->gap = false;
+  if (direction->keep > 0) {
+    direction->frame = *frame;
+    direction->frame.payload.clear();
+    direction->frame.after_gap = false;
+    direction->masking_key.assign(header.masking_key);
+    direction->payload_pos = size;
   }
   return ParseState::kSuccess;
 }
@@ -557,18 +527,16 @@ size_t FindFrameBoundary<websocket::Frame>(message_type_t type, std::string_view
   // A stream also asks for a boundary if its parser made no progress for a while, which can be
   // because nothing had it parse. No frame is passed for that if it is known where one starts.
   // Nor are bytes searched that the parser searched itself.
-  if (direction != nullptr && (!direction->searching || direction->searched > 0)) {
+  if (!direction->searching || direction->searched > 0) {
     return std::string_view::npos;
   }
-  const bool may_set_rsv1 = websocket::MaySetRsv1(state);
+  const bool may_set_rsv1 = websocket::MaySetRsv1(*state);
   size_t more_headers = websocket::MoreHeaders(buf.size());
   for (size_t pos = start_pos; pos < buf.size(); ++pos) {
     size_t start = 0;
-    if (websocket::SearchAt(type, buf.substr(pos), direction, may_set_rsv1, /*from_event=*/false,
+    if (websocket::SearchAt(type, buf.substr(pos), *direction, may_set_rsv1, /*from_event=*/false,
                             &more_headers, &start) == websocket::Search::kFound) {
-      if (direction != nullptr) {
-        websocket::EndSearch(direction);
-      }
+      websocket::EndSearch(direction);
       return pos + start;
     }
   }

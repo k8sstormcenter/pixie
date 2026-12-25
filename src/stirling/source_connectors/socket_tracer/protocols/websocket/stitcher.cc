@@ -83,7 +83,6 @@ bool InflatePiece(std::string_view piece, uint64_t timestamp_ns, size_t payload_
 void StopInflating(DirectionState* direction) {
   PartialMessage& partial = direction->partial.value();
   partial.inflating = false;
-  partial.msg.payload.clear();
   direction->deflate_stream_broken = true;
 }
 
@@ -94,7 +93,6 @@ void MarkIncomplete(DirectionState* direction) {
     StopInflating(direction);
   }
   partial.incomplete = true;
-  partial.msg.payload.clear();
 }
 
 // Starts the message whose first frame is the given one.
@@ -121,24 +119,23 @@ void StartFrame(const Frame& frame, DirectionState* direction) {
 
 // Adds payload of the last frame of the message that a direction is in the middle of.
 void AddPayload(Frame* frame, size_t payload_limit, DirectionState* direction) {
-  std::string* payload = &frame->payload;
   PartialMessage& partial = direction->partial.value();
   Message& msg = partial.msg;
   msg.end_timestamp_ns = frame->timestamp_ns;
-  partial.frame_size += payload->size();
+  partial.frame_size += frame->payload.size();
   if (partial.incomplete) {
     return;
   }
   if (partial.inflating) {
-    if (!InflatePiece(*payload, frame->timestamp_ns, payload_limit, direction)) {
+    if (!InflatePiece(frame->payload, frame->timestamp_ns, payload_limit, direction)) {
       StopInflating(direction);
     }
   } else if (!msg.compressed) {
-    if (msg.payload.empty() && payload->size() <= payload_limit) {
-      msg.payload = std::move(*payload);
+    // The parser keeps no more of a frame than the limit.
+    if (msg.payload.empty()) {
+      msg.payload = std::move(frame->payload);
     } else {
-      const size_t room = payload_limit - std::min(payload_limit, msg.payload.size());
-      msg.payload.append(*payload, 0, room);
+      msg.payload.append(frame->payload, 0, payload_limit - msg.payload.size());
     }
   }
 }
@@ -261,7 +258,6 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
     } else {
       if (direction->partial.has_value()) {
         ++error_count;
-        direction->partial.reset();
         direction->deflate_stream_broken = true;
         direction->gap_before_message = true;
       }
@@ -308,10 +304,6 @@ template <>
 RecordsWithErrorCount<websocket::Record> StitchFrames(std::deque<websocket::Frame>* req_frames,
                                                       std::deque<websocket::Frame>* resp_frames,
                                                       websocket::StateWrapper* state) {
-  websocket::StateWrapper empty_state;
-  if (state == nullptr) {
-    state = &empty_state;
-  }
   websocket::State* global = &state->global;
 
   RecordsWithErrorCount<websocket::Record> result;

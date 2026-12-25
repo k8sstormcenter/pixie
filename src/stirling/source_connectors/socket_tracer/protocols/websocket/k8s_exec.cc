@@ -541,7 +541,7 @@ void DecodeK8sExec(std::string_view path, std::vector<Message> messages, ExecSta
       }
       if (state->tty) {
         HandleStdin(msg.timestamp_ns, data, state, records);
-      } else if (data.size() + lost > 0) {
+      } else {
         if (state->stdin_size == 0) {
           state->stdin_timestamp_ns = msg.timestamp_ns;
         }

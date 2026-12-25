@@ -243,6 +243,7 @@ struct DirectionState {
   std::vector<size_t> undecided;
   // How many bytes the parser was last given, and where they have zeros in the place of bytes
   // that were not captured: the offsets from the first of the bytes at which these begin and end.
+  // What is left of the bytes ends where they did, which tells the offset that the parser is at.
   size_t parse_size = 0;
   std::vector<std::pair<size_t, size_t>> uncaptured;
   // Whether the message that the last data frame is a part of is compressed.

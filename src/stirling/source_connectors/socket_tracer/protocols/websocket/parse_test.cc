@@ -297,22 +297,6 @@ TEST_F(WebSocketParseTest, PayloadThatIsNotKeptIsPassedAsItArrives) {
   EXPECT_EQ(frame_.opcode, Opcode::kPong);
 }
 
-TEST_F(WebSocketParseTest, WithoutAStateAFrameWaitsForItsPayload) {
-  const std::string data = Bytes(kMaskedText);
-  Frame frame;
-
-  std::string_view head(data.data(), data.size() - 1);
-  EXPECT_EQ((ParseFrame<Frame, StateWrapper>(message_type_t::kRequest, &head, &frame, nullptr)),
-            ParseState::kNeedsMoreData);
-  EXPECT_EQ(head.size(), data.size() - 1);
-
-  std::string_view whole = data;
-  ASSERT_EQ((ParseFrame<Frame, StateWrapper>(message_type_t::kRequest, &whole, &frame, nullptr)),
-            ParseState::kSuccess);
-  EXPECT_EQ(frame.payload, "Hello");
-  EXPECT_TRUE(frame.last);
-}
-
 TEST_F(WebSocketParseTest, InvalidFrames) {
   std::string_view reserved = CreateCharArrayView<char>(kReservedOpcode);
   EXPECT_EQ(Parse(&reserved), ParseState::kInvalid);

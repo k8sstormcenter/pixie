@@ -108,8 +108,7 @@ std::vector<TaggedRecordBatch> DataTable::ConsumeRecords() {
     // Case 3: Carryover records.
     if (num_carryover > 0) {
       // TODO(oazizi): Consider VectorView to avoid copying.
-      std::vector<size_t> carryover_indexes(sort_indexes.begin() + num_pushable,
-                                            sort_indexes.end());
+      std::vector<size_t> carryover_indexes(sort_indexes.end() - num_carryover, sort_indexes.end());
       types::ColumnWrapperRecordBatch carryover_records;
       for (auto& col : tablet.records) {
         carryover_records.push_back(col->MoveIndexes(carryover_indexes));

@@ -478,9 +478,9 @@ TEST(DynamicBPFTraceConnectorDedicatedWorkerTest,
   ASSERT_OK(connector.Init());
 
   absl::Mutex cb_mu;
-  bool failed ABSL_GUARDED_BY(cb_mu) = false;
-  Status captured_err ABSL_GUARDED_BY(cb_mu) = Status::OK();
-  int cb_calls ABSL_GUARDED_BY(cb_mu) = 0;
+  bool failed = false;
+  Status captured_err = Status::OK();
+  int cb_calls = 0;
   connector.set_runtime_failure_callback([&](const Status& err) {
     absl::MutexLock lock(&cb_mu);
     ++cb_calls;

@@ -18,6 +18,8 @@
 
 #include <linux/elf.h>
 
+#include <algorithm>
+
 #include "src/common/base/base.h"
 #include "src/stirling/bpf_tools/bcc_symbolizer.h"
 
@@ -55,7 +57,9 @@ void BCCSymbolizer::RecordLookupElapsed(std::chrono::steady_clock::time_point ca
                                   .count();
   const uint64_t create_ns_delta = sweep_create_ns_ - create_ns_before;
   if (elapsed_ns > create_ns_delta) {
-    sweep_lookup_ns_ += (elapsed_ns - create_ns_delta);
+    const uint64_t pure_lookup_ns = elapsed_ns - create_ns_delta;
+    sweep_lookup_ns_ += pure_lookup_ns;
+    sweep_max_lookup_ns_ = std::max(sweep_max_lookup_ns_, pure_lookup_ns);
   }
 }
 

@@ -236,6 +236,11 @@ class StirlingImpl final : public Stirling {
   void EnablePIDTrace(int pid);
   void DisablePIDTrace(int pid);
 
+ protected:
+  Status RemoveSourceForTesting(std::string_view source_name) override {
+    return RemoveSource(source_name);
+  }
+
  private:
   struct DynamicTraceInfo {
     std::string source_connector;
@@ -502,48 +507,64 @@ std::unique_ptr<ConnectorContext> StirlingImpl::GetContext() {
 Status StirlingImpl::AddSource(std::unique_ptr<SourceConnector> source) {
   PX_RETURN_IF_ERROR(source->Init());
 
-  absl::base_internal::SpinLockHolder lock(&info_class_mgrs_lock_);
+  SourceConnector* added_source = nullptr;
+  {
+    absl::base_internal::SpinLockHolder lock(&info_class_mgrs_lock_);
 
-  std::vector<DataTable*> data_tables;
+    std::vector<DataTable*> data_tables;
 
-  for (const DataTableSchema& schema : source->table_schemas()) {
-    LOG(INFO) << absl::Substitute("Adding info class: [$0/$1]", source->name(), schema.name());
-    auto mgr = std::make_unique<InfoClassManager>(schema);
-    mgr->SetSourceConnector(source.get());
-    data_tables.push_back(mgr->data_table());
-    info_class_mgrs_.push_back(std::move(mgr));
+    for (const DataTableSchema& schema : source->table_schemas()) {
+      LOG(INFO) << absl::Substitute("Adding info class: [$0/$1]", source->name(), schema.name());
+      auto mgr = std::make_unique<InfoClassManager>(schema);
+      mgr->SetSourceConnector(source.get());
+      data_tables.push_back(mgr->data_table());
+      info_class_mgrs_.push_back(std::move(mgr));
+    }
+
+    source->set_data_tables(std::move(data_tables));
+    added_source = source.get();
+    sources_.push_back(std::move(source));
   }
 
-  source->set_data_tables(std::move(data_tables));
-  sources_.push_back(std::move(source));
+  if (run_enable_.load() && data_push_callback_ != nullptr && added_source->HasDedicatedWorker()) {
+    added_source->StartDedicatedWorker(data_push_callback_, table_ready_callback_);
+  }
 
   return Status::OK();
 }
 
 Status StirlingImpl::RemoveSource(std::string_view source_name) {
-  absl::base_internal::SpinLockHolder lock(&info_class_mgrs_lock_);
+  std::vector<std::unique_ptr<InfoClassManager>> removed_mgrs;
+  std::unique_ptr<SourceConnector> source;
+  {
+    absl::base_internal::SpinLockHolder lock(&info_class_mgrs_lock_);
 
-  // Find the source.
-  auto source_iter = std::find_if(sources_.begin(), sources_.end(),
-                                  [&source_name](const std::unique_ptr<SourceConnector>& s) {
-                                    return s->name() == source_name;
-                                  });
-  if (source_iter == sources_.end()) {
-    return error::NotFound("RemoveSource(): could not find source with name=$0", source_name);
+    // Find the source.
+    auto source_iter = std::find_if(sources_.begin(), sources_.end(),
+                                    [&source_name](const std::unique_ptr<SourceConnector>& s) {
+                                      return s->name() == source_name;
+                                    });
+    if (source_iter == sources_.end()) {
+      return error::NotFound("RemoveSource(): could not find source with name=$0", source_name);
+    }
+    source = std::move(*source_iter);
+    sources_.erase(source_iter);
+
+    // Move all info class managers that point back to the source out before releasing the lock.
+    for (auto it = info_class_mgrs_.begin(); it != info_class_mgrs_.end();) {
+      if ((*it)->source() == source.get()) {
+        removed_mgrs.push_back(std::move(*it));
+        it = info_class_mgrs_.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
-  std::unique_ptr<SourceConnector>& source = *source_iter;
 
-  // Remove all info class managers that point back to the source.
-  info_class_mgrs_.erase(std::remove_if(info_class_mgrs_.begin(), info_class_mgrs_.end(),
-                                        [&source](std::unique_ptr<InfoClassManager>& mgr) {
-                                          return mgr->source() == source.get();
-                                        }),
-                         info_class_mgrs_.end());
-
-  // Now perform the removal.
-  PX_RETURN_IF_ERROR(source->Stop());
-  sources_.erase(source_iter);
-
+  Status stop_status = source->Stop();
+  source.reset();
+  removed_mgrs.clear();
+  PX_RETURN_IF_ERROR(stop_status);
   return Status::OK();
 }
 
@@ -998,7 +1019,7 @@ std::chrono::milliseconds StirlingImpl::TimeUntilNextTick(const time_point now)
   constexpr std::chrono::milliseconds kMaxSleepDuration{1000};
   auto wakeup_time = now + kMaxSleepDuration;
   for (const auto& source : sources_) {
-    if (source->stopped()) {
+    if (source->stopped() || source->HasDedicatedWorker()) {
       continue;
     }
     wakeup_time = std::min(wakeup_time, source->sampling_freq_mgr().next());
@@ -1043,6 +1064,9 @@ void StirlingImpl::RunCore() {
     std::unique_ptr<ConnectorContext> initial_context = GetContext();
     for (const auto& s : sources_) {
       s->InitContext(initial_context.get());
+      if (!s->stopped() && s->HasDedicatedWorker()) {
+        s->StartDedicatedWorker(data_push_callback_, table_ready_callback_);
+      }
     }
   }
   // TODO(oazizi): We need to call InitContext on dynamic sources too. Fix.
@@ -1089,7 +1113,7 @@ void StirlingImpl::RunCore() {
 
       // Run through every SourceConnector and InfoClassManager being managed.
       for (auto& source : sources_) {
-        if (source->stopped()) {
+        if (source->stopped() || source->HasDedicatedWorker()) {
           continue;
         }
         // Phase 1: Probe each source for its data.

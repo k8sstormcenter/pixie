@@ -98,6 +98,7 @@ class JavaSymbolizer : public Symbolizer {
   uint32_t num_attaches_remaining_this_iteration_ = 0;
   uint64_t own_create_ns_ = 0;
   uint64_t own_lookup_ns_ = 0;
+  uint64_t own_max_lookup_ns_ = 0;
 };
 
 }  // namespace stirling

@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <utility>
@@ -96,9 +97,11 @@ std::string_view ElfSymbolizer::Lookup(const SymbolizerWithConverter* symbolizer
   const std::string_view sym = (symbolizer_with_converter != nullptr)
                                    ? symbolizer_with_converter->Lookup(addr)
                                    : EmptySymbolizerFn(addr);
-  sweep_stats_.lookup_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now() - lookup_start)
-                                .count();
+  const uint64_t lookup_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - lookup_start)
+                                 .count();
+  sweep_stats_.lookup_ns += lookup_ns;
+  sweep_stats_.max_lookup_ns = std::max(sweep_stats_.max_lookup_ns, lookup_ns);
   return sym;
 }
 

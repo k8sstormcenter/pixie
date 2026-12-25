@@ -46,6 +46,7 @@ class Symbolizer : public NotCopyable {
     uint64_t symbolizers_created = 0;
     uint64_t create_ns = 0;
     uint64_t lookup_ns = 0;
+    uint64_t max_lookup_ns = 0;
   };
 
   virtual ~Symbolizer() = default;

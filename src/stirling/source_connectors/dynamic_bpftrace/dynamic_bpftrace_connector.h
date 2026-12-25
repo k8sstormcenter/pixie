@@ -21,8 +21,12 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#include <absl/base/thread_annotations.h>
+#include <absl/synchronization/mutex.h>
 
 #include "src/common/metrics/metrics.h"
 #include "src/stirling/bpf_tools/bpftrace_wrapper.h"
@@ -32,6 +36,8 @@
 DECLARE_int64(stirling_dynamic_bpftrace_max_events_per_min);
 DECLARE_int32(stirling_dynamic_bpftrace_poll_timeout_ms);
 DECLARE_int32(stirling_dynamic_bpftrace_sampling_period_ms);
+DECLARE_bool(stirling_dynamic_bpftrace_own_thread);
+DECLARE_int32(stirling_dynamic_bpftrace_worker_period_ms);
 
 namespace px {
 namespace stirling {
@@ -40,16 +46,21 @@ class DynamicBPFTraceConnector : public SourceConnector {
  public:
   static constexpr auto kSamplingPeriod = std::chrono::milliseconds{100};
   static constexpr auto kPushPeriod = std::chrono::milliseconds{1000};
+  static constexpr size_t kBurstDrainEventsThreshold = 1024;
 
   static StatusOr<std::unique_ptr<SourceConnector> > Create(
       std::string_view source_name,
       const dynamic_tracing::ir::logical::TracepointDeployment::Tracepoint& tracepoint);
 
   DynamicBPFTraceConnector() = delete;
-  ~DynamicBPFTraceConnector() override = default;
+  ~DynamicBPFTraceConnector() override;
+
+  bool HasDedicatedWorker() const override { return use_dedicated_worker_; }
+  void StartDedicatedWorker(DataPushCallback agent_callback,
+                            TableReadyCallback table_ready_callback = nullptr) override;
 
   uint64_t throttled_events_total() const { return throttled_events_total_; }
-  const Status& runtime_status() const { return runtime_status_; }
+  Status runtime_status() const;
 
   static std::chrono::milliseconds EffectiveSamplingPeriod(int32_t configured_ms);
 
@@ -73,17 +84,22 @@ class DynamicBPFTraceConnector : public SourceConnector {
 
  private:
   void HandleEvent(uint8_t* data);
+  bool DrainPerfBuffersOnce(bool from_worker);
+  void RunDedicatedWorker();
+  void StopWorkerThread();
 
   std::string name_;
   std::string table_name_;
   std::unique_ptr<DynamicDataTableSchema> table_schema_;
   std::unique_ptr<bpf_tools::BPFTraceWrapper> bpftrace_;
+  const bool use_dedicated_worker_;
   prometheus::Counter& events_throttled_counter_;
 
   uint64_t rate_window_start_ns_ = 0;
   uint64_t events_in_window_ = 0;
   uint64_t throttled_events_total_ = 0;
   uint64_t prev_events_lost_ = 0;
+  uint64_t events_handled_in_poll_ = 0;
 
   // The types according to the BPFTrace printf format.
   std::vector<bpftrace::Field> output_fields_;
@@ -91,7 +107,15 @@ class DynamicBPFTraceConnector : public SourceConnector {
   // Used by HandleEvent so that when a callback is triggered, HandleEvent knows the context.
   DataTable* data_table_ = nullptr;
 
-  Status runtime_status_ = Status::OK();
+  mutable absl::Mutex runtime_status_mu_;
+  Status runtime_status_ ABSL_GUARDED_BY(runtime_status_mu_) = Status::OK();
+
+  absl::Mutex worker_mu_;
+  bool worker_started_ ABSL_GUARDED_BY(worker_mu_) = false;
+  bool worker_stop_ ABSL_GUARDED_BY(worker_mu_) = false;
+  DataPushCallback worker_push_cb_;
+  TableReadyCallback worker_ready_cb_;
+  std::thread worker_thread_;
 };
 
 }  // namespace stirling

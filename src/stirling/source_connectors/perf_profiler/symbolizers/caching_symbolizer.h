@@ -71,6 +71,7 @@ class CachingSymbolizer : public Symbolizer {
   int64_t stat_accesses_ = 0;
   int64_t stat_hits_ = 0;
   uint64_t own_lookup_ns_ = 0;
+  uint64_t own_max_lookup_ns_ = 0;
 };
 
 }  // namespace stirling

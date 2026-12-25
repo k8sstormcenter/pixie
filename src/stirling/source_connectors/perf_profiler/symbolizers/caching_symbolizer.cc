@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <utility>
@@ -101,12 +102,14 @@ void CachingSymbolizer::IterationPostTick() {
 
 void CachingSymbolizer::ResetSweepStats() {
   own_lookup_ns_ = 0;
+  own_max_lookup_ns_ = 0;
   symbolizer_->ResetSweepStats();
 }
 
 Symbolizer::SymbolizerSweepStats CachingSymbolizer::GetSweepStats() const {
   SymbolizerSweepStats stats = symbolizer_->GetSweepStats();
   stats.lookup_ns += own_lookup_ns_;
+  stats.max_lookup_ns = std::max(stats.max_lookup_ns, own_max_lookup_ns_);
   return stats;
 }
 
@@ -174,10 +177,14 @@ std::string_view CachingSymbolizer::Symbolize(SymbolCache* symbol_cache, const u
                                   std::chrono::steady_clock::now() - lookup_start)
                                   .count();
   const SymbolizerSweepStats inner_after = symbolizer_->GetSweepStats();
-  const uint64_t inner_accounted_ns = (inner_after.create_ns - inner_before.create_ns) +
-                                      (inner_after.lookup_ns - inner_before.lookup_ns);
+  const uint64_t inner_create_delta = inner_after.create_ns - inner_before.create_ns;
+  const uint64_t inner_accounted_ns =
+      inner_create_delta + (inner_after.lookup_ns - inner_before.lookup_ns);
   if (elapsed_ns > inner_accounted_ns) {
     own_lookup_ns_ += (elapsed_ns - inner_accounted_ns);
+  }
+  if (elapsed_ns > inner_create_delta) {
+    own_max_lookup_ns_ = std::max(own_max_lookup_ns_, elapsed_ns - inner_create_delta);
   }
 
   if (result.hit) {

@@ -21,13 +21,16 @@
 #include <ast/async_event_types.h>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <absl/functional/bind_front.h>
 #include <absl/memory/memory.h>
 #include <absl/strings/ascii.h>
+#include <absl/time/time.h>
 
 #include "src/common/metrics/metrics.h"
 #include "src/shared/types/typespb/wrapper/types_pb_wrapper.h"
@@ -48,6 +51,17 @@ DEFINE_int32(stirling_dynamic_bpftrace_sampling_period_ms,
              gflags::Int32FromEnv("PL_STIRLING_DYNAMIC_BPFTRACE_SAMPLING_PERIOD_MS", 100),
              "Sampling period in milliseconds for DynamicBPFTraceConnector perf buffer polling "
              "(clamped to >= 1 ms).");
+
+DEFINE_bool(stirling_dynamic_bpftrace_own_thread,
+            gflags::BoolFromEnv("PL_STIRLING_DYNAMIC_BPFTRACE_OWN_THREAD", true),
+            "Run perf buffer draining and TableStore pushing for each DynamicBPFTraceConnector on "
+            "its own worker thread so long TransferData calls in other connectors cannot stall "
+            "BPFTrace ring consumption.");
+
+DEFINE_int32(stirling_dynamic_bpftrace_worker_period_ms,
+             gflags::Int32FromEnv("PL_STIRLING_DYNAMIC_BPFTRACE_WORKER_PERIOD_MS", 10),
+             "Polling interval in milliseconds for DynamicBPFTraceConnector's dedicated worker "
+             "thread when event volume is below burst threshold (clamped to >= 1 ms).");
 
 namespace px {
 namespace stirling {
@@ -184,10 +198,18 @@ DynamicBPFTraceConnector::DynamicBPFTraceConnector(
       table_name_(table_schema->Get().name()),
       table_schema_(std::move(table_schema)),
       bpftrace_(std::move(bpftrace)),
+      use_dedicated_worker_(FLAGS_stirling_dynamic_bpftrace_own_thread),
       events_throttled_counter_(
           BuildCounterFamily("dynamic_bpftrace_events_throttled_total",
                              "Count of dynamic bpftrace events throttled by per-connector rate cap")
               .Add({{"table", table_name_}})) {}
+
+DynamicBPFTraceConnector::~DynamicBPFTraceConnector() { StopWorkerThread(); }
+
+Status DynamicBPFTraceConnector::runtime_status() const {
+  absl::MutexLock lock(&runtime_status_mu_);
+  return runtime_status_;
+}
 
 namespace {
 
@@ -262,7 +284,31 @@ Status DynamicBPFTraceConnector::InitImpl() {
   return Status::OK();
 }
 
+void DynamicBPFTraceConnector::StartDedicatedWorker(DataPushCallback agent_callback,
+                                                    TableReadyCallback table_ready_callback) {
+  absl::MutexLock lock(&worker_mu_);
+  if (!use_dedicated_worker_ || worker_started_ || stopped() || agent_callback == nullptr) {
+    return;
+  }
+  worker_push_cb_ = std::move(agent_callback);
+  worker_ready_cb_ = std::move(table_ready_callback);
+  worker_stop_ = false;
+  worker_started_ = true;
+  worker_thread_ = std::thread(&DynamicBPFTraceConnector::RunDedicatedWorker, this);
+}
+
+void DynamicBPFTraceConnector::StopWorkerThread() {
+  {
+    absl::MutexLock lock(&worker_mu_);
+    worker_stop_ = true;
+  }
+  if (worker_thread_.joinable() && std::this_thread::get_id() != worker_thread_.get_id()) {
+    worker_thread_.join();
+  }
+}
+
 Status DynamicBPFTraceConnector::StopImpl() {
+  StopWorkerThread();
   if (bpftrace_ != nullptr) {
     bpftrace_->Stop();
   }
@@ -273,17 +319,23 @@ void DynamicBPFTraceConnector::PollPerfBuffers() {
   bpftrace_->PollPerfBuffers(std::max<int32_t>(0, FLAGS_stirling_dynamic_bpftrace_poll_timeout_ms));
 }
 
-void DynamicBPFTraceConnector::TransferDataImpl(ConnectorContext* /* ctx */) {
-  if (!runtime_status_.ok()) {
-    return;
+bool DynamicBPFTraceConnector::DrainPerfBuffersOnce(bool from_worker) {
+  {
+    absl::MutexLock lock(&runtime_status_mu_);
+    if (!runtime_status_.ok()) {
+      return false;
+    }
   }
   DCHECK_EQ(data_tables_.size(), 1U) << "Only one table is allowed per DynamicBPFTraceConnector.";
   data_table_ = data_tables_[0];
   if (data_table_ == nullptr) {
-    return;
+    return false;
   }
+  events_handled_in_poll_ = 0;
+
   // This triggers callbacks for each BPFTrace printf event in the perf buffers.
   // Store data_table_ so the Handle function has the appropriate context.
+  Status runtime_err = Status::OK();
   try {
     PollPerfBuffers();
     if (bpftrace_ != nullptr) {
@@ -297,16 +349,75 @@ void DynamicBPFTraceConnector::TransferDataImpl(ConnectorContext* /* ctx */) {
     }
   } catch (const std::exception& e) {
     data_table_ = nullptr;
-    Status err = error::Internal("Dynamic BPFTrace tap '$0' runtime failure: $1", name_, e.what());
-    runtime_status_ = err;
-    LOG(ERROR) << err.msg();
-    Status stop_status = Stop();
-    LOG_IF(ERROR, !stop_status.ok()) << absl::Substitute(
-        "Failed to stop dynamic BPFTrace tap '$0': $1", name_, stop_status.msg());
-    NotifyRuntimeFailure(err);
-    return;
+    runtime_err = error::Internal("Dynamic BPFTrace tap '$0' runtime failure: $1", name_, e.what());
+  } catch (...) {
+    data_table_ = nullptr;
+    runtime_err = error::Internal("Dynamic BPFTrace tap '$0' unknown runtime failure", name_);
   }
   data_table_ = nullptr;
+
+  if (!runtime_err.ok()) {
+    {
+      absl::MutexLock lock(&runtime_status_mu_);
+      runtime_status_ = runtime_err;
+    }
+    LOG(ERROR) << runtime_err.msg();
+    if (from_worker) {
+      if (bpftrace_ != nullptr) {
+        bpftrace_->Stop();
+      }
+    } else {
+      Status stop_status = Stop();
+      LOG_IF(ERROR, !stop_status.ok()) << absl::Substitute(
+          "Failed to stop dynamic BPFTrace tap '$0': $1", name_, stop_status.msg());
+    }
+    NotifyRuntimeFailure(runtime_err);
+    return false;
+  }
+  return true;
+}
+
+void DynamicBPFTraceConnector::RunDedicatedWorker() {
+  auto next_push = std::chrono::steady_clock::now() + kPushPeriod;
+
+  while (!stopped()) {
+    {
+      absl::MutexLock lock(&worker_mu_);
+      if (worker_stop_) {
+        break;
+      }
+    }
+
+    if (!DrainPerfBuffersOnce(/*from_worker=*/true)) {
+      break;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (data_tables_.size() == 1 && data_tables_[0] != nullptr &&
+        (now >= next_push || events_handled_in_poll_ >= kBurstDrainEventsThreshold ||
+         data_tables_[0]->Occupancy() > kBurstDrainEventsThreshold ||
+         data_tables_[0]->OccupancyPct() >= 1.0)) {
+      PushData(worker_push_cb_, worker_ready_cb_);
+      next_push = std::chrono::steady_clock::now() + kPushPeriod;
+    }
+
+    if (events_handled_in_poll_ >= kBurstDrainEventsThreshold) {
+      continue;
+    }
+
+    const int32_t wait_ms = std::max<int32_t>(1, FLAGS_stirling_dynamic_bpftrace_worker_period_ms);
+    absl::MutexLock lock(&worker_mu_);
+    worker_mu_.AwaitWithTimeout(absl::Condition(&worker_stop_), absl::Milliseconds(wait_ms));
+  }
+
+  if (runtime_status().ok() && worker_push_cb_ != nullptr && data_tables_.size() == 1 &&
+      data_tables_[0] != nullptr) {
+    PushData(worker_push_cb_, worker_ready_cb_);
+  }
+}
+
+void DynamicBPFTraceConnector::TransferDataImpl(ConnectorContext* /* ctx */) {
+  PX_UNUSED(DrainPerfBuffersOnce(/*from_worker=*/false));
 }
 
 namespace {
@@ -352,6 +463,7 @@ void DynamicBPFTraceConnector::HandleEvent(uint8_t* data) {
 }
 
 void DynamicBPFTraceConnector::HandleEventAt(uint8_t* data, uint64_t now_ns) {
+  ++events_handled_in_poll_;
   if (ShouldThrottleEvent(now_ns)) {
     return;
   }

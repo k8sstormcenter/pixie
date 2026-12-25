@@ -75,10 +75,12 @@ class BCCSymbolizer : public NotCopyMoveable {
     sweep_symbolizers_created_ = 0;
     sweep_create_ns_ = 0;
     sweep_lookup_ns_ = 0;
+    sweep_max_lookup_ns_ = 0;
   }
   uint64_t sweep_symbolizers_created() const { return sweep_symbolizers_created_; }
   uint64_t sweep_create_ns() const { return sweep_create_ns_; }
   uint64_t sweep_lookup_ns() const { return sweep_lookup_ns_; }
+  uint64_t sweep_max_lookup_ns() const { return sweep_max_lookup_ns_; }
 
  private:
   /**
@@ -134,6 +136,7 @@ class BCCSymbolizer : public NotCopyMoveable {
   uint64_t sweep_symbolizers_created_ = 0;
   uint64_t sweep_create_ns_ = 0;
   uint64_t sweep_lookup_ns_ = 0;
+  uint64_t sweep_max_lookup_ns_ = 0;
 };
 
 }  // namespace bpf_tools

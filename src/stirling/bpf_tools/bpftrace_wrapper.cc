@@ -44,7 +44,7 @@
 #include "src/stirling/utils/linux_headers.h"
 
 DEFINE_uint32(stirling_bpftrace_perf_rb_pages,
-              gflags::Uint32FromEnv("PL_STIRLING_BPFTRACE_PERF_RB_PAGES", 64),
+              gflags::Uint32FromEnv("PL_STIRLING_BPFTRACE_PERF_RB_PAGES", 256),
               "Per-CPU perf ring buffer size in pages for BPFTrace programs "
               "(clamped to [1, 16384] and rounded up to a power of two).");
 

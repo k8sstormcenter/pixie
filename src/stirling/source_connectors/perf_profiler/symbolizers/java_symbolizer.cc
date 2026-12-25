@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
 #include <string>
 #include <utility>
 
@@ -261,6 +262,7 @@ void JavaSymbolizer::IterationPostTick() { native_symbolizer_->IterationPostTick
 void JavaSymbolizer::ResetSweepStats() {
   own_create_ns_ = 0;
   own_lookup_ns_ = 0;
+  own_max_lookup_ns_ = 0;
   native_symbolizer_->ResetSweepStats();
 }
 
@@ -268,6 +270,7 @@ Symbolizer::SymbolizerSweepStats JavaSymbolizer::GetSweepStats() const {
   SymbolizerSweepStats stats = native_symbolizer_->GetSweepStats();
   stats.create_ns += own_create_ns_;
   stats.lookup_ns += own_lookup_ns_;
+  stats.max_lookup_ns = std::max(stats.max_lookup_ns, own_max_lookup_ns_);
   return stats;
 }
 
@@ -306,10 +309,14 @@ std::string_view JavaSymbolizer::Symbolize(JavaSymbolizationContext* ctx, const 
                                   std::chrono::steady_clock::now() - lookup_start)
                                   .count();
   const SymbolizerSweepStats native_after = native_symbolizer_->GetSweepStats();
-  const uint64_t native_accounted_ns = (native_after.create_ns - native_before.create_ns) +
-                                       (native_after.lookup_ns - native_before.lookup_ns);
+  const uint64_t native_create_delta = native_after.create_ns - native_before.create_ns;
+  const uint64_t native_accounted_ns =
+      native_create_delta + (native_after.lookup_ns - native_before.lookup_ns);
   if (elapsed_ns > native_accounted_ns) {
     own_lookup_ns_ += (elapsed_ns - native_accounted_ns);
+  }
+  if (elapsed_ns > native_create_delta) {
+    own_max_lookup_ns_ = std::max(own_max_lookup_ns_, elapsed_ns - native_create_delta);
   }
   return sym;
 }

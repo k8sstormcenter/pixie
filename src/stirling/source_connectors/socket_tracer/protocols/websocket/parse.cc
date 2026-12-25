@@ -63,8 +63,6 @@ constexpr uint8_t kPayloadLength64 = 127;
 constexpr uint64_t kPayloadLength64MSB = 1ULL << 63;
 constexpr uint64_t kMaxControlPayloadLength = 125;
 constexpr size_t kMaskingKeySize = 4;
-constexpr size_t kMinHeaderSize = 2;
-constexpr uint64_t kMaxPayloadLength16 = 0xffff;
 // A frame of which at most this much payload is kept is parsed when all of that payload arrived.
 // The payload of a frame of which more is kept is parsed as it arrives, so that the parser waits
 // neither for more bytes than a stream buffer holds, nor for longer than a stream may make no
@@ -254,20 +252,8 @@ Inflation InflationOf(message_type_t type, const StateWrapper& state) {
 
 void HandleUncapturedBytes(Frame* frame, size_t offset) {
   // The object holds the header of its frame, if the frame starts with it, and a part of the
-  // payload. What the parser passed over after that does not count. The header gives the length
-  // of the payload in as few bytes as the length takes (RFC 6455, section 5.2).
-  size_t held = frame->payload.size();
-  if (frame->first) {
-    held += kMinHeaderSize;
-    if (frame->payload_length > kMaxPayloadLength16) {
-      held += sizeof(uint64_t);
-    } else if (frame->payload_length >= kPayloadLength16) {
-      held += sizeof(uint16_t);
-    }
-    if (frame->masked) {
-      held += kMaskingKeySize;
-    }
-  }
+  // payload. What the parser passed over after that does not count.
+  const size_t held = (frame->first ? frame->header_size : 0) + frame->payload.size();
   frame->incomplete = frame->incomplete || offset < held;
 }
 
@@ -358,6 +344,7 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
   frame->opcode = header.opcode;
   frame->masked = header.masked;
   frame->payload_length = header.payload_length;
+  frame->header_size = buf->size() - decoder.BufSize() - size;
   frame->payload.assign(payload);
   frame->first = true;
   frame->last = size == kept;

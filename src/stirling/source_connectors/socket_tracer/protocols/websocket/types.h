@@ -53,6 +53,8 @@ struct Frame : public FrameBase {
   Opcode opcode = Opcode::kContinuation;
   bool masked = false;
   uint64_t payload_length = 0;
+  // The size of the header of the frame, in the object that the frame starts with.
+  size_t header_size = 0;
   std::string payload;
   // The payload of a long data frame is parsed as it arrives, so that the frame can come as
   // several objects with the same header fields: whether this is the object that the frame starts

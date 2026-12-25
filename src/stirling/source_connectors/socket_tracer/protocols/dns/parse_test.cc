@@ -20,7 +20,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <deque>
 #include <string>
+#include <string_view>
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/dns/dns_message_testdata.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/dns/parse.h"
@@ -438,29 +440,21 @@ TEST_F(DNSParserTest, IncompleteHeader) {
   ASSERT_EQ(parse_result.state, ParseState::kInvalid);
 }
 
-// NOTE that some partial records parse correctly, while others don't.
-// Should modify the submodule so that all are reported as invalid.
-TEST_F(DNSParserTest, PartialRecords) {
-  {
-    auto frame_view = CreateStringView<char>(CharArrayStringView<uint8_t>(kRespFrame));
-    frame_view.remove_suffix(10);
+TEST_F(DNSParserTest, TruncatedMessages) {
+  for (const std::string& msg :
+       {std::string(CreateStringView<char>(CharArrayStringView<uint8_t>(kRespFrame))),
+        testdata::Bytes(testdata::kPTRRespHex)}) {
+    for (size_t cut = 1; cut < msg.size(); ++cut) {
+      std::string_view frame_view(msg);
+      frame_view.remove_suffix(cut);
 
-    absl::flat_hash_map<stream_id_t, std::deque<Frame>> frames;
-    ParseResult<stream_id_t> parse_result =
-        ParseFramesLoop(message_type_t::kRequest, frame_view, &frames);
+      absl::flat_hash_map<stream_id_t, std::deque<Frame>> frames;
+      ParseResult<stream_id_t> parse_result =
+          ParseFramesLoop(message_type_t::kResponse, frame_view, &frames);
 
-    ASSERT_EQ(parse_result.state, ParseState::kSuccess);
-  }
-
-  {
-    auto frame_view = CreateStringView<char>(CharArrayStringView<uint8_t>(kRespFrame));
-    frame_view.remove_suffix(20);
-
-    absl::flat_hash_map<stream_id_t, std::deque<Frame>> frames;
-    ParseResult<stream_id_t> parse_result =
-        ParseFramesLoop(message_type_t::kRequest, frame_view, &frames);
-
-    ASSERT_EQ(parse_result.state, ParseState::kInvalid);
+      EXPECT_EQ(parse_result.state, ParseState::kInvalid) << "cut=" << cut;
+      EXPECT_TRUE(frames.empty()) << "cut=" << cut;
+    }
   }
 }
 

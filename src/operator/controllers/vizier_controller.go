@@ -415,21 +415,45 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		r.monitorMu.Lock()
 		r.monitor = mon
 		r.monitorMu.Unlock()
+	}
 
-		// Update operator version
-		vizier.Status.OperatorVersion = version.GetVersion().ToString()
-		err = r.Status().Update(ctx, &vizier)
-		if err != nil {
-			if strings.Contains(err.Error(), "timeout") {
-				log.WithError(err).Info("Timed out trying to update vizier status. K8s API server may be overloaded")
-			} else {
-				log.WithError(err).Error("Failed to update vizier status")
-			}
-		}
+	if verErr := r.ensureOperatorVersion(ctx, req.NamespacedName, &vizier); err == nil {
+		err = verErr
 	}
 
 	// Vizier CRD has been updated, and we should update the running vizier accordingly.
 	return ctrl.Result{}, err
+}
+
+func (r *VizierReconciler) ensureOperatorVersion(ctx context.Context, nn k8stypes.NamespacedName, vizier *v1alpha1.Vizier) error {
+	wantOpVer := version.GetVersion().ToString()
+	if vizier.Status.OperatorVersion == wantOpVer {
+		return nil
+	}
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			if getErr := r.Get(ctx, nn, vizier); getErr != nil {
+				return getErr
+			}
+			if vizier.Status.OperatorVersion == wantOpVer {
+				return nil
+			}
+		}
+		vizier.Status.OperatorVersion = wantOpVer
+		err = r.Status().Update(ctx, vizier)
+		if err == nil || !k8serrors.IsConflict(err) {
+			break
+		}
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "timeout") {
+			log.WithError(err).Info("Timed out trying to update vizier status. K8s API server may be overloaded")
+		} else {
+			log.WithError(err).Error("Failed to update vizier status")
+		}
+	}
+	return err
 }
 
 // updateVizier updates the vizier instance according to the spec.
@@ -477,17 +501,30 @@ func (r *VizierReconciler) updateVizier(ctx context.Context, req ctrl.Request, v
 	log.Infof("Status checksum '%x' does not match spec checksum '%x' - running an update", vz.Status.Checksum, checksum)
 
 	if err := r.deployVizier(ctx, req, vz, true); err != nil {
-		// Clear ReconciliationPhaseUpdating on transient failure so cloud-connector does not
+		// Clear ReconciliationPhaseUpdating on failure so cloud-connector does not
 		// report VZ_ST_UPDATING (yellow) for 15 minutes and retries can proceed immediately.
-		var latest v1alpha1.Vizier
-		if getErr := r.Get(ctx, req.NamespacedName, &latest); getErr == nil &&
-			latest.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseUpdating {
-			latest.SetReconciliationPhase(v1alpha1.ReconciliationPhaseFailed)
-			_ = r.Status().Update(ctx, &latest)
-		}
+		r.markReconciliationFailed(ctx, req.NamespacedName, err)
 		return err
 	}
 	return nil
+}
+
+func (r *VizierReconciler) markReconciliationFailed(ctx context.Context, nn k8stypes.NamespacedName, deployErr error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		var latest v1alpha1.Vizier
+		if getErr := r.Get(ctx, nn, &latest); getErr != nil {
+			return
+		}
+		if latest.Status.ReconciliationPhase != v1alpha1.ReconciliationPhaseUpdating {
+			return
+		}
+		latest.SetReconciliationPhase(v1alpha1.ReconciliationPhaseFailed)
+		latest.Status.Message = deployErr.Error()
+		err := r.Status().Update(ctx, &latest)
+		if err == nil || !k8serrors.IsConflict(err) {
+			return
+		}
+	}
 }
 
 func (r *VizierReconciler) repairMissingCoreResources(ctx context.Context, namespace string, vz *v1alpha1.Vizier, missingConfigs, missingCerts bool) error {
@@ -589,7 +626,11 @@ func (r *VizierReconciler) createVizier(ctx context.Context, req ctrl.Request, v
 		return nil
 	}
 
-	return r.deployVizier(ctx, req, vz, false)
+	if err := r.deployVizier(ctx, req, vz, false); err != nil {
+		r.markReconciliationFailed(ctx, req.NamespacedName, err)
+		return err
+	}
+	return nil
 }
 
 func (r *VizierReconciler) deployVizier(ctx context.Context, req ctrl.Request, vz *v1alpha1.Vizier, update bool) error {
@@ -762,6 +803,7 @@ func (r *VizierReconciler) deployVizier(ctx context.Context, req ctrl.Request, v
 
 	vz.Status.Version = vz.Spec.Version
 	vz.SetReconciliationPhase(v1alpha1.ReconciliationPhaseReady)
+	vz.Status.Message = ""
 
 	vz.Status.Checksum = checksum
 	r.lastChecksum = checksum
@@ -1472,6 +1514,10 @@ func retryDeploy(clientset *kubernetes.Clientset, config *rest.Config, namespace
 	bOpts.MaxElapsedTime = 5 * time.Minute
 
 	return backoff.Retry(func() error {
-		return k8s.ApplyResources(clientset, config, resources, namespace, nil, allowUpdate)
+		err := k8s.ApplyResources(clientset, config, resources, namespace, nil, allowUpdate)
+		if k8s.AllInvalidErrors(err) {
+			return backoff.Permanent(err)
+		}
+		return err
 	}, bOpts)
 }

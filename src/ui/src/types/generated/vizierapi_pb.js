@@ -2482,7 +2482,8 @@ colsList: jspb.Message.toObjectList(msg.getColsList(),
     proto.px.api.vizierpb.Column.toObject, includeInstance),
 numRows: jspb.Message.getFieldWithDefault(msg, 2, 0),
 eow: jspb.Message.getBooleanFieldWithDefault(msg, 3, false),
-eos: jspb.Message.getBooleanFieldWithDefault(msg, 4, false)
+eos: jspb.Message.getBooleanFieldWithDefault(msg, 4, false),
+truncated: jspb.Message.getBooleanFieldWithDefault(msg, 6, false)
   };
 
   if (includeInstance) {
@@ -2539,6 +2540,10 @@ proto.px.api.vizierpb.RowBatchData.deserializeBinaryFromReader = function(msg, r
     case 4:
       var value = /** @type {boolean} */ (reader.readBool());
       msg.setEos(value);
+      break;
+    case 6:
+      var value = /** @type {boolean} */ (reader.readBool());
+      msg.setTruncated(value);
       break;
     default:
       reader.skipField();
@@ -2602,6 +2607,13 @@ proto.px.api.vizierpb.RowBatchData.serializeBinaryToWriter = function(message, w
   if (f) {
     writer.writeBool(
       4,
+      f
+    );
+  }
+  f = message.getTruncated();
+  if (f) {
+    writer.writeBool(
+      6,
       f
     );
   }
@@ -2715,6 +2727,24 @@ proto.px.api.vizierpb.RowBatchData.prototype.getEos = function() {
  */
 proto.px.api.vizierpb.RowBatchData.prototype.setEos = function(value) {
   return jspb.Message.setProto3BooleanField(this, 4, value);
+};
+
+
+/**
+ * optional bool truncated = 6;
+ * @return {boolean}
+ */
+proto.px.api.vizierpb.RowBatchData.prototype.getTruncated = function() {
+  return /** @type {boolean} */ (jspb.Message.getBooleanFieldWithDefault(this, 6, false));
+};
+
+
+/**
+ * @param {boolean} value
+ * @return {!proto.px.api.vizierpb.RowBatchData} returns this
+ */
+proto.px.api.vizierpb.RowBatchData.prototype.setTruncated = function(value) {
+  return jspb.Message.setProto3BooleanField(this, 6, value);
 };
 
 

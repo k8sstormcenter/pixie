@@ -16,11 +16,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <linux/bpf.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <absl/functional/bind_front.h>
@@ -288,6 +296,170 @@ TEST(BPFTracerWrapperTest, ConcurrentCompilesWithKernelHeaders) {
     ASSERT_OK(results[i]);
     EXPECT_EQ(wrappers[i]->OutputFields().size(), 3);
   }
+}
+
+// Reproduces the Linux BPF hash-map race behind bpftrace clear_map() / zero_map():
+// concurrent BPF_MAP_UPDATE_ELEM calls (with zero concurrent deletes) can cause
+// a single bpf_get_next_key() snapshot walk to yield duplicate keys, so the
+// subsequent BPF_MAP_DELETE_ELEM loop observes ENOENT on the second visit.
+TEST(BPFTracerWrapperTest, HashMapConcurrentUpdateCausesDuplicateWalkKeyAndDeleteEnoent) {
+  constexpr uint32_t kMaxEntries = 128;
+  constexpr int kNumWriters = 8;
+  constexpr int kMaxClearIters = 5000;
+  constexpr int kTargetEnoentHits = 5;
+  constexpr auto kMaxDuration = std::chrono::seconds(5);
+
+  union bpf_attr create_attr {};
+  create_attr.map_type = BPF_MAP_TYPE_HASH;
+  create_attr.key_size = sizeof(uint64_t);
+  create_attr.value_size = sizeof(uint64_t);
+  create_attr.max_entries = kMaxEntries;
+  create_attr.map_flags = 0;
+
+  int map_fd =
+      static_cast<int>(syscall(__NR_bpf, BPF_MAP_CREATE, &create_attr, sizeof(create_attr)));
+  ASSERT_GE(map_fd, 0) << "BPF_MAP_CREATE failed: " << strerror(errno);
+
+  auto update_elem = [map_fd](uint64_t key, uint64_t value) {
+    union bpf_attr attr {};
+    attr.map_fd = map_fd;
+    attr.key = reinterpret_cast<uint64_t>(&key);
+    attr.value = reinterpret_cast<uint64_t>(&value);
+    attr.flags = BPF_ANY;
+    return syscall(__NR_bpf, BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr));
+  };
+
+  for (uint64_t k = 1; k <= kMaxEntries; ++k) {
+    update_elem(k, k);
+  }
+
+  std::atomic<bool> stop = false;
+  std::atomic<uint64_t> total_updates = 0;
+  std::vector<std::thread> writers;
+  writers.reserve(kNumWriters);
+  for (int i = 0; i < kNumWriters; ++i) {
+    writers.emplace_back([&, i] {
+      uint64_t seq = static_cast<uint64_t>(i) * kMaxEntries + 1;
+      uint64_t local_updates = 0;
+      while (!stop.load(std::memory_order_relaxed)) {
+        uint64_t key = (seq % kMaxEntries) + 1;
+        update_elem(key, seq);
+        ++seq;
+        ++local_updates;
+      }
+      total_updates.fetch_add(local_updates, std::memory_order_relaxed);
+    });
+  }
+
+  int clear_iters = 0;
+  int duplicate_walks = 0;
+  int delete_enoent_hits = 0;
+  const auto deadline = std::chrono::steady_clock::now() + kMaxDuration;
+
+  std::vector<uint64_t> keys;
+  std::unordered_set<uint64_t> seen;
+  keys.reserve(kMaxEntries * 2);
+
+  while (clear_iters < kMaxClearIters && std::chrono::steady_clock::now() < deadline &&
+         (delete_enoent_hits < kTargetEnoentHits || duplicate_walks == 0)) {
+    ++clear_iters;
+    keys.clear();
+    seen.clear();
+    bool walk_had_dup = false;
+
+    uint64_t prev_key = 0;
+    uint64_t next_key = 0;
+    while (keys.size() < kMaxEntries * 4) {
+      union bpf_attr attr {};
+      attr.map_fd = map_fd;
+      attr.key = reinterpret_cast<uint64_t>(&prev_key);
+      attr.next_key = reinterpret_cast<uint64_t>(&next_key);
+      if (syscall(__NR_bpf, BPF_MAP_GET_NEXT_KEY, &attr, sizeof(attr)) != 0) {
+        break;
+      }
+      if (!seen.insert(next_key).second) {
+        walk_had_dup = true;
+      }
+      keys.push_back(next_key);
+      prev_key = next_key;
+    }
+    if (walk_had_dup) {
+      ++duplicate_walks;
+    }
+
+    for (uint64_t key : keys) {
+      union bpf_attr attr {};
+      attr.map_fd = map_fd;
+      attr.key = reinterpret_cast<uint64_t>(&key);
+      if (syscall(__NR_bpf, BPF_MAP_DELETE_ELEM, &attr, sizeof(attr)) != 0 && errno == ENOENT) {
+        ++delete_enoent_hits;
+      }
+    }
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  for (auto& t : writers) {
+    t.join();
+  }
+  close(map_fd);
+
+  LOG(INFO) << "clear_iters=" << clear_iters << " duplicate_walks=" << duplicate_walks
+            << " delete_enoent_hits=" << delete_enoent_hits
+            << " total_updates=" << total_updates.load();
+
+  EXPECT_GT(duplicate_walks, 0);
+  EXPECT_GT(delete_enoent_hits, 0);
+}
+
+TEST(BPFTracerWrapperTest, ConcurrentMapUpdatesDuringClearAndZeroDoNotThrow) {
+  constexpr int kNumWorkers = 8;
+  constexpr auto kTestDuration = std::chrono::milliseconds(1500);
+
+  std::string script = absl::Substitute(R"(
+    tracepoint:syscalls:sys_enter_getpid /pid == $0/ {
+      $$k = nsecs & 127;
+      @ln[$$k] = nsecs;
+      @cnt[$$k] = count();
+    }
+    interval:ms:5 {
+      clear(@ln);
+      zero(@cnt);
+      printf("%llu\n", nsecs);
+    }
+  )",
+                                        getpid());
+
+  CallbackWrapperClass callback_target;
+  BPFTraceWrapper bpftrace_wrapper;
+  auto callback_fn = absl::bind_front(&CallbackWrapperClass::PrintfCallback, &callback_target);
+  ASSERT_OK(bpftrace_wrapper.CompileForPrintfOutput(script));
+  ASSERT_OK(bpftrace_wrapper.Deploy(callback_fn));
+
+  std::atomic<bool> stop = false;
+  std::vector<std::thread> workers;
+  workers.reserve(kNumWorkers);
+  for (int i = 0; i < kNumWorkers; ++i) {
+    workers.emplace_back([&] {
+      while (!stop.load(std::memory_order_relaxed)) {
+        syscall(__NR_getpid);
+      }
+    });
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() + kTestDuration;
+  EXPECT_NO_THROW({
+    while (std::chrono::steady_clock::now() < deadline) {
+      bpftrace_wrapper.PollPerfBuffers(5);
+    }
+  });
+
+  stop.store(true, std::memory_order_relaxed);
+  for (auto& t : workers) {
+    t.join();
+  }
+
+  EXPECT_GT(callback_target.callback_count, 0);
+  bpftrace_wrapper.Stop();
 }
 
 }  // namespace bpf_tools

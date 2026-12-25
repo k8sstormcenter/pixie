@@ -888,9 +888,11 @@ TEST_F(GRPCExecGraphTest, pending_row_batches_closed_connection_no_eos) {
   ASSERT_OK(grpc_src->EnqueueRowBatch(std::move(req2)));
   grpc_src->set_upstream_closed_connection();
 
-  // This shouldn't hang or error out.
+  // Mid-stream close before EOS must fail closed with UNAVAILABLE.
   s = e.Execute();
-  EXPECT_OK(s);
+  EXPECT_NOT_OK(s);
+  EXPECT_EQ(statuspb::RESOURCE_UNAVAILABLE, s.code());
+  EXPECT_THAT(s.msg(), ::testing::HasSubstr("closed connection before end-of-stream"));
 }
 
 TEST_F(GRPCExecGraphTest, upstream_never_connected_no_active_sources) {
@@ -901,9 +903,406 @@ TEST_F(GRPCExecGraphTest, upstream_never_connected_no_active_sources) {
                   /* collect_exec_node_stats */ false);
   ASSERT_OK(s);
 
-  // This shouldn't hang or error out.
+  // Never connecting within the timeout must fail closed with UNAVAILABLE.
   s = e.Execute();
-  EXPECT_OK(s);
+  EXPECT_NOT_OK(s);
+  EXPECT_EQ(statuspb::RESOURCE_UNAVAILABLE, s.code());
+  EXPECT_THAT(s.msg(), ::testing::HasSubstr("timed out"));
+}
+
+constexpr char kThreeGRPCSourcesUnionPlanFragment[] = R"(
+  id: 1
+  dag {
+    nodes { id: 1 sorted_children: 4 }
+    nodes { id: 2 sorted_children: 4 }
+    nodes { id: 3 sorted_children: 4 }
+    nodes { id: 4 sorted_parents: 1 sorted_parents: 2 sorted_parents: 3 sorted_children: 5 }
+    nodes { id: 5 sorted_parents: 4 }
+  }
+  nodes {
+    id: 1
+    op { op_type: GRPC_SOURCE_OPERATOR grpc_source_op { column_types: INT64 column_names: "test" } }
+  }
+  nodes {
+    id: 2
+    op { op_type: GRPC_SOURCE_OPERATOR grpc_source_op { column_types: INT64 column_names: "test" } }
+  }
+  nodes {
+    id: 3
+    op { op_type: GRPC_SOURCE_OPERATOR grpc_source_op { column_types: INT64 column_names: "test" } }
+  }
+  nodes {
+    id: 4
+    op {
+      op_type: UNION_OPERATOR
+      union_op {
+        column_names: "test"
+        column_mappings { column_indexes: 0 }
+        column_mappings { column_indexes: 0 }
+        column_mappings { column_indexes: 0 }
+      }
+    }
+  }
+  nodes {
+    id: 5
+    op {
+      op_type: MEMORY_SINK_OPERATOR
+      mem_sink_op { name: "mem_sink" column_types: INT64 column_names: "test" }
+    }
+  }
+)";
+
+constexpr char kThreeGRPCSourcesLimitPlanFragment[] = R"(
+  id: 1
+  dag {
+    nodes { id: 1 sorted_children: 4 }
+    nodes { id: 2 sorted_children: 4 }
+    nodes { id: 3 sorted_children: 4 }
+    nodes { id: 4 sorted_parents: 1 sorted_parents: 2 sorted_parents: 3 sorted_children: 5 }
+    nodes { id: 5 sorted_parents: 4 sorted_children: 6 }
+    nodes { id: 6 sorted_parents: 5 }
+  }
+  nodes {
+    id: 1
+    op { op_type: GRPC_SOURCE_OPERATOR grpc_source_op { column_types: INT64 column_names: "test" } }
+  }
+  nodes {
+    id: 2
+    op { op_type: GRPC_SOURCE_OPERATOR grpc_source_op { column_types: INT64 column_names: "test" } }
+  }
+  nodes {
+    id: 3
+    op { op_type: GRPC_SOURCE_OPERATOR grpc_source_op { column_types: INT64 column_names: "test" } }
+  }
+  nodes {
+    id: 4
+    op {
+      op_type: UNION_OPERATOR
+      union_op {
+        column_names: "test"
+        column_mappings { column_indexes: 0 }
+        column_mappings { column_indexes: 0 }
+        column_mappings { column_indexes: 0 }
+      }
+    }
+  }
+  nodes {
+    id: 5
+    op {
+      op_type: LIMIT_OPERATOR
+      limit_op {
+        limit: 2
+        columns { node: 4 index: 0 }
+        abortable_srcs: 1
+        abortable_srcs: 2
+        abortable_srcs: 3
+      }
+    }
+  }
+  nodes {
+    id: 6
+    op {
+      op_type: MEMORY_SINK_OPERATOR
+      mem_sink_op { name: "mem_sink" column_types: INT64 column_names: "test" }
+    }
+  }
+)";
+
+TEST_F(GRPCExecGraphTest, three_grpc_sources_one_times_out_returns_unavailable) {
+  planpb::PlanFragment pf_pb;
+  ASSERT_TRUE(TextFormat::MergeFromString(kThreeGRPCSourcesUnionPlanFragment, &pf_pb));
+  auto pf = std::make_shared<plan::PlanFragment>(1);
+  ASSERT_OK(pf->Init(pf_pb));
+
+  ExecutionGraph e{std::chrono::milliseconds(0), std::chrono::milliseconds(0)};
+  ASSERT_OK(e.Init(schema_.get(), plan_state_.get(), exec_state_.get(), pf.get(),
+                   /* collect_exec_node_stats */ false));
+
+  const std::string agent1 = "11111111-1111-4111-8111-111111111111";
+  const std::string agent2 = "22222222-2222-4222-8222-222222222222";
+  const std::string agent3 = "33333333-3333-4333-8333-333333333333";
+
+  auto* src1 = static_cast<GRPCSourceNode*>(e.node(1).ConsumeValueOrDie());
+  auto* src2 = static_cast<GRPCSourceNode*>(e.node(2).ConsumeValueOrDie());
+  auto* src3 = static_cast<GRPCSourceNode*>(e.node(3).ConsumeValueOrDie());
+  src1->set_source_agent_id(agent1);
+  src2->set_source_agent_id(agent2);
+  src3->set_source_agent_id(agent3);
+
+  RowDescriptor output_rd({types::DataType::INT64});
+  auto enqueue_eos_batch = [&](GRPCSourceNode* src, std::vector<types::Int64Value> vals) {
+    src->set_upstream_initiated_connection();
+    auto req = std::make_unique<carnotpb::TransferResultChunkRequest>();
+    auto rb = RowBatchBuilder(output_rd, vals.size(), /*eow*/ true, /*eos*/ true)
+                  .AddColumn<types::Int64Value>(vals)
+                  .get();
+    ASSERT_OK(rb.ToProto(req->mutable_query_result()->mutable_row_batch()));
+    ASSERT_OK(src->EnqueueRowBatch(std::move(req)));
+    src->set_upstream_closed_connection();
+  };
+
+  enqueue_eos_batch(src1, {1, 2});
+  enqueue_eos_batch(src2, {3, 4});
+  // src3 stays alive without ever initiating connection.
+
+  auto s = e.Execute();
+  EXPECT_NOT_OK(s);
+  EXPECT_EQ(statuspb::RESOURCE_UNAVAILABLE, s.code());
+  EXPECT_THAT(s.msg(), ::testing::HasSubstr(agent3));
+  EXPECT_THAT(s.msg(), ::testing::HasSubstr("timed out"));
+}
+
+TEST_F(GRPCExecGraphTest, three_grpc_sources_one_closes_mid_stream_returns_unavailable) {
+  planpb::PlanFragment pf_pb;
+  ASSERT_TRUE(TextFormat::MergeFromString(kThreeGRPCSourcesUnionPlanFragment, &pf_pb));
+  auto pf = std::make_shared<plan::PlanFragment>(1);
+  ASSERT_OK(pf->Init(pf_pb));
+
+  ExecutionGraph e{std::chrono::milliseconds(0), std::chrono::milliseconds(5000)};
+  ASSERT_OK(e.Init(schema_.get(), plan_state_.get(), exec_state_.get(), pf.get(),
+                   /* collect_exec_node_stats */ false));
+
+  const std::string agent1 = "11111111-1111-4111-8111-111111111111";
+  const std::string agent2 = "22222222-2222-4222-8222-222222222222";
+  const std::string agent3 = "33333333-3333-4333-8333-333333333333";
+
+  auto* src1 = static_cast<GRPCSourceNode*>(e.node(1).ConsumeValueOrDie());
+  auto* src2 = static_cast<GRPCSourceNode*>(e.node(2).ConsumeValueOrDie());
+  auto* src3 = static_cast<GRPCSourceNode*>(e.node(3).ConsumeValueOrDie());
+  src1->set_source_agent_id(agent1);
+  src2->set_source_agent_id(agent2);
+  src3->set_source_agent_id(agent3);
+
+  RowDescriptor output_rd({types::DataType::INT64});
+  auto enqueue_batch = [&](GRPCSourceNode* src, std::vector<types::Int64Value> vals, bool eos) {
+    src->set_upstream_initiated_connection();
+    auto req = std::make_unique<carnotpb::TransferResultChunkRequest>();
+    auto rb = RowBatchBuilder(output_rd, vals.size(), /*eow*/ eos, /*eos*/ eos)
+                  .AddColumn<types::Int64Value>(vals)
+                  .get();
+    ASSERT_OK(rb.ToProto(req->mutable_query_result()->mutable_row_batch()));
+    ASSERT_OK(src->EnqueueRowBatch(std::move(req)));
+    src->set_upstream_closed_connection();
+  };
+
+  enqueue_batch(src1, {1, 2}, /*eos*/ true);
+  enqueue_batch(src2, {3, 4}, /*eos*/ true);
+  enqueue_batch(src3, {5}, /*eos*/ false);
+
+  auto s = e.Execute();
+  EXPECT_NOT_OK(s);
+  EXPECT_EQ(statuspb::RESOURCE_UNAVAILABLE, s.code());
+  EXPECT_THAT(s.msg(), ::testing::HasSubstr(agent3));
+  EXPECT_THAT(s.msg(), ::testing::HasSubstr("closed connection before end-of-stream"));
+}
+
+TEST_F(GRPCExecGraphTest, three_grpc_sources_limit_early_stop_succeeds) {
+  planpb::PlanFragment pf_pb;
+  ASSERT_TRUE(TextFormat::MergeFromString(kThreeGRPCSourcesLimitPlanFragment, &pf_pb));
+  auto pf = std::make_shared<plan::PlanFragment>(1);
+  ASSERT_OK(pf->Init(pf_pb));
+
+  ExecutionGraph e{std::chrono::milliseconds(0), std::chrono::milliseconds(5000)};
+  ASSERT_OK(e.Init(schema_.get(), plan_state_.get(), exec_state_.get(), pf.get(),
+                   /* collect_exec_node_stats */ false));
+
+  auto* src1 = static_cast<GRPCSourceNode*>(e.node(1).ConsumeValueOrDie());
+  auto* src2 = static_cast<GRPCSourceNode*>(e.node(2).ConsumeValueOrDie());
+
+  RowDescriptor output_rd({types::DataType::INT64});
+  auto enqueue_eos_batch = [&](GRPCSourceNode* src, std::vector<types::Int64Value> vals) {
+    src->set_upstream_initiated_connection();
+    auto req = std::make_unique<carnotpb::TransferResultChunkRequest>();
+    auto rb = RowBatchBuilder(output_rd, vals.size(), /*eow*/ true, /*eos*/ true)
+                  .AddColumn<types::Int64Value>(vals)
+                  .get();
+    ASSERT_OK(rb.ToProto(req->mutable_query_result()->mutable_row_batch()));
+    ASSERT_OK(src->EnqueueRowBatch(std::move(req)));
+    src->set_upstream_closed_connection();
+  };
+
+  enqueue_eos_batch(src1, {1, 2});
+  enqueue_eos_batch(src2, {3, 4});
+  // src3 has not connected when the limit of 2 rows is satisfied.
+
+  EXPECT_OK(e.Execute());
+}
+
+TEST_F(GRPCExecGraphTest, three_grpc_sources_early_disconnect_after_all_rows_delivered_succeeds) {
+  planpb::PlanFragment pf_pb;
+  ASSERT_TRUE(TextFormat::MergeFromString(kThreeGRPCSourcesUnionPlanFragment, &pf_pb));
+  auto pf = std::make_shared<plan::PlanFragment>(1);
+  ASSERT_OK(pf->Init(pf_pb));
+
+  ExecutionGraph e{std::chrono::milliseconds(0), std::chrono::milliseconds(5000)};
+  ASSERT_OK(e.Init(schema_.get(), plan_state_.get(), exec_state_.get(), pf.get(),
+                   /* collect_exec_node_stats */ false,
+                   /* consecutive_generate_calls_per_source */ 1));
+
+  auto* src1 = static_cast<GRPCSourceNode*>(e.node(1).ConsumeValueOrDie());
+  auto* src2 = static_cast<GRPCSourceNode*>(e.node(2).ConsumeValueOrDie());
+  auto* src3 = static_cast<GRPCSourceNode*>(e.node(3).ConsumeValueOrDie());
+
+  RowDescriptor output_rd({types::DataType::INT64});
+  auto enqueue_batch = [&](GRPCSourceNode* src, std::vector<types::Int64Value> vals, bool eos) {
+    auto req = std::make_unique<carnotpb::TransferResultChunkRequest>();
+    auto rb = RowBatchBuilder(output_rd, vals.size(), /*eow*/ eos, /*eos*/ eos)
+                  .AddColumn<types::Int64Value>(vals)
+                  .get();
+    ASSERT_OK(rb.ToProto(req->mutable_query_result()->mutable_row_batch()));
+    ASSERT_OK(src->EnqueueRowBatch(std::move(req)));
+  };
+
+  src1->set_upstream_initiated_connection();
+  enqueue_batch(src1, {1}, /*eos*/ false);
+  enqueue_batch(src1, {2}, /*eos*/ false);
+  enqueue_batch(src1, {3}, /*eos*/ true);
+  src1->set_upstream_closed_connection();
+
+  src2->set_upstream_initiated_connection();
+  enqueue_batch(src2, {4}, /*eos*/ true);
+  src2->set_upstream_closed_connection();
+
+  src3->set_upstream_initiated_connection();
+  enqueue_batch(src3, {}, /*eos*/ true);
+  src3->set_upstream_closed_connection();
+
+  EXPECT_OK(e.Execute());
+
+  auto* mem_sink = exec_state_->table_store()->GetTable("mem_sink");
+  ASSERT_NE(nullptr, mem_sink);
+  table_store::Table::Cursor cursor(mem_sink);
+  std::vector<int64_t> values;
+  while (!cursor.Done()) {
+    auto rb = cursor.GetNextRowBatch(std::vector<int64_t>({0})).ConsumeValueOrDie();
+    auto col = std::static_pointer_cast<arrow::Int64Array>(rb->ColumnAt(0));
+    for (int64_t i = 0; i < col->length(); ++i) {
+      values.push_back(col->Value(i));
+    }
+  }
+  EXPECT_THAT(values, ::testing::UnorderedElementsAre(1, 2, 3, 4));
+}
+
+constexpr char kTwoSubgraphsLimitPlanFragment[] = R"(
+  id: 1
+  dag {
+    nodes { id: 1 sorted_children: 4 }
+    nodes { id: 2 sorted_children: 4 }
+    nodes { id: 3 sorted_children: 7 }
+    nodes { id: 4 sorted_parents: 1 sorted_parents: 2 sorted_children: 5 }
+    nodes { id: 5 sorted_parents: 4 sorted_children: 6 }
+    nodes { id: 6 sorted_parents: 5 }
+    nodes { id: 7 sorted_parents: 3 }
+  }
+  nodes {
+    id: 1
+    op { op_type: GRPC_SOURCE_OPERATOR grpc_source_op { column_types: INT64 column_names: "test" } }
+  }
+  nodes {
+    id: 2
+    op { op_type: GRPC_SOURCE_OPERATOR grpc_source_op { column_types: INT64 column_names: "test" } }
+  }
+  nodes {
+    id: 3
+    op { op_type: GRPC_SOURCE_OPERATOR grpc_source_op { column_types: INT64 column_names: "test" } }
+  }
+  nodes {
+    id: 4
+    op {
+      op_type: UNION_OPERATOR
+      union_op {
+        column_names: "test"
+        column_mappings { column_indexes: 0 }
+        column_mappings { column_indexes: 0 }
+      }
+    }
+  }
+  nodes {
+    id: 5
+    op {
+      op_type: LIMIT_OPERATOR
+      limit_op {
+        limit: 1
+        columns { node: 4 index: 0 }
+        abortable_srcs: 1
+        abortable_srcs: 2
+      }
+    }
+  }
+  nodes {
+    id: 6
+    op {
+      op_type: MEMORY_SINK_OPERATOR
+      mem_sink_op { name: "mem_sink_a" column_types: INT64 column_names: "test" }
+    }
+  }
+  nodes {
+    id: 7
+    op {
+      op_type: MEMORY_SINK_OPERATOR
+      mem_sink_op { name: "mem_sink_b" column_types: INT64 column_names: "test" }
+    }
+  }
+)";
+
+TEST_F(GRPCExecGraphTest, two_subgraphs_limit_early_stop_does_not_abort_second_table) {
+  planpb::PlanFragment pf_pb;
+  ASSERT_TRUE(TextFormat::MergeFromString(kTwoSubgraphsLimitPlanFragment, &pf_pb));
+  auto pf = std::make_shared<plan::PlanFragment>(1);
+  ASSERT_OK(pf->Init(pf_pb));
+
+  ExecutionGraph e{std::chrono::milliseconds(0), std::chrono::milliseconds(5000)};
+  ASSERT_OK(e.Init(schema_.get(), plan_state_.get(), exec_state_.get(), pf.get(),
+                   /* collect_exec_node_stats */ false,
+                   /* consecutive_generate_calls_per_source */ 1));
+
+  auto* src1 = static_cast<GRPCSourceNode*>(e.node(1).ConsumeValueOrDie());
+  auto* src3 = static_cast<GRPCSourceNode*>(e.node(3).ConsumeValueOrDie());
+
+  RowDescriptor output_rd({types::DataType::INT64});
+  auto enqueue_batch = [&](GRPCSourceNode* src, std::vector<types::Int64Value> vals, bool eos) {
+    auto req = std::make_unique<carnotpb::TransferResultChunkRequest>();
+    auto rb = RowBatchBuilder(output_rd, vals.size(), /*eow*/ eos, /*eos*/ eos)
+                  .AddColumn<types::Int64Value>(vals)
+                  .get();
+    ASSERT_OK(rb.ToProto(req->mutable_query_result()->mutable_row_batch()));
+    ASSERT_OK(src->EnqueueRowBatch(std::move(req)));
+  };
+
+  src1->set_upstream_initiated_connection();
+  enqueue_batch(src1, {10, 20}, /*eos*/ true);
+  src1->set_upstream_closed_connection();
+  // src2 never initiates connection, but limit_op on subgraph A aborts both src1 and src2.
+
+  src3->set_upstream_initiated_connection();
+  enqueue_batch(src3, {100}, /*eos*/ false);
+  enqueue_batch(src3, {200}, /*eos*/ true);
+  src3->set_upstream_closed_connection();
+
+  EXPECT_OK(e.Execute());
+
+  auto read_table_values = [&](const std::string& name) {
+    std::vector<int64_t> values;
+    auto* table = exec_state_->table_store()->GetTable(name);
+    EXPECT_NE(nullptr, table);
+    if (table == nullptr) {
+      return values;
+    }
+    table_store::Table::Cursor cursor(table);
+    while (!cursor.Done()) {
+      auto rb = cursor.GetNextRowBatch(std::vector<int64_t>({0})).ConsumeValueOrDie();
+      auto col = std::static_pointer_cast<arrow::Int64Array>(rb->ColumnAt(0));
+      for (int64_t i = 0; i < col->length(); ++i) {
+        values.push_back(col->Value(i));
+      }
+    }
+    return values;
+  };
+
+  auto values_a = read_table_values("mem_sink_a");
+  auto values_b = read_table_values("mem_sink_b");
+  EXPECT_EQ(1, values_a.size());
+  EXPECT_THAT(values_b, ::testing::UnorderedElementsAre(100, 200));
 }
 
 TEST_F(GRPCExecGraphTest, infinite_source_and_error_source) {

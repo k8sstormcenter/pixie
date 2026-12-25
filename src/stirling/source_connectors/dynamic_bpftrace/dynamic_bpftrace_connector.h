@@ -47,6 +47,7 @@ class DynamicBPFTraceConnector : public SourceConnector {
   ~DynamicBPFTraceConnector() override = default;
 
   uint64_t throttled_events_total() const { return throttled_events_total_; }
+  const Status& runtime_status() const { return runtime_status_; }
 
  protected:
   static constexpr uint64_t kRateWindowNS = 60ULL * 1000ULL * 1000ULL * 1000ULL;
@@ -57,6 +58,7 @@ class DynamicBPFTraceConnector : public SourceConnector {
   Status InitImpl() override;
   Status StopImpl() override;
   void TransferDataImpl(ConnectorContext* ctx) override;
+  virtual void PollPerfBuffers();
 
   bool ShouldThrottleEvent(uint64_t now_ns);
   void HandleEventAt(uint8_t* data, uint64_t now_ns);
@@ -83,6 +85,8 @@ class DynamicBPFTraceConnector : public SourceConnector {
 
   // Used by HandleEvent so that when a callback is triggered, HandleEvent knows the context.
   DataTable* data_table_ = nullptr;
+
+  Status runtime_status_ = Status::OK();
 };
 
 }  // namespace stirling

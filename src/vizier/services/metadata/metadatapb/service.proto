@@ -195,6 +195,21 @@ message GetTracepointInfoRequest {
 
 // The status of whether the tracepoint has successfully registered or not.
 message GetTracepointInfoResponse {
+  message AgentTracepointState {
+    // The ID of the agent.
+    uuidpb.UUID agent_id = 1 [ (gogoproto.customname) = "AgentID" ];
+    // The hostname of the agent, if available.
+    string hostname = 2;
+    // The lifecycle state of the tracepoint on this agent.
+    px.statuspb.LifeCycleState state = 3;
+    // The status of the tracepoint on this agent.
+    px.statuspb.Status status = 4;
+    // True once this agent's tracepoint has reached RUNNING_STATE at least once.
+    bool ever_running = 5;
+    // Total number of BPF perf ring buffer events lost by this tracepoint on the agent.
+    uint64 events_lost = 6;
+  }
+
   message TracepointState {
     // The tracepoint ID.
     uuidpb.UUID id = 1 [ (gogoproto.customname) = "ID" ];
@@ -207,6 +222,12 @@ message GetTracepointInfoResponse {
     // the tracepoint is just starting up or in the process of terminating.
     px.statuspb.LifeCycleState expected_state = 5;
     repeated string schema_names = 6;
+    // True if the tracepoint failed at runtime after reaching RUNNING_STATE on at least one agent.
+    bool ever_running = 7;
+    // Total number of BPF perf ring buffer events lost across agents.
+    uint64 events_lost = 8;
+    // Per-agent tracepoint states and event loss counters.
+    repeated AgentTracepointState agent_statuses = 9;
   }
   // List of tracepoint states.
   repeated TracepointState tracepoints = 1;

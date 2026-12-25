@@ -52,8 +52,8 @@ namespace redis = protocols::redis;
 
 using ::testing::Field;
 using ::testing::HasSubstr;
-using ::testing::Not;
 using ::testing::IsEmpty;
+using ::testing::Not;
 using ::testing::SizeIs;
 using std::string_view_literals::operator""sv;
 
@@ -693,6 +693,45 @@ TEST_F(ConnTrackerTest, DisabledForIntraClusterRemoteEndpoint) {
   EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeProbeStatusRecords(), IsEmpty());
 }
 
+// Tests that client connections to the Kubernetes API server Service IP (exempted via
+// control_plane_cidrs) and to node IPs outside pod CIDRs are traced, while ordinary in-cluster
+// Service and Pod connections remain disabled.
+TEST_F(ConnTrackerTest, ControlPlaneAndNodeClientTracing) {
+  CIDRBlock pod_cidr;
+  CIDRBlock service_cidr;
+  CIDRBlock cp_svc_cidr;
+  CIDRBlock cp_ep_cidr;
+  ASSERT_OK(ParseCIDRBlock("10.42.0.0/16", &pod_cidr));
+  ASSERT_OK(ParseCIDRBlock("10.43.0.0/16", &service_cidr));
+  ASSERT_OK(ParseCIDRBlock("10.43.0.1/32", &cp_svc_cidr));
+  ASSERT_OK(ParseCIDRBlock("172.16.0.10/32", &cp_ep_cidr));
+
+  const std::vector<CIDRBlock> cluster_cidrs = {pod_cidr, service_cidr};
+  const std::vector<CIDRBlock> control_plane_cidrs = {cp_svc_cidr, cp_ep_cidr};
+
+  auto check_client_state = [&](std::string_view ip, uint16_t port,
+                                ConnTracker::State expected_state) {
+    struct socket_control_event_t conn = event_gen_.InitConn(kRoleClient);
+    testing::SetIPv4RemoteAddr(&conn, ip, port);
+    ConnTracker tracker;
+    tracker.AddControlEvent(conn);
+    tracker.SetProtocol(kProtocolHTTP, "testing");
+    tracker.SetRole(kRoleClient, "testing");
+    tracker.IterationPreTick(now(), cluster_cidrs, /*proc_parser*/ nullptr, /*connections*/ nullptr,
+                             control_plane_cidrs);
+    EXPECT_EQ(tracker.state(), expected_state) << ip << ":" << port;
+  };
+
+  // Control-plane Service IP inside ServiceCIDR is exempted and traced.
+  check_client_state("10.43.0.1", 443, ConnTracker::State::kTransferring);
+  // Node IP endpoints (kubelet and apiserver) outside PodCIDRs are traced.
+  check_client_state("172.16.0.2", 10250, ConnTracker::State::kTransferring);
+  check_client_state("172.16.0.2", 6443, ConnTracker::State::kTransferring);
+  // Ordinary Service and Pod IPs remain disabled for client-side tracing.
+  check_client_state("10.43.0.55", 80, ConnTracker::State::kDisabled);
+  check_client_state("10.42.1.9", 8080, ConnTracker::State::kDisabled);
+}
+
 // Tests that tracker state is kDisabled if the remote address is localhost.
 TEST_F(ConnTrackerTest, DisabledForLocalhostRemoteEndpoint) {
   struct socket_control_event_t conn = event_gen_.InitConn();
@@ -1192,6 +1231,43 @@ INSTANTIATE_TEST_SUITE_P(
         UpdateStateParam{kProtocolKafka, kRoleServer, ConnTracker::State::kTransferring},
         UpdateStateParam{kProtocolMux, kRoleClient, ConnTracker::State::kCollecting},
         UpdateStateParam{kProtocolMux, kRoleServer, ConnTracker::State::kTransferring}));
+
+TEST_F(ConnTrackerTest, HTTPConnCloseBeforeSetProtocol) {
+  constexpr std::string_view kHTTP10Req =
+      "GET /cgi-bin/status HTTP/1.0\r\n"
+      "Host: localhost\r\n"
+      "\r\n";
+  constexpr std::string_view kHTTP10Resp =
+      "HTTP/1.0 200 OK\r\n"
+      "Content-Type: text/plain\r\n"
+      "\r\n"
+      "hello-short-lived\n";
+
+  struct socket_control_event_t conn = event_gen_.InitConn(kRoleServer);
+  std::unique_ptr<SocketDataEvent> req =
+      event_gen_.InitRecvEvent<kProtocolHTTP, kRoleServer>(kHTTP10Req);
+  std::unique_ptr<SocketDataEvent> resp =
+      event_gen_.InitSendEvent<kProtocolHTTP, kRoleServer>(kHTTP10Resp);
+  struct socket_control_event_t close_event = event_gen_.InitClose();
+
+  ConnTracker tracker;
+  tracker.AddControlEvent(conn);
+  ASSERT_EQ(tracker.protocol(), kProtocolUnknown);
+
+  // Deliver ConnClose before the first data event identifies the protocol as HTTP.
+  tracker.AddControlEvent(close_event);
+  ASSERT_EQ(tracker.protocol(), kProtocolUnknown);
+
+  tracker.AddDataEvent(std::move(req));
+  tracker.AddDataEvent(std::move(resp));
+  EXPECT_EQ(tracker.protocol(), kProtocolHTTP);
+
+  std::vector<http::Record> records = tracker.ProcessToRecords<http::ProtocolTraits>();
+  ASSERT_EQ(1, records.size());
+  EXPECT_EQ(records[0].req.req_path, "/cgi-bin/status");
+  EXPECT_EQ(records[0].resp.resp_status, 200);
+  EXPECT_EQ(records[0].resp.body, "hello-short-lived\n");
+}
 
 }  // namespace stirling
 }  // namespace px

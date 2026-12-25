@@ -54,6 +54,10 @@ message AgentTracepointStatus {
   px.statuspb.Status status = 2;
   uuidpb.UUID id = 3 [ (gogoproto.customname) = "ID" ];
   uuidpb.UUID agent_id = 4 [ (gogoproto.customname) = "AgentID" ];
+  // True once this agent's tracepoint has reached RUNNING_STATE at least once.
+  bool ever_running = 5;
+  // Total number of BPF perf ring buffer events lost by this tracepoint on the agent.
+  uint64 events_lost = 6;
 }
 
 // TableInfo contains info about the table in Vizier.

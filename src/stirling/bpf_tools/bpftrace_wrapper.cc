@@ -29,6 +29,7 @@
 #include <bpftrace.h>
 #include <clang_parser.h>
 #include <driver.h>
+#include <output.h>
 #include <tracepoint_format_parser.h>
 
 #include <limits>
@@ -79,7 +80,32 @@ struct timespec GetBootTime() {
   return boottime;
 }
 
-BPFTraceWrapper::BPFTraceWrapper() {
+namespace {
+
+class CountingTextOutput : public bpftrace::TextOutput {
+ public:
+  CountingTextOutput(std::shared_ptr<std::atomic<uint64_t>> lost_events,
+                     BPFTraceWrapper::LostEventsCallback* lost_cb)
+      : bpftrace::TextOutput(std::cout, std::cerr),
+        lost_events_(std::move(lost_events)),
+        lost_cb_(lost_cb) {}
+
+  void lost_events(uint64_t lost) const override {
+    lost_events_->fetch_add(lost, std::memory_order_relaxed);
+    if (lost_cb_ != nullptr && *lost_cb_) {
+      (*lost_cb_)(lost);
+    }
+  }
+
+ private:
+  std::shared_ptr<std::atomic<uint64_t>> lost_events_;
+  BPFTraceWrapper::LostEventsCallback* lost_cb_;
+};
+
+}  // namespace
+
+BPFTraceWrapper::BPFTraceWrapper()
+    : bpftrace_(std::make_unique<CountingTextOutput>(lost_events_, &lost_events_cb_)) {
   bpftrace_.ast_max_nodes_ = std::numeric_limits<uint64_t>::max();
   bpftrace_.boottime_ = GetBootTime();
 

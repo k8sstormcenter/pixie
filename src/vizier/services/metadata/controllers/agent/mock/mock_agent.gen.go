@@ -282,6 +282,20 @@ func (m *MockCIDRInfoProvider) EXPECT() *MockCIDRInfoProviderMockRecorder {
 	return m.recorder
 }
 
+// GetControlPlaneIPs mocks base method.
+func (m *MockCIDRInfoProvider) GetControlPlaneIPs() []string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetControlPlaneIPs")
+	ret0, _ := ret[0].([]string)
+	return ret0
+}
+
+// GetControlPlaneIPs indicates an expected call of GetControlPlaneIPs.
+func (mr *MockCIDRInfoProviderMockRecorder) GetControlPlaneIPs() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetControlPlaneIPs", reflect.TypeOf((*MockCIDRInfoProvider)(nil).GetControlPlaneIPs))
+}
+
 // GetPodCIDRs mocks base method.
 func (m *MockCIDRInfoProvider) GetPodCIDRs() []string {
 	m.ctrl.T.Helper()
@@ -432,6 +446,20 @@ func (m *MockManager) GetComputedSchema() (*storepb.ComputedSchema, error) {
 func (mr *MockManagerMockRecorder) GetComputedSchema() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetComputedSchema", reflect.TypeOf((*MockManager)(nil).GetComputedSchema))
+}
+
+// GetControlPlaneIPs mocks base method.
+func (m *MockManager) GetControlPlaneIPs() []string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetControlPlaneIPs")
+	ret0, _ := ret[0].([]string)
+	return ret0
+}
+
+// GetControlPlaneIPs indicates an expected call of GetControlPlaneIPs.
+func (mr *MockManagerMockRecorder) GetControlPlaneIPs() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetControlPlaneIPs", reflect.TypeOf((*MockManager)(nil).GetControlPlaneIPs))
 }
 
 // GetPodCIDRs mocks base method.

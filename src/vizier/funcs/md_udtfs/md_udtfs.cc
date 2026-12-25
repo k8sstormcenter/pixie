@@ -56,12 +56,15 @@ void RegisterFuncsOrDie(const VizierFuncFactoryContext& ctx, carnot::udf::Regist
 
   registry->RegisterFactoryOrDie<GetTracepointStatus, UDTFWithMDTPFactory<GetTracepointStatus>>(
       "GetTracepointStatus", ctx);
+  registry->RegisterFactoryOrDie<GetAgentTracepointStatus,
+                                 UDTFWithMDTPFactory<GetAgentTracepointStatus>>(
+      "GetAgentTracepointStatus", ctx);
   registry
       ->RegisterFactoryOrDie<GetCronScriptHistory, UDTFWithCronscriptFactory<GetCronScriptHistory>>(
           "GetCronScriptHistory", ctx);
-  registry->RegisterFactoryOrDie<CreateClickHouseSchemas,
-                                 UDTFWithMDFactory<CreateClickHouseSchemas>>(
-      "CreateClickHouseSchemas", ctx);
+  registry
+      ->RegisterFactoryOrDie<CreateClickHouseSchemas, UDTFWithMDFactory<CreateClickHouseSchemas>>(
+          "CreateClickHouseSchemas", ctx);
 }
 
 }  // namespace md

@@ -20,6 +20,7 @@
 
 #include <ast/async_event_types.h>
 
+#include <exception>
 #include <utility>
 #include <vector>
 
@@ -235,6 +236,8 @@ Status DynamicBPFTraceConnector::InitImpl() {
   push_freq_mgr_.set_period(kPushPeriod);
 
   auto callback_fn = absl::bind_front(&DynamicBPFTraceConnector::HandleEvent, this);
+  bpftrace_->SetLostEventsCallback(
+      [this](uint64_t lost) { RecordPerfBufferEventsLost("dynamic_bpftrace", table_name_, lost); });
   output_fields_ = bpftrace_->OutputFields();
   PX_RETURN_IF_ERROR(CheckOutputFields(output_fields_, table_schema_->Get().elements()));
   PX_RETURN_IF_ERROR(bpftrace_->Deploy(callback_fn));
@@ -242,19 +245,38 @@ Status DynamicBPFTraceConnector::InitImpl() {
 }
 
 Status DynamicBPFTraceConnector::StopImpl() {
-  bpftrace_->Stop();
+  if (bpftrace_ != nullptr) {
+    bpftrace_->Stop();
+  }
   return Status::OK();
 }
 
+void DynamicBPFTraceConnector::PollPerfBuffers() { bpftrace_->PollPerfBuffers(); }
+
 void DynamicBPFTraceConnector::TransferDataImpl(ConnectorContext* /* ctx */) {
+  if (!runtime_status_.ok()) {
+    return;
+  }
   DCHECK_EQ(data_tables_.size(), 1U) << "Only one table is allowed per DynamicBPFTraceConnector.";
   data_table_ = data_tables_[0];
   if (data_table_ == nullptr) {
     return;
   }
-  // This trigger a callbacks for each BPFTrace printf event in the perf buffers.
+  // This triggers callbacks for each BPFTrace printf event in the perf buffers.
   // Store data_table_ so the Handle function has the appropriate context.
-  bpftrace_->PollPerfBuffers();
+  try {
+    PollPerfBuffers();
+  } catch (const std::exception& e) {
+    data_table_ = nullptr;
+    Status err = error::Internal("Dynamic BPFTrace tap '$0' runtime failure: $1", name_, e.what());
+    runtime_status_ = err;
+    LOG(ERROR) << err.msg();
+    Status stop_status = Stop();
+    LOG_IF(ERROR, !stop_status.ok()) << absl::Substitute(
+        "Failed to stop dynamic BPFTrace tap '$0': $1", name_, stop_status.msg());
+    NotifyRuntimeFailure(err);
+    return;
+  }
   data_table_ = nullptr;
 }
 

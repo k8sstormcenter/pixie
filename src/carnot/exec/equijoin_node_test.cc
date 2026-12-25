@@ -686,6 +686,118 @@ TEST_F(JoinNodeTest, unordered_many_matches) {
       .Close();
 }
 
+TEST_F(JoinNodeTest, preserves_truncated_from_build_input) {
+  const char* proto = R"(
+    type: INNER
+    equality_conditions {
+      left_column_index: 0
+      right_column_index: 1
+    }
+    output_columns: {
+      parent_index: 0
+      column_index: 1
+    }
+    output_columns: {
+      parent_index: 1
+      column_index: 1
+    }
+    output_columns: {
+      parent_index: 1
+      column_index: 0
+    }
+    column_names: "left_1"
+    column_names: "right_1"
+    column_names: "time_"
+    rows_per_batch: 5
+  )";
+
+  auto plan_node = PlanNodeFromPbtxt(proto);
+  RowDescriptor input_rd_0({types::DataType::INT64, types::DataType::FLOAT64});
+  RowDescriptor input_rd_1({types::DataType::TIME64NS, types::DataType::INT64});
+  RowDescriptor output_rd(
+      {types::DataType::FLOAT64, types::DataType::INT64, types::DataType::TIME64NS});
+  auto tester = exec::ExecNodeTester<EquijoinNode, plan::JoinOperator>(
+      *plan_node, output_rd, {input_rd_0, input_rd_1}, exec_state_.get());
+
+  tester
+      .ConsumeNext(RowBatchBuilder(input_rd_0, 1, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::Int64Value>({1})
+                       .AddColumn<types::Float64Value>({1.5})
+                       .SetTruncated(true)
+                       .get(),
+                   0, 0)
+      .ConsumeNext(RowBatchBuilder(input_rd_1, 1, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::Time64NSValue>({10})
+                       .AddColumn<types::Int64Value>({1})
+                       .SetTruncated(false)
+                       .get(),
+                   1, 1)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 1, true, true)
+                          .AddColumn<types::Float64Value>({1.5})
+                          .AddColumn<types::Int64Value>({1})
+                          .AddColumn<types::Time64NSValue>({10})
+                          .SetTruncated(true)
+                          .get(),
+                      true)
+      .Close();
+}
+
+TEST_F(JoinNodeTest, preserves_truncated_from_probe_input_no_matches) {
+  const char* proto = R"(
+    type: INNER
+    equality_conditions {
+      left_column_index: 0
+      right_column_index: 1
+    }
+    output_columns: {
+      parent_index: 0
+      column_index: 1
+    }
+    output_columns: {
+      parent_index: 1
+      column_index: 1
+    }
+    output_columns: {
+      parent_index: 1
+      column_index: 0
+    }
+    column_names: "left_1"
+    column_names: "right_1"
+    column_names: "time_"
+    rows_per_batch: 5
+  )";
+
+  auto plan_node = PlanNodeFromPbtxt(proto);
+  RowDescriptor input_rd_0({types::DataType::INT64, types::DataType::FLOAT64});
+  RowDescriptor input_rd_1({types::DataType::TIME64NS, types::DataType::INT64});
+  RowDescriptor output_rd(
+      {types::DataType::FLOAT64, types::DataType::INT64, types::DataType::TIME64NS});
+  auto tester = exec::ExecNodeTester<EquijoinNode, plan::JoinOperator>(
+      *plan_node, output_rd, {input_rd_0, input_rd_1}, exec_state_.get());
+
+  tester
+      .ConsumeNext(RowBatchBuilder(input_rd_1, 1, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::Time64NSValue>({10})
+                       .AddColumn<types::Int64Value>({99})
+                       .SetTruncated(true)
+                       .get(),
+                   1, 0)
+      .ConsumeNext(RowBatchBuilder(input_rd_0, 1, /*eow*/ true, /*eos*/ true)
+                       .AddColumn<types::Int64Value>({1})
+                       .AddColumn<types::Float64Value>({1.5})
+                       .SetTruncated(false)
+                       .get(),
+                   0, 1)
+      .ExpectRowBatch(RowBatchBuilder(output_rd, 0, true, true)
+                          .AddColumn<types::Float64Value>({})
+                          .AddColumn<types::Int64Value>({})
+                          .AddColumn<types::Time64NSValue>({})
+                          .SetTruncated(true)
+                          .get(),
+                      true)
+      .Close();
+}
+
 }  // namespace exec
 }  // namespace carnot
 }  // namespace px

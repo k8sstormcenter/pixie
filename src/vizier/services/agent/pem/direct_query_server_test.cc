@@ -1102,12 +1102,10 @@ TestEcKeyPair GenerateTestEcKeyPair(const std::string& kid = "ec-key-1") {
 std::string SignJwtWithPkey(EVP_PKEY* pkey, absl::string_view alg, absl::string_view kid,
                             absl::string_view payload_json, bool raw_der_for_ec = false) {
   std::string header_json =
-      kid.empty()
-          ? absl::Substitute(R"({"alg":"$0","typ":"JWT"})", alg)
-          : absl::Substitute(R"({"alg":"$0","typ":"JWT","kid":"$1"})", alg, kid);
-  const std::string signing_input =
-      absl::StrCat(absl::WebSafeBase64Escape(header_json), ".",
-                   absl::WebSafeBase64Escape(payload_json));
+      kid.empty() ? absl::Substitute(R"({"alg":"$0","typ":"JWT"})", alg)
+                  : absl::Substitute(R"({"alg":"$0","typ":"JWT","kid":"$1"})", alg, kid);
+  const std::string signing_input = absl::StrCat(absl::WebSafeBase64Escape(header_json), ".",
+                                                 absl::WebSafeBase64Escape(payload_json));
 
   bssl::UniquePtr<EVP_MD_CTX> md_ctx(EVP_MD_CTX_new());
   CHECK(md_ctx != nullptr);
@@ -1116,8 +1114,8 @@ std::string SignJwtWithPkey(EVP_PKEY* pkey, absl::string_view alg, absl::string_
   size_t sig_len = 0;
   CHECK_EQ(1, EVP_DigestSignFinal(md_ctx.get(), nullptr, &sig_len));
   std::string sig_bytes(sig_len, '\0');
-  CHECK_EQ(1, EVP_DigestSignFinal(md_ctx.get(), reinterpret_cast<uint8_t*>(sig_bytes.data()),
-                                  &sig_len));
+  CHECK_EQ(
+      1, EVP_DigestSignFinal(md_ctx.get(), reinterpret_cast<uint8_t*>(sig_bytes.data()), &sig_len));
   sig_bytes.resize(sig_len);
 
   if (alg == "ES256" && !raw_der_for_ec) {
@@ -1371,8 +1369,8 @@ TEST(DirectQueryDirectiveTest, ParsesMaxOutputRowsPerTableFromLeadingComments) {
             ParseMaxOutputRowsPerTable("import px\npx.display(px.DataFrame('http_events'))"));
   EXPECT_EQ(42, ParseMaxOutputRowsPerTable(
                     "  # comment\n#px:set max_output_rows_per_table=42\nimport px\n"));
-  EXPECT_EQ(1000000, ParseMaxOutputRowsPerTable(
-                         "#px:set max_output_rows_per_table=9999999\nimport px\n"));
+  EXPECT_EQ(1000000,
+            ParseMaxOutputRowsPerTable("#px:set max_output_rows_per_table=9999999\nimport px\n"));
   // Directives appearing after Python statements must NOT override leading directives.
   EXPECT_EQ(10000, ParseMaxOutputRowsPerTable(
                        "import px\ns = '''\n#px:set max_output_rows_per_table=5\n'''\n"));
@@ -1401,9 +1399,9 @@ TEST_F(DirectQueryServerExecTest, EnforcesPxSetMaxOutputRowsPerTableAndHealthChe
   stirling::MockStirling mock_stirling;
   RelationInfoManager rel_mgr;
   Info agent_info;
-  auto tp_mgr = std::make_unique<TracepointManager>(
-      dispatcher.get(), &agent_info, /*nats_conn*/ nullptr, &mock_stirling, table_store_.get(),
-      &rel_mgr);
+  auto tp_mgr =
+      std::make_unique<TracepointManager>(dispatcher.get(), &agent_info, /*nats_conn*/ nullptr,
+                                          &mock_stirling, table_store_.get(), &rel_mgr);
   DEFER(dispatcher->Exit());
 
   auto ec = GenerateTestEcKeyPair("k8s-ec");
@@ -1548,6 +1546,200 @@ pxtrace.UpsertTracepoint('test_mut_tp',
     EXPECT_TRUE(saw_mutation_ok);
     EXPECT_EQ(::grpc::StatusCode::OK, m_reader->Finish().error_code());
   }
+}
+
+TEST_F(DirectQueryServerExecTest,
+       RuntimeFailedTracepoint_ReRegistersWithNewIdAndDeliversRows_CompileFailureDoesNotLoop) {
+  event::SimulatedTimeSystem sim_time;
+  event::APIImpl api(&sim_time);
+  auto dispatcher = api.AllocateDispatcher("tp_rec_test");
+  stirling::MockStirling mock_stirling;
+  RelationInfoManager rel_mgr;
+  Info agent_info;
+  auto tp_mgr =
+      std::make_unique<TracepointManager>(dispatcher.get(), &agent_info, /*nats_conn*/ nullptr,
+                                          &mock_stirling, table_store_.get(), &rel_mgr);
+  DEFER(dispatcher->Exit());
+
+  auto ec = GenerateTestEcKeyPair("k8s-ec");
+  DirectQueryOptions opts;
+  opts.jwt_signing_key = kTestSigningKey;
+  opts.jwks_json = absl::Substitute(R"({"keys":[$0]})", ec.jwk_json);
+  opts.expected_audience = "px-soc";
+  opts.allowed_subjects = {"system:serviceaccount:px-soc:collector"};
+  opts.allow_mutations = true;
+  opts.tracepoint_manager = tp_mgr.get();
+  opts.ready_fn = []() { return true; };
+
+  auto custom_service = std::make_unique<DirectQueryServer>(
+      carnot_.get(), carnot_->GetEngineState(), result_server_.get(), std::move(opts));
+  ::grpc::ServerBuilder builder;
+  builder.RegisterService(custom_service.get());
+  auto custom_server = builder.BuildAndStart();
+  DEFER(custom_server->Shutdown());
+  auto custom_stub =
+      ::px::api::vizierpb::VizierService::NewStub(custom_server->InProcessChannel({}));
+
+  const std::string sa_tok = SignJwtWithPkey(
+      ec.pkey.get(), "ES256", ec.kid,
+      absl::Substitute(
+          R"({"aud":["px-soc"],"sub":"system:serviceaccount:px-soc:collector","exp":$0})",
+          NowEpochSecs() + 300));
+
+  auto append_latency_row = [this](const std::string& table_name, int64_t val) {
+    auto* table = table_store_->GetTable(table_name);
+    ASSERT_NE(nullptr, table);
+    auto batch = std::make_unique<::px::types::ColumnWrapperRecordBatch>();
+    batch->push_back(::px::types::ColumnWrapper::Make(::px::types::DataType::INT64, 0));
+    batch->at(0)->Append<::px::types::Int64Value>(val);
+    ASSERT_OK(table->TransferRecordBatch(std::move(batch)));
+  };
+
+  auto run_script = [&](const std::string& query, int64_t* out_rows) -> ::grpc::Status {
+    ::grpc::ClientContext ctx;
+    ctx.AddMetadata("authorization", "Bearer " + sa_tok);
+    ::px::api::vizierpb::ExecuteScriptRequest req;
+    req.set_query_str(query);
+    req.set_mutation(true);
+    auto reader = custom_stub->ExecuteScript(&ctx, req);
+    int64_t total_rows = 0;
+    ::px::api::vizierpb::ExecuteScriptResponse resp;
+    while (reader->Read(&resp)) {
+      if (resp.has_data() && resp.data().has_batch()) {
+        total_rows += resp.data().batch().num_rows();
+      }
+    }
+    if (out_rows != nullptr) {
+      *out_rows = total_rows;
+    }
+    return reader->Finish();
+  };
+
+  // Part 1: Runtime-failed tracepoint re-registers with a new UUID and delivers rows.
+  constexpr char kRecTracePxl[] = R"pxl(
+import pxtrace
+import px
+
+@pxtrace.probe("MyFunc")
+def probe_func():
+    return [{'latency': pxtrace.FunctionLatency()}]
+
+pxtrace.UpsertTracepoint('test_rec_tp',
+                         'test_rec_table',
+                         probe_func,
+                         px.uint128("1128583c-de73-a4ab-0000-000100000002"),
+                         '5m')
+px.display(px.DataFrame('test_rec_table'))
+)pxl";
+
+  stirling::stirlingpb::Publish pub;
+  auto* info_cls = pub.add_published_info_classes();
+  info_cls->set_id(101);
+  ASSERT_TRUE(::google::protobuf::TextFormat::MergeFromString(
+      R"(schema {
+           name: "test_rec_table"
+           elements { name: "latency" type: INT64 stype: ST_DURATION_NS ptype: METRIC_GAUGE }
+           tabletized: false
+           tabletization_key: 18446744073709551615
+         })",
+      info_cls));
+
+  sole::uuid first_id;
+  sole::uuid second_id;
+  int rec_reg_count = 0;
+  bool first_id_failed = false;
+
+  EXPECT_CALL(mock_stirling, RegisterTracepoint(::testing::_, ::testing::_))
+      .WillRepeatedly([&](const sole::uuid& id, auto) {
+        ++rec_reg_count;
+        if (rec_reg_count == 1) {
+          first_id = id;
+        } else if (rec_reg_count == 2) {
+          second_id = id;
+        }
+      });
+  EXPECT_CALL(mock_stirling, GetTracepointInfo(::testing::_))
+      .WillRepeatedly([&](const sole::uuid& id) -> StatusOr<stirling::stirlingpb::Publish> {
+        if (id == first_id && first_id_failed) {
+          return error::Internal("Dynamic BPFTrace tap 'dt' runtime failure: map error");
+        }
+        return pub;
+      });
+  EXPECT_CALL(mock_stirling, RemoveTracepoint(::testing::_))
+      .Times(1)
+      .WillOnce([&](const sole::uuid& id) {
+        EXPECT_EQ(first_id, id);
+        return Status::OK();
+      });
+
+  // First call registers first_id, transitions to RUNNING_STATE (ever_running = true).
+  int64_t rows = 0;
+  auto status = run_script(kRecTracePxl, &rows);
+  EXPECT_EQ(::grpc::StatusCode::OK, status.error_code());
+  EXPECT_EQ(1, rec_reg_count);
+  ASSERT_NE(nullptr, table_store_->GetTable("test_rec_table"));
+
+  // Seed row 111 and verify query returns it.
+  append_latency_row("test_rec_table", 111);
+  status = run_script(kRecTracePxl, &rows);
+  EXPECT_EQ(::grpc::StatusCode::OK, status.error_code());
+  EXPECT_GE(rows, 1);
+
+  // Flip first_id to runtime INTERNAL failure. Next call must remove first_id, register a new
+  // second_id != first_id, transition to RUNNING_STATE, and return rows (including 222).
+  first_id_failed = true;
+  append_latency_row("test_rec_table", 222);
+  status = run_script(kRecTracePxl, &rows);
+  EXPECT_EQ(::grpc::StatusCode::OK, status.error_code());
+  EXPECT_EQ(2, rec_reg_count);
+  EXPECT_NE(first_id, second_id);
+  EXPECT_GE(rows, 2);
+
+  ASSERT_TRUE(::testing::Mock::VerifyAndClearExpectations(&mock_stirling));
+
+  // Part 2: Compile-failed tracepoint (never reached RUNNING_STATE) must NOT loop.
+  constexpr char kCompileBadPxl[] = R"pxl(
+import pxtrace
+import px
+
+@pxtrace.probe("BadFunc")
+def probe_func():
+    return [{'latency': pxtrace.FunctionLatency()}]
+
+pxtrace.UpsertTracepoint('compile_bad_tp',
+                         'compile_bad_table',
+                         probe_func,
+                         px.uint128("1128583c-de73-a4ab-0000-000100000002"),
+                         '5m')
+)pxl";
+
+  sole::uuid bad_id;
+  int bad_reg_count = 0;
+  EXPECT_CALL(mock_stirling, RegisterTracepoint(::testing::_, ::testing::_))
+      .Times(1)
+      .WillOnce([&](const sole::uuid& id, auto) {
+        ++bad_reg_count;
+        bad_id = id;
+      });
+  EXPECT_CALL(mock_stirling, GetTracepointInfo(::testing::_))
+      .WillRepeatedly([&](const sole::uuid& id) -> StatusOr<stirling::stirlingpb::Publish> {
+        if (id == bad_id) {
+          return error::Internal("BPF compile error");
+        }
+        if (id == first_id) {
+          return error::Internal("Dynamic BPFTrace tap 'dt' runtime failure: map error");
+        }
+        return pub;
+      });
+  EXPECT_CALL(mock_stirling, RemoveTracepoint(::testing::_)).Times(0);
+
+  status = run_script(kCompileBadPxl, nullptr);
+  EXPECT_EQ(::grpc::StatusCode::INTERNAL, status.error_code());
+  EXPECT_EQ(1, bad_reg_count);
+
+  status = run_script(kCompileBadPxl, nullptr);
+  EXPECT_EQ(::grpc::StatusCode::INTERNAL, status.error_code());
+  EXPECT_EQ(1, bad_reg_count);
 }
 
 TEST(DirectQuerySslTest, GeneratesEphemeralSelfSignedServerCredsWhenCertsMissing) {

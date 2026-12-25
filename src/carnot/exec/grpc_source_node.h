@@ -21,6 +21,7 @@
 #include <chrono>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/carnot/carnotpb/carnot.pb.h"
@@ -56,6 +57,12 @@ class GRPCSourceNode : public SourceNode {
   void set_upstream_closed_connection() { upstream_closed_connection_ = true; }
   bool upstream_closed_connection() const { return upstream_closed_connection_; }
 
+  // Optional identifier of the upstream agent feeding this GRPC source, used for error reporting.
+  void set_source_agent_id(std::string source_agent_id) {
+    source_agent_id_ = std::move(source_agent_id);
+  }
+  const std::string& source_agent_id() const { return source_agent_id_; }
+
  protected:
   std::string DebugStringImpl() override;
   Status InitImpl(const plan::Operator& plan_node) override;
@@ -72,6 +79,7 @@ class GRPCSourceNode : public SourceNode {
       row_batch_queue_;
 
   std::unique_ptr<plan::GRPCSourceOperator> plan_node_;
+  std::string source_agent_id_;
   bool upstream_initiated_connection_ = false;
   bool upstream_closed_connection_ = false;
 };

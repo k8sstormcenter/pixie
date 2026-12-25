@@ -19,6 +19,7 @@
 #include "src/vizier/services/agent/shared/manager/heartbeat.h"
 
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -176,6 +177,17 @@ Status HeartbeatMessageHandler::HandleMessage(std::unique_ptr<messages::VizierMe
       }
     }
     mds_manager_->SetPodCIDR(std::move(pod_cidrs));
+
+    std::vector<CIDRBlock> control_plane_cidrs;
+    for (const auto& cp_ip_str : ack.update_info().control_plane_ips()) {
+      const char* prefix = cp_ip_str.find(':') != std::string::npos ? "/128" : "/32";
+      CIDRBlock cp_cidr;
+      Status s = ParseCIDRBlock(cp_ip_str + prefix, &cp_cidr);
+      if (s.ok()) {
+        control_plane_cidrs.push_back(std::move(cp_cidr));
+      }
+    }
+    mds_manager_->SetControlPlaneCIDRs(std::move(control_plane_cidrs));
   }
 
   return Status::OK();

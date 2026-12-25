@@ -222,6 +222,7 @@ bool MergeNodesRule::CanMerge(OperatorIR* a, OperatorIR* b) {
     DCHECK_EQ(1U, a->parents().size());
     DCHECK_EQ(1U, b->parents().size());
     return limit_a->limit_value() == limit_b->limit_value() &&
+           limit_a->is_sink_truncation_limit() == limit_b->is_sink_truncation_limit() &&
            a->parents()[0]->resolved_table_type()->Equals(b->parents()[0]->resolved_table_type());
   }
   VLOG(1) << "Can't match, so excluding from merge." << a->DebugString();

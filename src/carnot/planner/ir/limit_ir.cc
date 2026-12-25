@@ -57,6 +57,7 @@ Status LimitIR::ToProto(planpb::Operator* op) const {
   }
 
   pb->set_limit(limit_value_);
+  pb->set_is_sink_truncation_limit(is_sink_truncation_limit_);
   for (const auto src_id : abortable_srcs_) {
     pb->add_abortable_srcs(src_id);
   }
@@ -68,6 +69,7 @@ Status LimitIR::CopyFromNodeImpl(const IRNode* node, absl::flat_hash_map<const I
   limit_value_ = limit->limit_value_;
   limit_value_set_ = limit->limit_value_set_;
   pem_only_ = limit->pem_only_;
+  is_sink_truncation_limit_ = limit->is_sink_truncation_limit_;
   return Status::OK();
 }
 

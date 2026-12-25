@@ -165,8 +165,8 @@ Status PerfProfileConnector::InitImpl() {
       {"sample_call_stack", static_cast<uint64_t>(stack_trace_sampling_period_.count())});
 
   const auto perf_buffer_specs = MakeArray<bpf_tools::PerfBufferSpec>(
-      {{kHistogramAName, HandleHistoEvent, HandleHistoLoss, this, perf_buffer_size},
-       {kHistogramBName, HandleHistoEvent, HandleHistoLoss, this, perf_buffer_size}});
+      {{kHistogramAName, HandleHistoEvent, HandleHistoALoss, this, perf_buffer_size},
+       {kHistogramBName, HandleHistoEvent, HandleHistoBLoss, this, perf_buffer_size}});
 
   PX_RETURN_IF_ERROR(bcc_->InitBPFProgram(profiler_bcc_script, defines));
   PX_RETURN_IF_ERROR(bcc_->AttachSamplingProbes(probe_specs));
@@ -227,10 +227,18 @@ void PerfProfileConnector::HandleHistoEvent(void* cb_cookie, void* data, int /*d
   connector->AcceptStackTraceKey(histo_key_ptr);
 }
 
-void PerfProfileConnector::HandleHistoLoss(void* cb_cookie, uint64_t lost) {
+void PerfProfileConnector::HandleHistoALoss(void* cb_cookie, uint64_t lost) {
   DCHECK(cb_cookie != nullptr) << "Perf buffer callback not set-up properly. Missing cb_cookie.";
   auto* connector = static_cast<PerfProfileConnector*>(cb_cookie);
   connector->stats_.Increment(StatKey::kLossHistoEvent, lost);
+  connector->RecordPerfBufferEventsLost("perf_profiler", "histogram_a", lost);
+}
+
+void PerfProfileConnector::HandleHistoBLoss(void* cb_cookie, uint64_t lost) {
+  DCHECK(cb_cookie != nullptr) << "Perf buffer callback not set-up properly. Missing cb_cookie.";
+  auto* connector = static_cast<PerfProfileConnector*>(cb_cookie);
+  connector->stats_.Increment(StatKey::kLossHistoEvent, lost);
+  connector->RecordPerfBufferEventsLost("perf_profiler", "histogram_b", lost);
 }
 
 void PerfProfileConnector::CleanupSymbolizers(const absl::flat_hash_set<md::UPID>& deleted_upids) {

@@ -48,6 +48,8 @@ class LimitIR : public OperatorIR {
   bool limit_value_set() const { return limit_value_set_; }
   int64_t limit_value() const { return limit_value_; }
   bool pem_only() const { return pem_only_; }
+  void set_sink_truncation_limit(bool v) { is_sink_truncation_limit_ = v; }
+  bool is_sink_truncation_limit() const { return is_sink_truncation_limit_; }
 
   void AddAbortableSource(int64_t src_id) { abortable_srcs_.insert(src_id); }
 
@@ -71,6 +73,7 @@ class LimitIR : public OperatorIR {
   int64_t limit_value_;
   bool limit_value_set_ = false;
   bool pem_only_ = false;
+  bool is_sink_truncation_limit_ = false;
   std::unordered_set<int64_t> abortable_srcs_;
 };
 

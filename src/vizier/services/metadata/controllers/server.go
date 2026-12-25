@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -495,6 +496,8 @@ func (s *Server) GetTracepointInfo(ctx context.Context, req *metadatapb.GetTrace
 	}
 
 	tracepointState := make([]*metadatapb.GetTracepointInfoResponse_TracepointState, len(tracepointInfos))
+	var agentHostnames map[uuid.UUID]string
+	loadedAgentHostnames := false
 
 	for i, tp := range tracepointInfos {
 		if tp == nil { // TracepointDeployment does not exist.
@@ -514,7 +517,48 @@ func (s *Server) GetTracepointInfo(ctx context.Context, req *metadatapb.GetTrace
 			return nil, err
 		}
 
-		state, statuses := getTracepointStateFromAgentTracepointStates(tracepointStates)
+		state, statuses, everRunningFailed, eventsLost := getTracepointStateFromAgentTracepointStates(tracepointStates)
+
+		agentStatuses := make([]*metadatapb.GetTracepointInfoResponse_AgentTracepointState, 0, len(tracepointStates))
+		for _, as := range tracepointStates {
+			if as == nil {
+				continue
+			}
+			var hostname string
+			if as.AgentID != nil {
+				if !loadedAgentHostnames {
+					loadedAgentHostnames = true
+					agentHostnames = make(map[uuid.UUID]string)
+					agents, agtErr := s.agtMgr.GetActiveAgents()
+					if agtErr != nil {
+						log.WithError(agtErr).Warn("Failed to fetch active agents for tracepoint hostnames")
+					} else {
+						for _, agt := range agents {
+							if agt == nil || agt.Info == nil || agt.Info.AgentID == nil || agt.Info.HostInfo == nil {
+								continue
+							}
+							agentHostnames[utils.UUIDFromProtoOrNil(agt.Info.AgentID)] = agt.Info.HostInfo.Hostname
+						}
+					}
+				}
+				hostname = agentHostnames[utils.UUIDFromProtoOrNil(as.AgentID)]
+			}
+			agentStatuses = append(agentStatuses, &metadatapb.GetTracepointInfoResponse_AgentTracepointState{
+				AgentID:     as.AgentID,
+				Hostname:    hostname,
+				State:       as.State,
+				Status:      as.Status,
+				EverRunning: as.EverRunning,
+				EventsLost:  as.EventsLost,
+			})
+		}
+		sort.Slice(agentStatuses, func(a, b int) bool {
+			if agentStatuses[a].Hostname != agentStatuses[b].Hostname {
+				return agentStatuses[a].Hostname < agentStatuses[b].Hostname
+			}
+			return utils.UUIDFromProtoOrNil(agentStatuses[a].AgentID).String() <
+				utils.UUIDFromProtoOrNil(agentStatuses[b].AgentID).String()
+		})
 
 		schemas := make([]string, len(tp.Tracepoint.Programs))
 		for i, t := range tp.Tracepoint.Programs {
@@ -528,6 +572,9 @@ func (s *Server) GetTracepointInfo(ctx context.Context, req *metadatapb.GetTrace
 			Name:          tp.Name,
 			ExpectedState: tp.ExpectedState,
 			SchemaNames:   schemas,
+			EverRunning:   everRunningFailed,
+			EventsLost:    eventsLost,
+			AgentStatuses: agentStatuses,
 		}
 	}
 
@@ -536,25 +583,37 @@ func (s *Server) GetTracepointInfo(ctx context.Context, req *metadatapb.GetTrace
 	}, nil
 }
 
-func getTracepointStateFromAgentTracepointStates(agentStates []*storepb.AgentTracepointStatus) (statuspb.LifeCycleState, []*statuspb.Status) {
+func getTracepointStateFromAgentTracepointStates(agentStates []*storepb.AgentTracepointStatus) (statuspb.LifeCycleState, []*statuspb.Status, bool, uint64) {
 	if len(agentStates) == 0 {
-		return statuspb.PENDING_STATE, nil
+		return statuspb.PENDING_STATE, nil, false, 0
 	}
 
 	numFailed := 0
 	numTerminated := 0
 	numPending := 0
 	numRunning := 0
+	everRunningFailed := false
+	var eventsLost uint64
 	statuses := make([]*statuspb.Status, 0)
+	internalStatuses := make([]*statuspb.Status, 0)
 
 	for _, s := range agentStates {
+		if s != nil {
+			eventsLost += s.EventsLost
+		}
 		switch s.State {
 		case statuspb.TERMINATED_STATE:
 			numTerminated++
 		case statuspb.FAILED_STATE:
 			numFailed++
-			if s.Status.ErrCode != statuspb.FAILED_PRECONDITION && s.Status.ErrCode != statuspb.OK {
+			if s.Status != nil && s.Status.ErrCode != statuspb.FAILED_PRECONDITION && s.Status.ErrCode != statuspb.OK {
 				statuses = append(statuses, s.Status)
+				if s.Status.ErrCode == statuspb.INTERNAL {
+					internalStatuses = append(internalStatuses, s.Status)
+					if s.EverRunning {
+						everRunningFailed = true
+					}
+				}
 			}
 		case statuspb.PENDING_STATE:
 			numPending++
@@ -564,25 +623,29 @@ func getTracepointStateFromAgentTracepointStates(agentStates []*storepb.AgentTra
 	}
 
 	if numTerminated > 0 { // If any agentTracepoints are terminated, then we consider the tracepoint in an terminated state.
-		return statuspb.TERMINATED_STATE, []*statuspb.Status{}
+		return statuspb.TERMINATED_STATE, []*statuspb.Status{}, false, eventsLost
+	}
+
+	if len(internalStatuses) > 0 { // Surface genuine INTERNAL runtime/deploy failures even when other agents are running.
+		return statuspb.FAILED_STATE, internalStatuses, everRunningFailed, eventsLost
 	}
 
 	if numRunning > 0 { // If a single agentTracepoint is running, then we consider the overall tracepoint as healthy.
-		return statuspb.RUNNING_STATE, []*statuspb.Status{}
+		return statuspb.RUNNING_STATE, []*statuspb.Status{}, false, eventsLost
 	}
 
 	if numPending > 0 { // If no agentTracepoints are running, but some are in a pending state, the tracepoint is pending.
-		return statuspb.PENDING_STATE, []*statuspb.Status{}
+		return statuspb.PENDING_STATE, []*statuspb.Status{}, false, eventsLost
 	}
 
 	if numFailed > 0 { // If there are no terminated/running/pending tracepoints, then the tracepoint is failed.
 		if len(statuses) == 0 {
-			return statuspb.FAILED_STATE, []*statuspb.Status{agentStates[0].Status} // If there are no non FAILED_PRECONDITION statuses, just use the error from the first agent.
+			return statuspb.FAILED_STATE, []*statuspb.Status{agentStates[0].Status}, false, eventsLost // If there are no non FAILED_PRECONDITION statuses, just use the error from the first agent.
 		}
-		return statuspb.FAILED_STATE, statuses
+		return statuspb.FAILED_STATE, statuses, false, eventsLost
 	}
 
-	return statuspb.UNKNOWN_STATE, []*statuspb.Status{}
+	return statuspb.UNKNOWN_STATE, []*statuspb.Status{}, false, eventsLost
 }
 
 // RemoveTracepoint is a request to evict the given tracepoint on all agents.

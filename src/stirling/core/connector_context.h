@@ -79,6 +79,13 @@ class ConnectorContext {
    */
   virtual std::vector<CIDRBlock> GetClusterCIDRs() = 0;
 
+  /**
+   * Return a list of control-plane IPs (as /32 or /128 CIDR blocks) exempted from in-cluster
+   * client-side suppression, so client calls to the Kubernetes API server remain traced even
+   * when its IP lies inside a cluster CIDR.
+   */
+  virtual std::vector<CIDRBlock> GetControlPlaneCIDRs() { return {}; }
+
   virtual void RefreshUPIDList() = 0;
 
   virtual void AddProcessParent(const md::UPID& /*upid*/, const md::UPID& /*parent_upid*/) {}
@@ -133,6 +140,8 @@ class AgentContext : public ConnectorContext {
   }
 
   std::vector<CIDRBlock> GetClusterCIDRs() override;
+
+  std::vector<CIDRBlock> GetControlPlaneCIDRs() override;
 
   void RefreshUPIDList() override{};
 

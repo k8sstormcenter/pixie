@@ -171,6 +171,8 @@ message RowBatchData {
   bool eow = 3;
   // Whether the row-batch marks the end of a stream.
   bool eos = 4;
+  // Whether rows for this table were truncated at max_output_rows_per_table.
+  bool truncated = 6;
 }
 
 // Relation describes the structure of a table.

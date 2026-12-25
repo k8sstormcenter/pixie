@@ -34,6 +34,7 @@ void CopyRowBatch(const ::px::table_store::schemapb::RowBatchData& src, const st
   dst->set_num_rows(src.num_rows());
   dst->set_eow(src.eow());
   dst->set_eos(src.eos());
+  dst->set_truncated(src.truncated());
 
   for (const auto& col : src.cols()) {
     if (col.has_boolean_data()) {

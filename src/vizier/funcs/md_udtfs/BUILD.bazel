@@ -58,5 +58,6 @@ pl_cc_test(
     deps = [
         ":cc_library",
         "//src/shared/metadata:cc_library",
+        "@com_github_grpc_grpc//:grpc++",
     ],
 )

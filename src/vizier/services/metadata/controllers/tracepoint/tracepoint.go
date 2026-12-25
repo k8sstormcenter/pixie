@@ -178,6 +178,16 @@ func (m *Manager) deleteTracepoint(id uuid.UUID) error {
 	return m.ts.DeleteTracepoint(id)
 }
 
+func hasAgentRuntimeFailure(states []*storepb.AgentTracepointStatus) bool {
+	for _, s := range states {
+		if s != nil && s.State == statuspb.FAILED_STATE && s.EverRunning &&
+			s.Status != nil && s.Status.ErrCode == statuspb.INTERNAL {
+			return true
+		}
+	}
+	return false
+}
+
 // CreateTracepoint creates and stores info about the given tracepoint.
 func (m *Manager) CreateTracepoint(tracepointName string, tracepointDeployment *logicalpb.TracepointDeployment, ttl time.Duration) (*uuid.UUID, error) {
 	// Check to see if a tracepoint with the matching name already exists.
@@ -219,11 +229,18 @@ func (m *Manager) CreateTracepoint(tracepointName string, tracepointDeployment *
 			}
 
 			if allTpsSame {
-				err = m.ts.SetTracepointTTL(*prevTracepointID, ttl)
-				if err != nil {
-					return nil, err
+				isRuntimeFailure := false
+				if states, sErr := m.ts.GetTracepointStates(*prevTracepointID); sErr == nil {
+					isRuntimeFailure = hasAgentRuntimeFailure(states)
 				}
-				return prevTracepointID, ErrTracepointAlreadyExists
+				if !isRuntimeFailure {
+					err = m.ts.SetTracepointTTL(*prevTracepointID, ttl)
+					if err != nil {
+						return nil, err
+					}
+					return prevTracepointID, ErrTracepointAlreadyExists
+				}
+				_ = m.terminateTracepoint(*prevTracepointID)
 			}
 
 			// Something has changed, so trigger termination of the old tracepoint.
@@ -265,7 +282,7 @@ func (m *Manager) GetAllTracepoints() ([]*storepb.TracepointInfo, error) {
 }
 
 // UpdateAgentTracepointStatus updates the tracepoint info with the new agent tracepoint status.
-func (m *Manager) UpdateAgentTracepointStatus(tracepointID *uuidpb.UUID, agentID *uuidpb.UUID, state statuspb.LifeCycleState, status *statuspb.Status) error {
+func (m *Manager) UpdateAgentTracepointStatus(tracepointID *uuidpb.UUID, agentID *uuidpb.UUID, state statuspb.LifeCycleState, status *statuspb.Status, eventsLost uint64) error {
 	if state == statuspb.TERMINATED_STATE { // If all agent tracepoint statuses are now terminated, we can finally delete the tracepoint from the datastore.
 		tID := utils.UUIDFromProtoOrNil(tracepointID)
 		states, err := m.GetTracepointStates(tID)
@@ -285,11 +302,30 @@ func (m *Manager) UpdateAgentTracepointStatus(tracepointID *uuidpb.UUID, agentID
 		}
 	}
 
+	everRunning := state == statuspb.RUNNING_STATE
+	if !everRunning && state != statuspb.TERMINATED_STATE {
+		if states, err := m.GetTracepointStates(utils.UUIDFromProtoOrNil(tracepointID)); err == nil {
+			for _, s := range states {
+				if s != nil && s.AgentID.Equal(agentID) {
+					if s.State == statuspb.RUNNING_STATE || s.EverRunning {
+						everRunning = true
+					}
+					if s.EventsLost > eventsLost {
+						eventsLost = s.EventsLost
+					}
+					break
+				}
+			}
+		}
+	}
+
 	tracepointState := &storepb.AgentTracepointStatus{
-		State:   state,
-		Status:  status,
-		ID:      tracepointID,
-		AgentID: agentID,
+		State:       state,
+		Status:      status,
+		ID:          tracepointID,
+		AgentID:     agentID,
+		EverRunning: everRunning,
+		EventsLost:  eventsLost,
 	}
 
 	return m.ts.UpdateTracepointState(tracepointState)

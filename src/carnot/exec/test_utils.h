@@ -289,6 +289,11 @@ class RowBatchBuilder {
     return *this;
   }
 
+  RowBatchBuilder& SetTruncated(bool val) {
+    rb_->set_truncated(val);
+    return *this;
+  }
+
   /**
    * @return The rowbatch.
    */
@@ -496,6 +501,7 @@ class ExecNodeTester {
     }
     EXPECT_EQ(actual_rb.eow(), expected_rb.eow());
     EXPECT_EQ(actual_rb.eos(), expected_rb.eos());
+    EXPECT_EQ(actual_rb.truncated(), expected_rb.truncated());
   }
 
   template <px::types::DataType DT>

@@ -23,9 +23,7 @@ def _scoped(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm
     df.nspod = df.namespace + '/' + df.pod
     df = df[px.contains(df.nspod, pod)]
     df = df[px.contains(df.comm, comm)]
-    df.in_pod = df.pod != ''
-    df.keep = px.select(scope == 'all', True, df.in_pod)
-    df = df[df.keep]
+    df = df[(scope == 'all') or (df.pod != '')]
     df.exited = px.select(df.exit_ns > 0, px.int64_to_time(df.exit_ns), px.int64_to_time(df.exit_ns * 0))
     df.attr_code = px.select(df.attribution == 'pixie', 1,
                              px.select(df.attribution == 'cgroup', 2,

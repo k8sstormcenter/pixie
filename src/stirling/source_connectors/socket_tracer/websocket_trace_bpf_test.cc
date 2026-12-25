@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include <absl/strings/str_cat.h>
 #include <absl/strings/substitute.h>
 
 #include "src/common/testing/testing.h"
@@ -225,15 +226,15 @@ class WebSocketPushTest : public WebSocketTraceTest {
     std::vector<int64_t> sizes;
   };
 
-  // Whether a payload is the beginning of the long message, of at least the given size.
-  static bool BeginsLongMessage(std::string_view payload, size_t min_size) {
+  // The first bytes of the long message.
+  static std::string LongMessage(size_t size) {
     constexpr std::string_view kWord = "long-";
-    for (size_t i = 0; i < payload.size(); ++i) {
-      if (payload[i] != kWord[i % kWord.size()]) {
-        return false;
-      }
+    std::string message;
+    while (message.size() < size) {
+      message.append(kWord);
     }
-    return payload.size() >= min_size;
+    message.resize(size);
+    return message;
   }
 
   Pushed Trace(bool encrypted) {
@@ -269,7 +270,9 @@ TEST_F(WebSocketPushTest, MessagesThatComeWithTheHandshake) {
     const Pushed pushed = Trace(encrypted);
     ASSERT_THAT(pushed.payloads, SizeIs(3)) << "encrypted " << encrypted;
     EXPECT_EQ(pushed.payloads[0], "pushed-first");
-    EXPECT_TRUE(BeginsLongMessage(pushed.payloads[1], 1024)) << "encrypted " << encrypted;
+    EXPECT_EQ(pushed.payloads[1],
+              absl::StrCat(LongMessage(FLAGS_max_body_bytes), DataTable::kTruncatedMsg))
+        << "encrypted " << encrypted;
     EXPECT_EQ(pushed.payloads[2], "pushed-last");
     EXPECT_THAT(pushed.sizes, ElementsAre(12, kLongSize, 11)) << "encrypted " << encrypted;
   }
@@ -285,9 +288,9 @@ TEST_F(WebSocketPushTest, MessagesThatComeWithTheHandshakeWhenReconstructed) {
     const Pushed pushed = Trace(encrypted);
     ASSERT_THAT(pushed.payloads, SizeIs(3)) << "encrypted " << encrypted;
     EXPECT_EQ(pushed.payloads[0], "pushed-first");
-    // Nothing is shown of a message that was not captured in full.
-    EXPECT_TRUE(pushed.payloads[1] == kIncomplete || BeginsLongMessage(pushed.payloads[1], 1025))
-        << "encrypted " << encrypted;
+    // The message is shown if it was captured in full, and nothing of it if it was not.
+    EXPECT_TRUE(pushed.payloads[1] == kIncomplete || pushed.payloads[1] == LongMessage(kLongSize))
+        << "encrypted " << encrypted << ", size " << pushed.payloads[1].size();
     EXPECT_EQ(pushed.payloads[2], "pushed-last");
     EXPECT_THAT(pushed.sizes, ElementsAre(12, kLongSize, 11)) << "encrypted " << encrypted;
   }

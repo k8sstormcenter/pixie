@@ -120,8 +120,21 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, TFrameType* fr
  *
  * @param type Whether the stream carries requests or responses.
  * @param state The state of the protocol for the connection.
+ * @param size How many bytes were lost between the last byte that the parser took and the byte
+ *        that comes next, or 0 if that is not known.
  */
-inline void HandleStreamGap(message_type_t /*type*/, void* /*state*/) {}
+inline void HandleStreamGap(message_type_t /*type*/, void* /*state*/, size_t /*size*/) {}
+
+/**
+ * Tells a protocol that the bytes that it is about to parse are the last ones before bytes that
+ * were lost: what the parser does not take of them now is dropped. A protocol that can take the
+ * beginning of a frame for what it is overloads this for its state, in the namespace and in the
+ * header of that state.
+ *
+ * @param type Whether the stream carries requests or responses.
+ * @param state The state of the protocol for the connection.
+ */
+inline void HandleBytesBeforeGap(message_type_t /*type*/, void* /*state*/) {}
 
 /**
  * Tells a protocol that the parser took a frame from bytes of which some were not captured: the

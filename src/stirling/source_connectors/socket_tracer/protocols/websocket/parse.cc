@@ -179,6 +179,7 @@ size_t ThroughUncaptured(const DirectionState& direction, std::string_view buf, 
 void LoseFrame(DirectionState* direction) {
   direction->keep = 0;
   direction->skip = 0;
+  direction->lost = false;
   direction->gap = true;
 }
 
@@ -201,6 +202,8 @@ ParseState ParseFrameRest(std::string_view* buf, Frame* frame, DirectionState* d
   direction->keep -= size;
   frame->first = false;
   frame->last = direction->keep == 0;
+  frame->incomplete = direction->lost;
+  direction->lost = false;
   buf->remove_prefix(size);
   return ParseState::kSuccess;
 }
@@ -257,10 +260,37 @@ void HandleUncapturedBytes(Frame* frame, size_t offset) {
   frame->incomplete = frame->incomplete || offset < held;
 }
 
-void HandleStreamGap(message_type_t type, StateWrapper* state) {
+void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size) {
+  DirectionState* direction = Direction(type, state);
+  if (direction == nullptr) {
+    return;
+  }
+  direction->before_gap = false;
+  // Where a frame ends is known once its header was parsed. Lost bytes that are all its own
+  // leave the parser where it is in the frame; other lost bytes held headers.
+  if (size == 0 || size > direction->keep + direction->skip) {
+    LoseFrame(direction);
+    return;
+  }
+  const uint64_t kept = std::min<uint64_t>(size, direction->keep);
+  direction->keep -= kept;
+  direction->skip -= size - kept;
+  direction->payload_pos += kept;
+  if (kept == 0) {
+    return;
+  }
+  if (direction->keep > 0) {
+    direction->lost = true;
+  } else if (!IsControl(direction->frame.opcode)) {
+    // No part of the frame is left to tell that the frame is not whole: the next frame does.
+    direction->gap = true;
+  }
+}
+
+void HandleBytesBeforeGap(message_type_t type, StateWrapper* state) {
   DirectionState* direction = Direction(type, state);
   if (direction != nullptr) {
-    LoseFrame(direction);
+    direction->before_gap = true;
   }
 }
 
@@ -331,7 +361,9 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
       kept = std::min<uint64_t>(kept, websocket::PayloadLimitBytes(state));
     }
   }
-  const bool whole = direction == nullptr || kept <= websocket::kMaxWholeFramePayloadBytes;
+  // Before lost bytes, what is there of a frame is all that comes of it in one piece.
+  const bool whole = direction == nullptr ||
+                     (kept <= websocket::kMaxWholeFramePayloadBytes && !direction->before_gap);
   if (whole && decoder.BufSize() < kept) {
     return ParseState::kNeedsMoreData;
   }
@@ -349,6 +381,7 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, websocket::Fra
   frame->first = true;
   frame->last = size == kept;
   frame->after_gap = after_gap;
+  frame->incomplete = false;
   if (header.masked) {
     websocket::Unmask(header.masking_key, 0, &frame->payload);
   }

@@ -162,10 +162,13 @@ std::vector<Record> Shown(const std::vector<std::optional<Record>>& expected) {
   return records;
 }
 
-// The records that are expected if bytes of the payload of one frame were not captured, from
-// the given position of the stream on.
+// The records that are expected if bytes of the payload of one frame were lost, from one
+// position of the stream up to another one. The header of the frame says where the frame ends,
+// so that the tracer finds the frames that follow, whichever way the bytes were lost.
 std::vector<Record> ExpectedWithoutPayloadBytes(const Scenario& scenario, const Limits& limits,
-                                                const PlacedFrame& frame, size_t begin) {
+                                                Loss loss, const std::vector<PlacedFrame>& frames,
+                                                size_t index, size_t begin, size_t end) {
+  const PlacedFrame& frame = frames[index];
   const Sent& sent = scenario.messages[frame.message];
   std::vector<std::optional<Record>> expected = AllRecords(scenario, limits);
 
@@ -184,10 +187,27 @@ std::vector<Record> ExpectedWithoutPayloadBytes(const Scenario& scenario, const 
     expected[frame.message].reset();
     return Shown(expected);
   }
-  expected[frame.message] = IncompleteRecord(sent, scenario.conn, limits, sent.frames);
-  if (inflated) {
-    BreakDeflateStream(scenario, limits, sent.type, frame.message + 1, &expected);
+
+  // Zeros stand in the place of bytes that were not captured, and bytes that are kept follow
+  // missing ones: either way the tracer has the frame to its end, and knows that it is not
+  // whole.
+  const bool kept_to_the_end = loss == Loss::kNotCaptured || end - frame.payload < kept;
+  if (kept_to_the_end) {
+    expected[frame.message] = IncompleteRecord(sent, scenario.conn, limits, sent.frames);
+    if (inflated) {
+      BreakDeflateStream(scenario, limits, sent.type, frame.message + 1, &expected);
+    }
+    return Shown(expected);
   }
+
+  // Nothing that the tracer keeps of the frame follows the missing bytes. The tracer learns
+  // from the next frame that the message is over, and takes the bytes for lost between frames.
+  if (index + 1 == frames.size()) {
+    expected[frame.message].reset();
+    return Shown(expected);
+  }
+  expected[frame.message] = IncompleteRecord(sent, scenario.conn, limits, frame.index + 1);
+  BreakDeflateStream(scenario, limits, sent.type, frame.message + 1, &expected);
   return Shown(expected);
 }
 
@@ -264,12 +284,13 @@ class LossOracleTest : public ::testing::TestWithParam<std::tuple<size_t, bool, 
 };
 
 TEST_P(LossOracleTest, BytesOfOnePayload) {
-  // The tracer knows which bytes of a payload it lost only if it has zeros in their place.
-  if (loss_ != Loss::kNotCaptured || !HasFrames()) {
+  if (!HasFrames()) {
     return;
   }
   for (const message_type_t type : kSides) {
-    for (const PlacedFrame& frame : FramesOf(scenario_, type)) {
+    const std::vector<PlacedFrame> frames = FramesOf(scenario_, type);
+    for (size_t index = 0; index < frames.size(); ++index) {
+      const PlacedFrame& frame = frames[index];
       const size_t size = frame.end - frame.payload;
       if (size == 0) {
         continue;
@@ -290,9 +311,9 @@ TEST_P(LossOracleTest, BytesOfOnePayload) {
             continue;
           }
           const size_t begin = frame.payload + offset;
-          const std::vector<Chunk> chunks = Blank(whole_, type, begin, begin + lost);
-          const std::vector<Record> expected =
-              ExpectedWithoutPayloadBytes(scenario_, limits_, frame, begin);
+          const std::vector<Chunk> chunks = Lose(whole_, loss_, type, begin, begin + lost);
+          const std::vector<Record> expected = ExpectedWithoutPayloadBytes(
+              scenario_, limits_, loss_, frames, index, begin, begin + lost);
           for (const Pipeline::Processing processing : kProcessings) {
             ASSERT_TRUE(SameRecords(Run(chunks, processing), expected))
                 << magic_enum::enum_name(type) << " side, message " << frame.message << ", frame "

@@ -135,7 +135,13 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     if (parse_pos != next_parse_pos_) {
       // Not qualified, so that the overload of the protocol is found.
       using protocols::HandleStreamGap;
-      HandleStreamGap(type, state);
+      HandleStreamGap(type, state, parse_pos > next_parse_pos_ ? parse_pos - next_parse_pos_ : 0);
+    }
+    if (contiguous_bytes != data_buffer_.size()) {
+      // Bytes are missing after the ones at the head, which are dropped below.
+      // Not qualified, so that the overload of the protocol is found.
+      using protocols::HandleBytesBeforeGap;
+      HandleBytesBeforeGap(type, state);
     }
 
     {

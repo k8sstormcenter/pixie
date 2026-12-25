@@ -56,14 +56,16 @@ struct Frame : public FrameBase {
   // The size of the header of the frame, in the object that the frame starts with.
   size_t header_size = 0;
   std::string payload;
-  // The payload of a long data frame is parsed as it arrives, so that the frame can come as
-  // several objects with the same header fields: whether this is the object that the frame starts
-  // with, and whether it is the one that the kept part of the payload ends with.
+  // The payload of a long data frame is parsed as it arrives, and so is the payload of a frame
+  // of which bytes were lost, so that a frame can come as several objects with the same header
+  // fields: whether this is the object that the frame starts with, and whether it is the one
+  // that the kept part of the payload ends with.
   bool first = true;
   bool last = true;
   // Whether bytes of the stream were lost between the frame before this one and this one.
   bool after_gap = false;
-  // Whether some of the bytes of the object were not captured.
+  // Whether some of the bytes of the object were not captured, or bytes of the frame were lost
+  // just before the ones of the object.
   bool incomplete = false;
 
   size_t ByteSize() const override { return sizeof(Frame) + payload.size(); }
@@ -224,8 +226,12 @@ struct DirectionState {
   uint64_t payload_pos = 0;
   uint64_t keep = 0;
   uint64_t skip = 0;
+  // Whether bytes that are kept of that frame were lost, which the next part of it tells.
+  bool lost = false;
   // Whether bytes of the stream were lost since the last frame was parsed.
   bool gap = false;
+  // Whether the bytes that are being parsed are the last ones before bytes that were lost.
+  bool before_gap = false;
   // How many bytes the parser was last given, and where they have zeros in the place of bytes
   // that were not captured: the offsets from the first of the bytes at which these begin and end.
   size_t parse_size = 0;
@@ -262,9 +268,10 @@ struct ProtocolTraits : public BaseProtocolTraits<Record> {
   }
 };
 
-// Overload protocols::HandleStreamGap(), protocols::HandleUncapturedBytes() and
-// protocols::HandleUncapturedRanges().
-void HandleStreamGap(message_type_t type, StateWrapper* state);
+// Overload protocols::HandleStreamGap(), protocols::HandleBytesBeforeGap(),
+// protocols::HandleUncapturedBytes() and protocols::HandleUncapturedRanges().
+void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size);
+void HandleBytesBeforeGap(message_type_t type, StateWrapper* state);
 void HandleUncapturedBytes(Frame* frame, size_t offset);
 void HandleUncapturedRanges(message_type_t type, StateWrapper* state, size_t size,
                             const std::vector<std::pair<size_t, size_t>>& ranges);

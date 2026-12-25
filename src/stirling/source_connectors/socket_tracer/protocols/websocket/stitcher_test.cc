@@ -377,6 +377,77 @@ TEST_F(WebSocketStitcherTest, FramesThatAreNothingButUncapturedBytesAreDropped) 
   EXPECT_EQ(result.error_count, 0);
 }
 
+TEST_F(WebSocketStitcherTest, ControlFrameThatComesInPiecesIsNotShown) {
+  // Bytes of the frame were lost between its pieces.
+  Frame first = MakeFirstPiece(Opcode::kPing, true, "ar", 13, 1);
+  Frame rest = MakeNextPiece(first, "there", true);
+  rest.incomplete = true;
+  req_frames_.push_back(first);
+  req_frames_.push_back(rest);
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "next", 5));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.error_count, 0);
+  EXPECT_EQ(result.records[0].msg.payload, "next");
+}
+
+TEST_F(WebSocketStitcherTest, NoPieceOfAControlFrameIsShown) {
+  Frame first = MakeFirstPiece(Opcode::kPong, true, "a", 20, 1);
+  Frame second = MakeNextPiece(first, "b", false);
+  second.incomplete = true;
+  Frame third = MakeNextPiece(second, "c", true);
+  third.incomplete = false;
+  resp_frames_.push_back(first);
+  resp_frames_.push_back(second);
+  resp_frames_.push_back(third);
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  EXPECT_TRUE(result.records.empty());
+  EXPECT_EQ(result.error_count, 0);
+}
+
+TEST_F(WebSocketStitcherTest, PiecesOfAControlFrameLeaveTheMessageAroundThemAlone) {
+  req_frames_.push_back(MakeFrame(Opcode::kText, false, "Hel", 1));
+  Frame first = MakeFirstPiece(Opcode::kPing, true, "p", 4, 2);
+  Frame rest = MakeNextPiece(first, "ng", true);
+  rest.incomplete = true;
+  req_frames_.push_back(first);
+  req_frames_.push_back(rest);
+  req_frames_.push_back(MakeFrame(Opcode::kContinuation, true, "lo", 4));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 1U);
+  EXPECT_EQ(result.error_count, 0);
+  EXPECT_EQ(result.records[0].msg.payload, "Hello");
+  EXPECT_FALSE(result.records[0].msg.removed);
+  EXPECT_EQ(result.records[0].msg.fragments, 2U);
+}
+
+TEST_F(WebSocketStitcherTest, PieceThatTellsOfLostBytesMakesItsMessageIncomplete) {
+  Frame first = MakeFirstPiece(Opcode::kBinary, true, "ab", 6, 1);
+  Frame rest = MakeNextPiece(first, "ef", true);
+  rest.incomplete = true;
+  req_frames_.push_back(first);
+  req_frames_.push_back(rest);
+  req_frames_.push_back(MakeFrame(Opcode::kText, true, "next", 5));
+
+  RecordsWithErrorCount<Record> result = Stitch();
+
+  ASSERT_EQ(result.records.size(), 2U);
+  EXPECT_EQ(result.error_count, 0);
+  EXPECT_TRUE(result.records[0].msg.removed);
+  EXPECT_EQ(result.records[0].msg.payload, "<removed: incomplete>");
+  EXPECT_EQ(result.records[0].msg.payload_size, 6U);
+  EXPECT_EQ(result.records[0].msg.fragments, 1U);
+  EXPECT_FALSE(result.records[0].msg.after_gap);
+  EXPECT_EQ(result.records[1].msg.payload, "next");
+  EXPECT_FALSE(result.records[1].msg.after_gap);
+}
+
 TEST_F(WebSocketStitcherTest, GapBetweenMessagesIsNoError) {
   req_frames_.push_back(MakeFrame(Opcode::kText, true, "one", 1));
   Frame after_gap = MakeFrame(Opcode::kText, true, "two", 2);

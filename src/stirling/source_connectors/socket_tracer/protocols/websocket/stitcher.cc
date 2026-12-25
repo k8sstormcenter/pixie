@@ -210,7 +210,8 @@ int StitchDirection(message_type_t type, std::deque<Frame>* frames, StateWrapper
     }
 
     if (IsControl(frame.opcode)) {
-      if (!frame.incomplete) {
+      // A control frame of which bytes were lost comes in parts, or with zeros.
+      if (frame.first && frame.last && !frame.incomplete) {
         messages->push_back(ControlMessage(type, &frame));
       }
       continue;

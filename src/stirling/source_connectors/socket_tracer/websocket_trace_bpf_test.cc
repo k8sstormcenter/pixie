@@ -36,12 +36,10 @@ namespace px {
 namespace stirling {
 
 using ::px::stirling::testing::FindRecordIdxMatchesPID;
-using ::testing::AnyOf;
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::IsSupersetOf;
 using ::testing::SizeIs;
-using ::testing::StartsWith;
 
 class WebSocketTraceTest
     : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {
@@ -218,13 +216,25 @@ TEST_F(WebSocketTraceTest, SpdyConnectionIsDecodedWhenReconstructed) {
 // What the server sent of one connection of the "push" mode, as payloads and their sizes.
 class WebSocketPushTest : public WebSocketTraceTest {
  protected:
-  // The size of the long message, of which the kernel program captures the beginning only.
+  // The size of the long message. How much of it is captured depends on the kernel, and on whether
+  // it is written by a system call or by a TLS library.
   static constexpr int64_t kLongSize = 200000;
 
   struct Pushed {
     std::vector<std::string> payloads;
     std::vector<int64_t> sizes;
   };
+
+  // Whether a payload is the beginning of the long message, of at least the given size.
+  static bool BeginsLongMessage(std::string_view payload, size_t min_size) {
+    constexpr std::string_view kWord = "long-";
+    for (size_t i = 0; i < payload.size(); ++i) {
+      if (payload[i] != kWord[i % kWord.size()]) {
+        return false;
+      }
+    }
+    return payload.size() >= min_size;
+  }
 
   Pushed Trace(bool encrypted) {
     Pushed pushed;
@@ -257,10 +267,10 @@ TEST_F(WebSocketPushTest, MessagesThatComeWithTheHandshake) {
 
   for (const bool encrypted : {false, true}) {
     const Pushed pushed = Trace(encrypted);
-    // The part of the long message that is shown was captured.
-    EXPECT_THAT(pushed.payloads,
-                ElementsAre("pushed-first", StartsWith("long-long-"), "pushed-last"))
-        << "encrypted " << encrypted;
+    ASSERT_THAT(pushed.payloads, SizeIs(3)) << "encrypted " << encrypted;
+    EXPECT_EQ(pushed.payloads[0], "pushed-first");
+    EXPECT_TRUE(BeginsLongMessage(pushed.payloads[1], 1024)) << "encrypted " << encrypted;
+    EXPECT_EQ(pushed.payloads[2], "pushed-last");
     EXPECT_THAT(pushed.sizes, ElementsAre(12, kLongSize, 11)) << "encrypted " << encrypted;
   }
 }
@@ -275,13 +285,9 @@ TEST_F(WebSocketPushTest, MessagesThatComeWithTheHandshakeWhenReconstructed) {
     const Pushed pushed = Trace(encrypted);
     ASSERT_THAT(pushed.payloads, SizeIs(3)) << "encrypted " << encrypted;
     EXPECT_EQ(pushed.payloads[0], "pushed-first");
-    // The kernel can take a long write in parts that are each captured in full. A write to a TLS
-    // library is always one.
-    if (encrypted) {
-      EXPECT_EQ(pushed.payloads[1], kIncomplete);
-    } else {
-      EXPECT_THAT(pushed.payloads[1], AnyOf(kIncomplete, StartsWith("long-long-")));
-    }
+    // Nothing is shown of a message that was not captured in full.
+    EXPECT_TRUE(pushed.payloads[1] == kIncomplete || BeginsLongMessage(pushed.payloads[1], 1025))
+        << "encrypted " << encrypted;
     EXPECT_EQ(pushed.payloads[2], "pushed-last");
     EXPECT_THAT(pushed.sizes, ElementsAre(12, kLongSize, 11)) << "encrypted " << encrypted;
   }

@@ -43,7 +43,7 @@ const (
 	pushSubprotocol   = "push.pixie"
 	execSubprotocol   = "v5.channel.k8s.io"
 
-	// More bytes than what is captured of one write.
+	// More bytes than what a kernel program captures of some writes.
 	longSize = 200000
 )
 
@@ -144,8 +144,8 @@ func mirrorStreams(w http.ResponseWriter, r *http.Request) {
 	conn.Serve(spdystream.MirrorStreamHandler)
 }
 
-// push sends messages as soon as the connection is open. One of them is a write of which not all is
-// captured.
+// push sends messages as soon as the connection is open. Of one of them, not all is
+// captured by each kernel.
 func push(w http.ResponseWriter, r *http.Request) {
 	ws := upgrade(w, r, pushSubprotocol, false)
 	if ws == nil {
@@ -192,7 +192,7 @@ func makeArchive() ([]byte, error) {
 }
 
 // copyFiles sends an archive the way a command that Kubernetes runs in a container does. The second
-// message holds most of the long file, in a write of which not all is captured.
+// message holds most of the long file, of which not all is captured by each kernel.
 func copyFiles(w http.ResponseWriter, r *http.Request) {
 	ws := upgrade(w, r, execSubprotocol, false)
 	if ws == nil {

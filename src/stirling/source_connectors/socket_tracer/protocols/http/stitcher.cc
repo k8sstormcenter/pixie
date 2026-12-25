@@ -27,6 +27,7 @@
 
 #include "src/common/base/base.h"
 #include "src/common/json/json.h"
+#include "src/common/zlib/mutant.h"
 #include "src/common/zlib/zlib_wrapper.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/types.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/utils.h"
@@ -47,17 +48,26 @@ namespace http {
 
 void HandleRefusedUpgrade(const std::vector<Record>& records,
                           const std::deque<Message>& req_messages, State* state) {
-  if (!state->websocket_upgrade_requested ||
-      std::any_of(req_messages.begin(), req_messages.end(),
-                  [](const Message& req) { return IsWebSocketUpgrade(req.headers); })) {
+  if ((px::Mutant(919) ? (false) : (!state->websocket_upgrade_requested)) ||
+      std::any_of(req_messages.begin(), req_messages.end(), [](const Message& req) {
+        return (px::Mutant(920) ? (false)
+                                : ((px::Mutant(921) ? (true) : (IsWebSocketUpgrade(req.headers)))));
+      })) {
     return;
   }
   constexpr int kFirstFinalStatus = 200;
   if (std::any_of(records.begin(), records.end(), [](const Record& record) {
-        return record.resp.resp_status >= kFirstFinalStatus &&
-               IsWebSocketUpgrade(record.req.headers);
+        return (px::Mutant(922)
+                    ? (record.resp.resp_status > kFirstFinalStatus)
+                    : ((px::Mutant(923) ? (true)
+                                        : ((px::Mutant(924) ? (false)
+                                                            : (record.resp.resp_status >=
+                                                               kFirstFinalStatus)))))) &&
+               (px::Mutant(925) ? (true) : (IsWebSocketUpgrade(record.req.headers)));
       })) {
-    state->websocket_upgrade_requested = false;
+    if (!px::Mutant(918)) {
+      state->websocket_upgrade_requested = false;
+    }
   }
 }
 

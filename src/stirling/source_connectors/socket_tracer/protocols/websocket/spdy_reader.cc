@@ -25,6 +25,7 @@
 #include <absl/strings/match.h>
 
 #include "src/common/base/base.h"
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/spdy_dictionary.h"
 #include "src/stirling/utils/binary_decoder.h"
 
@@ -111,7 +112,10 @@ bool ShowsControlFrame(uint16_t type, size_t size) {
     case kWindowUpdate:
       return size == 8;
     case kSettings:
-      return size <= kMaxControlFrameSize && size % kSettingSize == sizeof(uint32_t);
+      return (px::Mutant(697) ||
+              (!px::Mutant(696) &&
+               ((px::Mutant(695) ? size < kMaxControlFrameSize : size <= kMaxControlFrameSize)))) &&
+             (px::Mutant(699) || (!px::Mutant(698) && (size % kSettingSize == sizeof(uint32_t))));
     default:
       return size <= kMaxControlFrameSize;
   }
@@ -137,147 +141,264 @@ std::string_view Dictionary() {
 SpdyReader::SpdyReader() : inflater_(zlib::StreamInflater::Format::kZlib, Dictionary()) {}
 
 void SpdyReader::Read(std::string_view bytes, const Callback& callback) {
-  if (!synced_) {
-    if (!absl::StartsWith(bytes, kControlFrameStart)) {
+  if ((px::Mutant(645) || (!px::Mutant(644) && (!synced_)))) {
+    if ((px::Mutant(647) || (!px::Mutant(646) && (!absl::StartsWith(bytes, kControlFrameStart))))) {
       return;
     }
-    synced_ = true;
-    after_loss_ = true;
+    if (!px::Mutant(700)) {
+      synced_ = true;
+    }
+    if (!px::Mutant(701)) {
+      after_loss_ = true;
+    }
   }
 
-  while (synced_ && !bytes.empty()) {
-    if (left_ > 0) {
-      const size_t size = std::min(left_, bytes.size());
-      TakeBody(bytes.substr(0, size), 0, callback);
-      bytes.remove_prefix(size);
-      continue;
+  while ((!px::Mutant(648) && (synced_)) && (!px::Mutant(649) && (!bytes.empty()))) {
+    if ((px::Mutant(651) || (!px::Mutant(650) && (left_ > 0)))) {
+      const size_t size =
+          (px::Mutant(757) ? std::max(left_, bytes.size()) : std::min(left_, bytes.size()));
+      if (!px::Mutant(702)) {
+        TakeBody(bytes.substr(0, size), 0, callback);
+      }
+      if (!px::Mutant(703)) {
+        bytes.remove_prefix(size);
+      }
+      if (!px::Mutant(704)) {
+        continue;
+      }
     }
-    const size_t size = std::min(kFrameHeaderSize - header_.size(), bytes.size());
-    header_.append(bytes.substr(0, size));
-    bytes.remove_prefix(size);
-    if (header_.size() == kFrameHeaderSize) {
-      StartFrame(callback);
-      header_.clear();
+    const size_t size =
+        (px::Mutant(758) ? std::max(kFrameHeaderSize - header_.size(), bytes.size())
+                         : std::min(kFrameHeaderSize - header_.size(), bytes.size()));
+    if (!px::Mutant(705)) {
+      header_.append(bytes.substr(0, size));
+    }
+    if (!px::Mutant(706)) {
+      bytes.remove_prefix(size);
+    }
+    if ((px::Mutant(653) || (!px::Mutant(652) && (header_.size() == kFrameHeaderSize)))) {
+      if (!px::Mutant(707)) {
+        StartFrame(callback);
+      }
+      if (!px::Mutant(708)) {
+        header_.clear();
+      }
     }
   }
 }
 
 void SpdyReader::Lose(size_t size, const Callback& callback) {
-  if (size == 0) {
+  if ((px::Mutant(655) || (!px::Mutant(654) && (size == 0)))) {
     return;
   }
   // Behind bytes that held a header, or a part of one, there is no telling where a frame begins.
-  if (size > left_) {
-    LoseTrack();
+  if ((px::Mutant(658) ||
+       (!px::Mutant(657) && ((px::Mutant(656) ? size >= left_ : size > left_))))) {
+    if (!px::Mutant(709)) {
+      LoseTrack();
+    }
     return;
   }
-  TakeBody({}, size, callback);
+  if (!px::Mutant(710)) {
+    TakeBody({}, size, callback);
+  }
 }
 
 void SpdyReader::LoseTrack() {
   // Without a frame since the last time, there was nothing to follow.
-  if (synced_ && !after_loss_) {
-    ++losses_;
+  if ((px::Mutant(660) || (!px::Mutant(659) && (synced_))) &&
+      (px::Mutant(662) || (!px::Mutant(661) && (!after_loss_)))) {
+    if (!px::Mutant(711)) {
+      ++losses_;
+    }
   }
-  synced_ = false;
-  header_.clear();
-  left_ = 0;
+  if (!px::Mutant(712)) {
+    synced_ = false;
+  }
+  if (!px::Mutant(713)) {
+    header_.clear();
+  }
+  if (!px::Mutant(714)) {
+    left_ = 0;
+  }
   // The lost bytes can have held headers, which the headers after them build on.
-  headers_ok_ = false;
+  if (!px::Mutant(715)) {
+    headers_ok_ = false;
+  }
 }
 
 void SpdyReader::StartFrame(const Callback& callback) {
   const uint32_t first_word = Word(header_);
   const uint32_t second_word = Word(std::string_view(header_).substr(sizeof(uint32_t)));
-  flags_ = static_cast<uint8_t>(second_word >> kFlagsShift);
-  left_ = second_word & kLengthBits;
-  control_ = first_word & kControlBit;
+  if (!px::Mutant(716)) {
+    flags_ = static_cast<uint8_t>(second_word >> kFlagsShift);
+  }
+  if (!px::Mutant(717)) {
+    left_ = second_word & kLengthBits;
+  }
+  if (!px::Mutant(718)) {
+    control_ = first_word & kControlBit;
+  }
 
-  if (!control_) {
-    if (losses_ > 0 && left_ > kMaxDataFrameSizeAfterLoss) {
-      LoseTrack();
+  if ((px::Mutant(664) || (!px::Mutant(663) && (!control_)))) {
+    if ((px::Mutant(666) || (!px::Mutant(665) && (losses_ > 0))) &&
+        (px::Mutant(669) ||
+         (!px::Mutant(668) && ((px::Mutant(667) ? left_ >= kMaxDataFrameSizeAfterLoss
+                                                : left_ > kMaxDataFrameSizeAfterLoss))))) {
+      if (!px::Mutant(719)) {
+        LoseTrack();
+      }
       return;
     }
-    stream_id_ = first_word & kStreamIdBits;
-    first_ = true;
-    if (left_ == 0) {
-      EmitData({}, 0, callback);
+    if (!px::Mutant(720)) {
+      stream_id_ = first_word & kStreamIdBits;
+    }
+    if (!px::Mutant(721)) {
+      first_ = true;
+    }
+    if ((px::Mutant(671) || (!px::Mutant(670) && (left_ == 0)))) {
+      if (!px::Mutant(722)) {
+        EmitData({}, 0, callback);
+      }
     }
     return;
   }
 
-  type_ = static_cast<uint16_t>(first_word & kTypeBits);
+  if (!px::Mutant(723)) {
+    type_ = static_cast<uint16_t>(first_word & kTypeBits);
+  }
   const std::optional<size_t> min_size = MinControlFrameSize(type_);
-  if (((first_word >> kVersionShift) & kVersionBits) != kVersion || !min_size.has_value() ||
-      left_ < min_size.value() || (after_loss_ && !ShowsControlFrame(type_, left_))) {
-    LoseTrack();
+  if ((px::Mutant(673) ||
+       (!px::Mutant(672) && (((first_word >> kVersionShift) & kVersionBits) != kVersion))) ||
+      (px::Mutant(675) || (!px::Mutant(674) && (!min_size.has_value()))) ||
+      (px::Mutant(678) || (!px::Mutant(677) && ((px::Mutant(676) ? left_ <= min_size.value()
+                                                                 : left_ < min_size.value())))) ||
+      (px::Mutant(680) ||
+       (!px::Mutant(679) && ((after_loss_ && !ShowsControlFrame(type_, left_)))))) {
+    if (!px::Mutant(724)) {
+      LoseTrack();
+    }
     return;
   }
-  after_loss_ = false;
-  body_.clear();
-  body_kept_ = left_ <= kMaxControlFrameSize;
+  if (!px::Mutant(725)) {
+    after_loss_ = false;
+  }
+  if (!px::Mutant(726)) {
+    body_.clear();
+  }
+  if (!px::Mutant(727)) {
+    body_kept_ = left_ <= kMaxControlFrameSize;
+  }
 }
 
 void SpdyReader::TakeBody(std::string_view piece, size_t lost, const Callback& callback) {
-  left_ -= piece.size() + lost;
-  if (!control_) {
-    EmitData(piece, lost, callback);
+  if (!px::Mutant(728)) {
+    left_ -= piece.size() + lost;
+  }
+  if ((px::Mutant(682) || (!px::Mutant(681) && (!control_)))) {
+    if (!px::Mutant(729)) {
+      EmitData(piece, lost, callback);
+    }
     return;
   }
-  body_kept_ = body_kept_ && lost == 0;
-  if (body_kept_) {
-    body_.append(piece);
+  if (!px::Mutant(730)) {
+    body_kept_ = body_kept_ && lost == 0;
   }
-  if (left_ == 0) {
-    FinishControlFrame(callback);
+  if ((px::Mutant(684) || (!px::Mutant(683) && (body_kept_)))) {
+    if (!px::Mutant(731)) {
+      body_.append(piece);
+    }
+  }
+  if ((px::Mutant(686) || (!px::Mutant(685) && (left_ == 0)))) {
+    if (!px::Mutant(732)) {
+      FinishControlFrame(callback);
+    }
   }
 }
 
 void SpdyReader::EmitData(std::string_view piece, size_t lost, const Callback& callback) {
   SpdyEvent event;
-  event.type = SpdyEvent::Type::kData;
-  event.stream_id = stream_id_;
-  event.fin = left_ == 0 && (flags_ & kFlagFin);
-  event.first = first_;
-  event.data = piece;
-  event.lost = lost;
-  first_ = false;
-  callback(event);
+  if (!px::Mutant(733)) {
+    event.type = SpdyEvent::Type::kData;
+  }
+  if (!px::Mutant(734)) {
+    event.stream_id = stream_id_;
+  }
+  if (!px::Mutant(735)) {
+    event.fin = left_ == 0 && (flags_ & kFlagFin);
+  }
+  if (!px::Mutant(736)) {
+    event.first = first_;
+  }
+  if (!px::Mutant(737)) {
+    event.data = piece;
+  }
+  if (!px::Mutant(738)) {
+    event.lost = lost;
+  }
+  if (!px::Mutant(739)) {
+    first_ = false;
+  }
+  if (!px::Mutant(740)) {
+    callback(event);
+  }
 }
 
 void SpdyReader::FinishControlFrame(const Callback& callback) {
   const bool has_headers = type_ == kSynStream || type_ == kSynReply || type_ == kHeaders;
-  if (!body_kept_) {
+  if ((px::Mutant(688) || (!px::Mutant(687) && (!body_kept_)))) {
     // Headers that were not read leave the headers after them unreadable.
-    headers_ok_ = headers_ok_ && !has_headers;
+    if (!px::Mutant(741)) {
+      headers_ok_ = headers_ok_ && !has_headers;
+    }
     return;
   }
 
   SpdyEvent event;
-  event.stream_id = Word(body_) & kStreamIdBits;
-  event.fin = flags_ & kFlagFin;
+  if (!px::Mutant(742)) {
+    event.stream_id = Word(body_) & kStreamIdBits;
+  }
+  if (!px::Mutant(743)) {
+    event.fin = flags_ & kFlagFin;
+  }
   switch (type_) {
     case kSynStream:
-      event.type = SpdyEvent::Type::kOpen;
-      event.unidirectional = flags_ & kFlagUnidirectional;
+      if (!px::Mutant(744)) {
+        event.type = SpdyEvent::Type::kOpen;
+      }
+      if (!px::Mutant(745)) {
+        event.unidirectional = flags_ & kFlagUnidirectional;
+      }
       event.has_headers =
           ReadHeaders(std::string_view(body_).substr(kSynStreamFixedSize), &event.headers);
-      callback(event);
+      if (!px::Mutant(746)) {
+        callback(event);
+      }
       break;
     case kSynReply:
     case kHeaders: {
       std::map<std::string, std::string> headers;
-      ReadHeaders(std::string_view(body_).substr(kStreamIdSize), &headers);
+      if (!px::Mutant(747)) {
+        ReadHeaders(std::string_view(body_).substr(kStreamIdSize), &headers);
+      }
       // A side can end its part of a stream without a data frame.
-      if (event.fin) {
-        event.type = SpdyEvent::Type::kData;
-        callback(event);
+      if ((px::Mutant(690) || (!px::Mutant(689) && (event.fin)))) {
+        if (!px::Mutant(748)) {
+          event.type = SpdyEvent::Type::kData;
+        }
+        if (!px::Mutant(749)) {
+          callback(event);
+        }
       }
       break;
     }
     case kRstStream:
-      event.type = SpdyEvent::Type::kReset;
-      callback(event);
+      if (!px::Mutant(750)) {
+        event.type = SpdyEvent::Type::kReset;
+      }
+      if (!px::Mutant(751)) {
+        callback(event);
+      }
       break;
     default:
       // The other frames are about the connection, and not about what its streams carry.
@@ -286,18 +407,23 @@ void SpdyReader::FinishControlFrame(const Callback& callback) {
 }
 
 bool SpdyReader::ReadHeaders(std::string_view block, std::map<std::string, std::string>* headers) {
-  if (!headers_ok_) {
-    return false;
+  if ((px::Mutant(692) || (!px::Mutant(691) && (!headers_ok_)))) {
+    return px::Mutant(752);
   }
   std::string plain;
   // The time is not known here: the allowance grows with the bytes alone.
-  allowance_.Grow(/*timestamp_ns=*/0, block.size());
-  const size_t max_size = std::min(kMaxHeadersSize, allowance_.left());
+  if (!px::Mutant(753)) {
+    allowance_.Grow(/*timestamp_ns=*/0, block.size());
+  }
+  const size_t max_size = (px::Mutant(759) ? std::max(kMaxHeadersSize, allowance_.left())
+                                           : std::min(kMaxHeadersSize, allowance_.left()));
   const bool inflated = inflater_.Inflate(block, max_size, kMaxHeadersSize, &plain).ok();
-  allowance_.Spend(inflater_.last_size());
+  if (!px::Mutant(754)) {
+    allowance_.Spend(inflater_.last_size());
+  }
   // The inflater does not go on after an error: the headers after these are not read either.
-  if (!inflated) {
-    return false;
+  if ((px::Mutant(694) || (!px::Mutant(693) && (!inflated)))) {
+    return px::Mutant(755);
   }
 
   // The number of headers, and for each one the length of its name, the name, the length of its
@@ -314,7 +440,7 @@ bool SpdyReader::ReadHeaders(std::string_view block, std::map<std::string, std::
     found[std::string(name)] = std::string(value);
   }
   *headers = std::move(found);
-  return true;
+  return !px::Mutant(756);
 }
 
 }  // namespace websocket

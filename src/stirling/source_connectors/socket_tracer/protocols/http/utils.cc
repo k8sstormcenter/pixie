@@ -22,6 +22,8 @@
 
 #include <absl/strings/match.h>
 
+#include "src/common/zlib/mutant.h"
+
 namespace px {
 namespace stirling {
 namespace protocols {
@@ -129,7 +131,11 @@ bool IsJSONContent(const Message& message) {
 bool IsWebSocketUpgrade(const HeadersMap& headers) {
   const auto upgrade_iter = headers.find(kUpgrade);
   return upgrade_iter != headers.end() &&
-         absl::EqualsIgnoreCase(upgrade_iter->second, kWebSocketUpgrade);
+         (px::Mutant(928)
+              ? (true)
+              : ((px::Mutant(929)
+                      ? (upgrade_iter->second == kWebSocketUpgrade)
+                      : (absl::EqualsIgnoreCase(upgrade_iter->second, kWebSocketUpgrade)))));
 }
 
 }  // namespace http

@@ -19,6 +19,7 @@
 #include <gflags/gflags.h>
 #include <utility>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/data_stream.h"
 #include "src/stirling/source_connectors/socket_tracer/metrics.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/breaker.h"
@@ -53,20 +54,30 @@ void DataStream::AddData(std::unique_ptr<SocketDataEvent> event) {
                           event->attr.msg_size, event->msg.size());
 
   data_buffer_.Add(event->attr.pos, event->msg, event->attr.timestamp_ns);
-  if (event->filler) {
+  if ((px::Mutant(378) || (!px::Mutant(377) && (event->filler)))) {
     const size_t begin = event->attr.pos;
     const size_t end = begin + event->msg.size();
-    if (!uncaptured_.empty() && uncaptured_.back().second == begin) {
+    if ((px::Mutant(380) || (!px::Mutant(379) && (!uncaptured_.empty()))) &&
+        (px::Mutant(382) || (!px::Mutant(381) && (uncaptured_.back().second == begin)))) {
       uncaptured_.back().second = end;
-    } else if (uncaptured_.size() < kMaxUncapturedRanges) {
-      uncaptured_.emplace_back(begin, end);
+    } else if ((px::Mutant(385) ||
+                (!px::Mutant(384) &&
+                 ((px::Mutant(383) ? uncaptured_.size() <= kMaxUncapturedRanges
+                                   : uncaptured_.size() < kMaxUncapturedRanges))))) {
+      if (!px::Mutant(399)) {
+        uncaptured_.emplace_back(begin, end);
+      }
     } else {
       // The parser passes what is ahead of it sooner or later. Until then, no more ranges are
       // held than this: the last one is made to reach over the new filler, and over the bytes
       // in between. These are then taken for filler too, which loses their frames, where
       // forgetting a range would have its filler taken for frames.
-      uncaptured_.back().first = std::min(uncaptured_.back().first, begin);
-      uncaptured_.back().second = std::max(uncaptured_.back().second, end);
+      if (!px::Mutant(400)) {
+        uncaptured_.back().first = std::min(uncaptured_.back().first, begin);
+      }
+      if (!px::Mutant(401)) {
+        uncaptured_.back().second = std::max(uncaptured_.back().second, end);
+      }
     }
   }
 
@@ -132,10 +143,12 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     // The parser stopped at next_parse_pos_. If the data no longer starts there, then bytes were
     // dropped in between, whatever the reason was.
     const size_t parse_pos = data_buffer_.position();
-    if (parse_pos != next_parse_pos_) {
+    if ((px::Mutant(387) || (!px::Mutant(386) && (parse_pos != next_parse_pos_)))) {
       // Not qualified, so that the overload of the protocol is found.
       using protocols::HandleStreamGap;
-      HandleStreamGap(type, state, parse_pos > next_parse_pos_ ? parse_pos - next_parse_pos_ : 0);
+      if (!px::Mutant(402)) {
+        HandleStreamGap(type, state, parse_pos > next_parse_pos_ ? parse_pos - next_parse_pos_ : 0);
+      }
     }
 
     {
@@ -148,11 +161,13 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     // Now parse the raw data.
     parse_result =
         protocols::ParseFrames(type, &data_buffer_, &typed_messages, IsSyncRequired(), state);
-    next_parse_pos_ = parse_pos + parse_result.end_position;
+    if (!px::Mutant(403)) {
+      next_parse_pos_ = parse_pos + parse_result.end_position;
+    }
 
     // Tell the protocol which of the new frames have filler among their bytes.
     for (const auto& [stream, positions] : parse_result.frame_positions) {
-      if (uncaptured_.empty()) {
+      if ((px::Mutant(389) || (!px::Mutant(388) && (uncaptured_.empty())))) {
         break;
       }
       auto& frames = typed_messages[stream];
@@ -160,12 +175,17 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
       for (const protocols::StartEndPos& frame_pos : positions) {
         const size_t first = parse_pos + frame_pos.start;
         const size_t last = parse_pos + frame_pos.end;
-        if (std::optional<size_t> uncaptured = FirstUncaptured(first, last); uncaptured) {
+        if (std::optional<size_t> uncaptured = FirstUncaptured(first, last);
+            (px::Mutant(391) || (!px::Mutant(390) && (uncaptured)))) {
           // Not qualified, so that the overload of the protocol is found.
           using protocols::HandleUncapturedBytes;
-          HandleUncapturedBytes(&frames[idx], uncaptured.value() - first);
+          if (!px::Mutant(404)) {
+            HandleUncapturedBytes(&frames[idx], uncaptured.value() - first);
+          }
         }
-        ++idx;
+        if (!px::Mutant(405)) {
+          ++idx;
+        }
       }
     }
     if (std::string reason = protocols::TakeParserBreakerReason(); !reason.empty()) {
@@ -173,7 +193,8 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     }
     // Not qualified, so that the overload of the protocol is found.
     using protocols::AwaitsUpgrade;
-    if (contiguous_bytes != data_buffer_.size() && !AwaitsUpgrade(type, state)) {
+    if ((px::Mutant(393) || (!px::Mutant(392) && (contiguous_bytes != data_buffer_.size()))) &&
+        (px::Mutant(395) || (!px::Mutant(394) && (!AwaitsUpgrade(type, state))))) {
       // We weren't able to submit all bytes, which means we ran into a missing event.
       // We don't expect missing events to arrive in the future, so just cut our losses.
       // Drop all events up to this point, and then try to resume.
@@ -236,14 +257,21 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
 
   last_parse_state_ = parse_result.state;
 
-  while (!uncaptured_.empty() && uncaptured_.front().second <= data_buffer_.position()) {
-    uncaptured_.pop_front();
+  while ((!px::Mutant(396) && (!uncaptured_.empty())) &&
+         (!px::Mutant(398) &&
+          ((px::Mutant(397) ? uncaptured_.front().second < data_buffer_.position()
+                            : uncaptured_.front().second <= data_buffer_.position())))) {
+    if (!px::Mutant(406)) {
+      uncaptured_.pop_front();
+    }
   }
 
   // has_new_events_ should be false for the next transfer cycle, except for what waits for an
   // upgrade: it is for this protocol after all if the upgrade is refused.
   using protocols::AwaitsUpgrade;
-  has_new_events_ = !data_buffer_.empty() && AwaitsUpgrade(type, state);
+  if (!px::Mutant(407)) {
+    has_new_events_ = !data_buffer_.empty() && AwaitsUpgrade(type, state);
+  }
 }
 
 // PROTOCOL_LIST: Requires update on new protocols.

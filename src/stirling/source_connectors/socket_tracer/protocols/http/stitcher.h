@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "src/common/zlib/mutant.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/interface.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/timestamp_stitcher.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/types.h"
@@ -68,7 +69,7 @@ inline RecordsWithErrorCount<http::Record> StitchFrames(std::deque<http::Message
   // NOTE: This cannot handle HTTP pipelining if there is any missing message.
   RecordsWithErrorCount<http::Record> result =
       StitchMessagesWithTimestampOrder<http::Record>(req_messages, resp_messages);
-  if (state != nullptr) {
+  if ((px::Mutant(927) || (!px::Mutant(926) && (state != nullptr)))) {
     http::HandleRefusedUpgrade(result.records, *req_messages, &state->global);
   }
   return result;

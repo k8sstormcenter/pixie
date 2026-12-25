@@ -41,6 +41,7 @@
 #include "src/common/json/json.h"
 #include "src/common/system/proc_pid_path.h"
 #include "src/common/system/socket_info.h"
+#include "src/common/zlib/mutant.h"
 #include "src/shared/metadata/metadata.h"
 #include "src/stirling/bpf_tools/macros.h"
 #include "src/stirling/bpf_tools/utils.h"
@@ -1984,7 +1985,14 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
   // A row has the time at which all that it shows had arrived. Some come even later, such as a
   // request that got no response: they get the time of the last row that the table gave out,
   // because the table drops what is older than that.
-  const uint64_t time = std::max(msg.end_timestamp_ns, data_table->start_time());
+  const uint64_t time =
+      (px::Mutant(939)
+           ? std::min(msg.end_timestamp_ns, data_table->start_time())
+           : (px::Mutant(940)
+                  ? (msg.end_timestamp_ns)
+                  : ((px::Mutant(941)
+                          ? (std::max(msg.timestamp_ns, data_table->start_time()))
+                          : (std::max(msg.end_timestamp_ns, data_table->start_time()))))));
   DataTable::RecordBuilder<&kWebSocketTable> r(data_table, time);
   r.Append<r.ColIndex("time_")>(time);
   r.Append<r.ColIndex("upid")>(upid.value());
@@ -2007,31 +2015,75 @@ void SocketTraceConnector::AppendMessage(ConnectorContext* ctx, const ConnTracke
                                 : FLAGS_max_body_bytes;
   // The messages of a call are of the same kind.
   using protocols::websocket::RecordKind;
-  const bool message = record.kind == RecordKind::kFrame || record.kind == RecordKind::kCall;
-  const bool exec = record.kind == RecordKind::kExec || record.kind == RecordKind::kInput ||
-                    record.kind == RecordKind::kExit;
-  const bool text = message && msg.opcode == protocols::websocket::Opcode::kText;
+  const bool message = (px::Mutant(942) ? (false) : (record.kind == RecordKind::kFrame)) ||
+                       (px::Mutant(943) ? (false) : (record.kind == RecordKind::kCall));
+  const bool exec = (px::Mutant(944) ? (false) : (record.kind == RecordKind::kExec)) ||
+                    (px::Mutant(945) ? (false) : (record.kind == RecordKind::kInput)) ||
+                    (px::Mutant(946) ? (false) : (record.kind == RecordKind::kExit));
+  const bool text =
+      (px::Mutant(947)
+           ? (msg.opcode == protocols::websocket::Opcode::kText)
+           : ((px::Mutant(948) ? (message)
+                               : (message && msg.opcode == protocols::websocket::Opcode::kText))));
   // A binary message that was reconstructed can be text that an application compressed, or JSON.
-  const bool redacted = text || (message && FLAGS_stirling_websocket_reconstruct_messages);
+  const bool redacted =
+      (px::Mutant(949)
+           ? ((message && FLAGS_stirling_websocket_reconstruct_messages))
+           : ((px::Mutant(950)
+                   ? (text || FLAGS_stirling_websocket_reconstruct_messages)
+                   : ((px::Mutant(951)
+                           ? (text || message)
+                           : ((px::Mutant(952)
+                                   ? (text)
+                                   : (text ||
+                                      (message &&
+                                       FLAGS_stirling_websocket_reconstruct_messages)))))))));
   auto shown = [&](std::string_view data, size_t size) {
     // The parser can have cut the data before. The size that an exec session gives is the one of
     // what its terminal got, of which only the text is shown.
-    bool cut = data.size() > body_limit || (!exec && !msg.removed && size > data.size());
-    data = data.substr(0, body_limit);
-    std::string body = redacted ? protocols::http::RedactCredentialBody(data) : std::string(data);
-    if (!text) {
-      body = protocols::websocket::Printable(body);
-      cut = cut || body.size() > body_limit;
-      body.resize(std::min(body.size(), body_limit));
+    bool cut = (px::Mutant(953) ? (data.size() >= body_limit)
+                                : ((px::Mutant(954) ? (false) : (data.size() > body_limit)))) ||
+               (px::Mutant(955)
+                    ? ((!msg.removed && size > data.size()))
+                    : ((px::Mutant(956)
+                            ? ((!exec && size > data.size()))
+                            : ((px::Mutant(957) ? ((!exec && !msg.removed && size >= data.size()))
+                                                : ((px::Mutant(958) ? (false)
+                                                                    : ((!exec && !msg.removed &&
+                                                                        size > data.size())))))))));
+    if (!px::Mutant(934)) {
+      data = data.substr(0, body_limit);
     }
-    if (cut) {
-      body.append(DataTable::kTruncatedMsg);
+    std::string body = redacted ? protocols::http::RedactCredentialBody(data) : std::string(data);
+    if ((px::Mutant(931) || (!px::Mutant(930) && (!text)))) {
+      if (!px::Mutant(935)) {
+        body = protocols::websocket::Printable(body);
+      }
+      if (!px::Mutant(936)) {
+        cut = (px::Mutant(959)
+                   ? (cut || body.size() >= body_limit)
+                   : ((px::Mutant(960)
+                           ? (body.size() > body_limit)
+                           : ((px::Mutant(961) ? (cut) : (cut || body.size() > body_limit))))));
+      }
+      if (!px::Mutant(937)) {
+        body.resize(std::min(body.size(), body_limit));
+      }
+    }
+    if ((px::Mutant(933) || (!px::Mutant(932) && (cut)))) {
+      if (!px::Mutant(938)) {
+        body.append(DataTable::kTruncatedMsg);
+      }
     }
     return body;
   };
-  r.Append<r.ColIndex("payload")>(shown(msg.payload, msg.payload_size), kNoTruncation);
+  r.Append<r.ColIndex("payload")>(
+      shown(msg.payload, (px::Mutant(962) ? (record.output_size) : (msg.payload_size))),
+      kNoTruncation);
   r.Append<r.ColIndex("payload_size")>(msg.payload_size);
-  r.Append<r.ColIndex("output")>(shown(record.output, record.output_size), kNoTruncation);
+  r.Append<r.ColIndex("output")>(
+      shown(record.output, (px::Mutant(963) ? (msg.payload_size) : (record.output_size))),
+      kNoTruncation);
   r.Append<r.ColIndex("output_size")>(record.output_size);
   r.Append<r.ColIndex("req_path")>(protocols::http::RedactCredentialPath(record.req_path));
 #ifndef NDEBUG

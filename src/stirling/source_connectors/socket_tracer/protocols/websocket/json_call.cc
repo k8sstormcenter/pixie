@@ -98,17 +98,17 @@ class CallHandler : public rapidjson::BaseReaderHandler<rapidjson::UTF8<>, CallH
   bool RawNumber(const char* str, rapidjson::SizeType length, bool /*copy*/) {
     // A number at the end of the payload was cut, and can have more digits.
     const bool whole = stream_.Tell() < payload_.size();
-    if (depth_ == 1 && member_ == Member::kId && whole) {
+    if (member_ == Member::kId && whole) {
       id_ = absl::StrCat("n", CanonicalNumber(std::string_view(str, length)));
     }
     return Value();
   }
 
   bool String(const char* str, rapidjson::SizeType length, bool /*copy*/) {
-    if (depth_ == 1 && member_ == Member::kId) {
+    if (member_ == Member::kId) {
       id_ = absl::StrCat("s", std::string_view(str, length));
     }
-    if (depth_ == 1 && member_ == Member::kMethod) {
+    if (member_ == Member::kMethod) {
       has_method_ = true;
     }
     return Value();
@@ -122,11 +122,8 @@ class CallHandler : public rapidjson::BaseReaderHandler<rapidjson::UTF8<>, CallH
       } else if (key == "method") {
         member_ = Member::kMethod;
       } else if (key == "result" || key == "error") {
-        member_ = Member::kOther;
         // The value can be long, and it can be cut.
         has_result_ = has_result_ || ValueBegins();
-      } else {
-        member_ = Member::kOther;
       }
     }
     return !Done();
@@ -173,9 +170,7 @@ class CallHandler : public rapidjson::BaseReaderHandler<rapidjson::UTF8<>, CallH
 
   // Called for each value when it starts. Returns whether the parser goes on.
   bool Value() {
-    if (depth_ == 1) {
-      member_ = Member::kOther;
-    }
+    member_ = Member::kOther;
     return !Done();
   }
 
@@ -197,7 +192,8 @@ class CallHandler : public rapidjson::BaseReaderHandler<rapidjson::UTF8<>, CallH
 
   // How many objects and arrays the parser is inside of.
   int depth_ = 0;
-  // The member of the top level whose value comes next.
+  // The member of the top level whose value comes next. It is kOther again once the value begins,
+  // so that nothing inside of the value is taken for it.
   Member member_ = Member::kOther;
   std::string id_;
   bool has_method_ = false;

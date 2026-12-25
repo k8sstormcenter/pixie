@@ -84,6 +84,10 @@ std::vector<Record> ExpectedWithoutFrames(const Scenario& scenario, const Limits
 // the last frame ends where an event does counts like a header. One header is enough for bytes
 // that start and end where events do.
 constexpr int kHeadersThatShowFrames = 5;
+// The frames between the first and the last one of a message do not count for that, and the tracer
+// gives up on a place if this many headers do not show enough. A message of many small frames can
+// be missing for that reason if it is among the first ones after the loss.
+constexpr int kHeadersLookedAt = 32;
 
 // Whether the bytes after a loss read as something else than what they are.
 enum class Doubt {

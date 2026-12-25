@@ -443,10 +443,19 @@ Doubt DoubtAfterLoss(const Scenario& scenario, message_type_t type,
     return SoundRecords(records, FrameRecords(scenario.messages, scenario.conn, limits));
   }
 
-  // The first frame after the loss that starts or ends a message.
-  const auto next = std::find_if(frames.begin(), frames.end(), [&](const PlacedFrame& frame) {
+  // The frame with which the tracer goes on: the first one after the loss that starts or ends a
+  // message, and that enough others like it follow.
+  const auto starts_or_ends = [&](const PlacedFrame& frame) {
     const Sent& sent = scenario.messages[frame.message];
-    return frame.begin >= end && sent.wire[sent.frame_spans[frame.index].begin] != 0;
+    return sent.wire[sent.frame_spans[frame.index].begin] != 0;
+  };
+  const auto next = std::find_if(frames.begin(), frames.end(), [&](const PlacedFrame& frame) {
+    if (frame.begin < end || !starts_or_ends(frame)) {
+      return false;
+    }
+    const auto first = frames.begin() + (&frame - frames.data());
+    return frames.end() - first <= kHeadersLookedAt ||
+           std::count_if(first, first + kHeadersLookedAt, starts_or_ends) >= kHeadersThatShowFrames;
   });
   // It is only known to be one from where it is if it follows the loss, or if it is not short.
   const bool next_is_sure =
@@ -474,7 +483,8 @@ Doubt DoubtAfterLoss(const Scenario& scenario, message_type_t type,
       messages.back().touched = true;
       messages.back().required = false;
     }
-    if (!next_is_sure && next->begin == frame.begin && frame.index == 0) {
+    const bool passed = frame.begin >= end && (next == frames.end() || frame.begin < next->begin);
+    if (frame.index == 0 && (passed || (!next_is_sure && next->begin == frame.begin))) {
       messages.back().required = false;
     }
   }

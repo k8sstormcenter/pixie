@@ -107,26 +107,10 @@ def _meta_classes():
     )
 
 
-def _match_fragment_name(name_col, fragment_name: str, exact_match: str):
-    return px.select(
-        fragment_name == '',
-        exact_match != 'true',
-        px.select(
-            px.contains(fragment_name, ','),
-            px.contains(',' + fragment_name + ',', ',' + name_col + ','),
-            px.select(
-                exact_match == 'true',
-                name_col == fragment_name,
-                px.contains(name_col, fragment_name),
-            ),
-        ),
-    )
-
-
-def _kelvin_meta(fragment_name: str, exact_match: str):
+def _kelvin_meta(fragment_name: str):
     df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
     df = _latest_profiles(df)
-    df = df[_match_fragment_name(df.profile_name, fragment_name, exact_match)]
+    df = df[px.contains(df.profile_name, fragment_name)]
     classes = _meta_classes()
     df = df.merge(
         classes,
@@ -143,8 +127,8 @@ def _kelvin_meta(fragment_name: str, exact_match: str):
     return df
 
 
-def _kelvin_meta_keys(fragment_name: str, exact_match: str):
-    k = _kelvin_meta(fragment_name, exact_match)
+def _kelvin_meta_keys(fragment_name: str):
+    k = _kelvin_meta(fragment_name)
     return k.groupby(['k_ns', 'k_name']).agg(
         k_frag_type=('k_frag_type', px.any),
         k_frag_class=('k_frag_class', px.any),
@@ -153,11 +137,11 @@ def _kelvin_meta_keys(fragment_name: str, exact_match: str):
     )
 
 
-def _kelvin_bound_rules(fragment_name: str, exact_match: str, frag_class: str, surface: str):
+def _kelvin_bound_rules(fragment_name: str, frag_class: str, surface: str):
     r = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
     r = _latest_rules(r)
     r = r[not r.is_subtract]
-    r = r[_match_fragment_name(r.profile_name, fragment_name, exact_match)]
+    r = r[px.contains(r.profile_name, fragment_name)]
     r.namespace = r.profile_ns
     r.name = r.profile_name
     r = r[px.select(frag_class == '', True, r.fragment_class == frag_class)]
@@ -170,13 +154,13 @@ def _kelvin_bound_rules(fragment_name: str, exact_match: str, frag_class: str, s
     return r
 
 
-def _kelvin_subtracts(fragment_name: str, exact_match: str, frag_class: str, surface: str, status: str):
+def _kelvin_subtracts(fragment_name: str, frag_class: str, surface: str, status: str):
     # Authored subtract rules (is_subtract == True) from Kelvin Arrow, kept separate
     # from real residual entries computed by ClickHouse dx_profiles__entry_summary.
     df = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
     df = _latest_rules(df)
     df = df[df.is_subtract]
-    df = df[_match_fragment_name(df.profile_name, fragment_name, exact_match)]
+    df = df[px.contains(df.profile_name, fragment_name)]
     df = df[px.select(frag_class == '', True, df.fragment_class == frag_class)]
     df.surface = _normalize_surface(df.surface)
     df = df[px.select(surface == '', True, df.surface == surface)]
@@ -189,20 +173,19 @@ def _kelvin_subtracts(fragment_name: str, exact_match: str, frag_class: str, sur
     return df
 
 
-def _summary(clickhouse_dsn: str, fragment_name: str, exact_match: str, frag_class: str,
-             surface: str, status: str):
+def _summary(clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str, status: str):
     ch = px.DataFrame(
         'dx_profiles__entry_summary',
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,
     )
-    ch = ch[_match_fragment_name(ch.name, fragment_name, exact_match)]
+    ch = ch[px.contains(ch.name, fragment_name)]
     ch_keys = ch.groupby(['namespace', 'name']).agg(ch_present=('name', px.count))
     ch_keys.ch_ns = ch_keys.namespace
     ch_keys.ch_name = ch_keys.name
     ch_keys = ch_keys[['ch_ns', 'ch_name', 'ch_present']]
 
-    k_keys = _kelvin_meta_keys(fragment_name, exact_match)
+    k_keys = _kelvin_meta_keys(fragment_name)
     df = ch.merge(
         k_keys,
         how='left',
@@ -225,7 +208,7 @@ def _summary(clickhouse_dsn: str, fragment_name: str, exact_match: str, frag_cla
             'surface', 'sbob_name', 'bound_n', 'residual_n', 'sbob_entry_n', 'total_n']
 
     # Include Kelvin-only authored profile bound rules not yet mirrored to ClickHouse.
-    k = _kelvin_bound_rules(fragment_name, exact_match, frag_class, surface)
+    k = _kelvin_bound_rules(fragment_name, frag_class, surface)
     k = k.merge(
         ch_keys,
         how='left',
@@ -247,16 +230,15 @@ def _summary(clickhouse_dsn: str, fragment_name: str, exact_match: str, frag_cla
     return df[cols].append(k_agg[cols])
 
 
-def _entries(clickhouse_dsn: str, fragment_name: str, exact_match: str, frag_class: str,
-             surface: str, status: str):
+def _entries(clickhouse_dsn: str, fragment_name: str, frag_class: str, surface: str, status: str):
     ch = px.DataFrame('dx_profiles__entries', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
-    ch = ch[_match_fragment_name(ch.name, fragment_name, exact_match)]
+    ch = ch[px.contains(ch.name, fragment_name)]
     ch_keys = ch.groupby(['namespace', 'name']).agg(ch_present=('name', px.count))
     ch_keys.ch_ns = ch_keys.namespace
     ch_keys.ch_name = ch_keys.name
     ch_keys = ch_keys[['ch_ns', 'ch_name', 'ch_present']]
 
-    k_keys = _kelvin_meta_keys(fragment_name, exact_match)
+    k_keys = _kelvin_meta_keys(fragment_name)
     df = ch.merge(
         k_keys,
         how='left',
@@ -275,7 +257,7 @@ def _entries(clickhouse_dsn: str, fragment_name: str, exact_match: str, frag_cla
             'status', 'surface', 'entry', 'matched_rule', 'sbob_name']
 
     # Include Kelvin-only authored profile bound rules not yet mirrored to ClickHouse.
-    k = _kelvin_bound_rules(fragment_name, exact_match, frag_class, surface)
+    k = _kelvin_bound_rules(fragment_name, frag_class, surface)
     k = k.merge(
         ch_keys,
         how='left',
@@ -289,20 +271,18 @@ def _entries(clickhouse_dsn: str, fragment_name: str, exact_match: str, frag_cla
     return df[cols].append(k[cols])
 
 
-def _meta(clickhouse_dsn: str, fragment_name: str, exact_match: str, frag_class: str):
+def _meta(clickhouse_dsn: str, fragment_name: str, frag_class: str):
     # ClickHouse dx_profiles__latest is the source of truth for signed/signer/status/completion.
     # Enrich with Kelvin Arrow workload_profiles metadata and union any Kelvin-only profiles.
     ch = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
-    ch = ch[_match_fragment_name(ch.name, fragment_name, exact_match)]
+    ch = ch[px.contains(ch.name, fragment_name)]
     ch.scope = _frag_scope(ch.fragment_type, '', '', ch.workload_container, ch.name)
     ch.base_container = px.replace('.runtime', ch.workload_container, '')
 
-    k = _kelvin_meta(fragment_name, exact_match)[[
-        'k_ns', 'k_name', 'k_frag_type', 'k_frag_class', 'k_bundle',
-        'workload_name', 'workload_kind', 'container_name', 'subject',
-        'managed_by', 'version', 'inferred_app_type', 'ecosystems',
-        'suspicious_subtracted', 'subtract_summary', 'byte_size',
-    ]]
+    k = _kelvin_meta(fragment_name)[['k_ns', 'k_name', 'k_frag_type', 'k_frag_class', 'k_bundle',
+                                     'workload_name', 'workload_kind', 'container_name', 'subject',
+                                     'managed_by', 'version', 'inferred_app_type', 'ecosystems',
+                                     'suspicious_subtracted', 'subtract_summary', 'byte_size']]
     df = ch.merge(
         k,
         how='left',
@@ -360,62 +340,61 @@ def _kpi_zero_seed():
     return z[['one', 'val']]
 
 
-def kpi_total(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_match: str,
-              frag_class: str, surface: str, status: str):
-    df = _summary(clickhouse_dsn, fragment_name, exact_match, frag_class, surface, status)
+def kpi_total(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+              surface: str, status: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     df.one = 'all'
     df.val = df.total_n
-    sub = _kelvin_subtracts(fragment_name, exact_match, frag_class, surface, status)
+    sub = _kelvin_subtracts(fragment_name, frag_class, surface, status)
     sub.one = 'all'
     sub.val = sub.subtract_n
     all_v = _kpi_zero_seed().append(df[['one', 'val']]).append(sub[['one', 'val']])
     return all_v.groupby('one').agg(total=('val', px.sum))[['total']]
 
 
-def kpi_bound(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_match: str,
-              frag_class: str, surface: str, status: str):
-    df = _summary(clickhouse_dsn, fragment_name, exact_match, frag_class, surface, status)
+def kpi_bound(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+              surface: str, status: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     df.one = 'all'
     df.val = df.bound_n
     return _kpi_zero_seed().append(df[['one', 'val']]).groupby('one').agg(total=('val', px.sum))[['total']]
 
 
-def kpi_residual(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_match: str,
-                 frag_class: str, surface: str, status: str):
+def kpi_residual(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+                 surface: str, status: str):
     # Real residual entries only (never sbob_entry or subtract_n).
-    df = _summary(clickhouse_dsn, fragment_name, exact_match, frag_class, surface, status)
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     df.one = 'all'
     df.val = df.residual_n
     return _kpi_zero_seed().append(df[['one', 'val']]).groupby('one').agg(total=('val', px.sum))[['total']]
 
 
-def kpi_sbob_entry(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_match: str,
-                   frag_class: str, surface: str, status: str):
-    df = _summary(clickhouse_dsn, fragment_name, exact_match, frag_class, surface, status)
+def kpi_sbob_entry(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+                   surface: str, status: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     df.one = 'all'
     df.val = df.sbob_entry_n
     return _kpi_zero_seed().append(df[['one', 'val']]).groupby('one').agg(total=('val', px.sum))[['total']]
 
 
-def kpi_subtract(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_match: str,
-                 frag_class: str, surface: str, status: str):
-    sub = _kelvin_subtracts(fragment_name, exact_match, frag_class, surface, status)
+def kpi_subtract(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+                 surface: str, status: str):
+    sub = _kelvin_subtracts(fragment_name, frag_class, surface, status)
     sub.one = 'all'
     sub.val = sub.subtract_n
     return _kpi_zero_seed().append(sub[['one', 'val']]).groupby('one').agg(total=('val', px.sum))[['total']]
 
 
-def kpi_signed(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_match: str,
-               frag_class: str):
-    df = _meta(clickhouse_dsn, fragment_name, exact_match, frag_class)
+def kpi_signed(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str):
+    df = _meta(clickhouse_dsn, fragment_name, frag_class)
     df.val = px.select(df.signed == 1, 1, 0)
     df.one = 'all'
     return _kpi_zero_seed().append(df[['one', 'val']]).groupby('one').agg(total=('val', px.sum))[['total']]
 
 
-def split_bars(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_match: str,
-               frag_class: str, surface: str, status: str):
-    df = _summary(clickhouse_dsn, fragment_name, exact_match, frag_class, surface, status)
+def split_bars(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+               surface: str, status: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     agg = df.groupby('surface').agg(
         bound=('bound_n', px.sum),
         residual=('residual_n', px.sum),
@@ -431,7 +410,7 @@ def split_bars(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_m
     d.line_status = 'sbob_entry'
     d.count = d.sbob_entry
 
-    sub = _kelvin_subtracts(fragment_name, exact_match, frag_class, surface, status)
+    sub = _kelvin_subtracts(fragment_name, frag_class, surface, status)
     s_agg = sub.groupby('surface').agg(count=('subtract_n', px.sum))
     s_agg.line_status = 'subtract'
 
@@ -440,9 +419,9 @@ def split_bars(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_m
     return out[out.count > 0]
 
 
-def surface_split(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_match: str,
-                  frag_class: str, surface: str, status: str):
-    df = _summary(clickhouse_dsn, fragment_name, exact_match, frag_class, surface, status)
+def surface_split(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+                  surface: str, status: str):
+    df = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     ch_agg = df.groupby('surface').agg(
         total=('total_n', px.sum),
         bound=('bound_n', px.sum),
@@ -451,7 +430,7 @@ def surface_split(start_time: str, clickhouse_dsn: str, fragment_name: str, exac
     )
     ch_agg.subtract = 0
 
-    sub = _kelvin_subtracts(fragment_name, exact_match, frag_class, surface, status)
+    sub = _kelvin_subtracts(fragment_name, frag_class, surface, status)
     s_agg = sub.groupby('surface').agg(subtract=('subtract_n', px.sum))
     s_agg.total = s_agg.subtract
     s_agg.bound = 0
@@ -469,10 +448,10 @@ def surface_split(start_time: str, clickhouse_dsn: str, fragment_name: str, exac
     )[cols]
 
 
-def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_match: str,
-             frag_class: str, surface: str, status: str):
-    df = _meta(clickhouse_dsn, fragment_name, exact_match, frag_class)
-    s = _summary(clickhouse_dsn, fragment_name, exact_match, frag_class, surface, status)
+def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+             surface: str, status: str):
+    df = _meta(clickhouse_dsn, fragment_name, frag_class)
+    s = _summary(clickhouse_dsn, fragment_name, frag_class, surface, status)
     counts = s.groupby(['namespace', 'name']).agg(
         total_ch=('total_n', px.sum),
         bound=('bound_n', px.sum),
@@ -487,7 +466,7 @@ def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_mat
         right_on=['namespace', 'name'],
         suffixes=['', '_c'],
     )
-    sub = _kelvin_subtracts(fragment_name, exact_match, frag_class, surface, status)
+    sub = _kelvin_subtracts(fragment_name, frag_class, surface, status)
     sub_counts = sub.groupby(['profile_ns', 'profile_name']).agg(
         subtract=('subtract_n', px.sum),
     )
@@ -503,20 +482,14 @@ def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_mat
     df.sbob_entry = px.select(df.sbob_entry > 0, df.sbob_entry, 0)
     df.subtract = px.select(df.subtract > 0, df.subtract, 0)
     df.total = px.select(df.total_ch > 0, df.total_ch, 0) + df.subtract
-    df.name = px.select(
-        df.name == '',
-        px.script_reference('', ''),
-        px.script_reference(df.name, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.name,
-            'exact_match': 'true',
-            'frag_class': '',
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
+    df.name = px.script_reference(df.name, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.name,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
     df.fragment_class = px.script_reference(df.fragment_class, 'dx/shadow_fragments', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
@@ -544,20 +517,14 @@ def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_mat
         'workload': '',
         'container': '',
     })
-    df.sbob = px.select(
-        df.sbob_raw == '',
-        px.script_reference('', ''),
-        px.script_reference(df.sbob_raw, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.sbob_raw,
-            'exact_match': 'true',
-            'frag_class': '',
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
+    df.sbob = px.script_reference(df.sbob_raw, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.sbob_raw,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
     df.node = df.hostname
     df.signer = df.signer_identity
     return df[['name', 'scope', 'fragment_type', 'fragment_class', 'bundle', 'kind', 'sbob',
@@ -567,90 +534,18 @@ def metadata(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_mat
                'subtract_summary', 'byte_size']]
 
 
-def _pad3(rem):
-    s = px.itoa(rem)
-    return px.select(rem < 10, '00' + s, px.select(rem < 100, '0' + s, s))
-
-
-def _fmt_int(col):
-    n = px.select(col > 0, col, 0)
-    millions = px.floor(px.divide(n, 1000000))
-    rem_m = px.modulo(n, 1000000)
-    thousands = px.floor(px.divide(rem_m, 1000))
-    ones = px.modulo(rem_m, 1000)
-    thou_all = px.floor(px.divide(n, 1000))
-    return px.select(
-        millions > 0,
-        px.itoa(millions) + ',' + _pad3(thousands) + ',' + _pad3(ones),
-        px.select(
-            thou_all > 0,
-            px.itoa(thou_all) + ',' + _pad3(ones),
-            px.itoa(n),
-        ),
-    )
-
-
-def fragment_lines(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_match: str,
-                   frag_class: str, surface: str, status: str, entry_filter: str):
+def fragment_lines(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str,
+                   surface: str, status: str):
     cols = ['fragment_type', 'fragment_class', 'bundle', 'status', 'surface', 'entry',
             'matched_rule', 'sbob']
-    ch = _entries(clickhouse_dsn, fragment_name, exact_match, frag_class, surface, status)
+    ch = _entries(clickhouse_dsn, fragment_name, frag_class, surface, status)
     ch.sbob = ch.sbob_name
-    sub = _kelvin_subtracts(fragment_name, exact_match, frag_class, surface, status)
-    out = ch[cols].append(sub[cols])
-    return out[px.select(
-        entry_filter == '',
-        True,
-        px.contains(out.entry, entry_filter) or px.contains(out.matched_rule, entry_filter),
-    )]
+    sub = _kelvin_subtracts(fragment_name, frag_class, surface, status)
+    return ch[cols].append(sub[cols])
 
 
-def fragment_lines_status(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_match: str,
-                          frag_class: str, surface: str, status: str, entry_filter: str):
-    lines = fragment_lines(
-        start_time, clickhouse_dsn, fragment_name, exact_match, frag_class, surface, status, entry_filter,
-    )
-    lines.one = 'all'
-    lines.val = 1
-    m_agg = _kpi_zero_seed().append(lines[['one', 'val']]).groupby('one').agg(matching=('val', px.sum))
-
-    s = _summary(clickhouse_dsn, fragment_name, exact_match, frag_class, surface, status)
-    s.one = 'all'
-    s.val = s.total_n
-    sub = _kelvin_subtracts(fragment_name, exact_match, frag_class, surface, status)
-    sub.one = 'all'
-    sub.val = sub.subtract_n
-    u_agg = _kpi_zero_seed().append(s[['one', 'val']]).append(sub[['one', 'val']]).groupby('one').agg(
-        uncapped_total=('val', px.sum),
-    )
-
-    df = m_agg.merge(u_agg, how='inner', left_on=['one'], right_on=['one'], suffixes=['', '_u'])
-    df.shown = px.select(df.matching > 10000, 10000, df.matching)
-    df.denom = px.select(
-        entry_filter == '',
-        px.select(df.uncapped_total > df.matching, df.uncapped_total, df.matching),
-        df.matching,
-    )
-    df.showing = px.select(
-        df.matching > 10000,
-        _fmt_int(df.shown) + ' of ' + _fmt_int(df.denom) + ' shown',
-        px.select(
-            (entry_filter == '') and (df.uncapped_total > df.matching),
-            px.select(
-                status == 'residual',
-                _fmt_int(df.shown) + ' of ' + _fmt_int(df.uncapped_total) + ' shown',
-                _fmt_int(df.uncapped_total) + ' entries in ' + _fmt_int(df.matching) + ' rule rows',
-            ),
-            _fmt_int(df.shown) + ' of ' + _fmt_int(df.matching) + ' shown',
-        ),
-    )
-    df.truncated = px.select(df.matching > 10000, 'yes (use entry_filter to narrow)', 'no')
-    return df[['showing', 'shown', 'matching', 'uncapped_total', 'truncated']]
-
-
-def trust_rules(start_time: str, clickhouse_dsn: str, fragment_name: str, exact_match: str,
-                frag_class: str):
-    sel = _meta(clickhouse_dsn, fragment_name, exact_match, frag_class)
+def trust_rules(start_time: str, clickhouse_dsn: str, fragment_name: str, frag_class: str):
+    sel = _meta(clickhouse_dsn, fragment_name, frag_class)
     classes = sel.groupby('fragment_class').agg(profiles=('name', px.count))
     t = px.DataFrame('dx_trust__latest', clickhouse_dsn=clickhouse_dsn, start_time=_PROFILE_WINDOW)
     return t.merge(

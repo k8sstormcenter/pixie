@@ -19,56 +19,8 @@ import px
 _PROFILE_WINDOW = '-720h'
 
 
-def _nz(col):
-    return px.select(col > 0, col, 0)
-
-
-def _entry_summary_by_profile(clickhouse_dsn: str, kind_filter: str):
-    s = px.DataFrame(
-        'dx_profiles__entry_summary',
-        select=['kind', 'namespace', 'name', 'surface', 'total_n', 'bound_n', 'residual_n'],
-        clickhouse_dsn=clickhouse_dsn,
-        start_time=_PROFILE_WINDOW,
-    )
-    s = s[px.select(kind_filter == '', True, s.kind == kind_filter)]
-    s.t_exec = px.select(s.surface == 'execs', s.total_n, 0)
-    s.t_open = px.select(s.surface == 'opens', s.total_n, 0)
-    s.t_egress = px.select(s.surface == 'egress', s.total_n, 0)
-    s.t_ingress = px.select(s.surface == 'ingress', s.total_n, 0)
-    s.t_syscall = px.select(s.surface == 'syscalls', s.total_n, 0)
-    s.t_cap = px.select(s.surface == 'capabilities', s.total_n, 0)
-    s.b_exec = px.select(s.surface == 'execs', s.bound_n, 0)
-    s.b_open = px.select(s.surface == 'opens', s.bound_n, 0)
-    s.b_egress = px.select(s.surface == 'egress', s.bound_n, 0)
-    s.b_ingress = px.select(s.surface == 'ingress', s.bound_n, 0)
-    s.b_syscall = px.select(s.surface == 'syscalls', s.bound_n, 0)
-    s.b_cap = px.select(s.surface == 'capabilities', s.bound_n, 0)
-    s.r_exec = px.select(s.surface == 'execs', s.residual_n, 0)
-    s.r_open = px.select(s.surface == 'opens', s.residual_n, 0)
-    s.r_egress = px.select(s.surface == 'egress', s.residual_n, 0)
-    s.r_ingress = px.select(s.surface == 'ingress', s.residual_n, 0)
-    s.r_syscall = px.select(s.surface == 'syscalls', s.residual_n, 0)
-    s.r_cap = px.select(s.surface == 'capabilities', s.residual_n, 0)
-    return s.groupby(['namespace', 'name']).agg(
-        t_exec=('t_exec', px.sum),
-        t_open=('t_open', px.sum),
-        t_egress=('t_egress', px.sum),
-        t_ingress=('t_ingress', px.sum),
-        t_syscall=('t_syscall', px.sum),
-        t_cap=('t_cap', px.sum),
-        b_exec=('b_exec', px.sum),
-        b_open=('b_open', px.sum),
-        b_egress=('b_egress', px.sum),
-        b_ingress=('b_ingress', px.sum),
-        b_syscall=('b_syscall', px.sum),
-        b_cap=('b_cap', px.sum),
-        r_exec=('r_exec', px.sum),
-        r_open=('r_open', px.sum),
-        r_egress=('r_egress', px.sum),
-        r_ingress=('r_ingress', px.sum),
-        r_syscall=('r_syscall', px.sum),
-        r_cap=('r_cap', px.sum),
-    )
+def _count_delim(col, delim: str):
+    return px.select(col == '', 0, px.length(col) - px.length(px.replace(delim, col, '')) + 1)
 
 
 def _latest_profiles(df):
@@ -183,7 +135,8 @@ def _kelvin_profiles():
 def _learned(clickhouse_dsn: str, namespace: str, workload: str, container: str):
     df = px.DataFrame(
         'dx_profiles__latest',
-        select=['kind', 'namespace', 'workload_name', 'workload_kind', 'workload_container', 'row_time', 'name'],
+        select=['kind', 'namespace', 'workload_name', 'workload_kind', 'workload_container', 'row_time', 'name',
+                'execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,
     )
@@ -207,61 +160,34 @@ def _learned(clickhouse_dsn: str, namespace: str, workload: str, container: str)
         right_on=['namespace', 'workload_name', 'workload_container', 'name'],
         suffixes=['', '_ln'],
     )
-    es = _entry_summary_by_profile(clickhouse_dsn, 'learned')
-    df = df.merge(
-        es,
-        how='left',
-        left_on=['namespace', 'name'],
-        right_on=['namespace', 'name'],
-        suffixes=['', '_es'],
-    )
-    df.exec_n = _nz(df.t_exec)
-    df.open_n = _nz(df.t_open)
-    df.egress_n = _nz(df.t_egress)
-    df.ingress_n = _nz(df.t_ingress)
-    df.syscall_n = _nz(df.t_syscall)
-    df.cap_n = _nz(df.t_cap)
-    df.bound_exec = _nz(df.b_exec)
-    df.bound_open = _nz(df.b_open)
-    df.bound_egress = _nz(df.b_egress)
-    df.bound_ingress = _nz(df.b_ingress)
-    df.bound_syscall = _nz(df.b_syscall)
-    df.bound_cap = _nz(df.b_cap)
-    df.res_exec = _nz(df.r_exec)
-    df.res_open = _nz(df.r_open)
-    df.res_egress = _nz(df.r_egress)
-    df.res_ingress = _nz(df.r_ingress)
-    df.res_syscall = _nz(df.r_syscall)
-    df.res_cap = _nz(df.r_cap)
+    df.exec_n = _count_delim(df.execs, '\n')
+    df.open_n = _count_delim(df.opens, '\n')
+    df.egress_n = _count_delim(df.egress, '\n')
+    df.ingress_n = _count_delim(df.ingress, '\n')
+    df.syscall_n = _count_delim(df.syscalls, ',')
+    df.cap_n = _count_delim(df.capabilities, ',')
     df.observed_total = df.exec_n + df.open_n + df.egress_n + df.ingress_n + df.syscall_n + df.cap_n
     return df
 
 
 def _user_sbobs(clickhouse_dsn: str):
-    # Base from ClickHouse dx_profiles__latest (real signed) + dx_profiles__entry_summary
-    # (surface counts) enriched with Kelvin Arrow governance keys & subtract_n.
+    # Base from ClickHouse dx_profiles__latest (real signed + surface counts aligned
+    # with dx_profiles__compare) enriched with Kelvin Arrow governance keys & subtract_n.
     ch = px.DataFrame(
         'dx_profiles__latest',
         select=['kind', 'namespace', 'name', 'workload_name', 'workload_container',
-                'fragment_type', 'fragment_class', 'bundle', 'signed'],
+                'fragment_type', 'fragment_class', 'bundle', 'signed',
+                'execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,
     )
     ch = ch[ch.kind == 'user']
-    es = _entry_summary_by_profile(clickhouse_dsn, 'user')
-    ch = ch.merge(
-        es,
-        how='left',
-        left_on=['namespace', 'name'],
-        right_on=['namespace', 'name'],
-        suffixes=['', '_es'],
-    )
-    ch.u_exec_n = _nz(ch.t_exec)
-    ch.u_open_n = _nz(ch.t_open)
-    ch.u_egress_n = _nz(ch.t_egress)
-    ch.u_ingress_n = _nz(ch.t_ingress)
-    ch.u_syscall_n = _nz(ch.t_syscall)
-    ch.u_cap_n = _nz(ch.t_cap)
+    ch.u_exec_n = _count_delim(ch.execs, '\n')
+    ch.u_open_n = _count_delim(ch.opens, '\n')
+    ch.u_egress_n = _count_delim(ch.egress, '\n')
+    ch.u_ingress_n = _count_delim(ch.ingress, '\n')
+    ch.u_syscall_n = _count_delim(ch.syscalls, ',')
+    ch.u_cap_n = _count_delim(ch.capabilities, ',')
     ch.u_name = ch.name
     ch.u_signed = px.select(ch.signed == 1, 1, 0)
 
@@ -326,7 +252,8 @@ def _fragments(clickhouse_dsn: str, namespace: str, workload: str, container: st
     ch = px.DataFrame(
         'dx_profiles__latest',
         select=['kind', 'namespace', 'workload_name', 'name', 'workload_container',
-                'fragment_type', 'fragment_class', 'bundle', 'signed'],
+                'fragment_type', 'fragment_class', 'bundle', 'signed',
+                'execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,
     )
@@ -334,20 +261,12 @@ def _fragments(clickhouse_dsn: str, namespace: str, workload: str, container: st
     ch = ch[px.contains(ch.namespace, namespace)]
     ch = ch[px.contains(ch.workload_name, workload) or px.contains(ch.name, workload)]
     ch = ch[px.contains(ch.workload_container, container)]
-    es = _entry_summary_by_profile(clickhouse_dsn, '')
-    ch = ch.merge(
-        es,
-        how='left',
-        left_on=['namespace', 'name'],
-        right_on=['namespace', 'name'],
-        suffixes=['', '_es'],
-    )
-    ch.exec_n = _nz(ch.t_exec)
-    ch.open_n = _nz(ch.t_open)
-    ch.egress_n = _nz(ch.t_egress)
-    ch.ingress_n = _nz(ch.t_ingress)
-    ch.syscall_n = _nz(ch.t_syscall)
-    ch.cap_n = _nz(ch.t_cap)
+    ch.exec_n = _count_delim(ch.execs, '\n')
+    ch.open_n = _count_delim(ch.opens, '\n')
+    ch.egress_n = _count_delim(ch.egress, '\n')
+    ch.ingress_n = _count_delim(ch.ingress, '\n')
+    ch.syscall_n = _count_delim(ch.syscalls, ',')
+    ch.cap_n = _count_delim(ch.capabilities, ',')
     ch.ch_frag_type = ch.fragment_type
     ch.ch_frag_class = ch.fragment_class
 
@@ -419,38 +338,7 @@ def _fragments(clickhouse_dsn: str, namespace: str, workload: str, container: st
     return df[cols].append(k_only[cols])
 
 
-def _compare_meta(clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = px.DataFrame(
-        'dx_profiles__compare',
-        select=['pairing', 'namespace', 'workload', 'workload_container', 'row_time', 'learned_name', 'sbob_name',
-                'completion', 'status', 'signed'],
-        clickhouse_dsn=clickhouse_dsn,
-        start_time=_PROFILE_WINDOW,
-    )
-    df = df[df.pairing != 'sbob_only']
-    df = df[px.contains(df.namespace, namespace)]
-    df = df[px.contains(df.workload, workload)]
-    df = df[px.contains(df.workload_container, container)]
-    last = df.groupby(['namespace', 'workload', 'workload_container']).agg(row_time=('row_time', px.max))
-    df = df.merge(
-        last,
-        how='inner',
-        left_on=['namespace', 'workload', 'workload_container', 'row_time'],
-        right_on=['namespace', 'workload', 'workload_container', 'row_time'],
-        suffixes=['', '_cm'],
-    )
-    last_name = df.groupby(['namespace', 'workload', 'workload_container']).agg(learned_name=('learned_name', px.any))
-    df = df.merge(
-        last_name,
-        how='inner',
-        left_on=['namespace', 'workload', 'workload_container', 'learned_name'],
-        right_on=['namespace', 'workload', 'workload_container', 'learned_name'],
-        suffixes=['', '_cmn'],
-    )
-    return df
-
-
-def _compare_residual_detail(clickhouse_dsn: str, namespace: str, workload: str, container: str):
+def _compare(clickhouse_dsn: str, namespace: str, workload: str, container: str):
     df = px.DataFrame(
         'dx_profiles__compare',
         select=['pairing', 'namespace', 'workload', 'workload_container', 'row_time', 'learned_name', 'sbob_name',
@@ -480,30 +368,24 @@ def _compare_residual_detail(clickhouse_dsn: str, namespace: str, workload: str,
         right_on=['namespace', 'workload', 'workload_container', 'learned_name'],
         suffixes=['', '_cmn'],
     )
-    df = df.head(200)
-    es = _entry_summary_by_profile(clickhouse_dsn, 'learned')
-    df = df.merge(
-        es,
-        how='left',
-        left_on=['namespace', 'learned_name'],
-        right_on=['namespace', 'name'],
-        suffixes=['', '_es'],
-    )
-    df.res_total = (_nz(df.r_exec) + _nz(df.r_open) + _nz(df.r_egress)
-                    + _nz(df.r_ingress) + _nz(df.r_syscall) + _nz(df.r_cap))
+    df.res_exec = _count_delim(df.only_in_shadow_execs, '\n')
+    df.res_open = _count_delim(df.only_in_shadow_opens, '\n')
+    df.res_egress = _count_delim(df.only_in_shadow_egress, '\n')
+    df.res_ingress = _count_delim(df.only_in_shadow_ingress, '\n')
+    df.res_syscall = _count_delim(df.only_in_shadow_syscalls, ',')
+    df.res_cap = _count_delim(df.only_in_shadow_capabilities, ',')
+    df.res_total = df.res_exec + df.res_open + df.res_egress + df.res_ingress + df.res_syscall + df.res_cap
     return df
 
 
 def _paired_surface(clickhouse_dsn: str, namespace: str, workload: str, container: str):
     lrn = _learned(clickhouse_dsn, namespace, workload, container)
-    c = _compare_meta(clickhouse_dsn, namespace, workload, container)
+    c = _compare(clickhouse_dsn, namespace, workload, container)
     c = c[['namespace', 'workload', 'workload_container', 'pairing', 'sbob_name', 'completion',
-           'status', 'signed']]
+           'status', 'signed', 'res_exec', 'res_open', 'res_egress', 'res_ingress',
+           'res_syscall', 'res_cap', 'res_total']]
     lrn = lrn[['namespace', 'workload_name', 'workload_kind', 'workload_container', 'name',
-               'exec_n', 'open_n', 'egress_n', 'ingress_n', 'syscall_n', 'cap_n',
-               'bound_exec', 'bound_open', 'bound_egress', 'bound_ingress', 'bound_syscall', 'bound_cap',
-               'res_exec', 'res_open', 'res_egress', 'res_ingress', 'res_syscall', 'res_cap',
-               'observed_total']]
+               'exec_n', 'open_n', 'egress_n', 'ingress_n', 'syscall_n', 'cap_n', 'observed_total']]
     df = lrn.merge(
         c,
         how='left',
@@ -540,43 +422,42 @@ def _paired_surface(clickhouse_dsn: str, namespace: str, workload: str, containe
 
     df.cov_exec = px.select(
         df.pairing == 'paired',
-        df.bound_exec,
+        px.select(df.exec_n > df.res_exec, df.exec_n - df.res_exec, 0),
         px.select(df.u_name != '', px.select(df.exec_n < df.u_exec_n, df.exec_n, df.u_exec_n), 0),
     )
     df.cov_open = px.select(
         df.pairing == 'paired',
-        df.bound_open,
+        px.select(df.open_n > df.res_open, df.open_n - df.res_open, 0),
         px.select(df.u_name != '', px.select(df.open_n < df.u_open_n, df.open_n, df.u_open_n), 0),
     )
     df.cov_egress = px.select(
         df.pairing == 'paired',
-        df.bound_egress,
+        px.select(df.egress_n > df.res_egress, df.egress_n - df.res_egress, 0),
         px.select(df.u_name != '', px.select(df.egress_n < df.u_egress_n, df.egress_n, df.u_egress_n), 0),
     )
     df.cov_ingress = px.select(
         df.pairing == 'paired',
-        df.bound_ingress,
+        px.select(df.ingress_n > df.res_ingress, df.ingress_n - df.res_ingress, 0),
         px.select(df.u_name != '', px.select(df.ingress_n < df.u_ingress_n, df.ingress_n, df.u_ingress_n), 0),
     )
     df.cov_syscall = px.select(
         df.pairing == 'paired',
-        df.bound_syscall,
+        px.select(df.syscall_n > df.res_syscall, df.syscall_n - df.res_syscall, 0),
         px.select(df.u_name != '', px.select(df.syscall_n < df.u_syscall_n, df.syscall_n, df.u_syscall_n), 0),
     )
     df.cov_cap = px.select(
         df.pairing == 'paired',
-        df.bound_cap,
+        px.select(df.cap_n > df.res_cap, df.cap_n - df.res_cap, 0),
         px.select(df.u_name != '', px.select(df.cap_n < df.u_cap_n, df.cap_n, df.u_cap_n), 0),
     )
     df.covered_total = df.cov_exec + df.cov_open + df.cov_egress + df.cov_ingress + df.cov_syscall + df.cov_cap
-    df.uncov_exec = px.select(df.pairing == 'paired', df.res_exec, df.exec_n - df.cov_exec)
-    df.uncov_open = px.select(df.pairing == 'paired', df.res_open, df.open_n - df.cov_open)
-    df.uncov_egress = px.select(df.pairing == 'paired', df.res_egress, df.egress_n - df.cov_egress)
-    df.uncov_ingress = px.select(df.pairing == 'paired', df.res_ingress, df.ingress_n - df.cov_ingress)
-    df.uncov_syscall = px.select(df.pairing == 'paired', df.res_syscall, df.syscall_n - df.cov_syscall)
-    df.uncov_cap = px.select(df.pairing == 'paired', df.res_cap, df.cap_n - df.cov_cap)
-    df.residual_total = (df.uncov_exec + df.uncov_open + df.uncov_egress
-                         + df.uncov_ingress + df.uncov_syscall + df.uncov_cap)
+    df.uncov_exec = df.exec_n - df.cov_exec
+    df.uncov_open = df.open_n - df.cov_open
+    df.uncov_egress = df.egress_n - df.cov_egress
+    df.uncov_ingress = df.ingress_n - df.cov_ingress
+    df.uncov_syscall = df.syscall_n - df.cov_syscall
+    df.uncov_cap = df.cap_n - df.cov_cap
+    df.residual_total = df.observed_total - df.covered_total
     df.subtract_n = px.select(df.u_subtract_n > 0, df.u_subtract_n, 0)
     return df
 
@@ -723,20 +604,14 @@ def fragments(start_time: str, clickhouse_dsn: str, namespace: str, workload: st
         'workload': workload,
         'container': container,
     })
-    df.name = px.select(
-        df.name == '',
-        px.script_reference('', ''),
-        px.script_reference(df.name, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.name,
-            'exact_match': 'true',
-            'frag_class': '',
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
+    df.name = px.script_reference(df.name, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.name,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
     df.container = df.workload_container
     df.execs = df.exec_n
     df.opens = df.open_n
@@ -810,20 +685,14 @@ def containers(start_time: str, clickhouse_dsn: str, namespace: str, workload: s
     df.workload = df.workload_name
     df.ns = df.namespace
     df.pairing = df.eff_pairing
-    df.sbob = px.select(
-        df.eff_sbob == '',
-        px.script_reference('', ''),
-        px.script_reference(df.eff_sbob, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.eff_sbob,
-            'exact_match': 'true',
-            'frag_class': '',
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
+    df.sbob = px.script_reference(df.eff_sbob, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.eff_sbob,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
     df.execs = df.exec_n
     df.opens = df.open_n
     df.net = df.egress_n + df.ingress_n
@@ -842,35 +711,23 @@ def containers(start_time: str, clickhouse_dsn: str, namespace: str, workload: s
 
 
 def residual_detail(start_time: str, clickhouse_dsn: str, namespace: str, workload: str, container: str):
-    df = _compare_residual_detail(clickhouse_dsn, namespace, workload, container)
-    df.container = px.select(
-        df.learned_name == '',
-        px.script_reference('', ''),
-        px.script_reference(df.workload_container, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.learned_name,
-            'exact_match': 'true',
-            'frag_class': '',
-            'surface': '',
-            'status': 'residual',
-            'entry_filter': '',
-        }),
-    )
-    df.sbob = px.select(
-        df.sbob_name == '',
-        px.script_reference('', ''),
-        px.script_reference(df.sbob_name, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.sbob_name,
-            'exact_match': 'true',
-            'frag_class': '',
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
+    df = _compare(clickhouse_dsn, namespace, workload, container).head(200)
+    df.container = px.script_reference(df.workload_container, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.learned_name,
+        'frag_class': '',
+        'surface': '',
+        'status': 'residual',
+    })
+    df.sbob = px.script_reference(df.sbob_name, 'dx/fragment_detail', {
+        'start_time': start_time,
+        'clickhouse_dsn': clickhouse_dsn,
+        'fragment_name': df.sbob_name,
+        'frag_class': '',
+        'surface': '',
+        'status': '',
+    })
     df.execs = df.only_in_shadow_execs
     df.opens = df.only_in_shadow_opens
     df.egress = df.only_in_shadow_egress

@@ -158,34 +158,6 @@ def profiles(start_time: str, clickhouse_dsn: str, pairing: str, workload: str):
     df.fragment_type = px.select(df.k_ft != '', df.k_ft, df.fragment_type)
     df.fragment_class = px.select(df.k_fc != '', df.k_fc, '')
     df.bundle = px.select(df.k_bundle != '', df.k_bundle, df.bundle)
-    df.learned_name = px.select(
-        df.learned_name == '',
-        px.script_reference('', ''),
-        px.script_reference(df.learned_name, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.learned_name,
-            'exact_match': 'true',
-            'frag_class': '',
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
-    df.sbob_name = px.select(
-        df.sbob_name == '',
-        px.script_reference('', ''),
-        px.script_reference(df.sbob_name, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.sbob_name,
-            'exact_match': 'true',
-            'frag_class': '',
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
     return df[['namespace', 'workload', 'workload_kind', 'workload_container',
                'fragment_type', 'fragment_class', 'bundle',
                'pairing', 'baseline', 'only_in_shadow_total', 'only_in_sbob_total',
@@ -237,37 +209,9 @@ def divergence(start_time: str, clickhouse_dsn: str, pairing: str, workload: str
     df.fragment_type = px.select(df.k_ft != '', df.k_ft, df.fragment_type)
     df.fragment_class = px.select(df.k_fc != '', df.k_fc, '')
     df.bundle = px.select(df.k_bundle != '', df.k_bundle, df.bundle)
-    df.learned_name = px.select(
-        df.learned_name == '',
-        px.script_reference('', ''),
-        px.script_reference(df.learned_name, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.learned_name,
-            'exact_match': 'true',
-            'frag_class': '',
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
-    df.sbob_name = px.select(
-        df.sbob_name == '',
-        px.script_reference('', ''),
-        px.script_reference(df.sbob_name, 'dx/fragment_detail', {
-            'start_time': start_time,
-            'clickhouse_dsn': clickhouse_dsn,
-            'fragment_name': df.sbob_name,
-            'exact_match': 'true',
-            'frag_class': '',
-            'surface': '',
-            'status': '',
-            'entry_filter': '',
-        }),
-    )
     return df[['namespace', 'workload', 'workload_container',
                'fragment_type', 'fragment_class', 'bundle',
-               'pairing', 'baseline', 'learned_name', 'sbob_name',
+               'pairing', 'baseline',
                'only_in_shadow_execs', 'only_in_sbob_execs',
                'only_in_shadow_opens', 'only_in_sbob_opens',
                'only_in_shadow_egress', 'only_in_sbob_egress',

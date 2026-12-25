@@ -1,0 +1,397 @@
+# Copyright 2018- The Pixie Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+''' OTLP Gateway
+
+Shows where OpenTelemetry data (OTLP) goes in the cluster and whether it leaves through a
+scrubbing gateway, and how much the gateway took out.
+
+Everything is read from what the PEMs record on the nodes; the gateway itself is not asked.
+  * Routes: conn_stats, client side, connections to the OTLP ports. A pod that sends OTLP to an
+    address outside the cluster without the gateway is "past the gateway".
+  * Counts: http_events. A gateway pod answers its readiness probe with its running counters as
+    a small JSON object ({"p2":1,"req":..,"refused":..,"red":..,"cls":{..}}); the kubelet asks
+    every few seconds and the PEM records the answer.
+
+Counts are differences inside the window. Bytes of a route that was seen only once in the
+window show as 0.
+'''
+import px
+
+_GRPC_PORT = 4317
+_HTTP_PORT = 4318
+
+# The columns the topology widget reads. A row is 'observed' (a route seen in the window) or
+# 'declared' (where a sender is expected to send). The widget draws an observed route that a
+# declared row covers in green, one that none covers in red, and a declared row nothing used as
+# a dashed line.
+_COLS = [
+    'row_kind',
+    'src_entity',
+    'src_kind',
+    'src_ns',
+    'src_container',
+    'src_fragment',
+    'src_fragment_type',
+    'src_fragment_class',
+    'src_bundle',
+    'src_workload',
+    'src_sbob',
+    'src_workload_kind',
+    'src_signed',
+    'src_egress',
+    'src_ingress',
+    'dst_entity',
+    'dst_kind',
+    'dst_ns',
+    'dst_container',
+    'dst_fragment',
+    'dst_sbob',
+    'dst_workload_kind',
+    'protocol',
+    'port',
+    'ssl',
+    'conn_open',
+    'bytes_sent',
+    'bytes_recv',
+    'direction',
+    'tls_version',
+    'tls_cipher',
+    'tls_group',
+    'pq_ready',
+]
+
+
+def _routes(start_time: str, namespace: str, gateway: str, backend: str, backend_port: int):
+    df = px.DataFrame(table='conn_stats', start_time=start_time)
+    df = df[df.trace_role == 1]
+    df.pod = df.ctx['pod']
+    df = df[df.pod != '']
+    df = df[df.remote_addr != '127.0.0.1']
+    df = df[df.remote_addr != '::1']
+    df.is_gateway = px.contains(df.pod, gateway)
+    df.otlp_port = (df.remote_port == _GRPC_PORT) or (df.remote_port == _HTTP_PORT)
+    df = df[df.otlp_port or (df.is_gateway and (df.remote_port == backend_port))]
+    df = df.groupby(['pod', 'upid', 'remote_addr', 'remote_port', 'is_gateway']).agg(
+        sent_hi=('bytes_sent', px.max),
+        sent_lo=('bytes_sent', px.min),
+        recv_hi=('bytes_recv', px.max),
+        recv_lo=('bytes_recv', px.min),
+        open_hi=('conn_open', px.max),
+        open_lo=('conn_open', px.min),
+        tls=('ssl', px.any),
+    )
+    df.bytes_sent = df.sent_hi - df.sent_lo
+    df.bytes_recv = df.recv_hi - df.recv_lo
+    df.conns = df.open_hi - df.open_lo
+    df.r_pod = px.pod_id_to_pod_name(px.ip_to_pod_id(df.remote_addr))
+    df.r_svc = px.service_id_to_service_name(px.ip_to_service_id(df.remote_addr))
+    df.in_cluster = (df.r_pod != '') or (df.r_svc != '')
+    df.peer = px.select(df.r_pod != '', df.r_pod, px.select(df.r_svc != '', df.r_svc,
+                                                            df.remote_addr))
+    df.pod_ns = px.pluck_array(px.split(df.pod, '/'), 0)
+    df.pod_name = px.pluck_array(px.split(df.pod, '/'), 1)
+    df.peer_ns = px.select(df.in_cluster, px.pluck_array(px.split(df.peer, '/'), 0), '')
+    df.to_gateway = px.contains(df.peer, gateway)
+    df.to_backend = df.is_gateway and px.contains(df.peer, backend)
+    # A gateway pod is shown whatever the namespace filter says: it is the other end of the
+    # routes that are.
+    df = df[px.select(namespace == '', True, (df.pod_ns == namespace) or df.is_gateway)]
+    df.route = px.select(
+        df.is_gateway,
+        px.select(df.to_backend, 'gateway to backend', 'gateway to somewhere else'),
+        px.select(
+            df.to_gateway, 'through the gateway',
+            px.select(df.in_cluster, 'inside the cluster', 'past the gateway')
+        )
+    )
+    df = df.groupby(['pod', 'pod_ns', 'pod_name', 'is_gateway', 'peer', 'peer_ns',
+                     'in_cluster', 'remote_port', 'route']).agg(
+        bytes_sent=('bytes_sent', px.sum),
+        bytes_recv=('bytes_recv', px.sum),
+        conns=('conns', px.sum),
+        tls=('tls', px.any),
+    )
+    return df
+
+
+def _blank(df):
+    df.src_kind = 'workload'
+    df.src_container = ''
+    df.src_fragment = ''
+    df.src_fragment_type = ''
+    df.src_fragment_class = ''
+    df.src_bundle = ''
+    df.src_workload_kind = ''
+    df.src_signed = 0
+    df.src_ingress = ''
+    df.dst_container = ''
+    df.dst_fragment = ''
+    df.dst_sbob = ''
+    df.dst_workload_kind = ''
+    df.protocol = 'OTLP'
+    df.bytes_recv = 0
+    df.tls_version = ''
+    df.tls_cipher = ''
+    df.tls_group = ''
+    df.pq_ready = -1
+    return df
+
+
+def topology(start_time: str, namespace: str, gateway: str, backend: str, backend_port: int):
+    routes = _routes(start_time, namespace, gateway, backend, backend_port)
+
+    obs = routes
+    obs.row_kind = 'observed'
+    obs.src_entity = obs.pod
+    obs.src_ns = obs.pod_ns
+    obs.src_workload = ''
+    obs.src_sbob = ''
+    obs.src_egress = ''
+    obs.dst_entity = obs.peer
+    obs.dst_kind = px.select(obs.in_cluster, 'workload', 'external')
+    obs.dst_ns = obs.peer_ns
+    obs.port = obs.remote_port
+    obs.ssl = px.select(obs.tls, 1, 0)
+    obs.conn_open = obs.conns
+    obs.direction = 'egress'
+    obs = _blank(obs)
+
+    # Where a pod that sends OTLP out is expected to send it: to the gateway, on the OTLP ports.
+    # One row a pod, drawn dashed if the pod did not use it.
+    want = routes[(routes.route == 'through the gateway') or (routes.route == 'past the gateway')]
+    want = want.groupby(['pod', 'pod_ns', 'pod_name']).agg(n=('peer', px.count))
+    want.gw = gateway
+    want.src_egress = 'service:' + want.gw + ' 4317/TCP,4318/TCP'
+
+    # A hop that stays inside the cluster is no exit; the pod it goes to is held to the same
+    # rule. The gateway's own way out is the backend.
+    ok = routes[(routes.route == 'inside the cluster') or (routes.route == 'gateway to backend')]
+    ok = ok.groupby(['pod', 'pod_ns', 'pod_name', 'peer', 'remote_port']).agg(
+        n=('peer', px.count))
+    ok.src_egress = 'address:' + ok.peer + ' ' + px.itoa(ok.remote_port) + '/TCP'
+
+    decl = want[['pod', 'pod_ns', 'pod_name', 'src_egress']].append(
+        ok[['pod', 'pod_ns', 'pod_name', 'src_egress']])
+    decl.row_kind = 'declared'
+    decl.src_entity = decl.pod_name
+    decl.src_ns = decl.pod_ns
+    decl.src_workload = decl.pod_name
+    decl.src_sbob = decl.pod_name
+    decl.dst_entity = ''
+    decl.dst_kind = ''
+    decl.dst_ns = ''
+    decl.port = 0
+    decl.ssl = 0
+    decl.conn_open = 0
+    decl.bytes_sent = 0
+    decl.direction = 'declared'
+    decl = _blank(decl)
+
+    return obs[_COLS].append(decl[_COLS])
+
+
+def senders(start_time: str, namespace: str, gateway: str, backend: str, backend_port: int):
+    df = _routes(start_time, namespace, gateway, backend, backend_port)
+    df.sender = df.pod
+    df.to = df.peer
+    df.port = df.remote_port
+    df.connections = df.conns
+    return df[['sender', 'to', 'port', 'route', 'tls', 'connections', 'bytes_sent',
+               'bytes_recv']]
+
+
+def kpi_senders(start_time: str, namespace: str, gateway: str, backend: str,
+                backend_port: int):
+    df = _routes(start_time, namespace, gateway, backend, backend_port)
+    df = df[not df.is_gateway]
+    df = df.groupby('pod').agg(n=('peer', px.count))
+    df.one = 'all'
+    return df.groupby('one').agg(total=('pod', px.count))[['total']]
+
+
+def kpi_past(start_time: str, namespace: str, gateway: str, backend: str, backend_port: int):
+    df = _routes(start_time, namespace, gateway, backend, backend_port)
+    df.past = px.select(
+        (df.route == 'past the gateway') or (df.route == 'gateway to somewhere else'), 1, 0)
+    df = df.groupby('pod').agg(past=('past', px.max))
+    df.one = 'all'
+    return df.groupby('one').agg(total=('past', px.sum))[['total']]
+
+
+def _answers(start_time: str, gateway: str):
+    df = px.DataFrame(table='http_events', start_time=start_time)
+    df = df[df.trace_role == 2]
+    df = df[df.req_path == '/readyz']
+    df = df[df.resp_status == 200]
+    df.pod = df.ctx['pod']
+    df = df[px.contains(df.pod, gateway)]
+    df.p2 = px.pluck_int64(df.resp_body, 'p2')
+    df = df[df.p2 == 1]
+    df.version = px.pluck(df.resp_body, 'ver')
+    df.req = px.pluck_int64(df.resp_body, 'req')
+    df.refused = px.pluck_int64(df.resp_body, 'refused')
+    df.err = px.pluck_int64(df.resp_body, 'err')
+    df.red = px.pluck_int64(df.resp_body, 'red')
+    df.fb = px.pluck_int64(df.resp_body, 'fb')
+    df.unk = px.pluck_int64(df.resp_body, 'unk')
+    df.opq = px.pluck_int64(df.resp_body, 'opq')
+    df.rules = px.pluck_int64(df.resp_body, 'rules')
+    df.cls = px.pluck(df.resp_body, 'cls')
+    return df
+
+
+def _per_pod(start_time: str, gateway: str):
+    df = _answers(start_time, gateway)
+    # The counters start at zero with the process, so the difference is taken per process.
+    df = df.groupby(['pod', 'upid']).agg(
+        version=('version', px.any),
+        last_seen=('time_', px.max),
+        req_hi=('req', px.max), req_lo=('req', px.min),
+        refused_hi=('refused', px.max), refused_lo=('refused', px.min),
+        err_hi=('err', px.max), err_lo=('err', px.min),
+        red_hi=('red', px.max), red_lo=('red', px.min),
+        fb_hi=('fb', px.max), fb_lo=('fb', px.min),
+        unk_hi=('unk', px.max), unk_lo=('unk', px.min),
+        opq_hi=('opq', px.max), opq_lo=('opq', px.min),
+        rules=('rules', px.max),
+    )
+    df.requests = df.req_hi - df.req_lo
+    df.refused = df.refused_hi - df.refused_lo
+    df.backend_errors = df.err_hi - df.err_lo
+    df.values_replaced = df.red_hi - df.red_lo
+    df.by_feedback_rule = df.fb_hi - df.fb_lo
+    df.unknown_fields_removed = df.unk_hi - df.unk_lo
+    df.binary_values_removed = df.opq_hi - df.opq_lo
+    df.requests_since_start = df.req_hi
+    df.values_replaced_since_start = df.red_hi
+    return df
+
+
+def gateways(start_time: str, gateway: str):
+    df = _per_pod(start_time, gateway)
+    return df[['pod', 'version', 'rules', 'requests', 'refused', 'backend_errors',
+               'values_replaced', 'by_feedback_rule', 'unknown_fields_removed',
+               'binary_values_removed', 'requests_since_start',
+               'values_replaced_since_start', 'last_seen']]
+
+
+def kpi_replaced(start_time: str, gateway: str):
+    df = _per_pod(start_time, gateway)
+    df.one = 'all'
+    return df.groupby('one').agg(total=('values_replaced', px.sum))[['total']]
+
+
+def kpi_refused(start_time: str, gateway: str):
+    df = _per_pod(start_time, gateway)
+    df.one = 'all'
+    return df.groupby('one').agg(total=('refused', px.sum))[['total']]
+
+
+def kpi_requests(start_time: str, gateway: str):
+    df = _per_pod(start_time, gateway)
+    df.one = 'all'
+    return df.groupby('one').agg(total=('requests', px.sum))[['total']]
+
+
+def kpi_rules(start_time: str, gateway: str):
+    df = _per_pod(start_time, gateway)
+    df.one = 'all'
+    return df.groupby('one').agg(total=('rules', px.max))[['total']]
+
+
+def _class(start_time: str, gateway: str, name: str):
+    df = _answers(start_time, gateway)
+    df.n = px.pluck_int64(df.cls, name)
+    df = df.groupby(['pod', 'upid']).agg(hi=('n', px.max), lo=('n', px.min))
+    df.replaced = df.hi - df.lo
+    df.data_class = name
+    return df.groupby('data_class').agg(replaced=('replaced', px.sum))
+
+
+def _not_listed(start_time: str, gateway: str):
+    # What the classes named in by_class leave of the total: a class of a customer's own rule.
+    df = _answers(start_time, gateway)
+    df.known = px.pluck_int64(df.cls, 'email')
+    df.known = df.known + px.pluck_int64(df.cls, 'phone')
+    df.known = df.known + px.pluck_int64(df.cls, 'name')
+    df.known = df.known + px.pluck_int64(df.cls, 'address')
+    df.known = df.known + px.pluck_int64(df.cls, 'dob')
+    df.known = df.known + px.pluck_int64(df.cls, 'ssn')
+    df.known = df.known + px.pluck_int64(df.cls, 'health')
+    df.known = df.known + px.pluck_int64(df.cls, 'iban')
+    df.known = df.known + px.pluck_int64(df.cls, 'ccn')
+    df.known = df.known + px.pluck_int64(df.cls, 'ipv4')
+    df.known = df.known + px.pluck_int64(df.cls, 'ipv6')
+    df.known = df.known + px.pluck_int64(df.cls, 'loyalty')
+    df.known = df.known + px.pluck_int64(df.cls, 'password')
+    df.known = df.known + px.pluck_int64(df.cls, 'token')
+    df.known = df.known + px.pluck_int64(df.cls, 'api_key')
+    df.known = df.known + px.pluck_int64(df.cls, 'jwt')
+    df.known = df.known + px.pluck_int64(df.cls, 'cookie')
+    df.known = df.known + px.pluck_int64(df.cls, 'private_key')
+    df.known = df.known + px.pluck_int64(df.cls, 'other')
+    df = df.groupby(['pod', 'upid']).agg(
+        red_hi=('red', px.max), red_lo=('red', px.min),
+        known_hi=('known', px.max), known_lo=('known', px.min),
+    )
+    df.replaced = (df.red_hi - df.red_lo) - (df.known_hi - df.known_lo)
+    df.data_class = 'not listed'
+    return df.groupby('data_class').agg(replaced=('replaced', px.sum))
+
+
+def by_class(start_time: str, gateway: str):
+    # The gateway names its largest classes and sums the rest as 'other'. The names are the
+    # gateway's built-in classes; anything else is shown as 'not listed', so that the bars add
+    # up to the total.
+    df = _class(start_time, gateway, 'email')
+    df = df.append(_class(start_time, gateway, 'phone'))
+    df = df.append(_class(start_time, gateway, 'name'))
+    df = df.append(_class(start_time, gateway, 'address'))
+    df = df.append(_class(start_time, gateway, 'dob'))
+    df = df.append(_class(start_time, gateway, 'ssn'))
+    df = df.append(_class(start_time, gateway, 'health'))
+    df = df.append(_class(start_time, gateway, 'iban'))
+    df = df.append(_class(start_time, gateway, 'ccn'))
+    df = df.append(_class(start_time, gateway, 'ipv4'))
+    df = df.append(_class(start_time, gateway, 'ipv6'))
+    df = df.append(_class(start_time, gateway, 'loyalty'))
+    df = df.append(_class(start_time, gateway, 'password'))
+    df = df.append(_class(start_time, gateway, 'token'))
+    df = df.append(_class(start_time, gateway, 'api_key'))
+    df = df.append(_class(start_time, gateway, 'jwt'))
+    df = df.append(_class(start_time, gateway, 'cookie'))
+    df = df.append(_class(start_time, gateway, 'private_key'))
+    df = df.append(_class(start_time, gateway, 'other'))
+    df = df.append(_not_listed(start_time, gateway))
+    return df[df.replaced > 0]
+
+
+def replaced_over_time(start_time: str, gateway: str):
+    df = _answers(start_time, gateway)
+    df.timestamp = px.bin(df.time_, px.DurationNanos(60000000000))
+    df = df.groupby(['timestamp', 'pod', 'upid']).agg(
+        red_hi=('red', px.max), red_lo=('red', px.min),
+        refused_hi=('refused', px.max), refused_lo=('refused', px.min),
+    )
+    df.replaced = df.red_hi - df.red_lo
+    df.refused = df.refused_hi - df.refused_lo
+    df = df.groupby('timestamp').agg(
+        values_replaced=('replaced', px.sum),
+        requests_refused=('refused', px.sum),
+    )
+    df.time_ = df.timestamp
+    return df[['time_', 'values_replaced', 'requests_refused']]

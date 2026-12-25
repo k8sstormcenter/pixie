@@ -422,6 +422,19 @@ std::vector<Chunk> RandomHTTPExchanges(size_t count, Rng* rng) {
   return chunks;
 }
 
+// The events of a connection that go on where the first ones stop.
+std::vector<Chunk> After(std::vector<Chunk> first, const std::vector<Chunk>& more) {
+  const size_t events = first.size();
+  const size_t request_size = StreamSize(first, message_type_t::kRequest);
+  const size_t response_size = StreamSize(first, message_type_t::kResponse);
+  for (Chunk chunk : more) {
+    chunk.pos += chunk.type == message_type_t::kRequest ? request_size : response_size;
+    chunk.timestamp_ns += events;
+    first.push_back(std::move(chunk));
+  }
+  return first;
+}
+
 TEST_P(RandomConnectionTest, IsFollowedWhateverItWasUsedForBefore) {
   constexpr uint64_t kSessions = 300;
   for (uint64_t i = 0; i < kSessions; ++i) {
@@ -429,13 +442,8 @@ TEST_P(RandomConnectionTest, IsFollowedWhateverItWasUsedForBefore) {
     Rng rng(seed);
     const Scenario scenario = RandomScenario(seed);
     const size_t exchanges = rng.Between(1, 6);
-    const std::vector<Chunk> before = RandomHTTPExchanges(exchanges, &rng);
-    std::vector<Chunk> chunks = before;
-    for (Chunk chunk : WithHandshake(scenario.conn, WholeWrites(scenario.writes))) {
-      chunk.pos += StreamSize(before, chunk.type);
-      chunk.timestamp_ns += before.size();
-      chunks.push_back(std::move(chunk));
-    }
+    std::vector<Chunk> chunks = After(RandomHTTPExchanges(exchanges, &rng),
+                                      WithHandshake(scenario.conn, WholeWrites(scenario.writes)));
     if (rng.OneIn(2)) {
       chunks = CutAtRandom(chunks, rng.Between(1, 3000), &rng);
     }
@@ -450,6 +458,42 @@ TEST_P(RandomConnectionTest, IsFollowedWhateverItWasUsedForBefore) {
         SameRecords(WithoutTimestamps(records),
                     WithoutTimestamps(FrameRecords(scenario.messages, scenario.conn, limits_))))
         << "seed " << seed;
+  }
+}
+
+// Whatever was lost before the request that opens the connection and before the response that
+// accepts it, nothing of what comes after them is.
+TEST_P(RandomConnectionTest, IsFollowedWhateverWasLostBeforeTheUpgrade) {
+  constexpr uint64_t kSessions = 600;
+  for (uint64_t i = 0; i < kSessions; ++i) {
+    const uint64_t seed = Seed(i, kSessions);
+    Rng rng(seed);
+    const Scenario scenario = RandomScenario(seed);
+    const std::vector<Chunk> before = RandomHTTPExchanges(rng.Between(1, 6), &rng);
+    const message_type_t type = rng.OneIn(2) ? message_type_t::kRequest : message_type_t::kResponse;
+    const Loss loss = rng.OneIn(2) ? Loss::kNotCaptured : Loss::kMissing;
+    const size_t size = StreamSize(before, type);
+    const size_t begin = rng.Below(size);
+    const size_t end = std::min(size, begin + rng.Between(1, 2000));
+    std::vector<Chunk> chunks =
+        Lose(After(before, WithHandshake(scenario.conn, WholeWrites(scenario.writes))), loss, type,
+             begin, end);
+    if (rng.OneIn(2)) {
+      chunks = CutAtRandom(chunks, rng.Between(100, 3000), &rng);
+    }
+
+    TrackedConnection connection(role());
+    const std::vector<Record> records = connection.Run(chunks, /*times=*/1, &rng);
+    const std::string what = absl::StrCat("seed ", seed, ": ", magic_enum::enum_name(type),
+                                          " side, bytes ", begin, " to ", end, " of ", size,
+                                          loss == Loss::kMissing ? " missing" : " not captured");
+    ASSERT_TRUE(connection.upgraded()) << what;
+    ASSERT_FALSE(connection.disabled()) << what;
+    ASSERT_GE(connection.http_records(), 1U) << what;
+    ASSERT_TRUE(
+        SameRecords(WithoutTimestamps(records),
+                    WithoutTimestamps(FrameRecords(scenario.messages, scenario.conn, limits_))))
+        << what;
   }
 }
 

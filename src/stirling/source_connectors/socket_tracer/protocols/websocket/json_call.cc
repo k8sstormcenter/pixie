@@ -148,8 +148,10 @@ JsonCall ParseJsonCall(std::string_view payload) {
   CallHandler handler;
   rapidjson::Reader reader;
   rapidjson::MemoryStream stream(payload.data(), payload.size());
-  // The handler holds what the parser saw until it stopped or failed.
-  reader.Parse(stream, handler);
+  // The handler holds what the parser saw until it stopped or failed. The parser keeps its place
+  // in nested values on the heap: a peer decides how deep the values of a payload are nested, and
+  // must not decide how much of the stack is used.
+  reader.Parse<rapidjson::kParseIterativeFlag>(stream, handler);
   return handler.call();
 }
 

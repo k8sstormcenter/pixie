@@ -54,12 +54,20 @@ void DataStream::AddData(std::unique_ptr<SocketDataEvent> event) {
 
   data_buffer_.Add(event->attr.pos, event->msg, event->attr.timestamp_ns);
   if (event->filler) {
-    // The parser passes what is ahead of it sooner or later. This is for the case that it does
-    // not run at all.
-    if (uncaptured_.size() == kMaxUncapturedRanges) {
-      uncaptured_.pop_front();
+    const size_t begin = event->attr.pos;
+    const size_t end = begin + event->msg.size();
+    if (!uncaptured_.empty() && uncaptured_.back().second == begin) {
+      uncaptured_.back().second = end;
+    } else if (uncaptured_.size() < kMaxUncapturedRanges) {
+      uncaptured_.emplace_back(begin, end);
+    } else {
+      // The parser passes what is ahead of it sooner or later. Until then, no more ranges are
+      // held than this: the last one is made to reach over the new filler, and over the bytes
+      // in between. These are then taken for filler too, which loses their frames, where
+      // forgetting a range would have its filler taken for frames.
+      uncaptured_.back().first = std::min(uncaptured_.back().first, begin);
+      uncaptured_.back().second = std::max(uncaptured_.back().second, end);
     }
-    uncaptured_.emplace_back(event->attr.pos, event->attr.pos + event->msg.size());
   }
 
   has_new_events_ = true;

@@ -22,6 +22,7 @@ To update this README, run `make update_readme` in this directory.
 - dx/[kpi_case](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kpi_case): SOC KPI Cases
 - dx/[kpi_proof](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kpi_proof): SOC KPI Proof
 - dx/[kube_api](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kube_api): Shows the requests served by the Kubernetes API server and the kubelets.
+- dx/[otlp_gateway](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/otlp_gateway): Shows whether OpenTelemetry data leaves the cluster through the scrubbing gateway, and how much the gateway replaced and refused.
 - dx/[p2_privacy](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/p2_privacy): P2 Data Privacy findings breakdown by data class, workload, and target connection part
 - dx/[process_forest](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/process_forest): SOC Process Forest
 - dx/[profile_compare](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/profile_compare): Authored profiles beside learned ones, and the difference between them

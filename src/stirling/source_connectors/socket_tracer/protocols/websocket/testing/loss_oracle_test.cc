@@ -18,8 +18,10 @@
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <absl/strings/str_cat.h>
@@ -166,32 +168,6 @@ TEST_P(LossOracleTest, WholeFrames) {
   }
 }
 
-// Messages of both sides, to be sent after the ones of the given scenario. A tracer that lost its
-// place in a stream has enough frames then to find it again.
-std::vector<Sent> MessagesAfter(const Scenario& scenario) {
-  constexpr int kMessages = 8;
-  Session session(scenario.conn, /*seed=*/71);
-  for (int i = 0; i < kMessages; ++i) {
-    for (const message_type_t type : kSides) {
-      session.Send(type, kOpText, absl::StrCat("after the loss, ", i));
-    }
-  }
-  const uint64_t last_timestamp_ns =
-      scenario.writes.empty() ? 0 : scenario.writes.back().timestamp_ns;
-  std::vector<Sent> messages = session.sent();
-  for (Sent& message : messages) {
-    message.timestamp_ns += last_timestamp_ns;
-  }
-  return messages;
-}
-
-Scenario WithMessagesAfter(Scenario scenario) {
-  const std::vector<Sent> after = MessagesAfter(scenario);
-  scenario.writes.insert(scenario.writes.end(), after.begin(), after.end());
-  scenario.messages.insert(scenario.messages.end(), after.begin(), after.end());
-  return scenario;
-}
-
 message_type_t OtherSide(message_type_t type) {
   return type == message_type_t::kRequest ? message_type_t::kResponse : message_type_t::kRequest;
 }
@@ -221,6 +197,12 @@ class LossAnywhereTest : public LossOracleTest {
 
   // The size of what a side sent before the messages that were added to the scenario.
   size_t SizeBefore(message_type_t type) const { return size_before_[type == kSides[0] ? 0 : 1]; }
+
+  // If it is not known where the frames of the scenario are, Check() asks for no more than that
+  // nothing is made up, and nothing is known of a doubt.
+  Doubt DoubtOf(message_type_t type, const std::vector<Chunk>& chunks, size_t end) const {
+    return HasPlacedFrames(scenario_) ? DoubtAfterLoss(scenario_, type, chunks, end) : Doubt::kNone;
+  }
 
   // Whether the records are what is expected after a loss of the given bytes of a side.
   ::testing::AssertionResult Check(const std::vector<Record>& records, message_type_t type,
@@ -252,7 +234,7 @@ TEST_P(LossAnywhereTest, InWholeWrites) {
       for (const size_t lost : {size_t{1}, size_t{3}, size_t{20}, size_t{150}, size - begin}) {
         const size_t end = std::min(begin + lost, size);
         const std::vector<Chunk> chunks = Lose(whole_, loss_, type, begin, end);
-        const Doubt doubt = DoubtAfterLoss(scenario_, type, chunks, end);
+        const Doubt doubt = DoubtOf(type, chunks, end);
         tally.Add(doubt);
         for (const Pipeline::Processing processing : kProcessings) {
           ASSERT_TRUE(Check(Run(chunks, processing), type, begin, end, doubt))
@@ -284,7 +266,7 @@ TEST_P(LossAnywhereTest, InEventsOfRandomSizes) {
     std::vector<Chunk> chunks = Lose(whole_, loss_, type, begin, end);
     chunks =
         CutAtRandom(chunks, size <= 20000 ? rng.Between(1, 64) : rng.Between(500, 40000), &rng);
-    const Doubt doubt = DoubtAfterLoss(scenario_, type, chunks, end);
+    const Doubt doubt = DoubtOf(type, chunks, end);
     tally.Add(doubt);
     Pipeline pipeline(scenario_.conn);
     const std::vector<Record> records = pipeline.RunAtRandom(chunks, rng.Between(1, 6), &rng);
@@ -313,43 +295,224 @@ INSTANTIATE_TEST_SUITE_P(Scenarios, LossAnywhereTest,
                                             ::testing::Values(Loss::kNotCaptured, Loss::kMissing)),
                          CaseName);
 
-// Sessions that are drawn at random: messages of every kind and of many sizes.
-Scenario RandomScenario(uint64_t seed) {
-  Rng rng(seed);
-  Connection conn;
-  conn.path = "/random";
-  if (rng.OneIn(2)) {
-    conn.extensions = "permessage-deflate";
-    conn.extensions += rng.OneIn(3) ? "; server_no_context_takeover" : "";
-    conn.extensions += rng.OneIn(3) ? "; client_no_context_takeover" : "";
+// A data message in several frames, with control frames between them (RFC 6455, section 5.5).
+class InterleavedLossTest
+    : public ::testing::TestWithParam<std::tuple<message_type_t, bool, bool, Loss>> {
+ protected:
+  // A frame of the one write that holds the data message and the control frames.
+  struct Place {
+    // Which of the control frames it is, or nothing for a frame of the data message.
+    std::optional<size_t> control;
+    size_t begin = 0;
+    size_t payload = 0;
+    size_t end = 0;
+  };
+
+  InterleavedLossTest()
+      : type_(std::get<0>(GetParam())),
+        reconstruct_(std::get<1>(GetParam())),
+        compressed_(std::get<2>(GetParam())),
+        loss_(std::get<3>(GetParam())) {}
+
+  void SetUp() override {
+    FLAGS_stirling_websocket_reconstruct_messages = reconstruct_;
+    limits_ = CurrentLimits();
   }
-  Session session(conn, seed);
-  const uint64_t messages = rng.Between(5, 25);
-  for (uint64_t i = 0; i < messages; ++i) {
-    const message_type_t type = rng.OneIn(2) ? message_type_t::kRequest : message_type_t::kResponse;
-    if (rng.OneIn(8)) {
-      session.Send(type, rng.OneIn(2) ? kOpPing : kOpPong, rng.Bytes(rng.Below(126)));
-      continue;
+  void TearDown() override { FLAGS_stirling_websocket_reconstruct_messages = false; }
+
+  // Sends the message in the given number of frames. Each two bits of `controls` say how many
+  // control frames there are after one of them.
+  void Send(size_t frames, uint32_t controls) {
+    Connection conn;
+    if (compressed_) {
+      conn.extensions = "permessage-deflate";
     }
-    const size_t size = rng.OneIn(5) ? rng.Between(126, 3000) : rng.Below(200);
-    const std::string payload = rng.OneIn(2) ? rng.Bytes(size) : rng.Text(size);
+    Session session(conn, /*seed=*/100 * frames + controls);
+    Rng rng(controls);
+
     Shape shape;
-    shape.compressed = !conn.extensions.empty() && rng.OneIn(2);
-    if (rng.OneIn(4)) {
-      for (uint64_t frames = rng.Between(1, 5); frames > 0; --frames) {
-        shape.frame_sizes.push_back(rng.Below(size / 4 + 1));
+    shape.compressed = compressed_;
+    for (size_t i = 0; i + 1 < frames; ++i) {
+      // One of the frames has no payload.
+      shape.frame_sizes.push_back(i == 1 ? 0 : 5 + 7 * i);
+    }
+    session.Send(type_, kOpBinary, rng.Bytes(100), shape);
+    data_ = session.sent().back();
+
+    places_.clear();
+    controls_.clear();
+    Sent write = data_;
+    write.wire.clear();
+    for (size_t i = 0; i < frames; ++i) {
+      const FrameSpan& span = data_.frame_spans[i];
+      Add(data_.wire, span, std::nullopt, &write);
+      const uint32_t count = i + 1 < frames ? (controls >> (2 * i)) & 3 : 0;
+      for (uint32_t j = 0; j < count; ++j) {
+        const std::string payload = j == 1 ? "" : absl::StrCat("control ", i, j);
+        session.Send(type_, j == 0 ? kOpPing : kOpPong, payload);
+        controls_.push_back(session.sent().back());
+        controls_.back().timestamp_ns = data_.timestamp_ns;
+        Add(controls_.back().wire, controls_.back().frame_spans[0], controls_.size() - 1, &write);
       }
     }
-    session.Send(type, rng.OneIn(2) ? kOpText : kOpBinary, payload, shape);
+
+    Scenario scenario;
+    scenario.conn = conn;
+    scenario.writes = {write};
+    after_ = WithMessagesAfter(scenario);
+    chunks_ = WholeWrites(after_.writes);
   }
 
-  Scenario scenario;
-  scenario.name = absl::StrCat("random ", seed);
-  scenario.conn = conn;
-  scenario.writes = session.sent();
-  scenario.messages = session.sent();
-  return scenario;
+  // The records if the frames from the given one to another given one did not arrive, or if bytes
+  // of the payload of a frame did not.
+  std::vector<Record> WithoutFrames(size_t first, size_t last) const {
+    std::vector<Record> records;
+    size_t seen = 0;
+    bool over = false;
+    for (size_t i = 0; i < places_.size(); ++i) {
+      const bool lost = first <= i && i <= last;
+      if (!lost) {
+        AddRecord(places_[i], &seen, &over, &records);
+      }
+      if (i == last) {
+        // The next frame tells that bytes were lost, but not which ones.
+        EndMessage(seen, &over, &records);
+      }
+    }
+    return WithRecordsAfter(std::move(records));
+  }
+
+  std::vector<Record> WithoutPayloadBytes(size_t index, bool to_the_end) const {
+    std::vector<Record> records;
+    size_t seen = 0;
+    bool over = false;
+    const bool control_lost = places_[index].control.has_value();
+    for (size_t i = 0; i < places_.size(); ++i) {
+      if (i != index) {
+        AddRecord(places_[i], &seen, &over, &records);
+      } else if (!control_lost && to_the_end) {
+        ++seen;
+        EndMessage(seen, &over, &records);
+      } else if (!control_lost) {
+        AddRecord(places_[i], &seen, &over, &records);
+      }
+    }
+    if (!control_lost && !to_the_end) {
+      for (Record& record : records) {
+        if (record.msg.opcode == Opcode::kBinary) {
+          record = IncompleteRecord(data_, after_.conn, limits_, data_.frames);
+        }
+      }
+    }
+    return WithRecordsAfter(std::move(records));
+  }
+
+  ::testing::AssertionResult Check(size_t begin, size_t end,
+                                   const std::vector<Record>& expected) const {
+    const std::vector<Chunk> chunks = Lose(chunks_, loss_, type_, begin, end);
+    for (const Pipeline::Processing processing : kProcessings) {
+      Pipeline pipeline(after_.conn);
+      const ::testing::AssertionResult same =
+          SameRecords(pipeline.Run(chunks, processing), expected);
+      if (!same) {
+        return ::testing::AssertionFailure()
+               << magic_enum::enum_name(processing) << ", without bytes " << begin << " to " << end
+               << ": " << same.message();
+      }
+    }
+    return ::testing::AssertionSuccess();
+  }
+
+  const message_type_t type_;
+  const bool reconstruct_;
+  const bool compressed_;
+  const Loss loss_;
+  Limits limits_;
+  Sent data_;
+  std::vector<Sent> controls_;
+  std::vector<Place> places_;
+  // The write, and messages that follow it.
+  Scenario after_;
+  std::vector<Chunk> chunks_;
+
+ private:
+  void Add(const std::string& wire, const FrameSpan& span, std::optional<size_t> control,
+           Sent* write) {
+    Place place;
+    place.control = control;
+    place.begin = write->wire.size();
+    place.payload = place.begin + span.payload - span.begin;
+    place.end = place.begin + span.end - span.begin;
+    places_.push_back(place);
+    write->wire.append(wire, span.begin, span.end - span.begin);
+  }
+
+  void AddRecord(const Place& place, size_t* seen, bool* over, std::vector<Record>* records) const {
+    if (place.control.has_value()) {
+      records->push_back(FrameRecord(controls_[place.control.value()], after_.conn, limits_));
+    } else if (!*over && ++*seen == data_.frames) {
+      records->push_back(FrameRecord(data_, after_.conn, limits_));
+      *over = true;
+    }
+  }
+
+  void EndMessage(size_t seen, bool* over, std::vector<Record>* records) const {
+    if (!*over && seen > 0) {
+      records->push_back(IncompleteRecord(data_, after_.conn, limits_, seen));
+    }
+    *over = true;
+  }
+
+  std::vector<Record> WithRecordsAfter(std::vector<Record> records) const {
+    for (const Record& record : FrameRecords(after_.messages, after_.conn, limits_)) {
+      records.push_back(record);
+    }
+    return records;
+  }
+};
+
+// The numbers of control frames after each of up to four frames.
+constexpr uint32_t kMaxFrames = 4;
+constexpr uint32_t kControls[] = {0,      0b01,     0b10,     0b0100,   0b0101,
+                                  0b1001, 0b010000, 0b010101, 0b100110, 0b111111};
+
+TEST_P(InterleavedLossTest, WholeFrames) {
+  for (size_t frames = 2; frames <= kMaxFrames; ++frames) {
+    for (const uint32_t controls : kControls) {
+      Send(frames, controls);
+      for (size_t first = 0; first < places_.size(); ++first) {
+        for (size_t last = first; last < places_.size(); ++last) {
+          ASSERT_TRUE(Check(places_[first].begin, places_[last].end, WithoutFrames(first, last)))
+              << frames << " frames, controls " << controls << ", without frames " << first
+              << " to " << last;
+        }
+      }
+    }
+  }
 }
+
+TEST_P(InterleavedLossTest, BytesOfOnePayload) {
+  for (size_t frames = 2; frames <= kMaxFrames; ++frames) {
+    for (const uint32_t controls : kControls) {
+      Send(frames, controls);
+      for (size_t index = 0; index < places_.size(); ++index) {
+        const Place& place = places_[index];
+        for (size_t begin = place.payload; begin < place.end; ++begin) {
+          for (const size_t end : {begin + 1, (begin + place.end + 1) / 2, place.end}) {
+            const bool to_the_end = loss_ == Loss::kMissing && end == place.end;
+            ASSERT_TRUE(Check(begin, end, WithoutPayloadBytes(index, to_the_end)))
+                << frames << " frames, controls " << controls << ", frame " << index;
+          }
+        }
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Sides, InterleavedLossTest,
+                         ::testing::Combine(::testing::ValuesIn(kSides), ::testing::Bool(),
+                                            ::testing::Bool(),
+                                            ::testing::Values(Loss::kNotCaptured, Loss::kMissing)));
 
 class RandomLossTest : public ::testing::TestWithParam<std::tuple<int, bool>> {
  protected:

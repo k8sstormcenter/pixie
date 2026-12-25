@@ -60,6 +60,11 @@ std::vector<PlacedFrame> FramesOf(const Scenario& scenario, message_type_t type)
 // Whether each write of the scenario is a message whose frames are known.
 bool HasPlacedFrames(const Scenario& scenario);
 
+// The record of a data message of which the tracer saw the given number of frames, and then learned
+// that bytes were lost.
+Record IncompleteRecord(const Sent& sent, const Connection& conn, const Limits& limits,
+                        size_t frames_seen);
+
 // The records that are expected if bytes of the payload of one frame were lost, from one
 // position of the stream up to another one. The header of the frame says where the frame ends,
 // so that the tracer finds the frames that follow, whichever way the bytes were lost.

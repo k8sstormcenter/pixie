@@ -40,21 +40,6 @@ bool IsInflated(const Sent& sent, const Connection& conn, const Limits& limits) 
   return sent.compressed && limits.reconstruct && DeflateNegotiated(conn);
 }
 
-// The record of a data message of which the tracer saw the given number of frames, and then
-// learned that bytes were lost.
-Record IncompleteRecord(const Sent& sent, const Connection& conn, const Limits& limits,
-                        size_t frames_seen) {
-  Record record = FrameRecord(sent, conn, limits);
-  record.msg.payload = std::string(kRemovedIncomplete);
-  record.msg.removed = true;
-  record.msg.fragments = frames_seen;
-  record.msg.payload_size = 0;
-  for (size_t f = 0; f < frames_seen; ++f) {
-    record.msg.payload_size += sent.frame_spans[f].end - sent.frame_spans[f].payload;
-  }
-  return record;
-}
-
 // What the loss of compressed bytes of a side does to the compressed messages that the side
 // sends later: if each is deflated with the window that the ones before it left, none of them
 // can be inflated any more.
@@ -310,6 +295,19 @@ bool HasPlacedFrames(const Scenario& scenario) {
   }
   return std::all_of(scenario.messages.begin(), scenario.messages.end(),
                      [](const Sent& sent) { return sent.frame_spans.size() == sent.frames; });
+}
+
+Record IncompleteRecord(const Sent& sent, const Connection& conn, const Limits& limits,
+                        size_t frames_seen) {
+  Record record = FrameRecord(sent, conn, limits);
+  record.msg.payload = std::string(kRemovedIncomplete);
+  record.msg.removed = true;
+  record.msg.fragments = frames_seen;
+  record.msg.payload_size = 0;
+  for (size_t f = 0; f < frames_seen; ++f) {
+    record.msg.payload_size += sent.frame_spans[f].end - sent.frame_spans[f].payload;
+  }
+  return record;
 }
 
 std::vector<Record> ExpectedWithoutPayloadBytes(const Scenario& scenario, const Limits& limits,

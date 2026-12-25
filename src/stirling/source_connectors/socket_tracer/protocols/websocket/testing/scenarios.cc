@@ -22,6 +22,7 @@
 #include <string_view>
 #include <utility>
 
+#include <absl/strings/str_cat.h>
 #include <absl/strings/substitute.h>
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/testing/rng.h"
@@ -266,6 +267,25 @@ Scenario CompressedLong() {
   return FromSession("compressed and long", session);
 }
 
+// Messages of both sides, to be sent after the ones of the given scenario. A tracer that lost its
+// place in a stream has enough frames then to find it again.
+std::vector<Sent> MessagesAfter(const Scenario& scenario) {
+  constexpr int kMessages = 8;
+  Session session(scenario.conn, /*seed=*/71);
+  for (int i = 0; i < kMessages; ++i) {
+    for (const message_type_t type : {message_type_t::kRequest, message_type_t::kResponse}) {
+      session.Send(type, kOpText, absl::StrCat("after the loss, ", i));
+    }
+  }
+  const uint64_t last_timestamp_ns =
+      scenario.writes.empty() ? 0 : scenario.writes.back().timestamp_ns;
+  std::vector<Sent> messages = session.sent();
+  for (Sent& message : messages) {
+    message.timestamp_ns += last_timestamp_ns;
+  }
+  return messages;
+}
+
 }  // namespace
 
 const std::vector<Scenario>& Scenarios() {
@@ -290,6 +310,50 @@ const std::vector<Scenario>& Scenarios() {
       CompressedLong(),
   };
   return *scenarios;
+}
+
+Scenario WithMessagesAfter(Scenario scenario) {
+  const std::vector<Sent> after = MessagesAfter(scenario);
+  scenario.writes.insert(scenario.writes.end(), after.begin(), after.end());
+  scenario.messages.insert(scenario.messages.end(), after.begin(), after.end());
+  return scenario;
+}
+
+Scenario RandomScenario(uint64_t seed) {
+  Rng rng(seed);
+  Connection conn;
+  conn.path = "/random";
+  if (rng.OneIn(2)) {
+    conn.extensions = "permessage-deflate";
+    conn.extensions += rng.OneIn(3) ? "; server_no_context_takeover" : "";
+    conn.extensions += rng.OneIn(3) ? "; client_no_context_takeover" : "";
+  }
+  Session session(conn, seed);
+  const uint64_t messages = rng.Between(5, 25);
+  for (uint64_t i = 0; i < messages; ++i) {
+    const message_type_t type = rng.OneIn(2) ? message_type_t::kRequest : message_type_t::kResponse;
+    if (rng.OneIn(8)) {
+      session.Send(type, rng.OneIn(2) ? kOpPing : kOpPong, rng.Bytes(rng.Below(126)));
+      continue;
+    }
+    const size_t size = rng.OneIn(5) ? rng.Between(126, 3000) : rng.Below(200);
+    const std::string payload = rng.OneIn(2) ? rng.Bytes(size) : rng.Text(size);
+    Shape shape;
+    shape.compressed = !conn.extensions.empty() && rng.OneIn(2);
+    if (rng.OneIn(4)) {
+      for (uint64_t frames = rng.Between(1, 5); frames > 0; --frames) {
+        shape.frame_sizes.push_back(rng.Below(size / 4 + 1));
+      }
+    }
+    session.Send(type, rng.OneIn(2) ? kOpText : kOpBinary, payload, shape);
+  }
+
+  Scenario scenario;
+  scenario.name = absl::StrCat("random ", seed);
+  scenario.conn = conn;
+  scenario.writes = session.sent();
+  scenario.messages = session.sent();
+  return scenario;
 }
 
 std::string TestName(const Scenario& scenario) {

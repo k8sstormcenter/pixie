@@ -54,3 +54,23 @@ pl_cc_test(
     srcs = ["header_oracle_test.cc"],
     deps = [":cc_library"],
 )
+
+pl_cc_test(
+    name = "tracker_oracle_test",
+    timeout = "long",
+    srcs = ["tracker_oracle_test.cc"],
+    shard_count = 8,
+    deps = [":cc_library"],
+)
+
+# Measures the inputs that cost the most, and expects nothing of the numbers.
+pl_cc_test(
+    name = "worst_case_perf_test",
+    timeout = "long",
+    srcs = ["worst_case_perf_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+    ],
+    deps = [":cc_library"],
+)

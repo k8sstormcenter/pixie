@@ -44,6 +44,13 @@ struct Scenario {
 // All the scenarios.
 const std::vector<Scenario>& Scenarios();
 
+// The scenario with short messages of both sides after its own. A tracer that lost its place in a
+// stream has enough frames then to find it again.
+Scenario WithMessagesAfter(Scenario scenario);
+
+// A session that is drawn at random: messages of every kind and of many sizes.
+Scenario RandomScenario(uint64_t seed);
+
 // The name of a scenario with nothing but letters, digits and underscores, for the name of a
 // test.
 std::string TestName(const Scenario& scenario);

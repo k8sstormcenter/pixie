@@ -142,24 +142,6 @@ static __inline void unwrap_tls_conn(struct go_interface* conn_intf,
   bpf_probe_read(conn_intf, sizeof(*conn_intf), conn_intf->ptr + symaddrs->tlsConn_conn_offset);
 }
 
-// The number of wrappers around a TCPConn that are looked through.
-#define kMaxConnWrappers 4
-
-// Returns true if the itab belongs to a TCPConn. A TCPConn has one itab per interface that it is
-// converted to, so the type in the itab counts as well.
-static __inline bool is_tcp_conn(int64_t itab, int64_t tcp_conn_type,
-                                 const struct go_common_symaddrs_t* symaddrs) {
-  if (itab == symaddrs->net_TCPConn) {
-    return true;
-  }
-  if (itab == 0 || tcp_conn_type == 0) {
-    return false;
-  }
-  int64_t conn_type = 0;
-  bpf_probe_read(&conn_type, sizeof(conn_type), (void*)(itab + kITabTypeOffset));
-  return conn_type == tcp_conn_type;
-}
-
 //-----------------------------------------------------------------------------
 // FD extraction functions
 //-----------------------------------------------------------------------------
@@ -227,23 +209,23 @@ static __inline int32_t get_fd_from_conn_intf_core(struct go_interface conn_intf
 
   unwrap_tls_conn(&conn_intf, symaddrs);
 
-  int64_t tcp_conn_type = 0;
-  bpf_probe_read(&tcp_conn_type, sizeof(tcp_conn_type),
-                 (void*)(symaddrs->net_TCPConn + kITabTypeOffset));
-
-  // Servers wrap the connections that they accept, often more than once: etcd, for example, serves
-  // a cmux.MuxConn around a limitListenerConn around the TCPConn. A wrapper usually embeds the
-  // net.Conn as its first field. If it does not, the walk ends without a TCPConn.
-#pragma unroll
-  for (int i = 0; i < kMaxConnWrappers; ++i) {
-    if (is_tcp_conn(conn_intf.type, tcp_conn_type, symaddrs)) {
-      break;
+  if (conn_intf.type != symaddrs->net_TCPConn && conn_intf.type != 0) {
+    int64_t conn_type = 0;
+    int64_t tcp_conn_type = 0;
+    bpf_probe_read(&conn_type, sizeof(conn_type), (void*)(conn_intf.type + kITabTypeOffset));
+    bpf_probe_read(&tcp_conn_type, sizeof(tcp_conn_type),
+                   (void*)(symaddrs->net_TCPConn + kITabTypeOffset));
+    if (conn_type != 0 && conn_type == tcp_conn_type) {
+      conn_intf.type = symaddrs->net_TCPConn;
     }
+  }
+
+  if (conn_intf.type != symaddrs->net_TCPConn) {
     bpf_probe_read(&conn_intf, sizeof(conn_intf), conn_intf.ptr);
     unwrap_tls_conn(&conn_intf, symaddrs);
   }
 
-  if (!is_tcp_conn(conn_intf.type, tcp_conn_type, symaddrs)) {
+  if (conn_intf.type != symaddrs->net_TCPConn) {
     return kInvalidFD;
   }
 

@@ -433,7 +433,7 @@ func (mr *MockMetadataService_GetAgentUpdatesClientMockRecorder) Recv() *gomock.
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockMetadataService_GetAgentUpdatesClient) RecvMsg(m interface{}) error {
+func (m_2 *MockMetadataService_GetAgentUpdatesClient) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -447,7 +447,7 @@ func (mr *MockMetadataService_GetAgentUpdatesClientMockRecorder) RecvMsg(m inter
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockMetadataService_GetAgentUpdatesClient) SendMsg(m interface{}) error {
+func (m_2 *MockMetadataService_GetAgentUpdatesClient) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)
@@ -594,7 +594,7 @@ func (mr *MockMetadataService_GetAgentUpdatesServerMockRecorder) Context() *gomo
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockMetadataService_GetAgentUpdatesServer) RecvMsg(m interface{}) error {
+func (m_2 *MockMetadataService_GetAgentUpdatesServer) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -636,7 +636,7 @@ func (mr *MockMetadataService_GetAgentUpdatesServerMockRecorder) SendHeader(arg0
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockMetadataService_GetAgentUpdatesServer) SendMsg(m interface{}) error {
+func (m_2 *MockMetadataService_GetAgentUpdatesServer) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)

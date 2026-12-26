@@ -41,7 +41,10 @@ static constexpr DataElement kWebSocketElements[] = {
          types::DataType::STRING,
          types::SemanticType::ST_NONE,
          types::PatternType::GENERAL_ENUM},
-        {"kind", "frame for a raw message; exec, input or exit for a decoded Kubernetes exec session",
+        {"kind",
+         "frame for a raw message; exec, input or exit for a decoded Kubernetes exec session; "
+         "call for a request with its response; stream for a stream that was opened inside the "
+         "connection, with its headers for a payload, and data for what was sent on a stream",
          types::DataType::STRING,
          types::SemanticType::ST_NONE,
          types::PatternType::GENERAL_ENUM},
@@ -53,7 +56,7 @@ static constexpr DataElement kWebSocketElements[] = {
          types::DataType::INT64,
          types::SemanticType::ST_NONE,
          types::PatternType::GENERAL_ENUM},
-        {"compressed", "Whether the message is compressed with permessage-deflate",
+        {"compressed", "Whether the message is compressed, with permessage-deflate or in itself",
          types::DataType::BOOLEAN,
          types::SemanticType::ST_NONE,
          types::PatternType::GENERAL_ENUM},
@@ -69,7 +72,9 @@ static constexpr DataElement kWebSocketElements[] = {
          types::DataType::INT64,
          types::SemanticType::ST_BYTES,
          types::PatternType::METRIC_GAUGE},
-        {"output", "Output that followed an exec input or exit, truncated",
+        {"output",
+         "Output that followed an exec input or exit, response of a call, or what the server "
+         "sent on a stream, truncated",
          types::DataType::STRING,
          types::SemanticType::ST_NONE,
          types::PatternType::GENERAL},
@@ -97,6 +102,7 @@ constexpr int kWebSocketSubprotocolIdx = kWebSocketTable.ColIndex("subprotocol")
 constexpr int kWebSocketKindIdx = kWebSocketTable.ColIndex("kind");
 constexpr int kWebSocketDirectionIdx = kWebSocketTable.ColIndex("direction");
 constexpr int kWebSocketOpcodeIdx = kWebSocketTable.ColIndex("opcode");
+constexpr int kWebSocketCompressedIdx = kWebSocketTable.ColIndex("compressed");
 constexpr int kWebSocketPayloadIdx = kWebSocketTable.ColIndex("payload");
 constexpr int kWebSocketPayloadSizeIdx = kWebSocketTable.ColIndex("payload_size");
 constexpr int kWebSocketOutputIdx = kWebSocketTable.ColIndex("output");

@@ -159,7 +159,7 @@ func (mr *MockVZConnService_NATSBridgeClientMockRecorder) Recv() *gomock.Call {
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockVZConnService_NATSBridgeClient) RecvMsg(m interface{}) error {
+func (m_2 *MockVZConnService_NATSBridgeClient) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -187,7 +187,7 @@ func (mr *MockVZConnService_NATSBridgeClientMockRecorder) Send(arg0 interface{})
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockVZConnService_NATSBridgeClient) SendMsg(m interface{}) error {
+func (m_2 *MockVZConnService_NATSBridgeClient) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)
@@ -319,7 +319,7 @@ func (mr *MockVZConnService_NATSBridgeServerMockRecorder) Recv() *gomock.Call {
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockVZConnService_NATSBridgeServer) RecvMsg(m interface{}) error {
+func (m_2 *MockVZConnService_NATSBridgeServer) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -361,7 +361,7 @@ func (mr *MockVZConnService_NATSBridgeServerMockRecorder) SendHeader(arg0 interf
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockVZConnService_NATSBridgeServer) SendMsg(m interface{}) error {
+func (m_2 *MockVZConnService_NATSBridgeServer) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)

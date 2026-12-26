@@ -20,9 +20,32 @@ package(default_visibility = ["//src:__subpackages__"])
 
 pl_cc_library(
     name = "cc_library",
-    srcs = ["zlib_wrapper.cc"],
-    hdrs = ["zlib_wrapper.h"],
+    srcs = [
+        "stream_inflater.cc",
+        "zlib_wrapper.cc",
+    ],
+    hdrs = [
+        "stream_inflater.h",
+        "zlib_wrapper.h",
+    ],
     linkopts = ["-lz"],
+)
+
+pl_cc_test(
+    name = "stream_inflater_test",
+    srcs = ["stream_inflater_test.cc"],
+    deps = [
+        ":cc_library",
+    ],
+)
+
+pl_cc_test(
+    name = "stream_inflater_oracle_test",
+    timeout = "long",
+    srcs = ["stream_inflater_oracle_test.cc"],
+    deps = [
+        ":cc_library",
+    ],
 )
 
 pl_cc_test(

@@ -26,6 +26,7 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
@@ -45,6 +46,7 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLEngineResult;
 import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
 
 // An HTTPS server and client that use the TLS implementation of the JDK (JSSE) through each of
@@ -59,8 +61,10 @@ import javax.net.ssl.TrustManagerFactory;
 //   TLSTestApp serve <cert> <key> [<socket port> <engine_heap port> <engine_direct port>]
 //     Serves until killed.
 //   TLSTestApp loop <cert> <key>
-//     Serves, and sends itself one request per API every 200 ms, followed by writes with
-//     arguments that the JDK rejects. Prints "ROUND <n> ok" after each round that went as expected.
+//     Serves, and every 200 ms sends itself two requests per API: a short one with a short
+//     response, and one that takes several TLS records, as does its response. Writes that the JDK
+//     rejects follow. In every other round, the SSLSocket of the client is layered over a socket
+//     that is connected already. Prints "ROUND <n> ok" after each round that went as expected.
 //   TLSTestApp bench <cert> <key> <warmup seconds> <measure seconds> <body bytes>
 //     Serves, and for one API after the other sends itself requests back to back on a single
 //     connection. Prints the number of requests that were answered in the measured time.
@@ -72,6 +76,10 @@ public class TLSTestApp {
   private static final String AGENT_LIB = "/libcoroot_java_tls.so";
   // Length of a write that the JDK rejects, which no request or response has.
   private static final int INVALID_WRITE_BYTES = 8;
+  // What the path of a request for a long response starts with.
+  private static final String LONG_PATH = "/long-";
+  private static final int LONG_HEADER_BYTES = 20000;
+  private static final int LONG_BODY_BYTES = 40000;
 
   // Reads and writes the plaintext of one TLS connection.
   private interface Connection {
@@ -102,7 +110,8 @@ public class TLSTestApp {
     }
   }
 
-  // Drives an SSLEngine over a blocking SocketChannel.
+  // Drives an SSLEngine over a blocking SocketChannel. Every other call spreads the plaintext over
+  // several buffers.
   private static final class EngineConnection implements Connection {
     private final SocketChannel channel;
     private final SSLEngine engine;
@@ -113,6 +122,8 @@ public class TLSTestApp {
     // Plaintext from the peer that read() has not returned yet.
     private final ByteBuffer appIn;
     private ByteBuffer appOut;
+    private boolean splitWrap;
+    private boolean splitUnwrap;
 
     EngineConnection(SocketChannel channel, SSLEngine engine, boolean direct) throws IOException {
       this.channel = channel;
@@ -183,11 +194,26 @@ public class TLSTestApp {
       }
     }
 
+    // Returns three buffers. The first is not part of buf and is to be left out of the call. The
+    // second and the third are the first 16 bytes of buf and the rest.
+    private ByteBuffer[] split(ByteBuffer buf, boolean readOnly) {
+      ByteBuffer head = buf.duplicate();
+      head.limit(Math.min(buf.position() + 16, buf.limit()));
+      ByteBuffer tail = readOnly ? buf.asReadOnlyBuffer() : buf.duplicate();
+      tail.position(head.limit());
+      return new ByteBuffer[] {ByteBuffer.wrap(ascii("not part of the call")), head, tail};
+    }
+
     // Encrypts src and sends the resulting records.
     private void wrap(ByteBuffer src) throws IOException {
       do {
         netOut.clear();
-        SSLEngineResult result = engine.wrap(src, netOut);
+        SSLEngineResult result =
+            splitWrap ? engine.wrap(split(src, true), 1, 2, netOut) : engine.wrap(src, netOut);
+        if (splitWrap) {
+          src.position(src.position() + result.bytesConsumed());
+        }
+        splitWrap = !splitWrap;
         if (result.getStatus() != SSLEngineResult.Status.OK) {
           throw new IOException("wrap: " + result.getStatus());
         }
@@ -203,7 +229,14 @@ public class TLSTestApp {
     private int unwrap() throws IOException {
       while (true) {
         netIn.flip();
-        SSLEngineResult result = engine.unwrap(netIn, appIn);
+        SSLEngineResult result =
+            splitUnwrap
+                ? engine.unwrap(netIn, split(appIn, false), 1, 2)
+                : engine.unwrap(netIn, appIn);
+        if (splitUnwrap) {
+          appIn.position(appIn.position() + result.bytesProduced());
+        }
+        splitUnwrap = !splitUnwrap;
         netIn.compact();
         switch (result.getStatus()) {
           case OK:
@@ -228,15 +261,25 @@ public class TLSTestApp {
     private final Connection connection;
     private final byte[] buf = new byte[8192];
 
-    Client(SSLContext context, int port) throws IOException {
+    Client(SSLContext context, int port, boolean layered) throws IOException {
       InetAddress loopback = InetAddress.getLoopbackAddress();
-      socket = (SSLSocket) context.getSocketFactory().createSocket(loopback, port);
+      SSLSocketFactory factory = context.getSocketFactory();
+      if (layered) {
+        Socket tcp = new Socket(loopback, port);
+        socket = (SSLSocket) factory.createSocket(tcp, "localhost", port, true);
+      } else {
+        socket = (SSLSocket) factory.createSocket(loopback, port);
+      }
       connection = new SocketConnection(socket);
     }
 
     // Sends a GET for the given path and returns the body of the response.
     String get(String path) throws IOException {
-      connection.write(ascii("GET " + path + " HTTP/1.1\r\nHost: localhost" + EMPTY_LINE));
+      String head = "GET " + path + " HTTP/1.1\r\nHost: localhost";
+      if (path.startsWith(LONG_PATH)) {
+        head += "\r\nX-Filler: " + filler(LONG_HEADER_BYTES);
+      }
+      connection.write(ascii(head + EMPTY_LINE));
 
       ByteArrayOutputStream response = new ByteArrayOutputStream();
       int bodyStart = -1;
@@ -248,11 +291,11 @@ public class TLSTestApp {
         }
         response.write(buf, 0, n);
         if (bodyStart < 0) {
-          String head = response.toString("US-ASCII");
-          int headEnd = head.indexOf(EMPTY_LINE);
+          String text = response.toString("US-ASCII");
+          int headEnd = text.indexOf(EMPTY_LINE);
           if (headEnd >= 0) {
-            int value = head.indexOf(CONTENT_LENGTH) + CONTENT_LENGTH.length();
-            int length = Integer.parseInt(head.substring(value, head.indexOf('\r', value)));
+            int value = text.indexOf(CONTENT_LENGTH) + CONTENT_LENGTH.length();
+            int length = Integer.parseInt(text.substring(value, text.indexOf('\r', value)));
             bodyStart = headEnd + EMPTY_LINE.length();
             bodyEnd = bodyStart + length;
           }
@@ -261,9 +304,9 @@ public class TLSTestApp {
       return response.toString("US-ASCII").substring(bodyStart);
     }
 
-    // Writes with arguments that the JDK rejects with an exception, and throws if it does not.
-    // The agent hooks the write before the JDK has checked its arguments.
-    void checkInvalidWrites() throws IOException {
+    // Closes the connection. Tries writes that the JDK rejects with an exception, before and after
+    // that, and throws if it does not reject them.
+    void closeWithInvalidWrites() throws IOException {
       OutputStream out = socket.getOutputStream();
       try {
         out.write(null, 0, 0);
@@ -276,6 +319,17 @@ public class TLSTestApp {
         throw new IOException("the write of a range outside of the array did not throw");
       } catch (IndexOutOfBoundsException expected) {
         // What the JDK throws for a range outside of the array.
+      }
+      close();
+      boolean written = false;
+      try {
+        out.write(new byte[INVALID_WRITE_BYTES]);
+        written = true;
+      } catch (IOException expected) {
+        // What the JDK throws when the socket is closed.
+      }
+      if (written) {
+        throw new IOException("the write to a closed socket did not throw");
       }
     }
 
@@ -307,16 +361,31 @@ public class TLSTestApp {
     return text.getBytes(StandardCharsets.US_ASCII);
   }
 
-  private static String body(String mode, int bodyBytes) {
-    StringBuilder body = new StringBuilder("served-by=" + mode);
-    while (body.length() < bodyBytes) {
-      body.append('.');
+  // Returns text of the given length that does not repeat itself: "0,1,2,3,...".
+  private static String filler(int length) {
+    StringBuilder text = new StringBuilder();
+    for (int i = 0; text.length() < length; i++) {
+      text.append(i).append(',');
     }
-    return body.toString();
+    text.setLength(length);
+    return text.toString();
+  }
+
+  private static String body(String mode, int bodyBytes) {
+    String body = "served-by=" + mode;
+    return body + filler(Math.max(0, bodyBytes - body.length()));
+  }
+
+  private static byte[] response(String mode, int bodyBytes) {
+    String body = body(mode, bodyBytes);
+    String head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n";
+    return ascii(head + CONTENT_LENGTH + body.length() + EMPTY_LINE + body);
   }
 
   // Answers the requests on one connection until the client closes it.
-  private static void serve(Connection connection, byte[] response) throws IOException {
+  private static void serve(Connection connection, String mode, int bodyBytes) throws IOException {
+    byte[] response = response(mode, bodyBytes);
+    byte[] longResponse = response(mode, LONG_BODY_BYTES);
     byte[] buf = new byte[4096];
     StringBuilder request = new StringBuilder();
     int n;
@@ -325,7 +394,8 @@ public class TLSTestApp {
       // The client sends one GET at a time and no body, so an empty line ends a request.
       if (request.length() >= EMPTY_LINE.length()
           && request.lastIndexOf(EMPTY_LINE) == request.length() - EMPTY_LINE.length()) {
-        connection.write(response);
+        boolean isLong = request.indexOf("GET " + LONG_PATH) == 0;
+        connection.write(isLong ? longResponse : response);
         request.setLength(0);
       }
     }
@@ -333,15 +403,12 @@ public class TLSTestApp {
 
   // Starts one server per mode on the given ports, where 0 stands for any free port. Returns the
   // ports that the servers listen on.
-  private static int[] startServers(final SSLContext context, int[] ports, int bodyBytes)
+  private static int[] startServers(final SSLContext context, int[] ports, final int bodyBytes)
       throws IOException {
     int[] bound = new int[MODES.length];
     for (int i = 0; i < MODES.length; i++) {
-      String body = body(MODES[i], bodyBytes);
-      String head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n";
-      final byte[] response = ascii(head + CONTENT_LENGTH + body.length() + EMPTY_LINE + body);
-
-      if (MODES[i].equals("socket")) {
+      final String mode = MODES[i];
+      if (mode.equals("socket")) {
         final ServerSocket server = context.getServerSocketFactory().createServerSocket(ports[i]);
         bound[i] = server.getLocalPort();
         spawn(
@@ -351,13 +418,13 @@ public class TLSTestApp {
                 spawn(
                     () -> {
                       try (SSLSocket s = socket) {
-                        serve(new SocketConnection(s), response);
+                        serve(new SocketConnection(s), mode, bodyBytes);
                       }
                     });
               }
             });
       } else {
-        final boolean direct = MODES[i].equals("engine_direct");
+        final boolean direct = mode.equals("engine_direct");
         final ServerSocketChannel server = ServerSocketChannel.open();
         server.socket().bind(new InetSocketAddress(ports[i]));
         bound[i] = server.socket().getLocalPort();
@@ -370,7 +437,7 @@ public class TLSTestApp {
                       try (SocketChannel c = channel) {
                         SSLEngine engine = context.createSSLEngine();
                         engine.setUseClientMode(false);
-                        serve(new EngineConnection(c, engine, direct), response);
+                        serve(new EngineConnection(c, engine, direct), mode, bodyBytes);
                       }
                     });
               }
@@ -382,14 +449,18 @@ public class TLSTestApp {
 
   private static void loop(SSLContext context, int[] ports) throws InterruptedException {
     for (int round = 1; ; round++) {
+      boolean layered = round % 2 == 0;
+      String query = layered ? "?layered" : "";
       try {
         for (int i = 0; i < MODES.length; i++) {
-          try (Client client = new Client(context, ports[i])) {
-            String body = client.get("/" + MODES[i]);
-            if (!body.equals(body(MODES[i], 0))) {
-              throw new IOException("unexpected response from " + MODES[i] + ": " + body);
+          String body = body(MODES[i], 0);
+          String longBody = body(MODES[i], LONG_BODY_BYTES);
+          try (Client client = new Client(context, ports[i], layered)) {
+            if (!client.get("/" + MODES[i] + query).equals(body)
+                || !client.get(LONG_PATH + MODES[i] + query).equals(longBody)) {
+              throw new IOException("unexpected response from " + MODES[i]);
             }
-            client.checkInvalidWrites();
+            client.closeWithInvalidWrites();
           }
         }
         System.out.println("ROUND " + round + " ok");
@@ -426,7 +497,7 @@ public class TLSTestApp {
     for (int i = 0; i < MODES.length; i++) {
       String path = "/" + MODES[i];
       String body = body(MODES[i], bodyBytes);
-      try (Client client = new Client(context, ports[i])) {
+      try (Client client = new Client(context, ports[i], false)) {
         run(client, path, body, warmupSeconds);
         long start = System.nanoTime();
         long requests = run(client, path, body, measureSeconds);

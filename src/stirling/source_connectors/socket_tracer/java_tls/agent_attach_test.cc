@@ -19,13 +19,15 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <absl/strings/match.h>
 #include <absl/strings/numbers.h>
-#include <absl/strings/str_replace.h>
+#include <absl/strings/str_cat.h>
 #include <absl/strings/str_split.h>
 #include <absl/strings/substitute.h>
 
@@ -55,38 +57,60 @@ using ::testing::Not;
 
 namespace {
 
-// The request that the client of the test app sends to the server of the given mode, and the
-// response that it gets.
-std::string Request(std::string_view mode) {
-  return absl::Substitute("GET /$0 HTTP/1.1\r\nHost: localhost\r\n\r\n", mode);
+// Returns text of the given length that does not repeat itself, as the test app does.
+std::string Filler(size_t length) {
+  std::string text;
+  for (int i = 0; text.size() < length; ++i) {
+    absl::StrAppend(&text, i, ",");
+  }
+  text.resize(length);
+  return text;
 }
 
-std::string Response(std::string_view mode) {
-  const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n";
-  const std::string body = absl::Substitute("served-by=$0", mode);
-  return absl::Substitute("$0Content-Length: $1\r\n\r\n$2", head, body.size(), body);
+// What the client of the test app sends to the server that uses the given API, and the response
+// that it gets. A long message takes several TLS records.
+std::string Request(std::string_view mode, bool is_long, bool layered) {
+  constexpr size_t kLongHeaderBytes = 20000;
+  return absl::StrCat("GET /", is_long ? "long-" : "", mode, layered ? "?layered" : "",
+                      " HTTP/1.1\r\nHost: localhost\r\n",
+                      is_long ? absl::StrCat("X-Filler: ", Filler(kLongHeaderBytes), "\r\n") : "",
+                      "\r\n");
 }
 
-// The length of the write that the test app attempts with a range outside of its array.
+std::string Response(std::string_view mode, bool is_long) {
+  constexpr size_t kLongBodyBytes = 40000;
+  std::string body = absl::StrCat("served-by=", mode);
+  if (is_long) {
+    body += Filler(kLongBodyBytes - body.size());
+  }
+  return absl::StrCat("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ",
+                      body.size(), "\r\n\r\n", body);
+}
+
+// The length of the writes that the JDK rejects.
 constexpr uint64_t kInvalidWriteBytes = 8;
+
+// The most that the agent hands off with one call.
+constexpr uint64_t kMaxHandoffBytes = 16384;
 
 // One call of a hand-off function of the agent's native library, as the hand-off recorder
 // prints it.
 struct Handoff {
   std::string fn;
+  int fd = -1;
   uint64_t engine = 0;
   uint64_t tag = 0;
   uint64_t len = 0;
+  uint64_t hash = 0;
   std::string data;
 };
 
 void PrintTo(const Handoff& h, std::ostream* os) {
-  char const* const fmt = "{fn=$0 engine=$1 tag=$2 len=$3 data=$4}";
-  *os << absl::Substitute(fmt, h.fn, h.engine, h.tag, h.len, h.data);
+  char const* const fmt = "{fn=$0 fd=$1 engine=$2 tag=$3 len=$4 hash=$5 data=$6}";
+  *os << absl::Substitute(fmt, h.fn, h.fd, h.engine, h.tag, h.len, h.hash, h.data);
 }
 
-// Parses the lines that the hand-off recorder adds to the output of the test app:
-//   HANDOFF fn=<name> engine=<id> tag=<tag> len=<length> data=<the first bytes of the data>
+// Parses the lines that the hand-off recorder adds to the output of the test app.
 std::vector<Handoff> ParseHandoffs(std::string_view output) {
   auto value = [](std::string_view field) { return field.substr(field.find('=') + 1); };
 
@@ -94,28 +118,90 @@ std::vector<Handoff> ParseHandoffs(std::string_view output) {
   // The last line may not be complete yet.
   output = output.substr(0, output.rfind('\n') + 1);
   for (const std::string_view line : absl::StrSplit(output, '\n')) {
-    const std::vector<std::string_view> fields = absl::StrSplit(line, absl::MaxSplits(' ', 5));
-    if (fields.size() != 6 || fields[0] != "HANDOFF") {
+    const std::vector<std::string_view> fields = absl::StrSplit(line, absl::MaxSplits(' ', 7));
+    if (fields.size() != 8 || fields[0] != "HANDOFF") {
       continue;
     }
     Handoff h;
     h.fn = value(fields[1]);
-    CHECK(absl::SimpleAtoi(value(fields[2]), &h.engine)) << line;
-    CHECK(absl::SimpleAtoi(value(fields[3]), &h.tag)) << line;
-    CHECK(absl::SimpleAtoi(value(fields[4]), &h.len)) << line;
-    h.data = value(fields[5]);
+    CHECK(absl::SimpleAtoi(value(fields[2]), &h.fd)) << line;
+    CHECK(absl::SimpleAtoi(value(fields[3]), &h.engine)) << line;
+    CHECK(absl::SimpleAtoi(value(fields[4]), &h.tag)) << line;
+    CHECK(absl::SimpleAtoi(value(fields[5]), &h.len)) << line;
+    CHECK(absl::SimpleAtoi(value(fields[6]), &h.hash)) << line;
+    h.data = value(fields[7]);
     handoffs.push_back(h);
   }
   return handoffs;
 }
 
-// Matches the hand-off of text by the function fn. The recorder prints a dot for every byte that
-// is not printable.
-auto IsHandoff(std::string_view fn, std::string_view text) {
-  const std::string data = absl::StrReplaceAll(text, {{"\r", "."}, {"\n", "."}});
-  return AllOf(Field(&Handoff::fn, std::string(fn)),
-               Field(&Handoff::len, static_cast<uint64_t>(text.size())),
-               Field(&Handoff::data, data));
+// The factor of the hash that the hand-off recorder prints. The hash of a text and that of the
+// piece which follows give the hash of both together, so that a test can check all of a message
+// that was handed off in several calls.
+constexpr uint64_t kHashFactor = 1099511628211ULL;
+
+// Returns the hash of the first n bytes of a text, for every n up to its size.
+std::vector<uint64_t> PrefixHashes(std::string_view text) {
+  std::vector<uint64_t> hashes = {0};
+  for (const char c : text) {
+    hashes.push_back(hashes.back() * kHashFactor + static_cast<unsigned char>(c));
+  }
+  return hashes;
+}
+
+// A message of the test app, and the connection that it was handed off with.
+struct Message {
+  std::string fn;
+  int fd;
+  uint64_t engine;
+  std::string text;
+};
+
+// Puts the hand-offs of each connection and direction together to the given messages, which must
+// be there from the first byte to the last, with nothing between them. Only what precedes the first
+// message of a connection can be a part of one, from before the agent was loaded.
+std::vector<Message> Reassemble(const std::vector<Handoff>& handoffs,
+                                const std::vector<std::string>& texts) {
+  std::vector<std::vector<uint64_t>> prefix_hashes;
+  for (const std::string& text : texts) {
+    prefix_hashes.push_back(PrefixHashes(text));
+  }
+
+  struct Stream {
+    // What has been handed off since the last complete message.
+    uint64_t len = 0;
+    uint64_t hash = 0;
+    bool had_message = false;
+  };
+  std::map<std::tuple<std::string, int, uint64_t>, Stream> streams;
+  std::vector<Message> messages;
+
+  for (const Handoff& h : handoffs) {
+    Stream& stream = streams[{h.fn, h.fd, h.engine}];
+    for (uint64_t i = 0; i < h.len; ++i) {
+      stream.hash *= kHashFactor;
+    }
+    stream.hash += h.hash;
+    stream.len += h.len;
+
+    bool is_prefix = false;
+    for (size_t i = 0; i < texts.size(); ++i) {
+      if (stream.len > texts[i].size() || stream.hash != prefix_hashes[i][stream.len]) {
+        continue;
+      }
+      is_prefix = true;
+      if (stream.len == texts[i].size()) {
+        messages.push_back({h.fn, h.fd, h.engine, texts[i]});
+        stream = {.len = 0, .hash = 0, .had_message = true};
+        break;
+      }
+    }
+    if (!is_prefix) {
+      EXPECT_FALSE(stream.had_message) << "Not part of a message: " << ::testing::PrintToString(h);
+      stream = {.len = 0, .hash = 0, .had_message = stream.had_message};
+    }
+  }
+  return messages;
 }
 
 }  // namespace
@@ -223,44 +309,80 @@ TEST_F(JavaTLSAgentTest, HandsOffThePlaintextOfEveryAPI) {
   EXPECT_TRUE(NativeLibIsMapped());
 
   // The app works as before, and the agent adds nothing to its output.
-  ASSERT_TRUE(WaitForRounds(3)) << output_;
+  ASSERT_TRUE(WaitForRounds(5)) << output_;
   EXPECT_THAT(output_, Not(HasSubstr("FAILED")));
   EXPECT_THAT(output_, Not(HasSubstr("[coroot]")));
 
   const std::vector<Handoff> handoffs = ParseHandoffs(output_);
 
-  // In every round, the app also writes with arguments that the JDK rejects. Those writes fail
-  // as they do without the agent, or the round would have failed, and nothing is handed off.
-  EXPECT_THAT(handoffs, Not(Contains(AllOf(Field(&Handoff::fn, "write_enter"),
-                                           Field(&Handoff::len, kInvalidWriteBytes)))));
-
-  // The client of the app uses SSLSocket, whatever the API of the server.
-  for (const std::string_view mode : {"socket", "engine_heap", "engine_direct"}) {
-    EXPECT_THAT(handoffs, Contains(IsHandoff("write_enter", Request(mode))));
-    EXPECT_THAT(handoffs, Contains(IsHandoff("read_exit", Response(mode))));
+  for (const Handoff& h : handoffs) {
+    const bool is_socket = h.fn == "write_exit" || h.fn == "read_exit";
+    EXPECT_LE(h.len, kMaxHandoffBytes) << ::testing::PrintToString(h);
+    // The first three file descriptors of the app are not sockets.
+    EXPECT_TRUE(is_socket ? h.fd > 2 : h.engine != 0) << ::testing::PrintToString(h);
   }
 
-  // The server that uses SSLSocket.
-  EXPECT_THAT(handoffs, Contains(IsHandoff("read_exit", Request("socket"))));
-  EXPECT_THAT(handoffs, Contains(IsHandoff("write_enter", Response("socket"))));
+  // In every round, the app also tries writes that the JDK rejects. Those fail as they do without
+  // the agent, or the round would have failed, and nothing is handed off.
+  EXPECT_THAT(handoffs, Not(Contains(AllOf(Field(&Handoff::fn, "write_exit"),
+                                           Field(&Handoff::len, kInvalidWriteBytes)))));
 
-  // The servers that use SSLEngine.
-  for (const std::string_view mode : {"engine_heap", "engine_direct"}) {
-    // A read comes with the tag of the TLS record that it was decrypted from. The tracer finds
-    // the socket of an engine through that tag.
-    EXPECT_THAT(handoffs, Contains(AllOf(IsHandoff("engine_read", Request(mode)),
-                                         Field(&Handoff::tag, Gt(0U)))));
-    EXPECT_THAT(handoffs, Contains(IsHandoff("engine_write", Response(mode))));
-
-    // A response is handed off with the engine that its request was handed off with. That is
-    // how the tracer knows that both belong to one connection.
-    for (const Handoff& h : handoffs) {
-      if (::testing::Matches(IsHandoff("engine_write", Response(mode)))(h)) {
-        EXPECT_THAT(handoffs, Contains(AllOf(IsHandoff("engine_read", Request(mode)),
-                                             Field(&Handoff::engine, h.engine))));
+  const std::vector<std::string> modes = {"socket", "engine_heap", "engine_direct"};
+  std::vector<std::string> texts;
+  for (const std::string& mode : modes) {
+    for (const bool is_long : {false, true}) {
+      texts.push_back(Response(mode, is_long));
+      for (const bool layered : {false, true}) {
+        texts.push_back(Request(mode, is_long, layered));
       }
     }
   }
+  const std::vector<Message> messages = Reassemble(handoffs, texts);
+
+  // Finds the message that follows on the same connection, in the other direction.
+  auto next_is = [&](size_t i, std::string_view fn, const std::string& text) {
+    for (size_t j = i + 1; j < messages.size(); ++j) {
+      const Message& m = messages[j];
+      if (m.fn == fn && m.fd == messages[i].fd && m.engine == messages[i].engine) {
+        return m.text == text;
+      }
+    }
+    return false;
+  };
+
+  for (const std::string& mode : modes) {
+    for (const bool is_long : {false, true}) {
+      for (const bool layered : {false, true}) {
+        SCOPED_TRACE(absl::Substitute("$0 long=$1 layered=$2", mode, is_long, layered));
+        const std::string request = Request(mode, is_long, layered);
+        const std::string response = Response(mode, is_long);
+        const bool engine = mode != "socket";
+
+        // The client uses SSLSocket, whatever the API of the server. Request and response come with
+        // the same connection, on both sides.
+        int client_exchanges = 0;
+        int server_exchanges = 0;
+        for (size_t i = 0; i < messages.size(); ++i) {
+          if (messages[i].text != request) {
+            continue;
+          }
+          if (messages[i].fn == "write_exit") {
+            client_exchanges += next_is(i, "read_exit", response);
+          } else if (messages[i].fn == (engine ? "engine_read" : "read_exit")) {
+            server_exchanges += next_is(i, engine ? "engine_write" : "write_exit", response);
+          }
+        }
+        EXPECT_GE(client_exchanges, 1);
+        EXPECT_GE(server_exchanges, 1);
+      }
+    }
+  }
+
+  // The tracer finds the socket of an engine through the tag of the TLS record that a read was
+  // decrypted from.
+  EXPECT_THAT(handoffs,
+              Not(Contains(AllOf(Field(&Handoff::fn, "engine_read"), Field(&Handoff::len, Gt(0U)),
+                                 Field(&Handoff::tag, 0U)))));
 }
 
 TEST_F(JavaTLSAgentTest, LoadsTheAgentOnce) {

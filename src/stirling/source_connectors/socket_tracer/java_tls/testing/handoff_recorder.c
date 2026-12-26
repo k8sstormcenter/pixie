@@ -27,17 +27,26 @@
 #include <stdio.h>
 #include <unistd.h>
 
-#define MAX_HEADER_BYTES 128
+#define MAX_HEADER_BYTES 192
 #define MAX_PRINTED_BYTES 128
 
 // Prints one line per call:
-//   HANDOFF fn=<name> engine=<id> tag=<tag> len=<length> data=<the first bytes of the data>
-// Bytes of the data that are not printable are shown as a dot.
-static void print_handoff(const char* fn, uint64_t engine, uint64_t tag, const char* buf,
+//   HANDOFF fn=<name> fd=<fd> engine=<id> tag=<tag> len=<length> hash=<hash> data=<the first bytes>
+// The functions for an SSLEngine have no file descriptor, which is shown as -1. The hash is that
+// of all of the data: the sum of data[i] * HASH_FACTOR^(len - 1 - i), modulo 2^64. Bytes of the
+// data that are not printable are shown as a dot.
+#define HASH_FACTOR 1099511628211ULL
+
+static void print_handoff(const char* fn, int fd, uint64_t engine, uint64_t tag, const char* buf,
                           int64_t len) {
-  const char* const fmt = "HANDOFF fn=%s engine=%" PRIu64 " tag=%" PRIu64 " len=%" PRId64 " data=";
+  uint64_t hash = 0;
+  for (int64_t i = 0; i < len; i++) {
+    hash = hash * HASH_FACTOR + (unsigned char)buf[i];
+  }
+  const char* const fmt = "HANDOFF fn=%s fd=%d engine=%" PRIu64 " tag=%" PRIu64 " len=%" PRId64
+                          " hash=%" PRIu64 " data=";
   char line[MAX_HEADER_BYTES + MAX_PRINTED_BYTES + 1];
-  int n = snprintf(line, MAX_HEADER_BYTES, fmt, fn, engine, tag, len);
+  int n = snprintf(line, MAX_HEADER_BYTES, fmt, fn, fd, engine, tag, len, hash);
   for (int64_t i = 0; i < len && i < MAX_PRINTED_BYTES; i++) {
     line[n++] = (buf[i] >= 0x20 && buf[i] < 0x7f) ? buf[i] : '.';
   }
@@ -48,13 +57,13 @@ static void print_handoff(const char* fn, uint64_t engine, uint64_t tag, const c
   }
 }
 
-int coroot_java_tls_write_enter(const char* buf, int len) {
-  print_handoff("write_enter", 0, 0, buf, len);
+int coroot_java_tls_write_exit(const char* buf, int len, int fd) {
+  print_handoff("write_exit", fd, 0, 0, buf, len);
   return len;
 }
 
-int coroot_java_tls_read_exit(const char* buf, int len) {
-  print_handoff("read_exit", 0, 0, buf, len);
+int coroot_java_tls_read_exit(const char* buf, int len, int fd) {
+  print_handoff("read_exit", fd, 0, 0, buf, len);
   return len;
 }
 
@@ -67,11 +76,11 @@ struct engine_io {
 };
 
 int coroot_java_tls_engine_write(const struct engine_io* io) {
-  print_handoff("engine_write", io->engine, io->record_tag, io->buf, io->size);
+  print_handoff("engine_write", -1, io->engine, io->record_tag, io->buf, io->size);
   return 0;
 }
 
 int coroot_java_tls_engine_read(const struct engine_io* io) {
-  print_handoff("engine_read", io->engine, io->record_tag, io->buf, io->size);
+  print_handoff("engine_read", -1, io->engine, io->record_tag, io->buf, io->size);
   return 0;
 }

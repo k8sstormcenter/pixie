@@ -23,7 +23,7 @@ _JAR = os.path.join(_DIR, "coroot-java-tls-agent.jar")
 _LIB = os.path.join(_DIR, "libcoroot_java_tls.so")
 
 _HANDOFF_SYMBOLS = [
-    b"coroot_java_tls_write_enter",
+    b"coroot_java_tls_write_exit",
     b"coroot_java_tls_read_exit",
     b"coroot_java_tls_engine_write",
     b"coroot_java_tls_engine_read",

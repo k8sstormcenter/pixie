@@ -172,6 +172,15 @@ pl_cc_test(
 )
 
 pl_cc_test(
+    name = "rule_match_ops_test",
+    srcs = ["rule_match_ops_test.cc"],
+    deps = [
+        ":cc_library",
+        "//src/carnot/udf:udf_testutils",
+    ],
+)
+
+pl_cc_test(
     name = "pii_ops_test",
     srcs = ["pii_ops_test.cc"],
     deps = [

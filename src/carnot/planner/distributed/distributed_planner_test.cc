@@ -398,6 +398,85 @@ TEST_F(DistributedRulesTest, init_args) {
   EXPECT_OK(distributed_plan_or_s);
 }
 
+TEST_F(DistributedPlannerTest, singleton_kelvin_table_standalone_and_pem_join) {
+  distributedpb::DistributedState ps_pb = LoadDistributedStatePb(kOnePEMOneKelvinDistributedState);
+  auto* profile_schema = ps_pb.add_schema_info();
+  profile_schema->set_name("workload_profiles");
+  auto* col0 = profile_schema->mutable_relation()->add_columns();
+  col0->set_column_name("time_");
+  col0->set_column_type(types::TIME64NS);
+  col0->set_column_semantic_type(types::ST_NONE);
+  auto* col1 = profile_schema->mutable_relation()->add_columns();
+  col1->set_column_name("profile_name");
+  col1->set_column_type(types::STRING);
+  col1->set_column_semantic_type(types::ST_NONE);
+  // Advertised ONLY on Kelvin (low_bits = 2), zero PEM replication.
+  auto* kelvin_agent_uid = profile_schema->add_agent_list();
+  kelvin_agent_uid->set_high_bits(0x0000000100000000);
+  kelvin_agent_uid->set_low_bits(0x0000000000000002);
+
+  table_store::schema::Relation pem_rel({types::TIME64NS, types::INT64, types::UINT128},
+                                        {"time_", "cpu_cycles", "upid"});
+  table_store::schema::Relation profile_rel({types::TIME64NS, types::STRING},
+                                            {"time_", "profile_name"});
+  compiler_state_->relation_map()->emplace("table", pem_rel);
+  compiler_state_->relation_map()->emplace("workload_profiles", profile_rel);
+
+  // Case 1: Standalone px.DataFrame('workload_profiles') executes solely on Kelvin (0 PEM plans).
+  auto standalone_graph = std::make_shared<IR>();
+  auto* kelvin_only_src =
+      standalone_graph
+          ->CreateNode<MemorySourceIR>(ast, "workload_profiles", std::vector<std::string>{})
+          .ConsumeValueOrDie();
+  standalone_graph
+      ->CreateNode<MemorySinkIR>(ast, kelvin_only_src, "out", std::vector<std::string>{})
+      .ConsumeValueOrDie();
+  ResolveTypesRule resolve_standalone(compiler_state_.get());
+  ASSERT_OK(resolve_standalone.Execute(standalone_graph.get()));
+
+  auto planner = DistributedPlanner::Create().ConsumeValueOrDie();
+  ASSERT_OK_AND_ASSIGN(auto standalone_plan,
+                       planner->Plan(ps_pb, compiler_state_.get(), standalone_graph.get()));
+  EXPECT_EQ(standalone_plan->dag().nodes().size(), 1UL);
+  auto* kelvin_only = standalone_plan->kelvin();
+  ASSERT_NE(kelvin_only, nullptr);
+  auto kelvin_mem_sources = kelvin_only->plan()->FindNodesOfType(IRNodeType::kMemorySource);
+  ASSERT_EQ(kelvin_mem_sources.size(), 1UL);
+  EXPECT_EQ(static_cast<MemorySourceIR*>(kelvin_mem_sources[0])->table_name(), "workload_profiles");
+  EXPECT_TRUE(kelvin_only->plan()->FindNodesOfType(IRNodeType::kGRPCSource).empty());
+
+  // Case 2: Join between PEM table ("table") and singleton Kelvin table ("workload_profiles").
+  auto join_graph = std::make_shared<IR>();
+  auto* pem_src = join_graph->CreateNode<MemorySourceIR>(ast, "table", std::vector<std::string>{})
+                      .ConsumeValueOrDie();
+  auto* kelvin_src =
+      join_graph->CreateNode<MemorySourceIR>(ast, "workload_profiles", std::vector<std::string>{})
+          .ConsumeValueOrDie();
+  std::vector<ColumnIR*> left_cols{
+      join_graph->CreateNode<ColumnIR>(ast, "time_", 0).ConsumeValueOrDie()};
+  std::vector<ColumnIR*> right_cols{
+      join_graph->CreateNode<ColumnIR>(ast, "time_", 1).ConsumeValueOrDie()};
+  auto* join_op =
+      join_graph
+          ->CreateNode<JoinIR>(ast, std::vector<OperatorIR*>{pem_src, kelvin_src}, "inner",
+                               left_cols, right_cols, std::vector<std::string>{"_pem", "_prof"})
+          .ConsumeValueOrDie();
+  join_graph->CreateNode<MemorySinkIR>(ast, join_op, "out", std::vector<std::string>{})
+      .ConsumeValueOrDie();
+  ResolveTypesRule resolve_join(compiler_state_.get());
+  ASSERT_OK(resolve_join.Execute(join_graph.get()));
+
+  ASSERT_OK_AND_ASSIGN(auto joined_plan,
+                       planner->Plan(ps_pb, compiler_state_.get(), join_graph.get()));
+  ASSERT_EQ(joined_plan->dag().nodes().size(), 2UL);
+  auto* joined_kelvin = joined_plan->kelvin();
+  ASSERT_NE(joined_kelvin, nullptr);
+  auto joined_kelvin_mem = joined_kelvin->plan()->FindNodesOfType(IRNodeType::kMemorySource);
+  ASSERT_EQ(joined_kelvin_mem.size(), 1UL);
+  EXPECT_EQ(static_cast<MemorySourceIR*>(joined_kelvin_mem[0])->table_name(), "workload_profiles");
+  EXPECT_EQ(joined_kelvin->plan()->FindNodesOfType(IRNodeType::kGRPCSource).size(), 1UL);
+}
+
 }  // namespace distributed
 }  // namespace planner
 }  // namespace carnot

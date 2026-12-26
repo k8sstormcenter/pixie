@@ -52,6 +52,7 @@ class PruneUnavailableSourcesRule : public Rule {
 
   bool AgentSupportsMemorySources();
   bool AgentHasTable(std::string table_name);
+  bool IsSingletonKelvinTable(const std::string& table_name);
 
   bool IsKelvin(const distributedpb::CarnotInfo& carnot_info);
   bool IsPEM(const distributedpb::CarnotInfo& carnot_info);

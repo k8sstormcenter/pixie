@@ -15,7 +15,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 load("@io_bazel_rules_docker//cc:image.bzl", "cc_image")
-load("//bazel:pl_build_system.bzl", "pl_cc_binary", "pl_cc_library")
+load("//bazel:pl_build_system.bzl", "pl_cc_binary", "pl_cc_library", "pl_cc_test")
 
 package(default_visibility = ["//src/vizier:__subpackages__"])
 
@@ -30,7 +30,20 @@ pl_cc_library(
     ),
     hdrs = glob(["*.h"]),
     deps = [
+        "//src/common/metrics:cc_library",
+        "//src/table_store:cc_library",
         "//src/vizier/services/agent/shared/manager:cc_library",
+        "@com_github_tencent_rapidjson//:rapidjson",
+        "@com_google_protobuf//:protobuf",
+    ],
+)
+
+pl_cc_test(
+    name = "workload_profile_store_test",
+    srcs = ["workload_profile_store_test.cc"],
+    deps = [
+        ":cc_library",
+        "//src/table_store:cc_library",
     ],
 )
 

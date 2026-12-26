@@ -82,22 +82,32 @@ Status TableStore::AppendData(uint64_t table_id, types::TabletID tablet_id,
 
 table_store::Table* TableStore::GetTable(const std::string& table_name,
                                          const types::TabletID& tablet_id) const {
+  return GetTableShared(table_name, tablet_id).get();
+}
+
+table_store::Table* TableStore::GetTable(uint64_t table_id,
+                                         const types::TabletID& tablet_id) const {
+  return GetTableShared(table_id, tablet_id).get();
+}
+
+std::shared_ptr<table_store::Table> TableStore::GetTableShared(
+    const std::string& table_name, const types::TabletID& tablet_id) const {
   absl::ReaderMutexLock lock(&mu_);
   auto name_to_table_iter = name_to_table_map_.find(NameTablet{table_name, tablet_id});
   if (name_to_table_iter == name_to_table_map_.end()) {
     return nullptr;
   }
-  return name_to_table_iter->second.get();
+  return name_to_table_iter->second;
 }
 
-table_store::Table* TableStore::GetTable(uint64_t table_id,
-                                         const types::TabletID& tablet_id) const {
+std::shared_ptr<table_store::Table> TableStore::GetTableShared(
+    uint64_t table_id, const types::TabletID& tablet_id) const {
   absl::ReaderMutexLock lock(&mu_);
   auto id_to_table_iter = id_to_table_map_.find(TableIDTablet{table_id, tablet_id});
   if (id_to_table_iter == id_to_table_map_.end()) {
     return nullptr;
   }
-  return id_to_table_iter->second.get();
+  return id_to_table_iter->second;
 }
 
 void TableStore::RegisterTableNameLocked(const std::string& table_name,

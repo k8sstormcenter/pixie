@@ -245,6 +245,13 @@ func main() {
 	k8sMc, err := k8smeta.NewController(namespaces, updateCh)
 	defer k8sMc.Stop()
 
+	profileWatcher, profileErr := k8smeta.NewWorkloadProfileWatcher(namespaces, nc, &isLeader)
+	if profileErr != nil {
+		log.WithError(profileErr).Warn("Failed to start workload profile watcher")
+	} else {
+		defer profileWatcher.Stop()
+	}
+
 	ads := agent.NewDatastore(dataStore, 24*time.Hour)
 	agtMgr := agent.NewManager(ads, mdh, nc)
 

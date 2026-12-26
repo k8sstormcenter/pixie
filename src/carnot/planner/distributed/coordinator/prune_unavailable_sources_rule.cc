@@ -60,6 +60,14 @@ Status DeleteSourceAndChildren(OperatorIR* source_op) {
 }
 
 StatusOr<bool> PruneUnavailableSourcesRule::MaybePruneMemorySource(MemorySourceIR* mem_src) {
+  if (IsKelvin(carnot_info_)) {
+    if (!IsSingletonKelvinTable(mem_src->table_name())) {
+      PX_RETURN_IF_ERROR(DeleteSourceAndChildren(mem_src));
+      return true;
+    }
+    return false;
+  }
+
   if (!AgentSupportsMemorySources()) {
     PX_RETURN_IF_ERROR(DeleteSourceAndChildren(mem_src));
     return true;
@@ -80,6 +88,12 @@ bool PruneUnavailableSourcesRule::AgentSupportsMemorySources() {
 bool PruneUnavailableSourcesRule::AgentHasTable(std::string table_name) {
   auto schema_iter = schema_map_.find(table_name);
   return schema_iter != schema_map_.end() && schema_iter->second.contains(agent_id_);
+}
+
+bool PruneUnavailableSourcesRule::IsSingletonKelvinTable(const std::string& table_name) {
+  auto schema_iter = schema_map_.find(table_name);
+  return schema_iter != schema_map_.end() && schema_iter->second.size() == 1 &&
+         schema_iter->second.contains(agent_id_);
 }
 
 StatusOr<bool> PruneUnavailableSourcesRule::MaybePruneUDTFSource(UDTFSourceIR* udtf_src) {

@@ -206,7 +206,7 @@ def main():
     fetched = read_resolved(args.resolved)
     by_repo = {}
     for line in open(args.deps, encoding="utf-8"):
-        m = re.match(r"@+([^/]+)//(.*)$", line.strip())
+        m = re.match(r"@+([^/]+)//(\S*)", line)  # "@name//package:target (configuration)"
         if m:
             by_repo.setdefault(m[1], set()).add(m[2])
     used = sorted(by_repo)

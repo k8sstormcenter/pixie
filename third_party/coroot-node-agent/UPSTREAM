@@ -15,6 +15,9 @@ Changes that Pixie made to the imported files, each in a commit of its own:
     The plaintext of an SSLSocket comes with the file descriptor of its connection,
     which the native library gets from the socket. The hook of a write runs when the
     write has returned, so that a write that fails passes nothing on.
+  java-agent/native/coroot_java_tls.c, EngineHooks.java
+    All of the plaintext is passed on, in pieces of up to 16 KiB, instead of the
+    first 1 KiB of each call.
 
 Imported upstream commits, oldest first:
   579eef8cb6c01db3c1356155b0cba472c8b925d5  2026-03-20  Nikolay Sivko  add Java TLS instrumentation via Java agent + eBPF uprobes

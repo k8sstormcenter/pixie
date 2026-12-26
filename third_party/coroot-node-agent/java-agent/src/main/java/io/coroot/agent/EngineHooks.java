@@ -5,7 +5,6 @@ import java.nio.ByteOrder;
 import javax.net.ssl.SSLEngineResult;
 
 public class EngineHooks {
-    private static final int MAX_PAYLOAD_SIZE = 1024;
     private static final int RECORD_TAG_SIZE = 24;
     private static final long NONE = -1;
 
@@ -85,7 +84,7 @@ public class EngineHooks {
     }
 
     private static byte[] copy(ByteBuffer b, int start, int len) {
-        byte[] data = new byte[Math.min(len, MAX_PAYLOAD_SIZE)];
+        byte[] data = new byte[len];
         ByteBuffer d = b.duplicate();
         d.position(start);
         d.get(data);

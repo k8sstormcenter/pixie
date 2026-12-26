@@ -1,6 +1,7 @@
 #include <jni.h>
 
-#define MAX_PAYLOAD_SIZE 1024
+// The plaintext of one TLS record. More than that is handed off in several pieces.
+#define MAX_PAYLOAD_SIZE 16384
 
 static __thread char tls_buf[MAX_PAYLOAD_SIZE];
 
@@ -31,17 +32,15 @@ int coroot_java_tls_engine_read(const struct engine_io *io) {
     return 0;
 }
 
-static const char *copy_to_tls_buf(JNIEnv *env, jbyteArray data, jint offset, jint length) {
-    if (length <= 0) {
-        return tls_buf;
-    }
+// Copies up to MAX_PAYLOAD_SIZE bytes of an array to tls_buf. Returns how many, or -1.
+static jint copy_to_tls_buf(JNIEnv *env, jbyteArray data, jint offset, jint length) {
     jint n = length < MAX_PAYLOAD_SIZE ? length : MAX_PAYLOAD_SIZE;
     (*env)->GetByteArrayRegion(env, data, offset, n, (jbyte *)tls_buf);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
-        return 0;
+        return -1;
     }
-    return tls_buf;
+    return n;
 }
 
 static const char *direct_address(JNIEnv *env, jobject buffer, jint offset) {
@@ -138,9 +137,14 @@ JNIEXPORT void JNICALL Java_io_coroot_agent_NativeBridge_tlsWriteExit(
     if (fd < 0) {
         return;
     }
-    const char *buf = copy_to_tls_buf(env, data, offset, length);
-    if (buf) {
-        coroot_java_tls_write_exit(buf, length, fd);
+    while (length > 0) {
+        jint n = copy_to_tls_buf(env, data, offset, length);
+        if (n < 0) {
+            return;
+        }
+        coroot_java_tls_write_exit(tls_buf, n, fd);
+        offset += n;
+        length -= n;
     }
 }
 
@@ -151,19 +155,30 @@ JNIEXPORT void JNICALL Java_io_coroot_agent_NativeBridge_tlsReadExit(
     if (fd < 0) {
         return;
     }
-    const char *buf = copy_to_tls_buf(env, data, offset, length);
-    if (buf) {
-        coroot_java_tls_read_exit(buf, length, fd);
+    while (length > 0) {
+        jint n = copy_to_tls_buf(env, data, offset, length);
+        if (n < 0) {
+            return;
+        }
+        coroot_java_tls_read_exit(tls_buf, n, fd);
+        offset += n;
+        length -= n;
     }
 }
 
 JNIEXPORT void JNICALL Java_io_coroot_agent_NativeBridge_tlsEngineWrite(
     JNIEnv *env, jclass cls, jint engine, jbyteArray data, jint offset, jint length)
 {
-    struct engine_io io = {.engine = (unsigned int)engine, .size = length};
-    io.buf = copy_to_tls_buf(env, data, offset, length);
-    if (io.buf) {
+    struct engine_io io = {.engine = (unsigned int)engine, .buf = tls_buf};
+    while (length > 0) {
+        jint n = copy_to_tls_buf(env, data, offset, length);
+        if (n < 0) {
+            return;
+        }
+        io.size = n;
         coroot_java_tls_engine_write(&io);
+        offset += n;
+        length -= n;
     }
 }
 
@@ -180,10 +195,21 @@ JNIEXPORT void JNICALL Java_io_coroot_agent_NativeBridge_tlsEngineWriteDirect(
 JNIEXPORT void JNICALL Java_io_coroot_agent_NativeBridge_tlsEngineRead(
     JNIEnv *env, jclass cls, jint engine, jlong tag, jbyteArray data, jint offset, jint length)
 {
-    struct engine_io io = {.engine = (unsigned int)engine, .record_tag = tag, .size = length};
-    io.buf = copy_to_tls_buf(env, data, offset, length);
-    if (io.buf) {
+    struct engine_io io = {.engine = (unsigned int)engine, .record_tag = tag, .buf = tls_buf};
+    if (length <= 0) {
+        // The record had no plaintext, but its tag tells which connection the engine is on.
         coroot_java_tls_engine_read(&io);
+        return;
+    }
+    while (length > 0) {
+        jint n = copy_to_tls_buf(env, data, offset, length);
+        if (n < 0) {
+            return;
+        }
+        io.size = n;
+        coroot_java_tls_engine_read(&io);
+        offset += n;
+        length -= n;
     }
 }
 

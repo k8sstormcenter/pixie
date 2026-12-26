@@ -26,6 +26,7 @@
 #include <string_view>
 #include <vector>
 
+#include <absl/container/flat_hash_set.h>
 #include <sole.hpp>
 
 #include "src/stirling/source_connectors/dynamic_tracer/dynamic_tracing/ir/logicalpb/logical.pb.h"
@@ -48,6 +49,7 @@ struct TracepointInfo {
   Status status = Status::OK();
   std::chrono::time_point<std::chrono::steady_clock> last_updated_at;
   std::optional<std::chrono::time_point<std::chrono::steady_clock>> expires_at;
+  absl::flat_hash_set<std::string> output_tables;
 };
 
 /**
@@ -85,7 +87,8 @@ class TracepointManager : public Manager::MessageHandler {
   void Monitor();
   Status HandleRegisterTracepointRequest(const messages::RegisterTracepointRequest& req);
   Status HandleRemoveTracepointRequest(const messages::RemoveTracepointRequest& req);
-  Status UpdateSchema(const stirling::stirlingpb::Publish& publish_proto);
+  Status UpdateSchema(const sole::uuid& tracepoint_id,
+                      const stirling::stirlingpb::Publish& publish_proto);
 
   px::event::Dispatcher* dispatcher_;
   Manager::VizierNATSConnector* nats_conn_;
@@ -97,6 +100,9 @@ class TracepointManager : public Manager::MessageHandler {
   mutable std::mutex mu_;
   // Mapping from UUIDs to tracepoint information.
   absl::flat_hash_map<sole::uuid, TracepointInfo> tracepoints_;
+  // Output tables created by dynamic tracepoints (eligible for in-place schema replacement once
+  // no other tracepoint writing to the table is active).
+  absl::flat_hash_set<std::string> dynamic_output_tables_;
 };
 
 }  // namespace agent

@@ -18,6 +18,8 @@
 
 #include <google/protobuf/text_format.h>
 #include <gtest/gtest.h>
+#include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -355,6 +357,155 @@ TEST_F(TracepointManagerTest, FM6_ReRegisteredDynamicTracepointAlwaysPushesFresh
   // FM-6: relation_info_manager_ must mark has_updates() == true again!
   EXPECT_TRUE(relation_info_manager_->has_updates());
   EXPECT_NE(nullptr, table_store_.GetTable(1));
+}
+
+namespace {
+
+Publish MakeCustomProbePublish(uint64_t table_id, const std::string& table_name, bool two_columns) {
+  Publish publish_pb;
+  auto* info_class = publish_pb.add_published_info_classes();
+  info_class->set_id(table_id);
+  auto* schema = info_class->mutable_schema();
+  schema->set_name(table_name);
+  schema->set_tabletized(false);
+  schema->set_tabletization_key(std::numeric_limits<uint64_t>::max());
+
+  auto* col1 = schema->add_elements();
+  col1->set_name("col1");
+  col1->set_type(types::INT64);
+  col1->set_stype(types::ST_NONE);
+  col1->set_ptype(types::METRIC_COUNTER);
+
+  if (two_columns) {
+    auto* col2 = schema->add_elements();
+    col2->set_name("col2");
+    col2->set_type(types::STRING);
+    col2->set_stype(types::ST_NONE);
+    col2->set_ptype(types::GENERAL);
+  }
+  return publish_pb;
+}
+
+}  // namespace
+
+TEST_F(TracepointManagerTest, ReplaceTerminatedTracepointOutputSchema) {
+  sole::uuid tp_id1 = sole::uuid4();
+  auto prog1 = std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>();
+  prog1->set_name("custom_probe_v1");
+
+  EXPECT_CALL(stirling_, RegisterTracepoint(tp_id1, _));
+  ASSERT_OK(tracepoint_manager_->RegisterLocalTracepoint(tp_id1, std::move(prog1)));
+
+  Publish pub1 = MakeCustomProbePublish(/*table_id=*/0, "custom_probe", /*two_columns=*/false);
+  EXPECT_CALL(stirling_, GetTracepointInfo(tp_id1)).WillRepeatedly(Return(pub1));
+  tracepoint_manager_->Poll();
+
+  auto tp1 = tracepoint_manager_->GetTracepointByName("custom_probe_v1");
+  ASSERT_TRUE(tp1.has_value());
+  EXPECT_EQ(statuspb::RUNNING_STATE, tp1->current_state);
+  ASSERT_NE(nullptr, table_store_.GetTable("custom_probe"));
+  EXPECT_EQ(1U, table_store_.GetTable("custom_probe")->GetRelation().NumColumns());
+
+  // Terminate tracepoint A before registering tracepoint B with an updated schema.
+  EXPECT_CALL(stirling_, RemoveTracepoint(tp_id1)).WillOnce(Return(Status::OK()));
+  ASSERT_OK(tracepoint_manager_->RemoveLocalTracepoint(tp_id1));
+  EXPECT_CALL(stirling_, GetTracepointInfo(tp_id1))
+      .WillRepeatedly(Return(error::NotFound("probe removed")));
+  tracepoint_manager_->Poll();
+
+  tp1 = tracepoint_manager_->GetTracepointByName("custom_probe_v1");
+  ASSERT_TRUE(tp1.has_value());
+  EXPECT_EQ(statuspb::TERMINATED_STATE, tp1->current_state);
+
+  // Register tracepoint B outputting "custom_probe" with 2 columns and a new table ID (1).
+  sole::uuid tp_id2 = sole::uuid4();
+  auto prog2 = std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>();
+  prog2->set_name("custom_probe_v2");
+  EXPECT_CALL(stirling_, RegisterTracepoint(tp_id2, _));
+  ASSERT_OK(tracepoint_manager_->RegisterLocalTracepoint(tp_id2, std::move(prog2)));
+
+  Publish pub2 = MakeCustomProbePublish(/*table_id=*/1, "custom_probe", /*two_columns=*/true);
+  EXPECT_CALL(stirling_, GetTracepointInfo(tp_id2)).WillRepeatedly(Return(pub2));
+  tracepoint_manager_->Poll();
+
+  auto tp2 = tracepoint_manager_->GetTracepointByName("custom_probe_v2");
+  ASSERT_TRUE(tp2.has_value());
+  EXPECT_EQ(statuspb::RUNNING_STATE, tp2->current_state);
+  ASSERT_NE(nullptr, table_store_.GetTable("custom_probe"));
+  EXPECT_EQ(2U, table_store_.GetTable("custom_probe")->GetRelation().NumColumns());
+  EXPECT_FALSE(table_store_.HasTable(0));
+  EXPECT_TRUE(table_store_.HasTable(1));
+
+  // Verify relation_info_manager_ also received the updated 2-column schema.
+  messages::AgentUpdateInfo hb;
+  relation_info_manager_->AddSchemaToUpdateInfo(&hb);
+  bool found_updated = false;
+  for (const auto& s : hb.schema()) {
+    if (s.name() == "custom_probe") {
+      EXPECT_EQ(2, s.columns_size());
+      found_updated = true;
+    }
+  }
+  EXPECT_TRUE(found_updated);
+}
+
+TEST_F(TracepointManagerTest, RejectStaticTableSchemaMismatch) {
+  // Pre-populate a static table in table_store_ before any dynamic tracepoint registers it.
+  table_store::schema::Relation static_rel({types::DataType::FLOAT64}, {"static_col"});
+  table_store_.AddTable(table_store::Table::Create("static_table", static_rel), "static_table", 10);
+
+  sole::uuid tp_id = sole::uuid4();
+  auto prog = std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>();
+  prog->set_name("static_conflict_probe");
+  EXPECT_CALL(stirling_, RegisterTracepoint(tp_id, _));
+  ASSERT_OK(tracepoint_manager_->RegisterLocalTracepoint(tp_id, std::move(prog)));
+
+  Publish pub = MakeCustomProbePublish(/*table_id=*/20, "static_table", /*two_columns=*/true);
+  EXPECT_CALL(stirling_, GetTracepointInfo(tp_id)).WillRepeatedly(Return(pub));
+  tracepoint_manager_->Poll();
+
+  auto tp = tracepoint_manager_->GetTracepointByName("static_conflict_probe");
+  ASSERT_TRUE(tp.has_value());
+  EXPECT_EQ(statuspb::FAILED_STATE, tp->current_state);
+  EXPECT_EQ(1U, table_store_.GetTable("static_table")->GetRelation().NumColumns());
+  EXPECT_TRUE(table_store_.HasTable(10));
+}
+
+TEST_F(TracepointManagerTest, RejectActiveTracepointSchemaConflict) {
+  sole::uuid tp_id1 = sole::uuid4();
+  auto prog1 = std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>();
+  prog1->set_name("custom_probe_active");
+  EXPECT_CALL(stirling_, RegisterTracepoint(tp_id1, _));
+  ASSERT_OK(tracepoint_manager_->RegisterLocalTracepoint(tp_id1, std::move(prog1)));
+
+  Publish pub1 = MakeCustomProbePublish(/*table_id=*/0, "custom_probe", /*two_columns=*/false);
+  EXPECT_CALL(stirling_, GetTracepointInfo(tp_id1)).WillRepeatedly(Return(pub1));
+  tracepoint_manager_->Poll();
+
+  auto tp1 = tracepoint_manager_->GetTracepointByName("custom_probe_active");
+  ASSERT_TRUE(tp1.has_value());
+  EXPECT_EQ(statuspb::RUNNING_STATE, tp1->current_state);
+
+  // Register a second tracepoint with a conflicting schema while tp_id1 is still running.
+  sole::uuid tp_id2 = sole::uuid4();
+  auto prog2 = std::make_unique<stirling::dynamic_tracing::ir::logical::TracepointDeployment>();
+  prog2->set_name("custom_probe_conflict");
+  EXPECT_CALL(stirling_, RegisterTracepoint(tp_id2, _));
+  ASSERT_OK(tracepoint_manager_->RegisterLocalTracepoint(tp_id2, std::move(prog2)));
+
+  Publish pub2 = MakeCustomProbePublish(/*table_id=*/1, "custom_probe", /*two_columns=*/true);
+  EXPECT_CALL(stirling_, GetTracepointInfo(tp_id2)).WillRepeatedly(Return(pub2));
+  tracepoint_manager_->Poll();
+
+  auto tp2 = tracepoint_manager_->GetTracepointByName("custom_probe_conflict");
+  ASSERT_TRUE(tp2.has_value());
+  EXPECT_EQ(statuspb::FAILED_STATE, tp2->current_state);
+
+  // Tracepoint A's 1-column schema must remain intact.
+  ASSERT_NE(nullptr, table_store_.GetTable("custom_probe"));
+  EXPECT_EQ(1U, table_store_.GetTable("custom_probe")->GetRelation().NumColumns());
+  EXPECT_TRUE(table_store_.HasTable(0));
+  EXPECT_FALSE(table_store_.HasTable(1));
 }
 
 }  // namespace agent

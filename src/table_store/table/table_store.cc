@@ -155,6 +155,49 @@ void TableStore::AddTable(std::shared_ptr<table_store::Table> table, const std::
   }
 }
 
+void TableStore::ReplaceTable(std::shared_ptr<table_store::Table> table,
+                              const std::string& table_name, std::optional<uint64_t> table_id,
+                              const types::TabletID& tablet_id) {
+  const auto& table_relation = table->GetRelation();
+  absl::WriterMutexLock lock(&mu_);
+
+  // Erase all existing name entries (across tablets) for table_name. Concurrent readers holding a
+  // shared_ptr<Table> from GetTableShared() keep reading their pinned snapshot safely.
+  for (auto it = name_to_table_map_.begin(); it != name_to_table_map_.end();) {
+    if (it->first.name_ == table_name) {
+      name_to_table_map_.erase(it++);
+    } else {
+      ++it;
+    }
+  }
+
+  // Collect and erase all stale table IDs (and their tablet entries) pointing at table_name.
+  std::vector<uint64_t> old_ids;
+  for (const auto& [id, info] : id_to_table_info_map_) {
+    if (info.table_name == table_name) {
+      old_ids.push_back(id);
+    }
+  }
+  for (auto it = id_to_table_map_.begin(); it != id_to_table_map_.end();) {
+    if (std::find(old_ids.begin(), old_ids.end(), it->first.table_id_) != old_ids.end()) {
+      id_to_table_map_.erase(it++);
+    } else {
+      ++it;
+    }
+  }
+  for (uint64_t old_id : old_ids) {
+    id_to_table_info_map_.erase(old_id);
+  }
+
+  name_to_relation_map_[table_name] = table_relation;
+  name_to_table_map_[NameTablet{table_name, tablet_id}] = table;
+
+  if (table_id.has_value()) {
+    RegisterTableIDLocked(table_id.value(), TableInfo{table_name, table_relation}, tablet_id,
+                          table);
+  }
+}
+
 Status TableStore::AddTableAlias(uint64_t table_id, const std::string& table_name) {
   absl::WriterMutexLock lock(&mu_);
   auto table_iter = name_to_table_map_.find({table_name, ""});

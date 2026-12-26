@@ -350,5 +350,64 @@ TEST_F(TableStoreTest, AtomicTableSwapPreservesSharedSnapshot) {
   EXPECT_TRUE(old_cursor.Done());
 }
 
+TEST_F(TableStoreTest, ReplaceTableUpdatesSchemaAndEvictsStaleTableID) {
+  TableStore table_store;
+  const uint64_t kOldTableID = 10;
+  const uint64_t kOldAliasID = 11;
+  const uint64_t kNewTableID = 20;
+
+  table_store.AddTable(table1, "dynamic_table", kOldTableID);
+  ASSERT_OK(table_store.AddTableAlias(kOldAliasID, "dynamic_table"));
+  ASSERT_OK(table_store.AppendData(kOldTableID, "", MakeRel1ColumnWrapperBatch()));
+
+  auto pinned_old = table_store.GetTableShared("dynamic_table");
+  ASSERT_NE(pinned_old, nullptr);
+  Table::Cursor old_cursor(pinned_old.get());
+  EXPECT_FALSE(old_cursor.Done());
+
+  // Replace with a different schema (rel2: 3 INT64/FLOAT64/INT64 columns).
+  auto replacement = Table::Create("dynamic_table", rel2);
+  table_store.ReplaceTable(replacement, "dynamic_table", kNewTableID);
+
+  // Stale table IDs must be evicted so appends fail cleanly.
+  EXPECT_FALSE(table_store.HasTable(kOldTableID));
+  EXPECT_FALSE(table_store.HasTable(kOldAliasID));
+  EXPECT_NOT_OK(table_store.AppendData(kOldTableID, "", MakeRel1ColumnWrapperBatch()));
+  EXPECT_NOT_OK(table_store.AppendData(kOldAliasID, "", MakeRel1ColumnWrapperBatch()));
+
+  // Relation map and SchemaAsProto reflect the new relation.
+  auto rel_map = table_store.GetRelationMap();
+  ASSERT_EQ(rel_map->count("dynamic_table"), 1U);
+  EXPECT_EQ(rel_map->at("dynamic_table"), rel2);
+
+  schemapb::Schema schema_pb;
+  ASSERT_OK(table_store.SchemaAsProto(&schema_pb));
+  ASSERT_EQ(schema_pb.relation_map().count("dynamic_table"), 1U);
+  EXPECT_EQ(schema_pb.relation_map().at("dynamic_table").columns_size(), 3);
+
+  // New table ID accepts batches matching rel2.
+  EXPECT_TRUE(table_store.HasTable(kNewTableID));
+  auto new_batch = std::make_unique<types::ColumnWrapperRecordBatch>();
+  auto c0 = std::make_shared<types::Int64ValueColumnWrapper>(2);
+  auto c1 = std::make_shared<types::Float64ValueColumnWrapper>(2);
+  auto c2 = std::make_shared<types::Int64ValueColumnWrapper>(2);
+  c0->Clear();
+  c0->AppendFromVector(std::vector<types::Int64Value>{1, 2});
+  c1->Clear();
+  c1->AppendFromVector(std::vector<types::Float64Value>{1.5, 2.5});
+  c2->Clear();
+  c2->AppendFromVector(std::vector<types::Int64Value>{3, 4});
+  new_batch->push_back(c0);
+  new_batch->push_back(c1);
+  new_batch->push_back(c2);
+  ASSERT_OK(table_store.AppendData(kNewTableID, "", std::move(new_batch)));
+  EXPECT_EQ(table_store.GetTable("dynamic_table")->GetTableStats().batches_added, 1);
+
+  // Concurrent reader holding pinned_old continues reading old rows safely.
+  ASSERT_OK_AND_ASSIGN(auto old_batch, old_cursor.GetNextRowBatch({0, 1}));
+  EXPECT_EQ(old_batch->num_rows(), 3);
+  EXPECT_TRUE(old_cursor.Done());
+}
+
 }  // namespace table_store
 }  // namespace px

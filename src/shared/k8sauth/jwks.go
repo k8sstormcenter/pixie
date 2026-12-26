@@ -51,6 +51,14 @@ const (
 	inClusterSATokenPath   = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 )
 
+// ErrJWKSUnavailable is returned when Kubernetes JWKS keys cannot be fetched
+// or parsed (e.g. API server unreachable, TLS/CA failure, or non-200 response).
+var ErrJWKSUnavailable = errors.New("k8sauth: JWKS unavailable")
+
+// ErrInvalidToken is returned when a bound ServiceAccount token fails format,
+// signature, audience, expiration, or subject allowlist validation.
+var ErrInvalidToken = errors.New("k8sauth: invalid token")
+
 // Config configures a Kubernetes bound ServiceAccount JWT verifier.
 type Config struct {
 	JWKSFile        string
@@ -321,12 +329,12 @@ func (v *Verifier) Verify(tokenString string) (string, int64, error) {
 	trimmed := strings.TrimSpace(tokenString)
 	sigAlg, wantKty, kid, err := parseHeader(trimmed)
 	if err != nil {
-		return "", 0, err
+		return "", 0, fmt.Errorf("%w: %v", ErrInvalidToken, err)
 	}
 
 	set, err := v.keySet(false)
 	if err != nil {
-		return "", 0, err
+		return "", 0, fmt.Errorf("%w: %v", ErrJWKSUnavailable, err)
 	}
 
 	trySet := func(ks jwk.Set) (jwt.Token, bool) {
@@ -368,15 +376,15 @@ func (v *Verifier) Verify(tokenString string) (string, int64, error) {
 		}
 	}
 	if tok == nil {
-		return "", 0, errors.New("k8sauth: token signature or temporal/audience validation failed")
+		return "", 0, fmt.Errorf("%w: token signature or temporal/audience validation failed", ErrInvalidToken)
 	}
 
 	sub := strings.TrimSpace(tok.Subject())
 	if sub == "" {
-		return "", 0, errors.New("k8sauth: empty subject claim")
+		return "", 0, fmt.Errorf("%w: empty subject claim", ErrInvalidToken)
 	}
 	if _, ok := v.allowedSubjects[sub]; !ok {
-		return "", 0, fmt.Errorf("k8sauth: subject %q is not allowlisted", sub)
+		return "", 0, fmt.Errorf("%w: subject %q is not allowlisted", ErrInvalidToken, sub)
 	}
 	return sub, tok.Expiration().Unix(), nil
 }

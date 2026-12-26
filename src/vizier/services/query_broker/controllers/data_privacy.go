@@ -25,6 +25,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	log "github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 
@@ -40,7 +43,16 @@ const (
 	defaultK8sBoundSASubjects = ""
 )
 
+var p2AuthFailuresTotal *prometheus.CounterVec
+
 func init() {
+	p2AuthFailuresTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "vizier_p2_auth_failures_total",
+			Help: "Total number of P2 auth verification failures grouped by reason.",
+		},
+		[]string{"reason"},
+	)
 	pflag.String("data_access", "Full", "The data access level for queries. Options are 'Full' or 'Restricted' or 'PIIRestricted")
 	pflag.Bool("p2_scrub_force_on", false, "Force P2 PII scrubbing on for all queries regardless of user role or org toggle.")
 	pflag.String("p2_scrubber_url", "", "Optional cluster-internal HTTP endpoint for extended P2 payload scrubbing; falls back to built-in P2 redaction when unset.")
@@ -212,8 +224,16 @@ func (dp *vizierCachedDataPrivacy) RedactionOptions(ctx context.Context) (*distr
 		}
 	}
 	guard := sharedConfiguredP2Guard()
-	if !guard.Evaluate(rawJWT).Scrubbed {
+	decision := guard.Evaluate(rawJWT)
+	if !decision.Scrubbed {
 		return dp.clusterFloorRedactionOptions(), nil
+	}
+	switch decision.Reason {
+	case "jwks_unavailable":
+		p2AuthFailuresTotal.WithLabelValues("jwks_unavailable").Inc()
+		log.WithField("reason", decision.Reason).Warn("Kubernetes JWKS unavailable during P2 auth check; falling back to redacted mode")
+	case "invalid_token":
+		p2AuthFailuresTotal.WithLabelValues("invalid_token").Inc()
 	}
 	return &distributedpb.RedactionOptions{
 		UseFullRedaction:         dp.dataAccess == pixie.DataAccessRestricted,

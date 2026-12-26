@@ -1081,13 +1081,17 @@ func (g *Guard) evaluate(rawJWT string, allowService bool) Decision {
 	tok, now, err := g.parseVerifiedToken(rawJWT)
 	if err != nil {
 		if allowService && g.k8sVerifier != nil {
-			if sub, _, k8sErr := g.k8sVerifier.Verify(rawJWT); k8sErr == nil {
+			sub, _, k8sErr := g.k8sVerifier.Verify(rawJWT)
+			if k8sErr == nil {
 				return Decision{
 					Scrubbed:               false,
 					AuditedSensitiveAccess: true,
 					ServiceID:              sub,
 					Reason:                 "authorized_k8s_service",
 				}
+			}
+			if errors.Is(k8sErr, k8sauth.ErrJWKSUnavailable) {
+				return Decision{Scrubbed: true, Reason: "jwks_unavailable"}
 			}
 		}
 		return Decision{Scrubbed: true, Reason: err.Error()}

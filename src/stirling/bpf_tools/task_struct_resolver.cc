@@ -311,7 +311,7 @@ Status ReadFromChild(int fd, TaskStructOffsets* result) {
   fds.fd = fd;
   fds.events = POLLIN;
 
-  constexpr int kTimeoutMillis = 5000;
+  constexpr int kTimeoutMillis = 30000;
   int retval = poll(&fds, 1, kTimeoutMillis);
   if (retval <= 0) {
     return error::Internal("Failed to receive data from child.");

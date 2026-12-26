@@ -1330,6 +1330,11 @@ static __inline void process_syscall_close(struct pt_regs* ctx, uint64_t id,
     return;
   }
 
+  // The FD is free as soon as close() starts, so another thread may have a new connection on it.
+  if (conn_info->conn_id.tsid != close_args->tsid) {
+    return;
+  }
+
   // Only submit event to user-space if there was a corresponding open or data event reported.
   // This is to avoid polluting the perf buffer.
   if (should_trace_sockaddr_family(conn_info->raddr.sa.sa_family) || conn_info->wr_bytes != 0 ||
@@ -2022,8 +2027,13 @@ int syscall__probe_entry_close(struct pt_regs* ctx, int fd) {
   uint64_t id = bpf_get_current_pid_tgid();
 
   // Stash arguments.
-  struct close_args_t close_args;
+  struct close_args_t close_args = {};
   close_args.fd = fd;
+  uint64_t tgid_fd = gen_tgid_fd(id >> 32, fd);
+  struct conn_info_t* conn_info = conn_info_map.lookup(&tgid_fd);
+  if (conn_info != NULL) {
+    close_args.tsid = conn_info->conn_id.tsid;
+  }
   active_close_args_map.update(&id, &close_args);
 
   return 0;

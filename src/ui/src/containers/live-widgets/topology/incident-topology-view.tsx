@@ -620,6 +620,25 @@ const LiveScriptFallback: React.FC<LiveScriptFallbackProps> = React.memo(({
 });
 LiveScriptFallback.displayName = 'LiveScriptFallback';
 
+const TONE_BORDER_COLORS: Record<string, string> = {
+  red: '#ef4444',
+  yellow: '#eab308',
+  gap: '#f97316',
+  grey: '#64748b',
+};
+
+const TONE_STATUS_LABELS: Record<string, string> = {
+  red: 'reported',
+  yellow: 'proven / suspicious',
+  gap: 'gap (blind check)',
+  grey: 'alerts without proof',
+};
+
+function processForestArgsForTarget(podFull: string): Record<string, string> {
+  if (!podFull) return {};
+  return podFull.includes('/') ? { pod: podFull } : { scope: 'all' };
+}
+
 export interface IncidentTopologyViewProps {
   data: Array<Record<string, any>>;
   propagatedArgs?: Record<string, any>;
@@ -659,6 +678,10 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
     () => incidentsRows.some((r) => String(r?.recorded || '') === '1'),
     [incidentsRows],
   );
+  const isTruncated = topologyRows.length >= 2000
+    || factsRows.length >= 2000
+    || alertsRows.length >= 2000
+    || incidentsRows.length >= 500;
 
   const ttpCatalogRows = React.useMemo(
     () => readVizierTableRows(resultsCtx?.tables, 'ttp_catalog'),
@@ -926,7 +949,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
       const targetUids = targetNode.fact?.uniqueId
         ? [targetNode.fact.uniqueId]
         : targetNode.events.map((x) => x.uid).filter(Boolean);
-      const canLinkKpiCase = Boolean(ev.podFull && ev.podFull.includes('/') && ev.uid);
+      const canLinkKpiCase = Boolean(ev.podFull && ev.uid);
       openPopup(
         'chk',
         ev.orderId || ev.id,
@@ -949,8 +972,8 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
         'tree',
         ev.podFull,
         `Processes of ${shortWorkloadName(ev.pod)}`,
-        ev.podFull && ev.podFull.includes('/') ? 'dx/process_forest' : '',
-        ev.podFull && ev.podFull.includes('/') ? { pod: ev.podFull } : {},
+        ev.podFull ? 'dx/process_forest' : '',
+        processForestArgsForTarget(ev.podFull),
         { x: 300, y: 18 },
       );
     }
@@ -1259,14 +1282,15 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
               <line x1={96} x2={W - 8} y1={rowY} y2={rowY} stroke='#262e3a' />
               {phaseEvents.map((ev) => {
                 const isRedDot = ev.reported || redOrderSet.has(ev.orderId);
-                const canLinkCase = Boolean(ev.podFull && ev.podFull.includes('/') && ev.uid);
+                const dotColor = isRedDot ? '#ef4444' : (ev.verdict === 'gap' ? '#f97316' : '#eab308');
+                const canLinkCase = Boolean(ev.podFull && ev.uid);
                 return (
                   <circle
                     key={ev.id}
                     cx={xAt(ev.relSec)}
                     cy={rowY}
                     r={4.5}
-                    fill={isRedDot ? '#ef4444' : '#eab308'}
+                    fill={dotColor}
                     stroke='#161b23'
                     style={{ cursor: 'pointer' }}
                     onClick={() => openPopup(
@@ -1389,7 +1413,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
       kvPairs.push(['Kind', kindLabel]);
       kvPairs.push(['Pod', podFull || podShort]);
       kvPairs.push(['Time', formatMinutesSeconds(f.relSec)]);
-      kvPairs.push(['Status', f.reported ? 'reported' : 'proven / suspicious']);
+      kvPairs.push(['Status', TONE_STATUS_LABELS[f.tone] || 'proven / suspicious']);
       if (factPhases.length > 0) {
         kvPairs.push(['Phases', factPhases.join(', ')]);
       }
@@ -1434,9 +1458,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
       kvPairs.push(['Kind', kindLabel]);
       kvPairs.push(['Pod', podFull || podShort]);
       kvPairs.push(['Time', formatMinutesSeconds(firstEv.relSec)]);
-      const statusText = selNode.tone === 'red'
-        ? 'reported'
-        : (selNode.tone === 'yellow' ? 'proven / suspicious' : 'alerts without proof');
+      const statusText = TONE_STATUS_LABELS[selNode.tone] || 'alerts without proof';
       kvPairs.push(['Status', statusText]);
       if (alertPhases.length > 0) {
         kvPairs.push(['Phases', alertPhases.join(', ')]);
@@ -1509,8 +1531,8 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
                 'tree',
                 podFull,
                 `Processes of ${podShort}`,
-                podFull && podFull.includes('/') ? 'dx/process_forest' : '',
-                podFull && podFull.includes('/') ? { pod: podFull } : {},
+                podFull ? 'dx/process_forest' : '',
+                processForestArgsForTarget(podFull),
               )}
             >
               Processes
@@ -1557,7 +1579,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
           const chkList = checksByOrder.get(ev.orderId) || [];
           const factHits = activeIncident.facts.filter((f) => f.orderIds.includes(ev.orderId));
           const yesCount = chkList.length > 0 ? chkList.filter((c) => c.answer === 'yes').length : factHits.length;
-          const canLinkKpi = Boolean(ev.podFull && ev.podFull.includes('/') && ev.uid);
+          const canLinkKpi = Boolean(ev.podFull && ev.uid);
           return (
             <div key={ev.id} className={classes.evRow}>
               <div>
@@ -1684,6 +1706,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
         <span className={classes.stats}>
           {incidents.length} incidents · {nonWorkloadNodes.length}{' '}
           {viewMode === 'proven' ? 'proven nodes' : 'alert nodes'} · {activeIncident.alertCountSummary} alerts
+          {isTruncated ? ' · capped at 2,000 rows (narrow window or select incident)' : ''}
         </span>
       </div>
 
@@ -1805,6 +1828,9 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
                   }
                 } else if (e.tone === 'red') {
                   stroke = '#ef4444';
+                } else if (e.tone === 'gap') {
+                  stroke = '#f97316';
+                  dash = '6 3';
                 } else if (e.tone === 'grey' || b.role === 'unproven') {
                   stroke = '#64748b';
                   dash = b.role === 'unproven' ? '4 4' : undefined;
@@ -1865,13 +1891,11 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
                   ? '#38bdf8'
                   : n.off
                     ? '#475569'
-                    : n.tone === 'red'
-                      ? '#ef4444'
-                      : n.tone === 'yellow'
-                        ? '#eab308'
-                        : '#64748b';
+                    : (TONE_BORDER_COLORS[n.tone] || '#64748b');
                 const borderW = isSel ? 2.4 : (!n.off && n.tone !== 'grey' ? 1.7 : 1.2);
-                const borderDash = isUnproven && !isSel ? '5 3' : undefined;
+                const borderDash = !isSel && (isUnproven || n.tone === 'gap')
+                  ? (isUnproven ? '5 3' : '6 3')
+                  : undefined;
                 const showPodReported = n.kind === 'workload' && n.reported;
                 const showBadge = n.kind !== 'workload' && n.badgeCount > 0;
                 const maxPrimaryChars = n.kind === 'workload'
@@ -2012,6 +2036,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
           <div className={classes.legend}>
             <span style={{ color: '#ef4444', fontWeight: 600 }}>● red: reported</span>
             <span style={{ color: '#eab308', fontWeight: 600 }}>● yellow: proven / suspicious</span>
+            <span style={{ color: '#f97316', fontWeight: 600 }}>● orange (dashed): gap (blind check)</span>
             <span style={{ color: '#94a3b8', fontWeight: 600 }}>● grey: alerts without proof, pods, requests</span>
             <span style={{ color: '#475569' }}>|</span>
             <span style={{ color: '#94a3b8' }}>— request (one)</span>

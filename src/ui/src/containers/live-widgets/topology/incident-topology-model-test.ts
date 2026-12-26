@@ -21,6 +21,7 @@ import {
   buildIncidentCatalogFromTables,
   buildIncidentGraph,
   buildTtpCatalog,
+  extractIncidentEntryCaller,
   formatCausalLinkLabel,
   INCIDENT_TOGGLE_KINDS,
   isIncidentTopologyRows,
@@ -312,5 +313,90 @@ describe('incident-topology-model', () => {
     const [incNone] = buildIncidentCatalog(rowsWithNoneLink, catalog, phaseOrder);
     const gNone = buildIncidentGraph(incNone, [incNone], allKinds, false, 1, 'alerts');
     expect(gNone.edges.find((e) => e.cause)).toBeUndefined();
+  });
+
+  it('assigns distinct gap tone for blind verdicts and recovers entry caller when topology is empty', () => {
+    expect(extractIncidentEntryCaller('shop/api from 203.0.113.42', 'shop/api', 'one')).toBe('203.0.113.42');
+    expect(extractIncidentEntryCaller('shop/api from kubernetes-admin', 'shop/api', 'before')).toBe('kubernetes-admin');
+    expect(extractIncidentEntryCaller('shop/api from 203.0.113.42', 'shop/api', 'none')).toBe('');
+    expect(extractIncidentEntryCaller('shop/api', 'shop/api', 'one')).toBe('');
+
+    const factsRows = [
+      {
+        src_entity: 'shop/api',
+        dst_entity: '/bin/sh',
+        protocol: 'EXEC',
+        dst_kind: 'external',
+        incident: 'shop/api from kubernetes-admin',
+        event_time: 1000,
+        check_id: 'L01',
+        check_text: 'exec session',
+        alerts: 1,
+        witness_table: 'process_events',
+        unique_id: 'u-gap-1',
+        link: 'one',
+        set_off_by: 'exec: /bin/sh',
+        order_ids: 'ord-gap',
+        suspicions: 'EX1',
+        verdict: 'gap',
+        reported: 0,
+      },
+    ];
+    const alertsRows = [
+      {
+        src_entity: 'shop/api',
+        dst_entity: '/bin/sh',
+        protocol: 'EXEC',
+        port: 0,
+        dst_kind: 'external',
+        incident: 'shop/api from kubernetes-admin',
+        event_time: 1000,
+        suspicions: 'EX1',
+        verdict: 'gap',
+        reported: 0,
+        rule: 'R0001',
+        uid: 'u-gap-1',
+        set_off_by: 'exec: /bin/sh',
+        link: 'one',
+        order_id: 'ord-gap',
+        text: 'exec /bin/sh',
+      },
+    ];
+    const incidentsRows = [
+      {
+        incident: 'shop/api from kubernetes-admin',
+        first: 1000,
+        last: 1000,
+        pods: 1,
+        alerts: 1,
+        facts: 1,
+        suspicions: 'EX1',
+        reported: 0,
+      },
+    ];
+
+    const { catalog, phaseOrder } = buildTtpCatalog(undefined, [factsRows, alertsRows, incidentsRows]);
+    const [inc] = buildIncidentCatalogFromTables(
+      { topologyRows: [], factsRows, alertsRows, incidentsRows },
+      catalog,
+      phaseOrder,
+    );
+    expect(inc.facts).toHaveLength(1);
+    expect(inc.facts[0].tone).toBe('gap');
+    expect(inc.facts[0].caller).toBe('kubernetes-admin');
+
+    const gProven = buildIncidentGraph(inc, [inc], allKinds, false, 1, 'proven');
+    const causeEdge = gProven.edges.find((e) => e.cause);
+    expect(causeEdge).toBeDefined();
+    expect(causeEdge?.src).toBe('p:kubernetes-admin');
+    expect(causeEdge?.dst).toBe('p:shop/api');
+    expect(causeEdge?.requests).toContain('exec: /bin/sh');
+
+    const factNode = gProven.nodes.find((n) => n.role === 'fact');
+    expect(factNode?.tone).toBe('gap');
+
+    const gAlerts = buildIncidentGraph(inc, [inc], allKinds, false, 1, 'alerts');
+    const alertNode = gAlerts.nodes.find((n) => n.role === 'alert');
+    expect(alertNode?.tone).toBe('gap');
   });
 });

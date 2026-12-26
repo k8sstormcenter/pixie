@@ -647,7 +647,7 @@ export function buildIncidentCatalogFromTables(
       }
       const provenTtps = parseCsvList(r.proven_suspicions);
       const verdict = asStr(r.verdict).toLowerCase();
-      const reported = parseReportedFlag(r.reported, false) || verdict === 'malicious';
+      const reported = parseReportedFlag(r.reported, false);
       registerPod(pod, asStr(r.pod_full), reported);
       const epochSec = toEpochSeconds(r.event_time ?? r.t);
       const rowLink = parseCausalLink(r.link);
@@ -720,7 +720,7 @@ export function buildIncidentCatalogFromTables(
       const what = artKind === 'name' ? rawWhat.replace(/\.+$/, '') : rawWhat;
       if (!pod || !what || !checkId) continue;
       const verdict = asStr(r.verdict).toLowerCase();
-      const isReportedFact = parseReportedFlag(r.reported, checkId === 'RE1') || verdict === 'malicious';
+      const isReportedFact = parseReportedFlag(r.reported, checkId === 'RE1');
       const rowTone: IncidentTone = isReportedFact ? 'red' : (verdict === 'gap' ? 'gap' : 'yellow');
       registerPod(pod, asStr(r.pod_full), isReportedFact);
 

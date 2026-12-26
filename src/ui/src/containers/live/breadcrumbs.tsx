@@ -368,7 +368,9 @@ export const LiveViewBreadcrumbs: React.FC = React.memo(() => {
             items: presets
               .map((p) => ({
                 ...p,
-                match: input === '' ? { isMatch: true, distance: 0, highlights: [] } : highlightScoredMatch(input, p.value),
+                match: input === ''
+                  ? { isMatch: true, distance: 0, highlights: [] }
+                  : highlightScoredMatch(input, p.value),
               }))
               .filter(({ match }) => match.isMatch)
               .sort((a, b) => a.match.distance - b.match.distance)

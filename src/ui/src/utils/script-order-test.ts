@@ -20,7 +20,10 @@ import { namespaceRank } from './script-order';
 
 describe('namespaceRank', () => {
   it('puts dx before px and px before all others, and keeps the order inside a namespace', () => {
-    const ids = ['bpftrace/oom_kill', 'px/cluster', 'dx/kpi_case', 'pxbeta/service_endpoint', 'px/pod', 'dx/dns_resolve'];
+    const ids = [
+      'bpftrace/oom_kill', 'px/cluster', 'dx/kpi_case',
+      'pxbeta/service_endpoint', 'px/pod', 'dx/dns_resolve',
+    ];
     expect([...ids].sort((a, b) => namespaceRank(a) - namespaceRank(b))).toEqual([
       'dx/kpi_case', 'dx/dns_resolve', 'px/cluster', 'px/pod', 'bpftrace/oom_kill', 'pxbeta/service_endpoint',
     ]);

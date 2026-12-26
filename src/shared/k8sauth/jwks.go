@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,14 @@ const (
 	inClusterCACertPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 	inClusterSATokenPath   = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 )
+
+// ErrJWKSUnavailable is returned when Kubernetes JWKS keys cannot be fetched
+// or parsed (e.g. API server unreachable, TLS/CA failure, or non-200 response).
+var ErrJWKSUnavailable = errors.New("k8sauth: JWKS unavailable")
+
+// ErrInvalidToken is returned when a bound ServiceAccount token fails format,
+// signature, audience, expiration, or subject allowlist validation.
+var ErrInvalidToken = errors.New("k8sauth: invalid token")
 
 // Config configures a Kubernetes bound ServiceAccount JWT verifier.
 type Config struct {
@@ -79,13 +88,12 @@ type Verifier struct {
 	httpClient  *http.Client
 }
 
-// NewVerifier creates a Verifier from cfg.
-func NewVerifier(cfg Config) *Verifier {
-	aud := strings.TrimSpace(cfg.Audience)
+func normalizeConfig(cfg Config) (jwksFile, jwksURL, caFile, tokFile, aud string, allowed map[string]struct{}, cacheKey string) {
+	aud = strings.TrimSpace(cfg.Audience)
 	if aud == "" {
 		aud = DefaultAudience
 	}
-	allowed := make(map[string]struct{}, len(cfg.AllowedSubjects))
+	allowed = make(map[string]struct{}, len(cfg.AllowedSubjects))
 	for _, s := range cfg.AllowedSubjects {
 		for _, item := range strings.Split(s, ",") {
 			if trimmed := strings.TrimSpace(item); trimmed != "" {
@@ -93,27 +101,74 @@ func NewVerifier(cfg Config) *Verifier {
 			}
 		}
 	}
+	sortedSubjects := make([]string, 0, len(allowed))
+	for s := range allowed {
+		sortedSubjects = append(sortedSubjects, s)
+	}
+	sort.Strings(sortedSubjects)
+
+	jwksFile = strings.TrimSpace(cfg.JWKSFile)
+	jwksURL = strings.TrimSpace(cfg.JWKSURL)
+	caFile = strings.TrimSpace(cfg.CACertFile)
+	if caFile == "" {
+		caFile = inClusterCACertPath
+	}
+	tokFile = strings.TrimSpace(cfg.SATokenFile)
+	if tokFile == "" {
+		tokFile = inClusterSATokenPath
+	}
+	cacheKey = strings.Join([]string{
+		jwksFile,
+		jwksURL,
+		caFile,
+		tokFile,
+		aud,
+		strings.Join(sortedSubjects, ","),
+	}, "\x00")
+	return jwksFile, jwksURL, caFile, tokFile, aud, allowed, cacheKey
+}
+
+// NewVerifier creates a Verifier from cfg.
+func NewVerifier(cfg Config) *Verifier {
+	jwksFile, jwksURL, caFile, tokFile, aud, allowed, _ := normalizeConfig(cfg)
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	caFile := strings.TrimSpace(cfg.CACertFile)
-	if caFile == "" {
-		caFile = inClusterCACertPath
-	}
-	tokFile := strings.TrimSpace(cfg.SATokenFile)
-	if tokFile == "" {
-		tokFile = inClusterSATokenPath
-	}
 	return &Verifier{
-		jwksFile:        strings.TrimSpace(cfg.JWKSFile),
-		jwksURL:         strings.TrimSpace(cfg.JWKSURL),
+		jwksFile:        jwksFile,
+		jwksURL:         jwksURL,
 		caCertFile:      caFile,
 		saTokenFile:     tokFile,
 		audience:        aud,
 		allowedSubjects: allowed,
 		now:             nowFn,
 	}
+}
+
+var (
+	sharedMu        sync.Mutex
+	sharedVerifiers = make(map[string]*Verifier)
+)
+
+// SharedVerifier returns a process-wide cached Verifier keyed by the
+// canonicalized Config so repeated callers share the same JWKS cache and HTTP
+// transport instead of leaking idle connections to the Kubernetes API server.
+// When cfg.Now is non-nil (typically in tests), a standalone Verifier is
+// returned to avoid polluting the shared cache with a custom clock.
+func SharedVerifier(cfg Config) (*Verifier, error) {
+	if cfg.Now != nil {
+		return NewVerifier(cfg), nil
+	}
+	_, _, _, _, _, _, cacheKey := normalizeConfig(cfg)
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	if v, ok := sharedVerifiers[cacheKey]; ok {
+		return v, nil
+	}
+	v := NewVerifier(cfg)
+	sharedVerifiers[cacheKey] = v
+	return v, nil
 }
 
 // Enabled reports whether at least one allowed subject is configured.
@@ -196,8 +251,15 @@ func (v *Verifier) loadRawJWKS() ([]byte, error) {
 			tlsCfg.RootCAs = pool
 		}
 		v.httpClient = &http.Client{
-			Timeout:   5 * time.Second,
-			Transport: &http.Transport{TLSClientConfig: tlsCfg},
+			Timeout: 5 * time.Second,
+			Transport: &http.Transport{
+				Proxy:               http.ProxyFromEnvironment,
+				TLSClientConfig:     tlsCfg,
+				MaxIdleConns:        2,
+				MaxIdleConnsPerHost: 1,
+				IdleConnTimeout:     90 * time.Second,
+				TLSHandshakeTimeout: 5 * time.Second,
+			},
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -267,12 +329,12 @@ func (v *Verifier) Verify(tokenString string) (string, int64, error) {
 	trimmed := strings.TrimSpace(tokenString)
 	sigAlg, wantKty, kid, err := parseHeader(trimmed)
 	if err != nil {
-		return "", 0, err
+		return "", 0, fmt.Errorf("%w: %v", ErrInvalidToken, err)
 	}
 
 	set, err := v.keySet(false)
 	if err != nil {
-		return "", 0, err
+		return "", 0, fmt.Errorf("%w: %v", ErrJWKSUnavailable, err)
 	}
 
 	trySet := func(ks jwk.Set) (jwt.Token, bool) {
@@ -314,15 +376,15 @@ func (v *Verifier) Verify(tokenString string) (string, int64, error) {
 		}
 	}
 	if tok == nil {
-		return "", 0, errors.New("k8sauth: token signature or temporal/audience validation failed")
+		return "", 0, fmt.Errorf("%w: token signature or temporal/audience validation failed", ErrInvalidToken)
 	}
 
 	sub := strings.TrimSpace(tok.Subject())
 	if sub == "" {
-		return "", 0, errors.New("k8sauth: empty subject claim")
+		return "", 0, fmt.Errorf("%w: empty subject claim", ErrInvalidToken)
 	}
 	if _, ok := v.allowedSubjects[sub]; !ok {
-		return "", 0, fmt.Errorf("k8sauth: subject %q is not allowlisted", sub)
+		return "", 0, fmt.Errorf("%w: subject %q is not allowlisted", ErrInvalidToken, sub)
 	}
 	return sub, tok.Expiration().Unix(), nil
 }

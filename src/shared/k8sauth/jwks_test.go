@@ -24,8 +24,14 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,4 +147,137 @@ func TestVerifier_InClusterMissingCAFailsClosed(t *testing.T) {
 	_, _, err = vEmpty.Verify(tok)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "empty in-cluster CA file")
+}
+
+func TestSharedVerifier_ReusesCacheAndBoundedTransport(t *testing.T) {
+	now := time.Now()
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	rsaPubJWK, err := jwk.New(&rsaPriv.PublicKey)
+	require.NoError(t, err)
+	require.NoError(t, rsaPubJWK.Set(jwk.KeyIDKey, "rsa-shared-1"))
+
+	set := jwk.NewSet()
+	set.Add(rsaPubJWK)
+	jwksBytes, err := json.Marshal(set)
+	require.NoError(t, err)
+
+	var fetches atomic.Int64
+	var newTCPConns atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(jwksBytes)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newTCPConns.Add(1)
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	caPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: srv.Certificate().Raw,
+	})
+	caPath := filepath.Join(t.TempDir(), "ca.crt")
+	require.NoError(t, os.WriteFile(caPath, caPEM, 0o600))
+
+	tok := signToken(t, jwa.RS256, "rsa-shared-1", rsaPriv, "system:serviceaccount:ns:collector", []string{"px-soc"}, now.Add(5*time.Minute))
+
+	var first *Verifier
+	for i := 0; i < 50; i++ {
+		subjects := []string{"system:serviceaccount:ns:other", "system:serviceaccount:ns:collector"}
+		if i%2 == 1 {
+			subjects = []string{" system:serviceaccount:ns:collector , system:serviceaccount:ns:other "}
+		}
+		v, err := SharedVerifier(Config{
+			JWKSURL:         srv.URL + "/openid/v1/jwks",
+			CACertFile:      caPath,
+			Audience:        "px-soc",
+			AllowedSubjects: subjects,
+		})
+		require.NoError(t, err)
+		if first == nil {
+			first = v
+		} else {
+			assert.Same(t, first, v)
+		}
+		sub, _, err := v.Verify(tok)
+		require.NoError(t, err)
+		assert.Equal(t, "system:serviceaccount:ns:collector", sub)
+	}
+
+	assert.Equal(t, int64(1), fetches.Load(), "expected JWKS endpoint to be fetched exactly once across 50 calls")
+	assert.Equal(t, int64(1), newTCPConns.Load(), "expected exactly 1 TCP connection across 50 calls")
+
+	require.NotNil(t, first)
+	require.NotNil(t, first.httpClient)
+	tr, ok := first.httpClient.Transport.(*http.Transport)
+	require.True(t, ok, "expected *http.Transport")
+	assert.Equal(t, 1, tr.MaxIdleConnsPerHost)
+	assert.Equal(t, 2, tr.MaxIdleConns)
+	assert.Equal(t, 90*time.Second, tr.IdleConnTimeout)
+	assert.Equal(t, 5*time.Second, tr.TLSHandshakeTimeout)
+}
+
+func TestVerifier_DistinguishesJWKSUnavailableFromInvalidToken(t *testing.T) {
+	now := time.Now()
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	rsaPubJWK, err := jwk.New(&rsaPriv.PublicKey)
+	require.NoError(t, err)
+	require.NoError(t, rsaPubJWK.Set(jwk.KeyIDKey, "rsa-err-1"))
+
+	set := jwk.NewSet()
+	set.Add(rsaPubJWK)
+	jwksBytes, err := json.Marshal(set)
+	require.NoError(t, err)
+
+	var return500 atomic.Bool
+	return500.Store(true)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if return500.Load() {
+			http.Error(w, "upstream down", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(jwksBytes)
+	}))
+	defer srv.Close()
+
+	caPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: srv.Certificate().Raw,
+	})
+	caPath := filepath.Join(t.TempDir(), "ca.crt")
+	require.NoError(t, os.WriteFile(caPath, caPEM, 0o600))
+
+	tok := signToken(t, jwa.RS256, "rsa-err-1", rsaPriv, "system:serviceaccount:ns:collector", []string{"px-soc"}, now.Add(5*time.Minute))
+
+	vUnavail := NewVerifier(Config{
+		JWKSURL:         srv.URL + "/openid/v1/jwks",
+		CACertFile:      caPath,
+		Audience:        "px-soc",
+		AllowedSubjects: []string{"system:serviceaccount:ns:collector"},
+	})
+	_, _, err = vUnavail.Verify(tok)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrJWKSUnavailable), "expected ErrJWKSUnavailable, got: %v", err)
+	assert.False(t, errors.Is(err, ErrInvalidToken))
+
+	return500.Store(false)
+	vOK := NewVerifier(Config{
+		JWKSURL:         srv.URL + "/openid/v1/jwks",
+		CACertFile:      caPath,
+		Audience:        "px-soc",
+		AllowedSubjects: []string{"system:serviceaccount:ns:other"},
+	})
+	_, _, err = vOK.Verify(tok)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrInvalidToken), "expected ErrInvalidToken, got: %v", err)
+	assert.False(t, errors.Is(err, ErrJWKSUnavailable))
 }

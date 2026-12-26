@@ -146,13 +146,23 @@ def _routes(start_time: str, namespace: str, gateway: str, backend: str, backend
         recv_lo=('bytes_recv', px.min),
         open_hi=('conn_open', px.max),
         open_lo=('conn_open', px.min),
-        tls=('ssl', px.any),
+        ssl=('ssl', px.any),
+        wire_tls=('wire_tls_bytes', px.max),
+        wire_plain=('wire_non_tls_bytes', px.max),
     )
     # A connection that never carried a byte is an attempt that was blocked. Nothing went out on it.
     df = df[df.sent_hi > 0]
     df.bytes_sent = df.sent_hi - df.sent_lo
     df.bytes_recv = df.recv_hi - df.recv_lo
     df.conns = df.open_hi - df.open_lo
+    # Whether a route is encrypted is read from the TLS records on the wire. 'ssl' only says that a
+    # probe sits in the program's TLS library, which stripped binaries may not expose; it is asked
+    # only where the wire was not looked at. One byte outside TLS and the route is not encrypted.
+    df.tls_all = px.select(
+        (df.wire_tls + df.wire_plain) > 0,
+        px.select((df.wire_tls > 0) and (df.wire_plain == 0), 1, 0),
+        px.select(df.ssl, 1, 0)
+    )
     df.r_pod = px.pod_id_to_pod_name(px.ip_to_pod_id(df.remote_addr))
     df.r_svc = px.service_id_to_service_name(px.ip_to_service_id(df.remote_addr))
     df.in_cluster = (df.r_pod != '') or (df.r_svc != '')
@@ -183,8 +193,9 @@ def _routes(start_time: str, namespace: str, gateway: str, backend: str, backend
         bytes_sent=('bytes_sent', px.sum),
         bytes_recv=('bytes_recv', px.sum),
         conns=('conns', px.sum),
-        tls=('tls', px.any),
+        tls_all=('tls_all', px.min),
     )
+    df.tls = df.tls_all == 1
     # A hop inside the cluster is right only if the pod it goes to sends on through the gateway.
     # Two collectors in a row are followed: an agent on the node and one behind it.
     df.reach = px.select(

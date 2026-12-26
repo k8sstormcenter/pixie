@@ -178,7 +178,7 @@ def forest(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str)
 
 def _rows(start_time: str, clickhouse_dsn: str, view: str, shadow_id: str):
     df = px.DataFrame(view, clickhouse_dsn=clickhouse_dsn, start_time=start_time)
-    df = df[df.shadow_id == shadow_id]
+    df = df[(shadow_id != '') and (df.shadow_id == shadow_id)]
     # A busy trace holds thousands of rows of one surface in half an hour; the table shows the
     # first thousand of the window. Narrow the window to see the rest.
     df = df.head(1000)
@@ -266,11 +266,10 @@ def freshness(start_time: str, clickhouse_dsn: str):
     return agg[['source', 'traces', 'age_seconds']]
 
 
-def _nsswitch(start_time: str, clickhouse_dsn: str):
+def _format_nsswitch(df):
     # PxL has no bitwise AND ("Operator '&' not handled") and modulo has no FLOAT64
     # overload, so each bit of `changed` is px.floor(changed / N) % 2. N doubles per
     # namespace: mnt 1, net 2, pid 4, uts 8, ipc 16, cgroupns 32, time 64.
-    df = px.DataFrame('dx_shadow__nsswitch', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
     df.changed_ns = (
         px.select(px.floor(df.changed / 1) % 2 == 1, 'mnt ', '')
         + px.select(px.floor(df.changed / 2) % 2 == 1, 'net ', '')
@@ -292,9 +291,10 @@ def _nsswitch(start_time: str, clickhouse_dsn: str):
 
 
 def nsswitch(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    df = _nsswitch(start_time, clickhouse_dsn)
-    df = df[df.shadow_id == shadow_id]
+    df = px.DataFrame('dx_shadow__nsswitch', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = df[(shadow_id != '') and (df.shadow_id == shadow_id)]
     df = df[px.contains(df.container, container)]
+    df = _format_nsswitch(df)
     return df[['when', 'changed_ns', 'comm', 'pid', 'cgroup',
                'mnt_new', 'net_new', 'pid_new', 'uts_new', 'ipc_new', 'cgroupns_new',
                'time_new', 'attributed_by', 'pod', 'container', 'hostname']]
@@ -308,8 +308,9 @@ def ns_switches(start_time: str, clickhouse_dsn: str, container: str):
     # Every transition is listed, not only the interesting ones: a container start moves
     # uts/ipc/cgroupns and looks identical in shape to an escape, so filtering here would
     # make "nothing escaped" and "probe not attaching" render the same.
-    df = _nsswitch(start_time, clickhouse_dsn)
+    df = px.DataFrame('dx_shadow__nsswitch', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
     df = df[px.contains(df.container, container)]
+    df = _format_nsswitch(df)
     df.trace = px.script_reference(df.shadow_id, 'dx/shadow_trace', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,

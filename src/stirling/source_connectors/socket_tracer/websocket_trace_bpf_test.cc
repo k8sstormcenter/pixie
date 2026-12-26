@@ -93,17 +93,14 @@ std::vector<std::string> DecodedRows(const types::ColumnWrapperRecordBatch& reco
   return rows;
 }
 
-TEST_F(WebSocketTraceTest, PlainAndTLSEchoSessions) {
+class WebSocketEchoTest : public WebSocketTraceTest, public ::testing::WithParamInterface<bool> {};
+
+// Messages of one frame are the same rows, whether messages are reconstructed or not.
+TEST_P(WebSocketEchoTest, PlainAndTLSSessions) {
+  PX_SET_FOR_SCOPE(FLAGS_stirling_websocket_reconstruct_messages, GetParam());
   PX_SET_FOR_SCOPE(FLAGS_stirling_conn_trace_pid, server_.process_pid());
-  StartTransferDataThread();
 
-  PX_CHECK_OK(client_.Run(std::chrono::seconds{10},
-                          {absl::Substitute("--network=container:$0", server_.container_name())},
-                          {"--iters=2"}));
-  client_.Wait();
-  std::this_thread::sleep_for(5 * kTransferDataPeriod);
-
-  StopTransferDataThread();
+  TraceClient("echo");
 
   std::vector<TaggedRecordBatch> http_tablets = ConsumeRecords(SocketTraceConnector::kHTTPTableNum);
   ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& http_batch, http_tablets);
@@ -144,6 +141,8 @@ TEST_F(WebSocketTraceTest, PlainAndTLSEchoSessions) {
   EXPECT_THAT(subprotocols, Each(std::string("echo.pixie")));
   EXPECT_THAT(req_paths, Each(std::string("/echo")));
 }
+
+INSTANTIATE_TEST_SUITE_P(Reconstruct, WebSocketEchoTest, ::testing::Bool());
 
 TEST_F(WebSocketTraceTest, CompressedMessagesAreRemovedByDefault) {
   PX_SET_FOR_SCOPE(FLAGS_stirling_conn_trace_pid, server_.process_pid());

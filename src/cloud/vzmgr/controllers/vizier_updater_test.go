@@ -140,6 +140,72 @@ func TestUpdater_VersionUpToDate(t *testing.T) {
 	assert.True(t, updater.VersionUpToDate("0.0.0-dev+Modified.0000000.19700101000000.0"))
 }
 
+func newUpdaterWithLatestVersion(t *testing.T, latestVersion string) (*controllers.Updater, func()) {
+	t.Helper()
+	viper.Set("jwt_signing_key", "jwtkey")
+	mustLoadTestData(t, db)
+	ctrl := gomock.NewController(t)
+	nc, natsCleanup := testingutils.MustStartTestNATS(t)
+	mockAT := mock_artifacttrackerpb.NewMockArtifactTrackerClient(ctrl)
+	atReq := &artifacttrackerpb.GetArtifactListRequest{
+		ArtifactName: "vizier",
+		ArtifactType: versionspb.AT_CONTAINER_SET_YAMLS,
+		Limit:        1,
+	}
+	mockAT.EXPECT().GetArtifactList(gomock.Any(), atReq).Return(&versionspb.ArtifactSet{
+		Name: "vizier",
+		Artifact: []*versionspb.Artifact{{
+			VersionStr: latestVersion,
+		}},
+	}, nil).AnyTimes()
+	updater, err := controllers.NewUpdater(db, mockAT, nc)
+	require.NoError(t, err)
+	return updater, func() {
+		updater.Stop()
+		ctrl.Finish()
+		natsCleanup()
+	}
+}
+
+func TestUpdater_VersionUpToDate_MonotonicAndSafeParse(t *testing.T) {
+	t.Run("empty latestVersion does not panic and reports up to date", func(t *testing.T) {
+		u, cleanup := newUpdaterWithLatestVersion(t, "")
+		defer cleanup()
+		assert.NotPanics(t, func() {
+			assert.True(t, u.VersionUpToDate("0.14.15"))
+		})
+	})
+
+	t.Run("invalid latestVersion does not panic and reports up to date", func(t *testing.T) {
+		u, cleanup := newUpdaterWithLatestVersion(t, "not-a-semver")
+		defer cleanup()
+		assert.NotPanics(t, func() {
+			assert.True(t, u.VersionUpToDate("0.14.15"))
+		})
+	})
+
+	t.Run("rejects downgrade when current is newer than latest", func(t *testing.T) {
+		u, cleanup := newUpdaterWithLatestVersion(t, "0.14.15")
+		defer cleanup()
+		assert.True(t, u.VersionUpToDate("0.14.23"))
+		assert.True(t, u.VersionUpToDate("v0.14.23+meta"))
+	})
+
+	t.Run("allows prerelease to release progression", func(t *testing.T) {
+		u, cleanup := newUpdaterWithLatestVersion(t, "0.14.23")
+		defer cleanup()
+		assert.False(t, u.VersionUpToDate("0.14.20-rc.1"))
+		assert.False(t, u.VersionUpToDate("0.14.23-rc.1"))
+		assert.True(t, u.VersionUpToDate("0.14.23"))
+	})
+
+	t.Run("rejects release to prerelease downgrade", func(t *testing.T) {
+		u, cleanup := newUpdaterWithLatestVersion(t, "0.14.23-rc.1")
+		defer cleanup()
+		assert.True(t, u.VersionUpToDate("0.14.23"))
+	})
+}
+
 func TestUpdater_AddToUpdateQueue(t *testing.T) {
 	updater, _, _, _, cleanup := setUpUpdater(t)
 	defer cleanup()

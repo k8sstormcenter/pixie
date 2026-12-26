@@ -1,0 +1,171 @@
+---
+# Releases PEM Direct: the PEM on its own, which answers queries itself and needs no Vizier around it.
+#   git tag -s release/pem-direct/v0.1.0 -m "..." && git push origin release/pem-direct/v0.1.0
+# publishes ghcr.io/k8sstormcenter/pem-direct:0.1.0 with
+#   - a signature made with the identity of this workflow (Sigstore, no key of ours), in the public log
+#   - an SBOM, CycloneDX 1.6, made from Bazel's list of sources, attached to the image as a signed attestation
+#   - a signed build provenance (SLSA): which commit, which workflow, which run
+# and a release on GitHub with the SBOM. How to verify all three: src/vizier/services/agent/pem/PEM_DIRECT_VERIFY.md
+name: pem-direct-release
+on:
+  push:
+    tags:
+    - release/pem-direct/v*
+permissions:
+  contents: read
+env:
+  IMAGE: ghcr.io/k8sstormcenter/pem-direct
+  TARGET: //src/vizier/services/agent/pem:pem_image
+  VERIFY_PAGE: src/vizier/services/agent/pem/PEM_DIRECT_VERIFY.md
+jobs:
+  get-dev-image:
+    uses: ./.github/workflows/get_image.yaml
+    with:
+      image-base-name: "dev_image_with_extras"
+  build:
+    name: Build, push, SBOM
+    runs-on: oracle-vm-16cpu-64gb-x86-64
+    needs: get-dev-image
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: write
+    container:
+      image: ${{ needs.get-dev-image.outputs.image-with-tag }}
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+      with:
+        persist-credentials: false
+    - name: Add pwd to git safe dir
+      run: git config --global --add safe.directory "$(pwd)"
+    - id: version
+      run: echo "version=${GITHUB_REF_NAME##*/v}" >> "$GITHUB_OUTPUT"
+    - name: Use github bazel config
+      uses: ./.github/actions/bazelrc
+      with:
+        download_toplevel: 'true'
+        BB_API_KEY: ${{ secrets.BB_IO_API_KEY }}
+    # Before the build, and from an empty state: Bazel writes down only the sources it fetches while it is asked.
+    - name: What the image is made of
+      shell: bash
+      run: |
+        set -euo pipefail
+        bazel --output_base="${RUNNER_TEMP}/sbom-base" --max_idle_secs=15 cquery -c opt --config=x86_64_sysroot \
+          --notool_deps --noshow_progress --output=label \
+          --experimental_repository_resolved_file="${RUNNER_TEMP}/resolved.bzl" \
+          "deps(${TARGET})" > "${RUNNER_TEMP}/deps.txt"
+        wc -l "${RUNNER_TEMP}/deps.txt"
+    - name: Build
+      shell: bash
+      run: |
+        bazel build -c opt --config=x86_64_sysroot --remote_download_toplevel \
+          --local_ram_resources=32000 --local_cpu_resources=16 --jobs=16 "${TARGET}.tar"
+    - name: Push
+      id: push
+      env:
+        GHCR_USER: ${{ github.actor }}
+        GHCR_TOKEN: ${{ github.token }}
+        VERSION: ${{ steps.version.outputs.version }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "${GHCR_TOKEN}" | crane auth login ghcr.io -u "${GHCR_USER}" --password-stdin
+        if crane digest "${IMAGE}:${VERSION}" >/dev/null 2>&1; then
+          echo "::error::${IMAGE}:${VERSION} exists already; a released version is not replaced"
+          exit 1
+        fi
+        crane push bazel-bin/src/vizier/services/agent/pem/pem_image.tar "${IMAGE}:${VERSION}"
+        echo "digest=$(crane digest "${IMAGE}:${VERSION}")" >> "$GITHUB_OUTPUT"
+    - name: SBOM
+      env:
+        DIGEST: ${{ steps.push.outputs.digest }}
+        VERSION: ${{ steps.version.outputs.version }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "${RUNNER_TEMP}/image"
+        crane export "${IMAGE}@${DIGEST}" - | tar -xf - -C "${RUNNER_TEMP}/image" var/lib/dpkg/status.d
+        ci/pem_direct_sbom.py --deps "${RUNNER_TEMP}/deps.txt" --resolved "${RUNNER_TEMP}/resolved.bzl" \
+          --packages "${RUNNER_TEMP}/image/var/lib/dpkg/status.d" \
+          --image "${IMAGE}@${DIGEST}" --version "${VERSION}" --commit "${GITHUB_SHA}" \
+          --timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --out pem-direct.cdx.json
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: sbom
+        path: pem-direct.cdx.json
+        if-no-files-found: error
+  sign:
+    name: Sign and attest
+    # A fresh machine of GitHub's, which has built nothing: only this job may use the workflow's identity.
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      DIGEST: ${{ needs.build.outputs.digest }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+      with:
+        persist-credentials: false
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        name: sbom
+    - name: The SBOM is valid CycloneDX and describes this image
+      run: |
+        jq -e --arg d "${DIGEST#sha256:}" '.metadata.component.hashes[0].content == $d
+          and ([.components[] | select(.scope == "required")] | length) > 50' pem-direct.cdx.json
+        docker run --rm -v "$PWD:/d:ro" \
+          cyclonedx/cyclonedx-cli:0.29.1@sha256:f025573a1dcc12971d711badf32bff1e030192a051a3a4987204fc6b79f91b6c \
+          validate --input-file /d/pem-direct.cdx.json --input-format json --input-version v1_6 --fail-on-errors
+    - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+    - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    - name: Sign the image, attach the SBOM
+      run: |
+        cosign sign --yes "${IMAGE}@${DIGEST}"
+        cosign attest --yes --type cyclonedx --predicate pem-direct.cdx.json "${IMAGE}@${DIGEST}"
+    - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+      with:
+        subject-name: ${{ env.IMAGE }}
+        subject-digest: ${{ env.DIGEST }}
+        push-to-registry: true
+    # The commands of PEM_DIRECT_VERIFY.md, as a stranger runs them. A release that does not verify fails here.
+    - name: Verify
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        docker logout ghcr.io
+        identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/pem_direct_release.yaml@${GITHUB_REF}"
+        who=(--certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+        cosign verify "${who[@]}" "${IMAGE}@${DIGEST}" >/dev/null
+        cosign verify-attestation --type cyclonedx "${who[@]}" "${IMAGE}@${DIGEST}" |
+          jq -r '.payload' | base64 -d | jq '.predicate' > attached.cdx.json
+        cmp <(jq -S . attached.cdx.json) <(jq -S . pem-direct.cdx.json)
+        gh attestation verify "oci://${IMAGE}@${DIGEST}" --repo "${GITHUB_REPOSITORY}" \
+          --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/pem_direct_release.yaml"
+    - name: Release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        prerelease=()
+        [[ "${VERSION}" != *-* ]] || prerelease=(--prerelease)
+        sha256sum pem-direct.cdx.json > pem-direct.cdx.json.sha256
+        {
+          echo "\`${IMAGE}:${VERSION}@${DIGEST}\`"
+          echo
+          echo "Signed with the identity of the release workflow, with an SBOM and a build provenance attached."
+          echo "How to verify them: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/${VERIFY_PAGE}"
+        } > notes.md
+        gh release create "${GITHUB_REF_NAME}" --verify-tag "${prerelease[@]}" \
+          --title "PEM Direct ${VERSION}" --notes-file notes.md \
+          pem-direct.cdx.json pem-direct.cdx.json.sha256

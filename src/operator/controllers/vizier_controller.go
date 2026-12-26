@@ -460,6 +460,20 @@ func (r *VizierReconciler) ensureOperatorVersion(ctx context.Context, nn k8stype
 func (r *VizierReconciler) updateVizier(ctx context.Context, req ctrl.Request, vz *v1alpha1.Vizier) error {
 	log.Info("Updating Vizier...")
 
+	if !vz.Spec.DisableAutoUpdate && vz.Status.Version != "" && vz.Spec.Version != "" && vz.Spec.Version != vz.Status.Version {
+		if isVizierAutoUpdateDowngrade(vz.Status.Version, vz.Spec.Version) {
+			log.WithFields(log.Fields{
+				"specVersion":   vz.Spec.Version,
+				"statusVersion": vz.Status.Version,
+			}).Warn("Auto-update refuses Vizier version downgrade; resetting spec.version to status.version")
+			vz.Spec.Version = vz.Status.Version
+			if err := r.Update(ctx, vz); err != nil && !k8serrors.IsConflict(err) {
+				log.WithError(err).Warn("Failed to reset Vizier spec.version after refusing downgrade")
+			}
+			return nil
+		}
+	}
+
 	checksum, err := getSpecChecksum(vz)
 	if err != nil {
 		return err
@@ -542,6 +556,7 @@ func (r *VizierReconciler) repairMissingCoreResources(ctx context.Context, names
 			log.WithError(err).Error("Failed to generate configs for Vizier core repair")
 			return err
 		}
+		_ = extractCompanionWorkloads(configForVizierResp.NameToYamlContent)
 		if err := r.deployVizierConfigs(ctx, namespace, vz, configForVizierResp.NameToYamlContent); err != nil {
 			log.WithError(err).Error("Failed to repair missing Vizier configs")
 			return err
@@ -716,6 +731,7 @@ func (r *VizierReconciler) deployVizier(ctx context.Context, req ctrl.Request, v
 		return err
 	}
 	yamlMap := configForVizierResp.NameToYamlContent
+	companionJSON := extractCompanionWorkloads(yamlMap)
 
 	// Update Vizier CRD status sentryDSN so that it can be accessed by other
 	// vizier pods.
@@ -787,6 +803,12 @@ func (r *VizierReconciler) deployVizier(ctx context.Context, req ctrl.Request, v
 	if err != nil {
 		log.WithError(err).Info("Failed to deploy Vizier core")
 		return err
+	}
+
+	if cs := r.coreClientset(); cs != nil && companionJSON != "" {
+		if compErr := reconcileCompanionWorkloads(ctx, cs, req.Namespace, companionJSON); compErr != nil {
+			log.WithError(compErr).Warn("Failed to reconcile companion workloads")
+		}
 	}
 
 	// TODO(michellenguyen): Remove when the operator has the ability to ping CloudConn for Vizier Version.

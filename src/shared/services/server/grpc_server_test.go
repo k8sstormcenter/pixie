@@ -20,7 +20,9 @@ package server_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"testing"
 
@@ -111,7 +113,7 @@ func createDialer(lis *bufconn.Listener) func(ctx context.Context, url string) (
 
 func makeTestRequest(ctx context.Context, t *testing.T, lis *bufconn.Listener) (*ping.PingReply, error) {
 	grpc.WithContextDialer(createDialer(lis))
-	conn, err := grpc.DialContext(ctx, "bufnet", grpc.WithContextDialer(createDialer(lis)), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.DialContext(ctx, "bufnet", grpc.WithContextDialer(createDialer(lis)), grpc.WithTransportCredentials(insecure.NewCredentials())) //nolint:staticcheck
 	if err != nil {
 		t.Fatalf("did not connect: %v", err)
 	}
@@ -121,7 +123,7 @@ func makeTestRequest(ctx context.Context, t *testing.T, lis *bufconn.Listener) (
 }
 
 func makeTestClientStreamRequest(ctx context.Context, t *testing.T, lis *bufconn.Listener) (*ping.PingReply, error) {
-	conn, err := grpc.DialContext(ctx, "bufnet", grpc.WithContextDialer(createDialer(lis)), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.DialContext(ctx, "bufnet", grpc.WithContextDialer(createDialer(lis)), grpc.WithTransportCredentials(insecure.NewCredentials())) //nolint:staticcheck
 	if err != nil {
 		t.Fatalf("did not connect: %v", err)
 	}
@@ -134,15 +136,15 @@ func makeTestClientStreamRequest(ctx context.Context, t *testing.T, lis *bufconn
 	}
 
 	err = stream.Send(&ping.PingRequest{Req: "hello"})
-	if err != nil {
-		t.Fatalf("Could not send on stream")
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("Could not send on stream: %v", err)
 	}
 
 	return stream.CloseAndRecv()
 }
 
 func makeTestServerStreamRequest(ctx context.Context, t *testing.T, lis *bufconn.Listener) (*ping.PingReply, error) {
-	conn, err := grpc.DialContext(ctx, "bufnet", grpc.WithContextDialer(createDialer(lis)), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.DialContext(ctx, "bufnet", grpc.WithContextDialer(createDialer(lis)), grpc.WithTransportCredentials(insecure.NewCredentials())) //nolint:staticcheck
 	if err != nil {
 		t.Fatalf("did not connect: %v", err)
 	}

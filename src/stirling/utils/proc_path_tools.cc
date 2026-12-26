@@ -24,16 +24,20 @@
 
 #include "src/common/fs/fs_wrapper.h"
 #include "src/common/system/config.h"
-#include "src/common/system/proc_parser.h"
-
-using ::px::system::ProcParser;
+#include "src/common/system/proc_pid_path.h"
 
 namespace px {
 namespace stirling {
 
 StatusOr<std::filesystem::path> GetSelfPath() {
-  ::px::system::ProcParser proc_parser;
-  return proc_parser.GetExePath(getpid());
+  // Resolve via /proc/self/exe instead of /proc/<getpid()>/exe so this still points to the
+  // calling process when running in a nested PID namespace with an ancestor /proc mount.
+  const auto exe_link = px::system::ProcPath("self", "exe");
+  PX_ASSIGN_OR_RETURN(const std::filesystem::path self_exe, fs::ReadSymlink(exe_link));
+  if (self_exe.empty() || self_exe == "/") {
+    return error::Internal("Symlink appears malformed.");
+  }
+  return self_exe;
 }
 
 }  // namespace stirling

@@ -23,7 +23,7 @@ jobs:
       HARNESS: src/e2e_test/adaptive_export_loadtest/harness
     steps:
     - name: Checkout pixie (harness scripts)
-      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
 
     - name: Install k3s
       run: |
@@ -110,7 +110,7 @@ jobs:
 
     - name: Upload evidence + profiles
       if: always()
-      uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882  # v4.4.3
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
         name: e2e-calibration-soc
         path: /tmp/evidence/

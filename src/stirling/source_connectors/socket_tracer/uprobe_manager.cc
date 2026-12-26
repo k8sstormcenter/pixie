@@ -488,7 +488,8 @@ void UProbeManager::Init(bool disable_go_tls_tracing, bool enable_http2_tracing,
   wolfssl_fd_map_ =
       WrappedBCCMap<struct wolfssl_fd_key_t, int32_t, /* user space managed */ false>::Create(
           bcc_, "wolfssl_fd_map");
-  java_tls_tgids_map_ = MapT<uint8_t>::Create(bcc_, "java_tls_tgids");
+  java_tls_tgids_map_ = WrappedBCCMap<uint32_t, uint8_t, /* user space managed */ false>::Create(
+      bcc_, "java_tls_tgids");
 }
 
 void UProbeManager::NotifyMMapEvent(upid_t upid) {

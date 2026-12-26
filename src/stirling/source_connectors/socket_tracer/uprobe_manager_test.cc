@@ -350,7 +350,8 @@ class UProbeManagerTest : public ::testing::Test {
     uprobe_mgr_->grpc_c_versions_map_ =
         std::make_unique<InMemoryBCCMap<uint32_t, uint64_t>>(&grpc_c_versions_);
     uprobe_mgr_->java_tls_tgids_map_ =
-        std::make_unique<InMemoryBCCMap<uint32_t, uint8_t>>(&java_tls_tgids_);
+        std::make_unique<InMemoryBCCMap<uint32_t, uint8_t, /* user space managed */ false>>(
+            &java_tls_tgids_);
   }
 
   md::UPID CreateFakeProcess(uint32_t pid, int64_t start_time_ticks,

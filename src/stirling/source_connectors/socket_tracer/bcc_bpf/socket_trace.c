@@ -1339,8 +1339,9 @@ static __inline void process_syscall_close(struct pt_regs* ctx, uint64_t id, int
  * Java TLS tracing, see java_tls_trace.c
  ***********************************************************/
 
-// The JVMs that run the agent. User space adds and removes them.
-BPF_HASH(java_tls_tgids, uint32_t, uint8_t);
+// The JVMs that run the agent. User space adds and removes them by the PID that it sees. On a node
+// that is a container, that is not the PID in the kernel, so the hand-off functions add them too.
+BPF_TABLE("lru_hash", uint32_t, uint8_t, java_tls_tgids, 10240);
 
 struct java_tls_key_t {
   uint64_t tgid;

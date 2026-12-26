@@ -40,6 +40,7 @@
 #include "src/common/system/proc_pid_path.h"
 #include "src/common/testing/testing.h"
 #include "src/shared/types/column_wrapper.h"
+#include "src/stirling/bpf_tools/bcc_wrapper.h"
 #include "src/stirling/source_connectors/perf_profiler/testing/testing.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/parse.h"
@@ -241,6 +242,35 @@ class JavaTLSTraceBPFTest
     EXPECT_EQ(r.role == kRoleClient ? r.remote_port : r.local_port, Port(mode));
   }
 
+  // Waits until the requests over all APIs are traced. From then on, checks that no request is
+  // missing and that none is wrong. Ends the transfer of data.
+  void CheckEveryAPI() {
+    rows_.clear();
+    EXPECT_TRUE(WaitFor([&] {
+      return HasAllRequests("socket") && HasAllRequests("engine_heap") &&
+             HasAllRequests("engine_direct") && HasAllRequests(kPlainMode);
+    })) << ::testing::PrintToString(rows_);
+
+    WaitForRounds(1);
+    rows_.clear();
+    WaitForRounds(10);
+    StopTransferDataThread();
+    ReadRows();
+
+    EXPECT_THAT(output_, Not(HasSubstr("FAILED")));
+    for (const std::string_view mode : {"socket", "engine_heap", "engine_direct", "plain"}) {
+      int num_rows = 0;
+      for (const Row& r : rows_) {
+        if (absl::StrContains(r.path, mode)) {
+          ++num_rows;
+          CheckRow(r, mode);
+        }
+      }
+      // Every round has two requests to each server, and each of them has two sides.
+      EXPECT_GE(num_rows, 10 * 2 * 2 - 4) << mode;
+    }
+  }
+
   bool AgentIsLoaded() const {
     return absl::StrContains(
         ReadFileToString(ProcPidPath(app_.child_pid(), "maps")).ConsumeValueOrDie(),
@@ -257,31 +287,22 @@ TEST_F(JavaTLSTraceBPFTest, TracesEveryAPI) {
   StartTransferDataThread();
   ASSERT_NO_FATAL_FAILURE(StartApp());
 
-  EXPECT_TRUE(WaitFor([&] {
-    return HasAllRequests("socket") && HasAllRequests("engine_heap") &&
-           HasAllRequests("engine_direct") && HasAllRequests(kPlainMode);
-  })) << ::testing::PrintToString(rows_);
+  CheckEveryAPI();
   EXPECT_TRUE(AgentIsLoaded());
+}
 
-  // From here on, no request is missing and none is wrong.
+// On a node that is a container, user space sees another PID than the kernel, and adds that one.
+TEST_F(JavaTLSTraceBPFTest, TracesEveryAPIIfUserSpaceDoesNotKnowThePIDInTheKernel) {
+  StartTransferDataThread();
+  ASSERT_NO_FATAL_FAILURE(StartApp());
+  ASSERT_TRUE(WaitFor([&] { return HasAllRequests("engine_heap"); }));
+
+  auto tgids =
+      bpf_tools::WrappedBCCMap<uint32_t, uint8_t>::Create(&source_->BCC(), "java_tls_tgids");
+  ASSERT_OK(tgids->RemoveValue(app_.child_pid()));
   WaitForRounds(1);
-  rows_.clear();
-  WaitForRounds(10);
-  StopTransferDataThread();
-  ReadRows();
 
-  EXPECT_THAT(output_, Not(HasSubstr("FAILED")));
-  for (const std::string_view mode : {"socket", "engine_heap", "engine_direct", "plain"}) {
-    int num_rows = 0;
-    for (const Row& r : rows_) {
-      if (absl::StrContains(r.path, mode)) {
-        ++num_rows;
-        CheckRow(r, mode);
-      }
-    }
-    // Every round has two requests to each server, and each of them has two sides.
-    EXPECT_GE(num_rows, 10 * 2 * 2 - 4) << mode;
-  }
+  CheckEveryAPI();
 }
 
 TEST_F(JavaTLSTraceBPFTest, LeavesNoProbeBehind) {

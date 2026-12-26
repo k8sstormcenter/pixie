@@ -958,7 +958,8 @@ class UProbeManager {
   std::unique_ptr<WrappedBCCMap<struct wolfssl_fd_key_t, int32_t, /* user space managed */ false>>
       wolfssl_fd_map_;
   // The JVMs that have the Java TLS agent, or are about to.
-  std::unique_ptr<MapT<uint8_t>> java_tls_tgids_map_;
+  std::unique_ptr<WrappedBCCMap<uint32_t, uint8_t, /* user space managed */ false>>
+      java_tls_tgids_map_;
 
   absl::flat_hash_map<md::UPID, JavaTLSTarget> java_tls_targets_;
   absl::flat_hash_map<md::UPID, std::vector<bpf_tools::UProbeSpec>> java_tls_uprobes_;

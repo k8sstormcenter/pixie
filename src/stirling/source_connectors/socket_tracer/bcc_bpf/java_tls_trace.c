@@ -58,6 +58,13 @@ int probe_entry_coroot_java_tls_read_exit(struct pt_regs* ctx) {
   return 0;
 }
 
+static __inline void add_java_tls_tgid(uint32_t tgid) {
+  if (java_tls_tgids.lookup(&tgid) == NULL) {
+    uint8_t has_agent = 1;
+    java_tls_tgids.update(&tgid, &has_agent);
+  }
+}
+
 // The argument of the hand-off functions for an SSLEngine, struct engine_io in the native library.
 struct java_tls_engine_io_t {
   uint64_t engine;
@@ -74,6 +81,7 @@ int probe_entry_coroot_java_tls_engine_write(struct pt_regs* ctx) {
     return 0;
   }
   struct java_tls_key_t key = {.tgid = bpf_get_current_pid_tgid() >> 32, .id = io.engine};
+  add_java_tls_tgid(key.tgid);
   int32_t* fd = java_tls_engine_fd_map.lookup(&key);
   if (fd != NULL) {
     process_java_tls_data(ctx, kEgress, *fd, io.buf, io.size);
@@ -91,6 +99,7 @@ int probe_entry_coroot_java_tls_engine_read(struct pt_regs* ctx) {
 
   int32_t fd = kInvalidFD;
   struct java_tls_key_t key = {.tgid = bpf_get_current_pid_tgid() >> 32, .id = io.record_tag};
+  add_java_tls_tgid(key.tgid);
   int32_t* record_fd = java_tls_record_fd_map.lookup(&key);
   if (record_fd != NULL) {
     fd = *record_fd;

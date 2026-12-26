@@ -491,7 +491,7 @@ func (mr *MockVizierService_ExecuteScriptClientMockRecorder) Recv() *gomock.Call
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockVizierService_ExecuteScriptClient) RecvMsg(m interface{}) error {
+func (m_2 *MockVizierService_ExecuteScriptClient) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -505,7 +505,7 @@ func (mr *MockVizierService_ExecuteScriptClientMockRecorder) RecvMsg(m interface
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockVizierService_ExecuteScriptClient) SendMsg(m interface{}) error {
+func (m_2 *MockVizierService_ExecuteScriptClient) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)
@@ -614,7 +614,7 @@ func (mr *MockVizierService_HealthCheckClientMockRecorder) Recv() *gomock.Call {
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockVizierService_HealthCheckClient) RecvMsg(m interface{}) error {
+func (m_2 *MockVizierService_HealthCheckClient) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -628,7 +628,7 @@ func (mr *MockVizierService_HealthCheckClientMockRecorder) RecvMsg(m interface{}
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockVizierService_HealthCheckClient) SendMsg(m interface{}) error {
+func (m_2 *MockVizierService_HealthCheckClient) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)
@@ -759,7 +759,7 @@ func (mr *MockVizierService_ExecuteScriptServerMockRecorder) Context() *gomock.C
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockVizierService_ExecuteScriptServer) RecvMsg(m interface{}) error {
+func (m_2 *MockVizierService_ExecuteScriptServer) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -801,7 +801,7 @@ func (mr *MockVizierService_ExecuteScriptServerMockRecorder) SendHeader(arg0 int
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockVizierService_ExecuteScriptServer) SendMsg(m interface{}) error {
+func (m_2 *MockVizierService_ExecuteScriptServer) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)
@@ -878,7 +878,7 @@ func (mr *MockVizierService_HealthCheckServerMockRecorder) Context() *gomock.Cal
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockVizierService_HealthCheckServer) RecvMsg(m interface{}) error {
+func (m_2 *MockVizierService_HealthCheckServer) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -920,7 +920,7 @@ func (mr *MockVizierService_HealthCheckServerMockRecorder) SendHeader(arg0 inter
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockVizierService_HealthCheckServer) SendMsg(m interface{}) error {
+func (m_2 *MockVizierService_HealthCheckServer) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)
@@ -1104,7 +1104,7 @@ func (mr *MockVizierDebugService_DebugLogClientMockRecorder) Recv() *gomock.Call
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockVizierDebugService_DebugLogClient) RecvMsg(m interface{}) error {
+func (m_2 *MockVizierDebugService_DebugLogClient) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -1118,7 +1118,7 @@ func (mr *MockVizierDebugService_DebugLogClientMockRecorder) RecvMsg(m interface
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockVizierDebugService_DebugLogClient) SendMsg(m interface{}) error {
+func (m_2 *MockVizierDebugService_DebugLogClient) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)
@@ -1227,7 +1227,7 @@ func (mr *MockVizierDebugService_DebugPodsClientMockRecorder) Recv() *gomock.Cal
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockVizierDebugService_DebugPodsClient) RecvMsg(m interface{}) error {
+func (m_2 *MockVizierDebugService_DebugPodsClient) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -1241,7 +1241,7 @@ func (mr *MockVizierDebugService_DebugPodsClientMockRecorder) RecvMsg(m interfac
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockVizierDebugService_DebugPodsClient) SendMsg(m interface{}) error {
+func (m_2 *MockVizierDebugService_DebugPodsClient) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)
@@ -1357,7 +1357,7 @@ func (mr *MockVizierDebugService_DebugLogServerMockRecorder) Context() *gomock.C
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockVizierDebugService_DebugLogServer) RecvMsg(m interface{}) error {
+func (m_2 *MockVizierDebugService_DebugLogServer) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -1399,7 +1399,7 @@ func (mr *MockVizierDebugService_DebugLogServerMockRecorder) SendHeader(arg0 int
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockVizierDebugService_DebugLogServer) SendMsg(m interface{}) error {
+func (m_2 *MockVizierDebugService_DebugLogServer) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)
@@ -1476,7 +1476,7 @@ func (mr *MockVizierDebugService_DebugPodsServerMockRecorder) Context() *gomock.
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockVizierDebugService_DebugPodsServer) RecvMsg(m interface{}) error {
+func (m_2 *MockVizierDebugService_DebugPodsServer) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -1518,7 +1518,7 @@ func (mr *MockVizierDebugService_DebugPodsServerMockRecorder) SendHeader(arg0 in
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockVizierDebugService_DebugPodsServer) SendMsg(m interface{}) error {
+func (m_2 *MockVizierDebugService_DebugPodsServer) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)

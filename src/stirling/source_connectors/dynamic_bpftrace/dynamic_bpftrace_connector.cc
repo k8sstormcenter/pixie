@@ -509,14 +509,15 @@ void DynamicBPFTraceConnector::HandleEventAt(uint8_t* data, uint64_t now_ns) {
     switch (field.type.type) {
       case bpftrace::Type::integer:
 
-#define APPEND_INTEGER(int_type, expr)                             \
-  {                                                                \
-    auto val = *reinterpret_cast<int_type*>(expr);                 \
-    if (column.type() == types::DataType::TIME64NS) {              \
-      r.Append(col, types::Time64NSValue(ConvertToRealTime(val))); \
-    } else {                                                       \
-      r.Append(col, types::Int64Value(val));                       \
-    }                                                              \
+#define APPEND_INTEGER(int_type, expr)                                                  \
+  {                                                                                     \
+    auto val = *reinterpret_cast<int_type*>(expr);                                      \
+    if (column.type() == types::DataType::TIME64NS) {                                   \
+      r.Append(col, types::Time64NSValue(                                               \
+                        ConvertToRealTime(bpftrace_->ConvertBPFTraceTimeToMono(val)))); \
+    } else {                                                                            \
+      r.Append(col, types::Int64Value(val));                                            \
+    }                                                                                   \
   }
 
         switch (field.type.size()) {

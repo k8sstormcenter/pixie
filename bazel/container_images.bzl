@@ -14,6 +14,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 load("@io_bazel_rules_docker//container:container.bzl", "container_pull", "container_image", "container_layer")
 
 # When adding an image here, first add it to scripts/regclient/regbot_deps.yaml
@@ -30,6 +31,53 @@ namespaced_mirrors = {
     "quay.io": "quay.io/pixie",
 }
 
+# The base of the PEM image: Debian 13 as distroless, without OpenSSL, which the PEM does not use. To update it, take
+# "crane digest --platform linux/amd64 gcr.io/distroless/base-nossl-debian13:latest" and the newest version of each
+# package from https://snapshot.debian.org. distroless and rules_docker both leave the package list in /var/lib/dpkg/status.d,
+# where scanners and ci/pem_direct_sbom.py read it.
+PEM_BASE_DIGEST = "sha256:1efeee3a6d29ce4e98d9c29f090d8cc9783397fb156c5cd70639ab1be3cc3a84"
+PEM_BASE_PACKAGES = {
+    "libelf1t64": dict(
+        url = "https://snapshot.debian.org/archive/debian/20261223T203717Z/pool/main/e/elfutils/libelf1t64_0.192-4_amd64.deb",
+        sha256 = "94497b7e17b6f574a0605b380d454e20d3f01a9c63b70c2a2263f679d30053e1",
+    ),
+    "liblzma5": dict(
+        url = "https://snapshot.debian.org/archive/debian/20261223T203717Z/pool/main/x/xz-utils/liblzma5_5.8.1-1+deb13u2_amd64.deb",
+        sha256 = "b38acab30f295bf1066a6632e31cbd0a1980f2924b38040cda131d5dea5384ec",
+    ),
+    "libtinfo6": dict(
+        url = "https://snapshot.debian.org/archive/debian/20261223T203717Z/pool/main/n/ncurses/libtinfo6_6.5+20250216-2_amd64.deb",
+        sha256 = "8b9f6a7983e9418564e48a627518de4c03917b56efe68d7f3e93bd8fffa1cc10",
+    ),
+    "libunwind8": dict(
+        url = "https://snapshot.debian.org/archive/debian/20261223T203717Z/pool/main/libu/libunwind/libunwind8_1.8.1-0.1_amd64.deb",
+        sha256 = "db21a86dd05c93413f0ef36282a9c64d32410d240f332273a53be1408bec1f62",
+    ),
+    "libzstd1": dict(
+        url = "https://snapshot.debian.org/archive/debian-security/20261223T215831Z/pool/updates/main/libz/libzstd/libzstd1_1.5.7+dfsg-1+deb13u1_amd64.deb",
+        sha256 = "23a6f8a774d5dceda5f759b4ecdcdd652dfbefbf8271912e6a7ab0ee3250dc75",
+    ),
+    "zlib1g": dict(
+        url = "https://snapshot.debian.org/archive/debian/20261223T203717Z/pool/main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1+deb13u1_amd64.deb",
+        sha256 = "8c27c342230503b73dfde629642c3b352e87b554e06d60cf58772f236a305ceb",
+    ),
+}
+
+def pem_base_images():
+    container_pull(
+        name = "pem_distroless_base",
+        registry = "gcr.io",
+        repository = "distroless/base-nossl-debian13",
+        digest = PEM_BASE_DIGEST,
+    )
+    for name, package in PEM_BASE_PACKAGES.items():
+        http_file(
+            name = "debian13_" + name.replace("-", "_"),
+            urls = [package["url"]],
+            sha256 = package["sha256"],
+            downloaded_file_path = name + ".deb",
+        )
+
 def _container_image(name, digest, repository):
     namespace = namespaced_mirrors[selected_registry].removeprefix(selected_registry + "/")
     image_repo = namespace + "/" + repository.replace("/", "-")
@@ -42,6 +90,8 @@ def _container_image(name, digest, repository):
     )
 
 def base_images():
+    pem_base_images()
+
     # Based on alpine 3.15.9, using OpenResty 1.21.4.1
     # https://hub.docker.com/layers/openresty/openresty/alpine-apk-amd64/images/sha256-2259f28de01f85c22e32b6964254a4551c54a1d554cd4b5f1615d7497e1a09ce?context=explore
     _container_image(

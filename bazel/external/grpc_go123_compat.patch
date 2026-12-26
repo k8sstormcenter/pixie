@@ -1,0 +1,12 @@
+diff -ruN a/internal/envconfig/envconfig.go b/internal/envconfig/envconfig.go
+--- a/internal/envconfig/envconfig.go
++++ b/internal/envconfig/envconfig.go
+@@ -198,7 +198,7 @@
+ 	} else if strings.EqualFold(v, "none") {
+ 		return 0
+ 	}
+-	for s := range strings.SplitSeq(v, ",") {
++	for _, s := range strings.Split(v, ",") {
+ 		s = strings.TrimSpace(s)
+ 		if len(s) == 0 {
+ 			continue

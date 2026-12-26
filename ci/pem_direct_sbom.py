@@ -50,7 +50,7 @@ BUILD_ONLY = re.compile(
 # Parts of Bazel and generated repositories without a source of their own.
 NOT_A_SOURCE = re.compile(
     r"^(platforms|bazel_tools|internal_platforms_do_not_use|docker_config|local_config_.*|local_xla|local_tsl"
-    r"|gogo_grpc_proto|rules_foreign_cc_framework_.*|px)$")
+    r"|gogo_grpc_proto|rules_foreign_cc_framework_.*|rules_java_builtin|px)$")
 # The base image and the packages on top of it (bazel/container_images.bzl): described by the image's package list.
 BASE = "pem_distroless_base"
 BASE_PACKAGE = re.compile(r"^debian13_")
@@ -139,6 +139,35 @@ def describe(name, rule, attrs):
                      scope=scope, kind=kind)
 
 
+def describe_maven(name, attrs, labels):
+    """Maven jars fetched by rules_jvm_external (coursier_fetch / pinned_coursier_fetch)."""
+    scope = "excluded" if BUILD_ONLY.match(name) else "required"
+    repos = [json.loads(r)["repo_url"].rstrip("/") for r in attrs.get("repositories", [])]
+    out = []
+    for label in sorted(labels):
+        m = re.match(r"^:?v1/(https?)/([^/]+/.+\.jar)$", label)
+        if not m:
+            continue
+        url = f"{m[1]}://{m[2]}"
+        rel = next((url[len(r) + 1:] for r in repos if url.startswith(r + "/")), m[2].split("/", 1)[-1])
+        parts = rel.split("/")
+        if len(parts) < 4:
+            continue
+        group, artifact, version = ".".join(parts[:-3]), parts[-3], parts[-2]
+        purl = f"pkg:maven/{group}/{artifact}@{urllib.parse.quote(version, safe='')}"
+        out.append(component(f"{group}:{artifact}", version, purl, url=url, bazel=name, scope=scope))
+    if out:
+        return out
+    for raw in attrs.get("artifacts", []):
+        art = json.loads(raw)
+        g, a, v = art["group"], art["artifact"], art["version"]
+        key = re.sub(r"[^A-Za-z0-9]", "_", f"{g}_{a}")
+        if any(t.lstrip(":") == key for t in labels):
+            purl = f"pkg:maven/{g}/{a}@{urllib.parse.quote(v, safe='')}"
+            out.append(component(f"{g}:{a}", v, purl, bazel=name, scope=scope))
+    return out
+
+
 def read_packages(folder):
     """The Debian packages in the image: name -> fields of the control file."""
     out = {}
@@ -175,7 +204,12 @@ def main():
     args = ap.parse_args()
 
     fetched = read_resolved(args.resolved)
-    used = sorted({m[1] for m in (re.match(r"@+([^/]+)//", line) for line in open(args.deps, encoding="utf-8")) if m})
+    by_repo = {}
+    for line in open(args.deps, encoding="utf-8"):
+        m = re.match(r"@+([^/]+)//(.*)$", line.strip())
+        if m:
+            by_repo.setdefault(m[1], set()).add(m[2])
+    used = sorted(by_repo)
     if BASE not in used:
         sys.exit(f"sbom: the image is not built on {BASE}; its base is not described here")
 
@@ -186,13 +220,19 @@ def main():
         if NOT_A_SOURCE.match(name) or name == BASE or BASE_PACKAGE.match(name):
             continue
         rule, attrs = fetched.get(name, ("", {}))
-        c = with_patches(describe(name, rule, attrs), attrs)
-        if c is None:
+        items = (describe_maven(name, attrs, by_repo[name])
+                 if rule in ("coursier_fetch", "pinned_coursier_fetch")
+                 else [with_patches(describe(name, rule, attrs), attrs)])
+        if not items or items == [None]:
             unknown.append(name)
-        elif c["bom-ref"] in found and found[c["bom-ref"]]["scope"] == "required":
             continue
-        else:
-            found[c["bom-ref"]] = c
+        for c in items:
+            if c is None:
+                unknown.append(name)
+            elif c["bom-ref"] in found and found[c["bom-ref"]]["scope"] == "required":
+                continue
+            else:
+                found[c["bom-ref"]] = c
     if unknown:
         sys.exit(f"sbom: no source known for {', '.join(unknown)}; describe them in ci/pem_direct_sbom.py")
 

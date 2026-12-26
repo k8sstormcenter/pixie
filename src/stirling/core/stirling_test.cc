@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <functional>
@@ -25,8 +26,11 @@
 #include <unordered_map>
 #include <utility>
 
+#include <absl/base/thread_annotations.h>
 #include <absl/functional/bind_front.h>
 #include <absl/strings/str_format.h>
+#include <absl/synchronization/mutex.h>
+#include <absl/time/time.h>
 
 #include "src/common/base/base.h"
 #include "src/common/base/hash_utils.h"
@@ -580,6 +584,284 @@ TEST(StirlingSourceStatusMetricsTest, records_active_and_failed_connectors) {
   EXPECT_EQ(
       FindMetricValueByConnector("stirling_source_connector_init_failures_total", "failed_source"),
       1.0);
+}
+
+namespace {
+
+struct SlowSiblingSharedState {
+  absl::Mutex mu;
+  bool entered_slow_transfer ABSL_GUARDED_BY(mu) = false;
+  bool release_slow_transfer ABSL_GUARDED_BY(mu) = false;
+  int completed_slow_transfers ABSL_GUARDED_BY(mu) = 0;
+  bool slow_blocked_once = false;
+};
+
+class BlockingSlowSourceConnector final : public SourceConnector {
+ public:
+  static constexpr std::string_view kName = "blocking_slow_source";
+  static constexpr DataElement kElements[] = {
+      {"time_", "Timestamp", types::DataType::TIME64NS, types::SemanticType::ST_NONE,
+       types::PatternType::METRIC_COUNTER},
+      {"val", "Value", types::DataType::INT64, types::SemanticType::ST_NONE,
+       types::PatternType::GENERAL},
+  };
+  static constexpr auto kTable =
+      DataTableSchema("blocking_slow_table", "Table for slow blocking source test", kElements);
+  static constexpr auto kTables = MakeArray(kTable);
+
+  static SlowSiblingSharedState* state;
+
+  static std::unique_ptr<SourceConnector> Create(std::string_view name) {
+    return std::unique_ptr<SourceConnector>(new BlockingSlowSourceConnector(name));
+  }
+
+ protected:
+  explicit BlockingSlowSourceConnector(std::string_view name) : SourceConnector(name, kTables) {}
+
+  Status InitImpl() override {
+    sampling_freq_mgr_.set_period(std::chrono::milliseconds{10});
+    push_freq_mgr_.set_period(std::chrono::milliseconds{100});
+    return Status::OK();
+  }
+
+  void TransferDataImpl(ConnectorContext* /*ctx*/) override {
+    if (state != nullptr && !state->slow_blocked_once) {
+      state->slow_blocked_once = true;
+      {
+        absl::MutexLock lock(&state->mu);
+        state->entered_slow_transfer = true;
+        state->mu.AwaitWithTimeout(absl::Condition(&state->release_slow_transfer),
+                                   absl::Milliseconds(400));
+        ++state->completed_slow_transfers;
+      }
+    }
+    auto* data_table = data_tables_[0];
+    const uint64_t ts = AdjustedSteadyClockNowNS();
+    DataTable::RecordBuilder<&kTable> r(data_table, ts);
+    r.Append<r.ColIndex("time_")>(ts);
+    r.Append<r.ColIndex("val")>(1);
+  }
+
+  Status StopImpl() override { return Status::OK(); }
+};
+
+SlowSiblingSharedState* BlockingSlowSourceConnector::state = nullptr;
+
+struct DedicatedWorkerTestState {
+  std::atomic<int> transfer_data_calls{0};
+  std::atomic<int> worker_start_calls{0};
+  std::atomic<int> stop_calls{0};
+  std::atomic<bool> final_flush_executed{false};
+};
+
+class DedicatedWorkerTestSourceConnector final : public SourceConnector {
+ public:
+  static constexpr std::string_view kName = "dedicated_worker_source";
+  static constexpr DataElement kElements[] = {
+      {"time_", "Timestamp", types::DataType::TIME64NS, types::SemanticType::ST_NONE,
+       types::PatternType::METRIC_COUNTER},
+      {"seq", "Sequence", types::DataType::INT64, types::SemanticType::ST_NONE,
+       types::PatternType::GENERAL},
+  };
+  static constexpr auto kTable = DataTableSchema(
+      "dedicated_worker_table", "Table for dedicated worker source test", kElements);
+  static constexpr auto kTables = MakeArray(kTable);
+
+  static DedicatedWorkerTestState* state;
+
+  static std::unique_ptr<SourceConnector> Create(std::string_view name) {
+    return std::unique_ptr<SourceConnector>(new DedicatedWorkerTestSourceConnector(name));
+  }
+
+  ~DedicatedWorkerTestSourceConnector() override { StopWorker(); }
+
+  bool HasDedicatedWorker() const override { return true; }
+
+  void StartDedicatedWorker(DataPushCallback agent_callback,
+                            TableReadyCallback table_ready_callback) override {
+    absl::MutexLock lock(&mu_);
+    if (started_ || stopped() || agent_callback == nullptr) {
+      return;
+    }
+    if (state != nullptr) {
+      state->worker_start_calls.fetch_add(1);
+    }
+    push_cb_ = std::move(agent_callback);
+    ready_cb_ = std::move(table_ready_callback);
+    stop_worker_ = false;
+    started_ = true;
+    worker_ = std::thread(&DedicatedWorkerTestSourceConnector::WorkerLoop, this);
+  }
+
+ protected:
+  explicit DedicatedWorkerTestSourceConnector(std::string_view name)
+      : SourceConnector(name, kTables) {}
+
+  Status InitImpl() override {
+    sampling_freq_mgr_.set_period(std::chrono::milliseconds{10});
+    push_freq_mgr_.set_period(std::chrono::milliseconds{100});
+    return Status::OK();
+  }
+
+  void TransferDataImpl(ConnectorContext* /*ctx*/) override {
+    if (state != nullptr) {
+      state->transfer_data_calls.fetch_add(1);
+    }
+  }
+
+  Status StopImpl() override {
+    StopWorker();
+    if (state != nullptr) {
+      state->stop_calls.fetch_add(1);
+    }
+    return Status::OK();
+  }
+
+ private:
+  void AppendAndPushOneRecord() {
+    auto* data_table = data_tables_[0];
+    const uint64_t ts = AdjustedSteadyClockNowNS();
+    {
+      DataTable::RecordBuilder<&kTable> r(data_table, ts);
+      r.Append<r.ColIndex("time_")>(ts);
+      r.Append<r.ColIndex("seq")>(next_seq_++);
+    }
+    PushData(push_cb_, ready_cb_);
+  }
+
+  void WorkerLoop() {
+    while (!stopped()) {
+      {
+        absl::MutexLock lock(&mu_);
+        if (stop_worker_) {
+          break;
+        }
+      }
+      AppendAndPushOneRecord();
+      absl::MutexLock lock(&mu_);
+      mu_.AwaitWithTimeout(absl::Condition(&stop_worker_), absl::Milliseconds(15));
+    }
+
+    // Exercise DataTable after Stop() is requested to verify RemoveSource/Stop keeps
+    // InfoClassManager and its DataTable alive until the dedicated worker thread joins.
+    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    AppendAndPushOneRecord();
+    if (state != nullptr) {
+      state->final_flush_executed.store(true);
+    }
+  }
+
+  void StopWorker() {
+    {
+      absl::MutexLock lock(&mu_);
+      stop_worker_ = true;
+    }
+    if (worker_.joinable() && std::this_thread::get_id() != worker_.get_id()) {
+      worker_.join();
+    }
+  }
+
+  absl::Mutex mu_;
+  bool started_ ABSL_GUARDED_BY(mu_) = false;
+  bool stop_worker_ ABSL_GUARDED_BY(mu_) = false;
+  DataPushCallback push_cb_;
+  TableReadyCallback ready_cb_;
+  int64_t next_seq_ = 1;
+  std::thread worker_;
+};
+
+DedicatedWorkerTestState* DedicatedWorkerTestSourceConnector::state = nullptr;
+
+}  // namespace
+
+TEST(StirlingDedicatedWorkerTest, DedicatedWorkerPushesDuringSlowSiblingAndStopsBeforeTableFree) {
+  SlowSiblingSharedState slow_state;
+  DedicatedWorkerTestState dedicated_state;
+  BlockingSlowSourceConnector::state = &slow_state;
+  DedicatedWorkerTestSourceConnector::state = &dedicated_state;
+
+  auto registry = std::make_unique<SourceRegistry>();
+  registry->RegisterOrDie<BlockingSlowSourceConnector>("blocking_slow_source");
+  registry->RegisterOrDie<DedicatedWorkerTestSourceConnector>("dedicated_worker_source");
+
+  auto stirling = Stirling::Create(std::move(registry));
+
+  stirlingpb::Publish publish_pb;
+  stirling->GetPublishProto(&publish_pb);
+  uint64_t dedicated_table_id = UINT64_MAX;
+  for (const auto& ic : publish_pb.published_info_classes()) {
+    if (ic.schema().name() == "dedicated_worker_table") {
+      dedicated_table_id = ic.id();
+    }
+  }
+  ASSERT_NE(dedicated_table_id, UINT64_MAX);
+
+  std::atomic<int> dedicated_batches{0};
+  stirling->RegisterDataPushCallback([&dedicated_batches, dedicated_table_id](
+                                         uint64_t table_id, types::TabletID /*tablet_id*/,
+                                         std::unique_ptr<ColumnWrapperRecordBatch> record_batch) {
+    if (table_id == dedicated_table_id && !record_batch->empty() &&
+        (*record_batch)[0]->Size() > 0) {
+      dedicated_batches.fetch_add(1);
+    }
+    return Status::OK();
+  });
+
+  ASSERT_OK(stirling->RunAsThread());
+
+  // Wait until RunCore enters the 400 ms blocking TransferDataImpl on BlockingSlowSourceConnector.
+  {
+    absl::MutexLock lock(&slow_state.mu);
+    ASSERT_TRUE(slow_state.mu.AwaitWithTimeout(absl::Condition(&slow_state.entered_slow_transfer),
+                                               absl::Seconds(5)));
+  }
+
+  const int batches_at_block_start = dedicated_batches.load();
+
+  // Sleep 220 ms while RunCore remains blocked inside the 400 ms TransferDataImpl call.
+  std::this_thread::sleep_for(std::chrono::milliseconds{220});
+
+  const int batches_during_block = dedicated_batches.load();
+  {
+    absl::MutexLock lock(&slow_state.mu);
+    EXPECT_EQ(slow_state.completed_slow_transfers, 0)
+        << "BlockingSlowSourceConnector should still be inside its 400 ms sleep.";
+  }
+  EXPECT_GE(batches_during_block - batches_at_block_start, 4)
+      << "Dedicated worker must keep draining and pushing while RunCore is blocked.";
+
+  // Release the slow source and wait for its TransferDataImpl to finish so info_class_mgrs_lock_
+  // is free, then verify RemoveSource joins the dedicated worker BEFORE freeing its DataTable.
+  {
+    absl::MutexLock lock(&slow_state.mu);
+    slow_state.release_slow_transfer = true;
+    ASSERT_TRUE(slow_state.mu.AwaitWithTimeout(
+        absl::Condition(
+            +[](int* completed) { return *completed >= 1; }, &slow_state.completed_slow_transfers),
+        absl::Seconds(5)));
+  }
+
+  const int batches_before_remove = dedicated_batches.load();
+  ASSERT_OK(stirling->RemoveSourceForTesting("dedicated_worker_source"));
+  EXPECT_TRUE(dedicated_state.final_flush_executed.load());
+  EXPECT_EQ(dedicated_state.stop_calls.load(), 1);
+  EXPECT_GT(dedicated_batches.load(), batches_before_remove);
+
+  stirlingpb::Publish publish_after_remove;
+  stirling->GetPublishProto(&publish_after_remove);
+  for (const auto& ic : publish_after_remove.published_info_classes()) {
+    EXPECT_NE(ic.schema().name(), "dedicated_worker_table");
+  }
+  EXPECT_EQ(stirling->RemoveSourceForTesting("dedicated_worker_source").code(),
+            statuspb::NOT_FOUND);
+
+  stirling->Stop();
+
+  EXPECT_EQ(dedicated_state.worker_start_calls.load(), 1);
+  EXPECT_EQ(dedicated_state.transfer_data_calls.load(), 0);
+
+  BlockingSlowSourceConnector::state = nullptr;
+  DedicatedWorkerTestSourceConnector::state = nullptr;
 }
 
 }  // namespace stirling

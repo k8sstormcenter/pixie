@@ -22,7 +22,15 @@ sign_image() {
   multiarch_image="$1"
   image_digest="$2"
 
-  cosign sign --tlog-upload=false --key env://COSIGN_PRIVATE_KEY --yes -r "${multiarch_image}@${image_digest}"
+  if cosign signing-config create --help >/dev/null 2>&1; then
+    local sc
+    sc="$(mktemp)"
+    cosign signing-config create --out "${sc}"
+    cosign sign --signing-config "${sc}" --key env://COSIGN_PRIVATE_KEY --yes -r "${multiarch_image}@${image_digest}"
+    rm -f "${sc}"
+  else
+    cosign sign --tlog-upload=false --key env://COSIGN_PRIVATE_KEY --yes -r "${multiarch_image}@${image_digest}"
+  fi
 }
 
 push_images_for_arch() {

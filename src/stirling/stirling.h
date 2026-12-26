@@ -20,8 +20,11 @@
 
 #include <signal.h>
 
+#include <gtest/gtest_prod.h>
+
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <sole.hpp>
@@ -199,6 +202,13 @@ class Stirling : public NotCopyable {
    * to clean-up BPF deployed resources.
    */
   virtual void Stop() = 0;
+
+ protected:
+  FRIEND_TEST(StirlingDedicatedWorkerTest,
+              DedicatedWorkerPushesDuringSlowSiblingAndStopsBeforeTableFree);
+  virtual Status RemoveSourceForTesting(std::string_view /*source_name*/) {
+    return error::Unimplemented("Not implemented");
+  }
 };
 
 namespace stirlingpb {

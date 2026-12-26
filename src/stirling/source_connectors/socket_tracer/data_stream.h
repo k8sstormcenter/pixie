@@ -343,6 +343,11 @@ class DataStream : NotCopyMoveable {
     return ranges;
   }
 
+  // The positions of data behind a gap that could not be parsed. It is kept for one iteration, in
+  // case that what belongs into the gap is only late.
+  size_t unparsed_begin_ = 0;
+  size_t unparsed_end_ = 0;
+
   // Vector of parsed HTTP/MySQL messages.
   // Once parsed, the raw data events should be discarded.
   // std::variant adds 8 bytes of overhead (to 80->88 for deque)

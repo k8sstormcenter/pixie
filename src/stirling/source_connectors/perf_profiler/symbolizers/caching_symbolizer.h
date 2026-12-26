@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -44,6 +45,8 @@ class CachingSymbolizer : public Symbolizer {
   void DeleteUPID(const struct upid_t& upid) override;
   void IterationPreTick() override;
   void IterationPostTick() override;
+  void ResetSweepStats() override;
+  SymbolizerSweepStats GetSweepStats() const override;
   size_t PerformEvictions();
   size_t ReapDeadUPIDs();
   void SetUPIDLivenessFn(UPIDLivenessFn fn) { upid_liveness_fn_ = std::move(fn); }
@@ -67,6 +70,8 @@ class CachingSymbolizer : public Symbolizer {
 
   int64_t stat_accesses_ = 0;
   int64_t stat_hits_ = 0;
+  uint64_t own_lookup_ns_ = 0;
+  uint64_t own_max_lookup_ns_ = 0;
 };
 
 }  // namespace stirling

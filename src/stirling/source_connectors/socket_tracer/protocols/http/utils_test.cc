@@ -97,6 +97,25 @@ TEST(HTTPUrlDecode, DecodeTruncatedInput) {
   // Use input that has its second % encoded hex digit removed
   std::string truncated_second_digit = "action=%7";
   EXPECT_EQ(HTTPUrlDecode(truncated_second_digit), truncated_second_digit);
+
+  // What is behind the input does not count, even if it completes the sequence.
+  const std::string_view body = "action=%7Bnext";
+  for (size_t size : {8, 9}) {
+    EXPECT_EQ(HTTPUrlDecode(body.substr(0, size)), body.substr(0, size));
+  }
+  EXPECT_EQ(HTTPUrlDecode(body.substr(0, 10)), "action={");
+}
+
+TEST(IsWebSocketUpgradeTest, LooksAtTheUpgradeHeaderOnly) {
+  EXPECT_TRUE(IsWebSocketUpgrade({{"Upgrade", "websocket"}}));
+  EXPECT_TRUE(IsWebSocketUpgrade({{"upgrade", "WebSocket"}, {"Connection", "Upgrade"}}));
+
+  EXPECT_FALSE(IsWebSocketUpgrade({}));
+  EXPECT_FALSE(IsWebSocketUpgrade({{"Upgrade", ""}}));
+  EXPECT_FALSE(IsWebSocketUpgrade({{"Upgrade", "h2c"}}));
+  EXPECT_FALSE(IsWebSocketUpgrade({{"Upgrade", "websockets"}}));
+  EXPECT_FALSE(IsWebSocketUpgrade({{"Upgrade-Insecure-Requests", "1"}}));
+  EXPECT_FALSE(IsWebSocketUpgrade({{"X-Upgrade", "websocket"}, {"Connection", "websocket"}}));
 }
 
 }  // namespace http

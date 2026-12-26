@@ -18,10 +18,12 @@
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/stitcher.h"
 
+#include <algorithm>
 #include <deque>
 #include <limits>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "src/common/base/base.h"
 #include "src/common/json/json.h"
@@ -42,6 +44,22 @@ namespace px {
 namespace stirling {
 namespace protocols {
 namespace http {
+
+void HandleRefusedUpgrade(const std::vector<Record>& records,
+                          const std::deque<Message>& req_messages, State* state) {
+  if (!state->websocket_upgrade_requested ||
+      std::any_of(req_messages.begin(), req_messages.end(),
+                  [](const Message& req) { return IsWebSocketUpgrade(req.headers); })) {
+    return;
+  }
+  constexpr int kFirstFinalStatus = 200;
+  if (std::any_of(records.begin(), records.end(), [](const Record& record) {
+        return record.resp.resp_status >= kFirstFinalStatus &&
+               IsWebSocketUpgrade(record.req.headers);
+      })) {
+    state->websocket_upgrade_requested = false;
+  }
+}
 
 void PreProcessRespMessage(Message* message) {
   // Parse the flags on the first time only.

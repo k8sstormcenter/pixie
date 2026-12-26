@@ -621,16 +621,16 @@ class ConnTracker : NotCopyMoveable {
     }
 
     auto* state = protocol_state<TStateType>();
+    // Not qualified, so that the overload of the protocol is found.
+    using protocols::HandleStuckStream;
     if (send_data_.CleanupEvents(buffer_size_limit_bytes, buffer_expiry_timestamp)) {
       if (state != nullptr) {
-        state->global = {};
-        state->send = {};
+        HandleStuckStream(state, &state->send);
       }
     }
     if (recv_data_.CleanupEvents(buffer_size_limit_bytes, buffer_expiry_timestamp)) {
       if (state != nullptr) {
-        state->global = {};
-        state->recv = {};
+        HandleStuckStream(state, &state->recv);
       }
     }
   }

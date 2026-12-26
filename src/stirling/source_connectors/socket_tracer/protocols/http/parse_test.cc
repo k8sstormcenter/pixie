@@ -19,11 +19,15 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <absl/container/flat_hash_map.h>
 #include <algorithm>
 #include <random>
 #include <utility>
 #include <vector>
+
+#include <absl/container/flat_hash_map.h>
+#include <absl/strings/str_cat.h>
+#include <absl/strings/str_replace.h>
+#include <absl/strings/substitute.h>
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/test_utils.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/parse.h"
@@ -39,6 +43,7 @@ using ::testing::IsEmpty;
 using ::testing::Key;
 using ::testing::Not;
 using ::testing::Pair;
+using ::testing::SizeIs;
 
 //=============================================================================
 // Test Utilities
@@ -382,6 +387,222 @@ TEST_F(HTTPParserTest, WebSocketUpgradeKeepsPathAndSubprotocol) {
   EXPECT_EQ(state.global.websocket_path,
             "/api/v1/namespaces/ns/pods/pod/exec?command=sh&stdin=true&tty=true");
   EXPECT_EQ(state.global.websocket_subprotocol, "v5.channel.k8s.io");
+}
+
+TEST_F(HTTPParserTest, WebSocketUpgradeKeepsTheExtensionsOfTheResponse) {
+  StateWrapper state{};
+  std::string req =
+      "GET /chat HTTP/1.1\r\n"
+      "Host: 127.0.0.1:8080\r\n"
+      "Connection: Upgrade\r\n"
+      "Upgrade: websocket\r\n"
+      "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits, x-offered\r\n"
+      "\r\n";
+  std::string resp =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "sec-websocket-extensions: permessage-deflate; server_no_context_takeover\r\n"
+      "Sec-WebSocket-Extensions: x-second\r\n"
+      "\r\n";
+
+  absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+  ParseFramesLoop(message_type_t::kRequest, req, &parsed_messages, &state);
+  ParseFramesLoop(message_type_t::kResponse, resp, &parsed_messages, &state);
+
+  EXPECT_TRUE(state.global.websocket_upgrade_accepted);
+  EXPECT_EQ(state.global.websocket_extensions,
+            "permessage-deflate; server_no_context_takeover, x-second");
+}
+
+// Whether the server accepted the upgrade does not depend on what comes after its response: bytes,
+// nothing yet, or nothing at all because the connection was closed. Neither does it depend on
+// headers about a body, which the response must not have, but which some servers send.
+TEST_F(HTTPParserTest, WebSocketUpgradeWhateverFollowsTheResponse) {
+  constexpr std::string_view kReq =
+      "GET /chat HTTP/1.1\r\n"
+      "Host: 127.0.0.1:8080\r\n"
+      "Connection: Upgrade\r\n"
+      "Upgrade: websocket\r\n"
+      "\r\n";
+  constexpr std::string_view kResp =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Protocol: chat\r\n"
+      "Sec-WebSocket-Extensions: permessage-deflate\r\n"
+      "$0"
+      "\r\n";
+
+  for (const bool conn_closed : {false, true}) {
+    for (std::string_view body_header :
+         {"", "Content-Length: 0\r\n", "Content-Length: 5\r\n", "Transfer-Encoding: chunked\r\n"}) {
+      for (std::string_view after : {"", "\x81\x05hello", "HTTP/1.1 200 OK\r\n\r\n"}) {
+        SCOPED_TRACE(absl::StrCat("closed: ", conn_closed, ", header: ", body_header,
+                                  ", bytes after the response: ", after.size()));
+        StateWrapper state{};
+        state.global.conn_closed = conn_closed;
+        const std::string resp = absl::Substitute(kResp, body_header);
+        absl::flat_hash_map<stream_id_t, std::deque<Message>> requests;
+        absl::flat_hash_map<stream_id_t, std::deque<Message>> responses;
+        ParseFramesLoop(message_type_t::kRequest, kReq, &requests, &state);
+
+        const ParseResult<stream_id_t> result = ParseFramesLoop(
+            message_type_t::kResponse, absl::StrCat(resp, after), &responses, &state);
+
+        EXPECT_EQ(result.state, ParseState::kEOS);
+        EXPECT_EQ(result.end_position, resp.size());
+        EXPECT_THAT(responses[0], ElementsAre(HasBody("")));
+        EXPECT_TRUE(state.global.websocket_upgrade_requested);
+        EXPECT_TRUE(state.global.websocket_upgrade_accepted);
+        EXPECT_EQ(state.global.websocket_path, "/chat");
+        EXPECT_EQ(state.global.websocket_subprotocol, "chat");
+        EXPECT_EQ(state.global.websocket_extensions, "permessage-deflate");
+      }
+    }
+  }
+}
+
+constexpr std::string_view kUpgradeRequest =
+    "GET /first HTTP/1.1\r\n"
+    "Connection: Upgrade\r\n"
+    "Upgrade: websocket\r\n"
+    "\r\n";
+
+// The bytes that a client sends after its request for an upgrade are left for the next protocol,
+// whichever frame they are the first bytes of (RFC 6455, section 5.2).
+TEST_F(HTTPParserTest, FramesBehindTheRequestForAnUpgradeAreLeft) {
+  constexpr int kFinBit = 0x80;
+  constexpr int kRsv1Bit = 0x40;
+  constexpr int kFirstControlOpcode = 0x8;
+  for (const int opcode : {0x0, 0x1, 0x2, 0x8, 0x9, 0xa}) {
+    for (const int bits : {0, kFinBit, kRsv1Bit, kFinBit | kRsv1Bit}) {
+      if (opcode >= kFirstControlOpcode && bits != kFinBit) {
+        continue;
+      }
+      for (int second_byte = 0; second_byte <= 0xff; ++second_byte) {
+        std::string frame = {static_cast<char>(bits | opcode), static_cast<char>(second_byte)};
+        // Bytes that end what could be a request.
+        frame += " / HTTP/1.1\r\n\r\n";
+        StateWrapper state{};
+        absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+
+        const ParseResult<stream_id_t> result =
+            ParseFramesLoop(message_type_t::kRequest, absl::StrCat(kUpgradeRequest, frame),
+                            &parsed_messages, &state);
+
+        ASSERT_EQ(result.state, ParseState::kNeedsMoreData) << bits << " " << second_byte;
+        ASSERT_EQ(result.end_position, kUpgradeRequest.size()) << bits << " " << second_byte;
+        ASSERT_EQ(result.invalid_frames, 0) << bits << " " << second_byte;
+        ASSERT_THAT(parsed_messages[0], SizeIs(1)) << bits << " " << second_byte;
+        ASSERT_TRUE(state.global.websocket_upgrade_requested) << bits << " " << second_byte;
+      }
+    }
+  }
+}
+
+// A client whose request for an upgrade was refused goes on with HTTP.
+TEST_F(HTTPParserTest, RequestsBehindTheRequestForAnUpgradeAreParsed) {
+  for (std::string_view method :
+       {"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"}) {
+    SCOPED_TRACE(method);
+    const std::string request = absl::StrCat(method, " /second HTTP/1.1\r\nHost: a\r\n\r\n");
+    // With as much of the request as has arrived.
+    for (size_t size = 1; size <= request.size(); ++size) {
+      StateWrapper state{};
+      absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+
+      const ParseResult<stream_id_t> result = ParseFramesLoop(
+          message_type_t::kRequest, absl::StrCat(kUpgradeRequest, request.substr(0, size)),
+          &parsed_messages, &state);
+
+      const bool whole = size == request.size();
+      ASSERT_EQ(result.state, whole ? ParseState::kSuccess : ParseState::kNeedsMoreData) << size;
+      ASSERT_EQ(result.end_position, kUpgradeRequest.size() + (whole ? size : 0)) << size;
+      ASSERT_THAT(parsed_messages[0], SizeIs(whole ? 2 : 1)) << size;
+      ASSERT_EQ(state.global.websocket_upgrade_requested, !whole) << size;
+    }
+  }
+}
+
+// So are bytes that only begin like a request.
+TEST_F(HTTPParserTest, BytesLikeARequestBehindTheRequestForAnUpgradeAreLeft) {
+  for (std::string_view method :
+       {"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"}) {
+    SCOPED_TRACE(method);
+    StateWrapper state{};
+    absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+
+    const ParseResult<stream_id_t> result = ParseFramesLoop(
+        message_type_t::kRequest,
+        absl::StrCat(kUpgradeRequest, method, "S /second HTTP/1.1\r\nHost: a\r\n\r\n"),
+        &parsed_messages, &state);
+
+    EXPECT_EQ(result.state, ParseState::kNeedsMoreData);
+    EXPECT_EQ(result.end_position, kUpgradeRequest.size());
+    EXPECT_EQ(result.invalid_frames, 0);
+    EXPECT_THAT(parsed_messages[0], SizeIs(1));
+    EXPECT_TRUE(state.global.websocket_upgrade_requested);
+  }
+}
+
+TEST_F(HTTPParserTest, PathOfTheLastRequestForAnUpgradeIsKept) {
+  const std::string second = absl::StrReplaceAll(kUpgradeRequest, {{"/first", "/second"}});
+  StateWrapper state{};
+  absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+
+  ParseFramesLoop(message_type_t::kRequest, absl::StrCat(kUpgradeRequest, second, "\x81\x80"),
+                  &parsed_messages, &state);
+
+  EXPECT_THAT(parsed_messages[0], SizeIs(2));
+  EXPECT_TRUE(state.global.websocket_upgrade_requested);
+  EXPECT_EQ(state.global.websocket_path, "/second");
+}
+
+TEST_F(HTTPParserTest, PathOfARequestForNoUpgradeIsNotKept) {
+  constexpr std::string_view kOther = "GET /other HTTP/1.1\r\nHost: a\r\n\r\n";
+  StateWrapper state{};
+  absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+
+  ParseFramesLoop(message_type_t::kRequest, absl::StrCat(kOther, kUpgradeRequest, kOther),
+                  &parsed_messages, &state);
+
+  EXPECT_THAT(parsed_messages[0], SizeIs(3));
+  EXPECT_EQ(state.global.websocket_path, "/first");
+}
+
+TEST_F(HTTPParserTest, SwitchToAnotherProtocolIsNotAWebSocketUpgrade) {
+  for (const bool conn_closed : {false, true}) {
+    for (std::string_view header : {"", "Upgrade: h2c\r\n"}) {
+      SCOPED_TRACE(absl::StrCat("closed: ", conn_closed, ", header: ", header));
+      StateWrapper state{};
+      state.global.conn_closed = conn_closed;
+      const std::string resp = absl::StrCat("HTTP/1.1 101 Switching Protocols\r\n", header, "\r\n");
+
+      absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+      const ParseResult<stream_id_t> result =
+          ParseFramesLoop(message_type_t::kResponse, resp, &parsed_messages, &state);
+
+      EXPECT_EQ(result.state, ParseState::kEOS);
+      EXPECT_THAT(parsed_messages[0], ElementsAre(HasBody("")));
+      EXPECT_FALSE(state.global.websocket_upgrade_accepted);
+    }
+  }
+}
+
+TEST_F(HTTPParserTest, WebSocketUpgradeWithoutExtensions) {
+  StateWrapper state{};
+  std::string resp =
+      "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "\r\n";
+
+  absl::flat_hash_map<stream_id_t, std::deque<Message>> parsed_messages;
+  ParseFramesLoop(message_type_t::kResponse, resp, &parsed_messages, &state);
+
+  EXPECT_TRUE(state.global.websocket_upgrade_accepted);
+  EXPECT_EQ(state.global.websocket_extensions, "");
 }
 
 TEST_F(HTTPParserTest, Status204) {

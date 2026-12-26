@@ -165,6 +165,9 @@ TEST(K8sExecTest, TTYSessionBecomesOneRowPerCommand) {
   EXPECT_EQ(records[1].msg.timestamp_ns, 4U);
   EXPECT_EQ(records[2].msg.timestamp_ns, 12U);
   EXPECT_EQ(records[4].msg.timestamp_ns, 25U);
+  for (const Record& record : records) {
+    EXPECT_EQ(record.msg.end_timestamp_ns, record.msg.timestamp_ns);
+  }
 }
 
 TEST(K8sExecTest, LineEditingIsApplied) {
@@ -346,6 +349,23 @@ TEST(K8sExecTest, TarLongNameIsResolved) {
   EXPECT_EQ(records[1].output, absl::StrCat(long_name, " mode=0600 size=1 head=\"v\"\n"));
 }
 
+TEST(K8sExecTest, TarLongNameWithoutBytesIsNoName) {
+  constexpr std::string_view kPath = "/exec/ns/pod/ctr?command=tar&command=cf&command=-&output=1";
+  const std::string archive =
+      TarArchive({TarHeader("././@LongLink", 0, 0, 'L'), TarEntry("first", 0600, "1"),
+                  TarEntry("second", 0600, "2")});
+  ExecState state;
+  std::vector<Record> records;
+
+  DecodeK8sExec(
+      kPath, {Out(1, absl::StrCat("\x01", archive)), Out(2, absl::StrCat("\x03", kStatusSuccess))},
+      &state, &records);
+
+  ASSERT_EQ(records.size(), 2U);
+  EXPECT_EQ(records[1].output,
+            "first mode=0600 size=1 head=\"1\"\nsecond mode=0600 size=1 head=\"2\"\n");
+}
+
 TEST(K8sExecTest, NonTTYStdinIsOneInputRow) {
   constexpr std::string_view kPath = "/exec/ns/pod/ctr?command=sh&input=1&output=1";
   ExecState state;
@@ -492,6 +512,113 @@ TEST(K8sExecTest, TarLossAcrossHeaderIsMarked) {
   ASSERT_EQ(records.size(), 2U);
   EXPECT_EQ(records[1].output, absl::StrCat("big.bin mode=0644 size=5000 head=\"",
                                             std::string(64, 'b'), "\"\n", "[TRUNCATED]\n"));
+}
+
+constexpr std::string_view kBigFileLine = "big.bin mode=0644 size=5000 head=\"";
+constexpr std::string_view kSmallFileLine = "small.txt mode=0600 size=2 head=\"hi\"\n";
+
+// A message of which bytes were not captured.
+Message RemovedMessage(uint64_t timestamp_ns, message_type_t type, size_t payload_size) {
+  Message msg = Msg(timestamp_ns, type, "<removed: incomplete>");
+  msg.payload_size = payload_size;
+  msg.removed = true;
+  return msg;
+}
+
+// The archive goes on behind a message of a known size that is missing from the content of a file.
+TEST(K8sExecTest, TarGoesOnBehindAMessageThatWasNotCaptured) {
+  const std::string archive = TarTwoFiles();
+  constexpr size_t kFirstMessage = 612;
+  constexpr size_t kMissing = 3000;
+  for (const message_type_t type : {message_type_t::kRequest, message_type_t::kResponse}) {
+    const std::string channel(1, type == message_type_t::kRequest ? '\x00' : '\x01');
+    ExecState state;
+    std::vector<Record> records;
+
+    DecodeK8sExec(kTarStdoutPath,
+                  {Msg(1, type, absl::StrCat(channel, archive.substr(0, kFirstMessage))),
+                   RemovedMessage(2, type, 1 + kMissing),
+                   Msg(3, type, absl::StrCat(channel, archive.substr(kFirstMessage + kMissing))),
+                   Out(4, absl::StrCat("\x03", kStatusSuccess))},
+                  &state, &records);
+
+    const std::string manifest =
+        absl::StrCat(kBigFileLine, std::string(64, 'b'), "\"\n", kSmallFileLine);
+    if (type == message_type_t::kRequest) {
+      ASSERT_EQ(records.size(), 3U);
+      EXPECT_EQ(records[1].kind, RecordKind::kInput);
+      EXPECT_EQ(records[1].msg.payload, manifest);
+      EXPECT_EQ(records[1].msg.payload_size, archive.size());
+    } else {
+      ASSERT_EQ(records.size(), 2U);
+      EXPECT_EQ(records[1].output, manifest);
+      EXPECT_EQ(records[1].output_size, archive.size());
+    }
+  }
+}
+
+// How much is missing is not known if messages were lost, or if one was not inflated.
+TEST(K8sExecTest, TarEndsWhereMessagesWereLost) {
+  const std::string archive = TarTwoFiles();
+  constexpr size_t kFirstMessage = 612;
+  const Message first = Out(1, absl::StrCat("\x01", archive.substr(0, kFirstMessage)));
+  const Message rest = Out(3, absl::StrCat("\x01", archive.substr(kFirstMessage + 512)));
+  const Message status = Out(4, absl::StrCat("\x03", kStatusSuccess));
+
+  Message after_gap = rest;
+  after_gap.after_gap = true;
+  Message empty_after_gap = Out(2, "");
+  empty_after_gap.after_gap = true;
+  Message compressed = RemovedMessage(2, message_type_t::kResponse, 100);
+  compressed.compressed = true;
+
+  const std::vector<Message> cases[] = {{first, after_gap, status},
+                                        {first, empty_after_gap, rest, status},
+                                        {first, compressed, rest, status}};
+  for (const std::vector<Message>& messages : cases) {
+    ExecState state;
+    std::vector<Record> records;
+    DecodeK8sExec(kTarStdoutPath, messages, &state, &records);
+    ASSERT_EQ(records.size(), 2U);
+    EXPECT_EQ(records[1].output,
+              absl::StrCat(kBigFileLine, std::string(64, 'b'), "\"\n", "[TRUNCATED]\n"));
+  }
+}
+
+// Messages that were lost before the archive began, or after it ended, do not matter to it.
+TEST(K8sExecTest, TarIsWholeIfMessagesWereLostAroundIt) {
+  const std::string archive = TarTwoFiles();
+  Message whole = Out(1, absl::StrCat("\x01", archive));
+  whole.after_gap = true;
+  Message status = Out(2, absl::StrCat("\x03", kStatusSuccess));
+  status.after_gap = true;
+  ExecState state;
+  std::vector<Record> records;
+
+  DecodeK8sExec(kTarStdoutPath, {whole, status}, &state, &records);
+
+  ASSERT_EQ(records.size(), 2U);
+  EXPECT_EQ(records[1].output,
+            absl::StrCat(kBigFileLine, std::string(64, 'b'), "\"\n", kSmallFileLine));
+}
+
+// Output that was not captured can have been the echo of a line, or not: the line stays redacted.
+TEST(K8sExecTest, OutputThatWasNotCapturedIsNoEcho) {
+  ExecState state;
+  std::vector<Record> records;
+  std::vector<Message> messages = {Out(1, "\x01/ # ")};
+  for (const char c : std::string_view("secret")) {
+    messages.push_back(In(2, std::string("\x00", 1) + c));
+    messages.push_back(RemovedMessage(3, message_type_t::kResponse, 2));
+  }
+  messages.push_back(In(4, "\x00\r"sv));
+  messages.push_back(Out(5, "\x01\r\nok\r\n/ # "));
+  messages.push_back(Out(6, absl::StrCat("\x03", kStatusSuccess)));
+
+  DecodeK8sExec(kKubeletTTYPath, std::move(messages), &state, &records);
+
+  EXPECT_THAT(records,
+              ::testing::Contains(IsRecord(RecordKind::kInput, "<redacted: no echo>", "ok\n")));
 }
 
 TEST(K8sExecTest, TarManifestIsBounded) {

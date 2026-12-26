@@ -24,6 +24,8 @@
 #include "src/stirling/source_connectors/socket_tracer/protocols/websocket/types.h"
 
 DECLARE_uint32(websocket_payload_limit_bytes);
+DECLARE_bool(stirling_websocket_reconstruct_messages);
+DECLARE_uint32(websocket_reconstruction_limit_bytes);
 
 namespace px {
 namespace stirling {
@@ -32,6 +34,17 @@ namespace protocols {
 namespace websocket {
 
 size_t PayloadLimitBytes(const StateWrapper* state);
+
+// How the compressed messages that one side of a connection sends from now on are inflated.
+enum class Inflation {
+  kNone,
+  // Each message on its own.
+  kPerMessage,
+  // The messages as one stream, in which a message can refer to the ones before it.
+  kStream,
+};
+
+Inflation InflationOf(message_type_t type, const StateWrapper& state);
 
 }  // namespace websocket
 

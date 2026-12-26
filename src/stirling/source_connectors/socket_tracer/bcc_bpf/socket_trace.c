@@ -113,11 +113,6 @@ BPF_TABLE("lru_hash", uint64_t, struct nested_syscall_fd_t, ssl_user_space_call_
 
 BPF_HASH(openssl_source_map, uint32_t, enum ssl_source_t);
 
-// Map from thread to its ongoing close() syscall's input argument.
-// Tracks close() call from entry -> exit.
-// Key is {tgid, pid}.
-BPF_TABLE("lru_hash", uint64_t, struct close_args_t, active_close_args_map, 10240);
-
 // Map from thread to its ongoing sendfile syscall's input argument.
 // Tracks sendfile() call from entry -> exit.
 // Key is {tgid, pid}.
@@ -1306,17 +1301,10 @@ static __inline void process_syscall_sendfile(struct pt_regs* ctx, uint64_t id,
   return;
 }
 
-static __inline void process_syscall_close(struct pt_regs* ctx, uint64_t id,
-                                           const struct close_args_t* close_args) {
+static __inline void process_syscall_close(struct pt_regs* ctx, uint64_t id, int32_t fd) {
   uint32_t tgid = id >> 32;
-  int ret_val = PT_REGS_RC(ctx);
 
-  if (close_args->fd < 0) {
-    return;
-  }
-
-  if (ret_val < 0) {
-    // This close() call failed.
+  if (fd < 0) {
     return;
   }
 
@@ -1324,14 +1312,9 @@ static __inline void process_syscall_close(struct pt_regs* ctx, uint64_t id,
     return;
   }
 
-  uint64_t tgid_fd = gen_tgid_fd(tgid, close_args->fd);
+  uint64_t tgid_fd = gen_tgid_fd(tgid, fd);
   struct conn_info_t* conn_info = conn_info_map.lookup(&tgid_fd);
   if (conn_info == NULL) {
-    return;
-  }
-
-  // The FD is free as soon as close() starts, so another thread may have a new connection on it.
-  if (conn_info->conn_id.tsid != close_args->tsid) {
     return;
   }
 
@@ -1958,32 +1941,13 @@ int syscall__probe_ret_readv(struct pt_regs* ctx) {
 }
 
 // int close(int fd);
+// There is no return probe: the kernel frees the FD before close() returns, even if close() fails.
+// By then another thread may have a new connection on it, which must not be taken for the old one.
 int syscall__probe_entry_close(struct pt_regs* ctx, int fd) {
   uint64_t id = bpf_get_current_pid_tgid();
 
-  // Stash arguments.
-  struct close_args_t close_args = {};
-  close_args.fd = fd;
-  uint64_t tgid_fd = gen_tgid_fd(id >> 32, fd);
-  struct conn_info_t* conn_info = conn_info_map.lookup(&tgid_fd);
-  if (conn_info != NULL) {
-    close_args.tsid = conn_info->conn_id.tsid;
-  }
-  active_close_args_map.update(&id, &close_args);
+  process_syscall_close(ctx, id, fd);
 
-  return 0;
-}
-
-int syscall__probe_ret_close(struct pt_regs* ctx) {
-  uint64_t id = bpf_get_current_pid_tgid();
-
-  // Unstash arguments, and process syscall.
-  const struct close_args_t* close_args = active_close_args_map.lookup(&id);
-  if (close_args != NULL) {
-    process_syscall_close(ctx, id, close_args);
-  }
-
-  active_close_args_map.delete(&id);
   return 0;
 }
 

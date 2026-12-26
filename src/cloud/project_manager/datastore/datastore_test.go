@@ -24,9 +24,9 @@ import (
 	"testing"
 
 	"github.com/gofrs/uuid"
-	_ "github.com/golang-migrate/migrate/source/go_bindata"       //nolint:staticcheck
-	bindata "github.com/golang-migrate/migrate/source/go_bindata" //nolint:staticcheck
-	_ "github.com/jackc/pgx/stdlib"
+	_ "github.com/golang-migrate/migrate/source/go_bindata"
+	bindata "github.com/golang-migrate/migrate/source/go_bindata"
+	_ "github.com/jackc/pgx/v4/stdlib"
 	"github.com/jmoiron/sqlx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

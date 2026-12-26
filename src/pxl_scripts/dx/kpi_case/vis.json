@@ -172,7 +172,7 @@
       }
     },
     {
-      "name": "Proven Checks",
+      "name": "Proven Checks (check rows answered yes; otherwise see Cases.evidence)",
       "position": {
         "x": 0,
         "y": 16,

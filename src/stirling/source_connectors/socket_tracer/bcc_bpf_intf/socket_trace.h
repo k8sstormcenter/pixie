@@ -350,12 +350,6 @@ struct wolfssl_fd_key_t {
   uint64_t ssl_ptr;
 };
 
-struct close_args_t {
-  // The conn_id_t::tsid of the connection to close, or 0 if there is none.
-  uint64_t tsid;
-  int32_t fd;
-};
-
 struct sendfile_args_t {
   int32_t out_fd;
   int32_t in_fd;

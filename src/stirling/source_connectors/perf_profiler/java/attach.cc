@@ -17,10 +17,13 @@
  */
 
 #include <dlfcn.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <utility>
@@ -48,7 +51,8 @@ namespace java {
 
 namespace {
 char const* const kSuffix = "px-java-symbolization-artifacts-$0-$1-$2";
-}
+char const* const kJavaTLSSuffix = "px-java-tls-agent-$0-$1";
+}  // namespace
 
 std::filesystem::path AgentArtifactsPath(const struct upid_t& upid) {
   // This is the full agent artifacts path. Stirling needs to know this to:
@@ -71,6 +75,11 @@ std::filesystem::path StirlingSymbolFilePath(const struct upid_t& upid) {
   return StirlingArtifactsPath(upid) / kBinSymbolFileName;
 }
 
+std::filesystem::path JavaTLSAgentArtifactsPath(const struct upid_t& upid) {
+  const auto p = absl::Substitute(kJavaTLSSuffix, upid.pid, upid.start_time_ticks);
+  return std::filesystem::path("/tmp") / p;
+}
+
 bool AgentAttacher::Finished() {
   // Only the parent process should call this method.
   DCHECK_NE(child_pid_, 0);
@@ -83,30 +92,61 @@ bool AgentAttacher::Finished() {
     const int terminated_pid = ::waitpid(child_pid_, &exit_status, WNOHANG);
 
     if (terminated_pid == child_pid_) {
-      const int rc = WEXITSTATUS(exit_status);
+      // A px_jattach that was ended by a signal, e.g. by a failed CHECK, has not attached.
       finished_ = true;
-      attached_ = rc == 0;
+      attached_ = WIFEXITED(exit_status) && WEXITSTATUS(exit_status) == 0;
     }
   }
   return finished_;
 }
 
-AgentAttacher::AgentAttacher(const struct upid_t& upid, const std::string& agent_libs)
-    : start_time_(std::chrono::steady_clock::now()) {
-  std::string pid_arg = absl::Substitute("$0", upid.pid);
-  std::string start_time_ticks_arg = absl::Substitute("$0", upid.start_time_ticks);
-  std::string agent_libs_arg = agent_libs;
+void AgentAttacher::Kill() {
+  if (!Finished()) {
+    kill(child_pid_, SIGKILL);
+  }
+}
 
-  char* const argv[5] = {FLAGS_stirling_profiler_px_jattach_path.data(), pid_arg.data(),
-                         start_time_ticks_arg.data(), agent_libs_arg.data(), nullptr};
+void AgentAttacher::Launch(std::vector<std::string> args) {
+  std::vector<char*> argv;
+  argv.push_back(FLAGS_stirling_profiler_px_jattach_path.data());
+  for (auto& arg : args) {
+    argv.push_back(arg.data());
+  }
+  argv.push_back(nullptr);
 
   child_pid_ = fork();
+  if (child_pid_ < 0) {
+    LOG(ERROR) << "Could not fork to run px_jattach: " << std::strerror(errno);
+    finished_ = true;
+    return;
+  }
   if (child_pid_ != 0) {
     // Parent process: return immediately.
     return;
   }
-  execv(FLAGS_stirling_profiler_px_jattach_path.data(), argv);
+  execv(FLAGS_stirling_profiler_px_jattach_path.data(), argv.data());
   LOG(FATAL) << "Should never get here.";
+}
+
+AgentAttacher::AgentAttacher(const struct upid_t& upid, const std::string& agent_libs)
+    : start_time_(std::chrono::steady_clock::now()) {
+  std::vector<std::string> args;
+  args.push_back(absl::Substitute("$0", upid.pid));
+  args.push_back(absl::Substitute("$0", upid.start_time_ticks));
+  args.push_back(agent_libs);
+  Launch(std::move(args));
+}
+
+AgentAttacher::AgentAttacher(const struct upid_t& upid, const std::string& agent_jar,
+                             const std::string& native_lib)
+    : start_time_(std::chrono::steady_clock::now()) {
+  std::vector<std::string> args;
+  args.push_back(kJavaTLSAgentMode);
+  args.push_back(absl::Substitute("$0", upid.pid));
+  args.push_back(absl::Substitute("$0", upid.start_time_ticks));
+  args.push_back(agent_jar);
+  args.push_back(native_lib);
+  Launch(std::move(args));
 }
 
 }  // namespace java

@@ -35,6 +35,7 @@
 #include "src/stirling/source_connectors/perf_profiler/java/agent/agent_hash.h"
 #include "src/stirling/source_connectors/perf_profiler/java/agent/raw_symbol_update.h"
 #include "src/stirling/source_connectors/perf_profiler/java/attach.h"
+#include "src/stirling/source_connectors/perf_profiler/java/px_jattach/java_tls_agent.h"
 #include "src/stirling/source_connectors/perf_profiler/java/px_jattach/px_jattach.h"
 #include "src/stirling/utils/proc_path_tools.h"
 
@@ -249,28 +250,46 @@ AgentAttachApp::AgentAttachApp(const struct upid_t& upid,
 }  // namespace stirling
 }  // namespace px
 
+// Usage:
+//   px_jattach <pid> <start time ticks> <agent libs>
+//     Injects the JVMTI symbolization agent, from the first of the comma separated libs that
+//     links in the target.
+//   px_jattach java_tls_agent <pid> <start time ticks> <agent jar> <native library>
+//     Loads the Java TLS agent.
 int main(int argc, char** argv) {
   px::EnvironmentGuard env_guard(&argc, argv);
 
-  constexpr int kNumExpectedArgs = 4;
-  if (argc != kNumExpectedArgs) {
+  const bool java_tls_agent =
+      argc > 1 && std::string_view(argv[1]) == px::stirling::java::kJavaTLSAgentMode;
+  const int num_expected_args = java_tls_agent ? 6 : 4;
+  if (argc != num_expected_args) {
     char const* const msg = "Wrong number of arguments. Expected $0, found $1.";
-    LOG(FATAL) << absl::Substitute(msg, kNumExpectedArgs, argc);
+    LOG(FATAL) << absl::Substitute(msg, num_expected_args, argc);
   }
+  char** args = argv + (java_tls_agent ? 2 : 1);
 
   uint32_t pid;
   uint64_t start_time_ticks;
 
-  if (!absl::SimpleAtoi(argv[1], &pid)) {
-    LOG(FATAL) << absl::Substitute(R"(Failed to parse "$0" to pid.))", argv[1]);
+  if (!absl::SimpleAtoi(args[0], &pid)) {
+    LOG(FATAL) << absl::Substitute(R"(Failed to parse "$0" to pid.)", args[0]);
   }
-  if (!absl::SimpleAtoi(argv[2], &start_time_ticks)) {
-    LOG(FATAL) << absl::Substitute(R"(Failed to parse "$0" to start_time_ticks.)", argv[2]);
+  if (!absl::SimpleAtoi(args[1], &start_time_ticks)) {
+    LOG(FATAL) << absl::Substitute(R"(Failed to parse "$0" to start_time_ticks.)", args[1]);
   }
 
   const struct upid_t target_upid = {{pid}, start_time_ticks};
 
-  const std::vector<std::string_view> libs = absl::StrSplit(argv[3], ",");
+  if (java_tls_agent) {
+    const px::Status s = px::stirling::java::LoadJavaTLSAgent(target_upid, args[2], args[3]);
+    if (!s.ok()) {
+      LOG(ERROR) << s.msg();
+      return 1;
+    }
+    return 0;
+  }
+
+  const std::vector<std::string_view> libs = absl::StrSplit(args[2], ",");
   std::vector<std::filesystem::path> lib_paths;
   for (const auto lib : libs) {
     lib_paths.push_back(lib);

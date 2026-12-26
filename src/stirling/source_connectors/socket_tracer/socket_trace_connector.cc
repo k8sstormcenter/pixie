@@ -616,6 +616,7 @@ Status SocketTraceConnector::InitBPF() {
         absl::StrCat("-DENABLE_AMQP_TRACING=", protocol_transfer_specs_[kProtocolAMQP].enabled),
         absl::StrCat("-DENABLE_MONGO_TRACING=", protocol_transfer_specs_[kProtocolMongo].enabled),
         absl::StrCat("-DENABLE_TLS_TRACING=", protocol_transfer_specs_[kProtocolTLS].enabled),
+        absl::StrCat("-DENABLE_JAVA_TLS_TRACING=", FLAGS_stirling_enable_java_tls_tracing),
         absl::StrCat("-DBPF_LOOP_LIMIT=", tier.loop_limit),
         absl::StrCat("-DBPF_CHUNK_LIMIT=", tier.chunk_limit),
     };

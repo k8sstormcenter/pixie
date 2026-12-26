@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -38,6 +39,7 @@
 #include "src/stirling/obj_tools/elf_reader.h"
 #include "src/stirling/obj_tools/raw_fptr_manager.h"
 
+#include "src/stirling/source_connectors/perf_profiler/java/attach.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/grpc_c.h"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp"
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/symaddrs.h"
@@ -53,6 +55,9 @@ DECLARE_bool(stirling_rescan_for_dlopen);
 DECLARE_bool(stirling_enable_grpc_c_tracing);
 DECLARE_double(stirling_rescan_exp_backoff_factor);
 DECLARE_bool(stirling_trace_static_tls_binaries);
+DECLARE_bool(stirling_enable_java_tls_tracing);
+DECLARE_string(stirling_java_tls_agent_jar);
+DECLARE_string(stirling_java_tls_native_lib);
 
 namespace px {
 namespace stirling {
@@ -674,6 +679,42 @@ class UProbeManager {
       },
   });
 
+  // Probes on the native library of the Java TLS agent.
+  inline static const auto kJavaTLSUProbes = MakeArray<bpf_tools::UProbeSpec>({
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "coroot_java_tls_write_exit",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_coroot_java_tls_write_exit",
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "coroot_java_tls_read_exit",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_coroot_java_tls_read_exit",
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "coroot_java_tls_engine_write",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_coroot_java_tls_engine_write",
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "coroot_java_tls_engine_read",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_coroot_java_tls_engine_read",
+      },
+  });
+
+  // A JVM that does not have the Java TLS agent yet.
+  struct JavaTLSTarget {
+    int num_attempts = 0;
+    std::chrono::steady_clock::time_point next_attempt;
+    // Loads the agent into the JVM, in a process of its own. Null between two attempts.
+    std::unique_ptr<java::AgentAttacher> attacher;
+  };
+
   /**
    * Deploys all available uprobe types (HTTP2, OpenSSL, etc.) on new processes.
    * @param pids The list of pids to analyze and instrument with uprobes, if appropriate.
@@ -693,6 +734,24 @@ class UProbeManager {
    * @return Number of uprobes deployed.
    */
   int DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids);
+
+  /**
+   * Loads the Java TLS agent into new JVMs, and attaches uprobes to its native library in the JVMs
+   * that have loaded it since the last call. Does not wait for a JVM.
+   * @return Number of uprobes deployed.
+   */
+  int DeployJavaTLSUProbes();
+
+  /**
+   * Attaches the uprobes for Java TLS tracing to the native library of the agent in one JVM. Every
+   * JVM has its own copy of the library.
+   */
+  StatusOr<int> AttachJavaTLSUProbes(const md::UPID& upid);
+
+  /**
+   * Detaches the uprobes for Java TLS tracing of a process that has exited or runs another program.
+   */
+  void DetachJavaTLSUProbes(const md::UPID& upid);
 
   /**
    * Sets up the BPF maps used for GOID tracking. Required for general Go tracing.
@@ -898,6 +957,11 @@ class UProbeManager {
   std::unique_ptr<MapT<uint64_t>> grpc_c_versions_map_;
   std::unique_ptr<WrappedBCCMap<struct wolfssl_fd_key_t, int32_t, /* user space managed */ false>>
       wolfssl_fd_map_;
+  // The JVMs that have the Java TLS agent, or are about to.
+  std::unique_ptr<MapT<uint8_t>> java_tls_tgids_map_;
+
+  absl::flat_hash_map<md::UPID, JavaTLSTarget> java_tls_targets_;
+  absl::flat_hash_map<md::UPID, std::vector<bpf_tools::UProbeSpec>> java_tls_uprobes_;
 
   const system::Config& syscfg_ = system::Config::GetInstance();
   StirlingMonitor& monitor_ = *StirlingMonitor::GetInstance();

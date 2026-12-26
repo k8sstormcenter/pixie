@@ -21,12 +21,12 @@ public class SslTransformer implements ClassFileTransformer {
             "([Ljava/nio/ByteBuffer;IILjava/nio/ByteBuffer;)Ljavax/net/ssl/SSLEngineResult;";
     private static final String ENGINE_UNWRAP_DESC =
             "(Ljava/nio/ByteBuffer;[Ljava/nio/ByteBuffer;II)Ljavax/net/ssl/SSLEngineResult;";
-    private static final String ENGINE_MARK_DESC = "([Ljava/nio/ByteBuffer;II)J";
+    private static final String ENGINE_MARK_DESC = "([Ljava/nio/ByteBuffer;II)[I";
     private static final String ENGINE_TAG_DESC = "(Ljava/nio/ByteBuffer;)J";
     private static final String ENGINE_WRAP_HOOK_DESC =
-            "(Ljava/lang/Object;Ljavax/net/ssl/SSLEngineResult;[Ljava/nio/ByteBuffer;J)V";
+            "(Ljava/lang/Object;Ljavax/net/ssl/SSLEngineResult;[Ljava/nio/ByteBuffer;[I)V";
     private static final String ENGINE_UNWRAP_HOOK_DESC =
-            "(Ljava/lang/Object;Ljavax/net/ssl/SSLEngineResult;[Ljava/nio/ByteBuffer;JJ)V";
+            "(Ljava/lang/Object;Ljavax/net/ssl/SSLEngineResult;[Ljava/nio/ByteBuffer;[IJ)V";
     private static final String HOOKS = "io/coroot/agent/EngineHooks";
 
     private static final String SOCKET_DESC = "Lsun/security/ssl/SSLSocketImpl;";
@@ -222,13 +222,13 @@ public class SslTransformer implements ClassFileTransformer {
             Integer locals = maxLocals.get(name + desc);
             if ((!wrap && !isEngineUnwrap(name, desc)) || locals == null) return mv;
             final int bufs = wrap ? 1 : 2;
-            final int markVar = locals, tagVar = locals + 2, resultVar = locals + 4;
+            final int markVar = locals, tagVar = locals + 1, resultVar = locals + 3;
             return new MethodVisitor(Opcodes.ASM9, mv) {
                 @Override
                 public void visitCode() {
                     super.visitCode();
-                    mv.visitLdcInsn(-1L);
-                    mv.visitVarInsn(Opcodes.LSTORE, markVar);
+                    mv.visitInsn(Opcodes.ACONST_NULL);
+                    mv.visitVarInsn(Opcodes.ASTORE, markVar);
                     mv.visitInsn(Opcodes.LCONST_0);
                     mv.visitVarInsn(Opcodes.LSTORE, tagVar);
                     Label tryStart = new Label(), tryEnd = new Label(), handler = new Label(), done = new Label();
@@ -238,7 +238,7 @@ public class SslTransformer implements ClassFileTransformer {
                     mv.visitVarInsn(Opcodes.ILOAD, bufs + 1);
                     mv.visitVarInsn(Opcodes.ILOAD, bufs + 2);
                     mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "mark", ENGINE_MARK_DESC, false);
-                    mv.visitVarInsn(Opcodes.LSTORE, markVar);
+                    mv.visitVarInsn(Opcodes.ASTORE, markVar);
                     if (!wrap) {
                         mv.visitVarInsn(Opcodes.ALOAD, 1);
                         mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "recordTag", ENGINE_TAG_DESC, false);
@@ -262,11 +262,11 @@ public class SslTransformer implements ClassFileTransformer {
                         mv.visitVarInsn(Opcodes.ALOAD, resultVar);
                         if (wrap) {
                             mv.visitVarInsn(Opcodes.ALOAD, bufs);
-                            mv.visitVarInsn(Opcodes.LLOAD, markVar);
+                            mv.visitVarInsn(Opcodes.ALOAD, markVar);
                             mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onWrap", ENGINE_WRAP_HOOK_DESC, false);
                         } else {
                             mv.visitVarInsn(Opcodes.ALOAD, bufs);
-                            mv.visitVarInsn(Opcodes.LLOAD, markVar);
+                            mv.visitVarInsn(Opcodes.ALOAD, markVar);
                             mv.visitVarInsn(Opcodes.LLOAD, tagVar);
                             mv.visitMethodInsn(Opcodes.INVOKESTATIC, HOOKS, "onUnwrap", ENGINE_UNWRAP_HOOK_DESC, false);
                         }

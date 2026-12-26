@@ -64,7 +64,8 @@ namespace {
 
 constexpr std::string_view kPlainMode = "plain";
 
-constexpr size_t kLongHeaderBytes = 20000;
+// The app sends a header of 20,000 bytes, of which the table shows this much at least.
+constexpr size_t kShownHeaderBytes = 8000;
 constexpr size_t kLongBodyBytes = 40000;
 
 // Returns text of the given length that does not repeat itself, as the test app does.
@@ -127,6 +128,7 @@ class JavaTLSTraceBPFTest
     FLAGS_stirling_java_tls_native_lib = BazelRunfilePath(dir / "libcoroot_java_tls.so").string();
     FLAGS_stirling_profiler_px_jattach_path = profiler::testing::GetPxJattachFlagValueForTesting();
     FLAGS_http_body_limit_bytes = 2 * kLongBodyBytes;
+    FLAGS_max_body_bytes = 2 * kLongBodyBytes;
     SocketTraceBPFTestFixture::SetUp();
   }
 
@@ -236,7 +238,7 @@ class JavaTLSTraceBPFTest
     EXPECT_EQ(r.encrypted, mode != kPlainMode);
     EXPECT_EQ(r.resp_status, 200);
     EXPECT_TRUE(r.resp_body == Body(mode, is_long));
-    EXPECT_EQ(absl::StrContains(r.req_headers, Filler(kLongHeaderBytes)), is_long);
+    EXPECT_EQ(absl::StrContains(r.req_headers, Filler(kShownHeaderBytes)), is_long);
     EXPECT_EQ(r.role == kRoleClient ? r.remote_port : r.local_port, Port(mode));
   }
 

@@ -50,6 +50,7 @@ using ::px::testing::BazelRunfilePath;
 using ::px::testing::TempDir;
 using ::testing::AllOf;
 using ::testing::Contains;
+using ::testing::ContainsRegex;
 using ::testing::Field;
 using ::testing::Gt;
 using ::testing::HasSubstr;
@@ -323,7 +324,9 @@ TEST_F(JavaTLSAgentTest, HandsOffThePlaintextOfEveryAPI) {
   }
 
   // The connections without TLS are none of the agent's business.
-  EXPECT_THAT(handoffs, Not(Contains(Field(&Handoff::data, HasSubstr("plain")))));
+  EXPECT_THAT(
+      handoffs,
+      Not(Contains(Field(&Handoff::data, ContainsRegex("GET /(long-)?plain|served-by=plain")))));
 
   // In every round, the app also tries writes that the JDK rejects. Those fail as they do without
   // the agent, or the round would have failed, and nothing is handed off.

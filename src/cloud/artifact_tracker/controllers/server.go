@@ -128,7 +128,7 @@ func (s *Server) GetArtifactList(ctx context.Context, in *apb.GetArtifactListReq
 		return s.getArtifactListSpecifiedOperator()
 	}
 
-	filters := []manifest.Filter{manifest.ArtifactTypeFilter(at)}
+	filters := []manifest.ArtifactFilter{manifest.ArtifactTypeFilter(at)}
 	if !viper.GetBool("include_prereleases") {
 		filters = append(filters, manifest.RemovePrereleasesFilter())
 	}

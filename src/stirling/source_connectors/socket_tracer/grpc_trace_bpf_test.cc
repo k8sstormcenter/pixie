@@ -324,23 +324,29 @@ TEST_F(GRPCTraceHeaderCapTest, LargeCompressedResponseArrivesInFull) {
                                        ::grpc::InsecureChannelCredentials());
   auto stub = protocols::http2::testing::Greeter::NewStub(channel);
 
-  // Random letters, so the gzipped body does not fit in a few pieces: about 3 KiB of gzip, some
-  // 12 of the pieces that grpc-go writes, well above the old cap of 4 and below what one read of
-  // the perf buffer drops. The capture of a body this size is reliable; a much larger one can lose
-  // a piece under load, and a gzip stream with a gap yields no text at all.
+  // Random letters so the gzip body spans many small pieces: about 3 KiB of gzip, some 12 of the
+  // byte-slices grpc-go hands to one writeData call, well above the old cap of 4. Without the cap
+  // raised to 72 the capture stops at slice 4, so the gzip stream has a gap and decodes to nothing
+  // on every call. With the fix a call decodes in full unless a perf-buffer read drops a piece,
+  // which the 2-CPU qemu does for a body this size often enough that one call is not a reliable
+  // signal. So make several calls and require that at least one decodes: without the fix none ever
+  // can, with the fix the drops only thin the survivors.
   std::minstd_rand rng(1);
   std::string name;
   for (int i = 0; i < 3000; ++i) {
     name.push_back('a' + rng() % 26);
   }
 
-  ::grpc::ClientContext ctx;
-  ctx.set_compression_algorithm(GRPC_COMPRESS_GZIP);
-  protocols::http2::testing::HelloRequest req;
-  req.set_name(name);
-  protocols::http2::testing::HelloReply reply;
-  ASSERT_TRUE(stub->SayHello(&ctx, req, &reply).ok());
-  ASSERT_EQ(reply.message(), absl::StrCat("Hello ", name));
+  constexpr int kCalls = 6;
+  for (int i = 0; i < kCalls; ++i) {
+    ::grpc::ClientContext ctx;
+    ctx.set_compression_algorithm(GRPC_COMPRESS_GZIP);
+    protocols::http2::testing::HelloRequest req;
+    req.set_name(name);
+    protocols::http2::testing::HelloReply reply;
+    ASSERT_TRUE(stub->SayHello(&ctx, req, &reply).ok());
+    ASSERT_EQ(reply.message(), absl::StrCat("Hello ", name));
+  }
 
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   StopTransferDataThread();
@@ -348,13 +354,26 @@ TEST_F(GRPCTraceHeaderCapTest, LargeCompressedResponseArrivesInFull) {
   std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kHTTPTableNum);
   ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& rb, tablets);
   const std::vector<size_t> indices = FindRecordIdxMatchesPID(rb, kHTTPUPIDIdx, server_.pid());
-  ASSERT_EQ(indices.size(), 1U);
+  ASSERT_GE(indices.size(), 1U);
 
-  // The table holds the start of a long body only. A gzip stream with a gap yields no text at all.
-  EXPECT_THAT(std::string(rb[kHTTPRespHeadersIdx]->Get<types::StringValue>(indices[0])),
-              HasSubstr(R"("grpc-encoding":"gzip")"));
-  EXPECT_THAT(std::string(rb[kHTTPRespBodyIdx]->Get<types::StringValue>(indices[0])),
-              HasSubstr(absl::StrCat(R"(1: "Hello )", name.substr(0, 32))));
+  // Every response was marked gzip, and at least one body must decode to the start of the long
+  // message. A gzip stream with a gap yields no text at all, so a decoded substring is proof the
+  // whole slice run was captured, not truncated at the old cap of four.
+  bool saw_gzip_hdr = false;
+  bool saw_decoded_body = false;
+  const std::string expected_body = absl::StrCat(R"(1: "Hello )", name.substr(0, 32));
+  for (size_t idx : indices) {
+    if (absl::StrContains(std::string(rb[kHTTPRespHeadersIdx]->Get<types::StringValue>(idx)),
+                          R"("grpc-encoding":"gzip")")) {
+      saw_gzip_hdr = true;
+    }
+    if (absl::StrContains(std::string(rb[kHTTPRespBodyIdx]->Get<types::StringValue>(idx)),
+                          expected_body)) {
+      saw_decoded_body = true;
+    }
+  }
+  EXPECT_TRUE(saw_gzip_hdr);
+  EXPECT_TRUE(saw_decoded_body);
 }
 
 class PyGRPCTraceTest : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {

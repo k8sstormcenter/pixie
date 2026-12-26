@@ -243,30 +243,45 @@ func (u *Updater) sendNATSMessage(topic string, msg *types.Any, vizierID uuid.UU
 	}
 }
 
+func parseVizierSemVer(raw string) (semver.Version, bool) {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "v")
+	noMeta, _, _ := strings.Cut(trimmed, "+")
+	if noMeta == "" {
+		return semver.Version{}, false
+	}
+	v, err := semver.Parse(noMeta)
+	if err != nil {
+		return semver.Version{}, false
+	}
+	return v, true
+}
+
 // VersionUpToDate checks if the given version string is up to date with the current vizier version.
+// It is strictly monotonic: it never returns false for a version greater than or equal to latestVersion,
+// and never panics on invalid or empty target versions.
 func (u *Updater) VersionUpToDate(version string) bool {
-	latestVersion := semver.MustParse(u.latestVersion)
-	if len(version) == 0 {
+	latestVersion, ok := parseVizierSemVer(u.latestVersion)
+	if !ok || latestVersion.LE(semver.Version{}) {
+		log.WithField("latestVersion", u.latestVersion).Error("Invalid latest Vizier version string; skipping auto-update")
+		return true
+	}
+	if len(strings.TrimSpace(version)) == 0 {
 		// TODO(vihang): Investigate and consider marking these as needing an update.
 		return true // This happens for some viziers, let's call them uptodate for now.
 	}
 	// We have a set of viziers where the meta in the version isn't tolerated by
 	// the semver lib. To successfully parse those versions, just drop the meta before
 	// parsing.
-	versionNoMeta, _, _ := strings.Cut(version, "+")
-	vzVersion, err := semver.Parse(versionNoMeta)
-	if err != nil {
-		log.WithError(err).Error("Invalid version string reported")
+	vzVersion, ok := parseVizierSemVer(version)
+	if !ok {
+		log.WithField("version", version).Error("Invalid version string reported")
 		return true
 	}
-	devVersionRange, _ := semver.ParseRange("<=0.0.0")
-	if devVersionRange(vzVersion) {
+	if vzVersion.LE(semver.Version{}) {
 		return true // We should not update dev versions.
 	}
-	if vzVersion.Compare(latestVersion) < 0 {
-		return false
-	}
-	return true
+	return vzVersion.Compare(latestVersion) >= 0
 }
 
 // AddToUpdateQueue queues the given Vizier for an update to the latest version.

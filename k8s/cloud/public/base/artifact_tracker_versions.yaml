@@ -11,8 +11,8 @@ spec:
         - name: artifact-tracker-server # yamllint disable rule:indentation
           env:
             - name: PL_VIZIER_VERSION
-              value: "0.14.15"
+              value: "0.14.23"
             - name: PL_CLI_VERSION
               value: "0.8.8"
             - name: PL_OPERATOR_VERSION
-              value: "0.1.7"
+              value: "0.2.3"

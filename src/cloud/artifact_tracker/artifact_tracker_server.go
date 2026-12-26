@@ -53,6 +53,7 @@ func init() {
 	pflag.String("artifact_manifest_sha_url", "", "The url to the sha of the artifact manifest, "+
 		"if not set the server will use the manifest url with '.sha256' appended.")
 	pflag.Duration("manifest_poll_period", 1*time.Minute, "Specify how often to poll for manifest changes")
+	pflag.Bool("include_prereleases", false, "If true, include prerelease versions when listing artifacts from the manifest.")
 }
 
 func loadServiceAccountConfig() *jwt.Config {

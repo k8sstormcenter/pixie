@@ -128,7 +128,11 @@ func (s *Server) GetArtifactList(ctx context.Context, in *apb.GetArtifactListReq
 		return s.getArtifactListSpecifiedOperator()
 	}
 
-	artifacts, err := s.m.ListArtifacts(name, limit, manifest.RemovePrereleasesFilter(), manifest.ArtifactTypeFilter(at))
+	filters := []manifest.Filter{manifest.ArtifactTypeFilter(at)}
+	if !viper.GetBool("include_prereleases") {
+		filters = append(filters, manifest.RemovePrereleasesFilter())
+	}
+	artifacts, err := s.m.ListArtifacts(name, limit, filters...)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}

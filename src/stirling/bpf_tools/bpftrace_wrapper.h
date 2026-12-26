@@ -127,6 +127,30 @@ class BPFTraceWrapper {
 
   static std::mutex& bpftrace_mutex();
 
+  /**
+   * Adjusts a bpftrace `nsecs` timestamp from CLOCK_BOOTTIME to CLOCK_MONOTONIC when
+   * bpftrace compiles `nsecs` using bpf_ktime_get_boot_ns().
+   */
+  static uint64_t AdjustBPFTraceTimeToMono(uint64_t bpftrace_nsecs, bool uses_boot_clock,
+                                           int64_t boot_minus_mono_ns);
+
+  /**
+   * Samples CLOCK_BOOTTIME - CLOCK_MONOTONIC in nanoseconds using back-to-back reads.
+   */
+  static int64_t SampleBootMinusMonoNs();
+
+  /**
+   * Returns true if the compiled bpftrace program uses bpf_ktime_get_boot_ns() for `nsecs`.
+   */
+  bool UsesBootTimeClock() const;
+
+  /**
+   * Converts a bpftrace `nsecs` value to CLOCK_MONOTONIC nanoseconds.
+   */
+  uint64_t ConvertBPFTraceTimeToMono(uint64_t bpftrace_nsecs) const {
+    return AdjustBPFTraceTimeToMono(bpftrace_nsecs, UsesBootTimeClock(), boot_minus_mono_ns_);
+  }
+
  private:
   Status Compile(std::string_view script, const std::vector<std::string>& params);
 
@@ -146,6 +170,7 @@ class BPFTraceWrapper {
   // The compiled BPF bytecode.
   bpftrace::BpfBytecode bytecode_;
 
+  int64_t boot_minus_mono_ns_ = 0;
   bool compiled_ = false;
   bool printf_to_table_ = false;
 };

@@ -19,7 +19,7 @@
 #pragma once
 
 struct buf {
-#define BUF_SIZE 4096
+#define BUF_SIZE 16384
   union {
     uint64_t u64words[BUF_SIZE / sizeof(uint64_t)];
     uint32_t u32words[BUF_SIZE / sizeof(uint32_t)];

@@ -70,6 +70,14 @@ pl_cc_test(
     ],
 )
 
+pl_cc_test(
+    name = "task_struct_btf_test",
+    srcs = ["task_struct_btf_test.cc"],
+    deps = [
+        ":cc_library",
+    ],
+)
+
 pl_cc_bpf_test(
     name = "bcc_wrapper_bpf_test",
     srcs = ["bcc_wrapper_bpf_test.cc"],
@@ -119,6 +127,19 @@ pl_cc_bpf_test(
         "manual",
         "requires_bpf",
         "cpu:16",
+    ],
+    deps = [
+        ":cc_library",
+        "//src/stirling/testing:cc_library",
+    ],
+)
+
+pl_cc_bpf_test(
+    name = "task_struct_btf_and_pidns_bpf_test",
+    srcs = ["task_struct_btf_and_pidns_bpf_test.cc"],
+    tags = [
+        "cpu:16",
+        "requires_bpf",
     ],
     deps = [
         ":cc_library",

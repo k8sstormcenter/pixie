@@ -20,7 +20,9 @@ package server_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"testing"
 
@@ -134,8 +136,8 @@ func makeTestClientStreamRequest(ctx context.Context, t *testing.T, lis *bufconn
 	}
 
 	err = stream.Send(&ping.PingRequest{Req: "hello"})
-	if err != nil {
-		t.Fatalf("Could not send on stream")
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("Could not send on stream: %v", err)
 	}
 
 	return stream.CloseAndRecv()

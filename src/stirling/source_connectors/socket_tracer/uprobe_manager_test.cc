@@ -29,6 +29,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -39,6 +40,7 @@
 #include <gtest/gtest.h>
 #include <elfio/elfio.hpp>
 
+#include "src/common/base/file.h"
 #include "src/common/fs/fs_wrapper.h"
 #include "src/common/system/proc_pid_path.h"
 #include "src/common/testing/temp_dir.h"
@@ -48,6 +50,8 @@
 OBJ_STRVIEW(socket_trace_bcc_script, socket_trace);
 
 DECLARE_string(offsetgen_filepath);
+DECLARE_string(stirling_profiler_px_jattach_path);
+DECLARE_string(stirling_uprobe_opt_out);
 
 namespace px {
 namespace stirling {
@@ -345,6 +349,9 @@ class UProbeManagerTest : public ::testing::Test {
         std::make_unique<InMemoryBCCMap<uint32_t, struct go_http2_symaddrs_t>>(&go_http2_symaddrs_);
     uprobe_mgr_->grpc_c_versions_map_ =
         std::make_unique<InMemoryBCCMap<uint32_t, uint64_t>>(&grpc_c_versions_);
+    uprobe_mgr_->java_tls_tgids_map_ =
+        std::make_unique<InMemoryBCCMap<uint32_t, uint8_t, /* user space managed */ false>>(
+            &java_tls_tgids_);
   }
 
   md::UPID CreateFakeProcess(uint32_t pid, int64_t start_time_ticks,
@@ -394,6 +401,9 @@ class UProbeManagerTest : public ::testing::Test {
     for (const auto& tmpl : UProbeManager::kGoTLSUProbeTmpls) {
       fns.emplace_back(tmpl.probe_fn);
     }
+    for (const auto& spec : UProbeManager::kJavaTLSUProbes) {
+      fns.push_back(spec.probe_fn);
+    }
     for (const auto& tmpl : UProbeManager::kNodeOpenSSLUProbeTmplsV12_3_1) {
       fns.emplace_back(tmpl.probe_fn);
     }
@@ -409,6 +419,12 @@ class UProbeManagerTest : public ::testing::Test {
   size_t GoTLSProbedSize() const { return uprobe_mgr_->go_tls_probed_binaries_.size(); }
   size_t GoHTTP2ProbedSize() const { return uprobe_mgr_->go_http2_probed_binaries_.size(); }
   size_t BinaryUProbesSize() const { return uprobe_mgr_->binary_uprobes_.size(); }
+  size_t JavaTLSTargetsSize() const { return uprobe_mgr_->java_tls_targets_.size(); }
+  void SetJavaTLSAttempts(int num_attempts) {
+    for (auto& [upid, target] : uprobe_mgr_->java_tls_targets_) {
+      target.num_attempts = num_attempts;
+    }
+  }
   size_t UPIDMntNsSize() const { return uprobe_mgr_->upid_mnt_ns_.size(); }
   size_t MntNsLiveUPIDsSize() const { return uprobe_mgr_->mnt_ns_live_upids_.size(); }
   void SetFakeMntNs(uint32_t pid, std::string_view ns_name) {
@@ -443,6 +459,7 @@ class UProbeManagerTest : public ::testing::Test {
   absl::flat_hash_map<uint32_t, struct go_tls_symaddrs_t> go_tls_symaddrs_;
   absl::flat_hash_map<uint32_t, struct go_http2_symaddrs_t> go_http2_symaddrs_;
   absl::flat_hash_map<uint32_t, uint64_t> grpc_c_versions_;
+  absl::flat_hash_map<uint32_t, uint8_t> java_tls_tgids_;
 };
 
 TEST_F(UProbeManagerTest, DynamicOpenSSLWithUndefinedSSLWriteAcrossForkedPIDs) {
@@ -1015,6 +1032,228 @@ TEST_F(UProbeManagerTest, HostMountNamespaceUProbesRemainAttachedAcrossHostPIDEx
   EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
   ASSERT_TRUE(openssl_sources_.contains(8002));
   EXPECT_EQ(openssl_sources_.at(8002), kStaticallyLinkedSource);
+}
+
+// Runs a script in place of px_jattach, which loads the Java TLS agent into a JVM.
+class JavaTLSUProbesTest : public UProbeManagerTest {
+ protected:
+  void SetUp() override {
+    UProbeManagerTest::SetUp();
+    FLAGS_stirling_trace_static_tls_binaries = false;
+    FLAGS_stirling_enable_java_tls_tracing = true;
+    InitManager(/*disable_go_tls_tracing*/ true, /*enable_http2_tracing*/ false);
+    ASSERT_OK(fs::CreateDirectories(rootfs_dir_ / "usr" / "bin"));
+    for (const char* name : {"java", "other"}) {
+      WriteMinimalELF64(rootfs_dir_ / "usr" / "bin" / name, ELFIO::SHT_DYNSYM, "main",
+                        /*sym_addr*/ 0x401000, /*sym_size*/ 32, /*defined_in_text*/ true);
+    }
+  }
+
+  void TearDown() override {
+    FLAGS_stirling_uprobe_opt_out = orig_opt_out_;
+    FLAGS_stirling_profiler_px_jattach_path = orig_px_jattach_path_;
+    UProbeManagerTest::TearDown();
+  }
+
+  // The script gets the arguments of px_jattach. Every run adds a line to calls_.
+  void SetPxJattach(std::string_view script) {
+    const std::filesystem::path path = tmp_dir_.path() / "px_jattach";
+    ASSERT_OK(WriteFileFromString(
+        path, absl::StrCat("#!/bin/bash\necho \"$@\" >> ", calls_.string(), "\n", script, "\n")));
+    std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+    FLAGS_stirling_profiler_px_jattach_path = path.string();
+  }
+
+  // A script that runs until Release() is called.
+  void SetBlockingPxJattach() {
+    SetPxJattach(absl::Substitute("until [ -e $0 ]; do sleep 0.01; done", released_.string()));
+  }
+  void Release() { std::ofstream(released_) << "released"; }
+
+  std::vector<std::string> Calls() const {
+    if (!fs::Exists(calls_)) {
+      return {};
+    }
+    const std::string calls = ReadFileToString(calls_).ConsumeValueOrDie();
+    return absl::StrSplit(calls, '\n', absl::SkipEmpty());
+  }
+
+  // Deploys uprobes over and over, as Stirling does, until done() holds.
+  bool DeployUntil(const absl::flat_hash_set<md::UPID>& upids, const std::function<bool()>& done) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (std::chrono::steady_clock::now() < deadline) {
+      DeployUProbes(upids);
+      if (done()) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+  }
+
+  void DeployFor(const absl::flat_hash_set<md::UPID>& upids, std::chrono::milliseconds duration) {
+    const auto end = std::chrono::steady_clock::now() + duration;
+    DeployUntil(upids, [&] { return std::chrono::steady_clock::now() >= end; });
+  }
+
+  static constexpr size_t kNumProbes = 4;
+
+  const std::string orig_opt_out_ = FLAGS_stirling_uprobe_opt_out;
+  const std::string orig_px_jattach_path_ = FLAGS_stirling_profiler_px_jattach_path;
+  const std::filesystem::path calls_ = tmp_dir_.path() / "calls";
+  const std::filesystem::path released_ = tmp_dir_.path() / "released";
+};
+
+TEST_F(JavaTLSUProbesTest, ProbesTheLibraryInsideOfTheJVM) {
+  SetBlockingPxJattach();
+  const md::UPID upid = CreateFakeProcess(3001, 100, "/usr/bin/java");
+  DeployUProbes({upid});
+
+  // The kernel has to know the JVM before the agent is there, but there is nothing to probe yet.
+  EXPECT_TRUE(java_tls_tgids_.contains(3001));
+  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
+
+  Release();
+  ASSERT_TRUE(DeployUntil({upid}, [&] { return !bcc_.attached_probes().empty(); }));
+  const struct upid_t jvm = {{3001}, 100};
+  const std::string lib =
+      absl::StrCat((proc_dir_ / "3001/root").string(),
+                   java::JavaTLSAgentArtifactsPath(jvm).string(), "/libcoroot_java_tls.so");
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(kNumProbes));
+  EXPECT_THAT(bcc_.attached_probes(),
+              Each(Field(&bpf_tools::UProbeSpec::binary_path, Eq(std::filesystem::path(lib)))));
+  EXPECT_EQ(JavaTLSTargetsSize(), 0U);
+
+  // The agent is loaded once.
+  DeployFor({upid}, std::chrono::milliseconds(200));
+  ASSERT_THAT(Calls(), SizeIs(1));
+  EXPECT_TRUE(absl::StrContains(Calls()[0], "3001 100 /px/coroot-java-tls-agent.jar"));
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(kNumProbes));
+
+  // Nothing is left of a JVM that has exited.
+  DeployUProbes({});
+  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
+  EXPECT_THAT(java_tls_tgids_, IsEmpty());
+}
+
+TEST_F(JavaTLSUProbesTest, TriesAgainWhenTheJVMIsNotReady) {
+  SetPxJattach(absl::Substitute("[ $$(wc -l < $0) -ge 2 ]", calls_.string()));
+  const md::UPID upid = CreateFakeProcess(3002, 100, "/usr/bin/java");
+
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(DeployUntil({upid}, [&] { return !bcc_.attached_probes().empty(); }));
+  EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
+  EXPECT_THAT(Calls(), SizeIs(2));
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(kNumProbes));
+}
+
+TEST_F(JavaTLSUProbesTest, GivesUpOnAJVMThatDoesNotLoadTheAgent) {
+  SetPxJattach("exit 1");
+  const md::UPID upid = CreateFakeProcess(3003, 100, "/usr/bin/java");
+  DeployUProbes({upid});
+  ASSERT_EQ(JavaTLSTargetsSize(), 1U);
+  SetJavaTLSAttempts(7);
+
+  ASSERT_TRUE(DeployUntil({upid}, [&] { return JavaTLSTargetsSize() == 0; }));
+  EXPECT_THAT(java_tls_tgids_, IsEmpty());
+  EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords(), SizeIs(1));
+
+  DeployFor({upid}, std::chrono::milliseconds(200));
+  EXPECT_THAT(Calls(), SizeIs(1));
+  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
+}
+
+TEST_F(JavaTLSUProbesTest, LoadsTheAgentIntoTwoJVMsAtATime) {
+  SetBlockingPxJattach();
+  absl::flat_hash_set<md::UPID> upids;
+  for (uint32_t pid = 3010; pid < 3015; ++pid) {
+    upids.insert(CreateFakeProcess(pid, 100, "/usr/bin/java"));
+  }
+  ASSERT_TRUE(DeployUntil(upids, [&] { return Calls().size() == 2; }));
+  DeployFor(upids, std::chrono::milliseconds(200));
+  EXPECT_THAT(Calls(), SizeIs(2));
+
+  Release();
+  ASSERT_TRUE(DeployUntil(upids, [&] { return JavaTLSTargetsSize() == 0; }));
+  EXPECT_THAT(Calls(), SizeIs(5));
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(5 * kNumProbes));
+}
+
+TEST_F(JavaTLSUProbesTest, ForgetsAJVMThatExitsWhileItLoadsTheAgent) {
+  SetBlockingPxJattach();
+  const md::UPID upid = CreateFakeProcess(3020, 100, "/usr/bin/java");
+  DeployUProbes({upid});
+  EXPECT_EQ(JavaTLSTargetsSize(), 1U);
+
+  Release();
+  ASSERT_TRUE(DeployUntil({}, [&] { return JavaTLSTargetsSize() == 0; }));
+  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
+  EXPECT_THAT(java_tls_tgids_, IsEmpty());
+}
+
+TEST_F(JavaTLSUProbesTest, EndsAnAttacherThatHangs) {
+  SetBlockingPxJattach();
+  java::AgentAttacher attacher({{3026}, 100}, "agent.jar", "lib.so");
+  attacher.Kill();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (!attacher.Finished() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_TRUE(attacher.Finished());
+  EXPECT_FALSE(attacher.attached());
+}
+
+TEST_F(JavaTLSUProbesTest, KeepsNoProbeOfAnIncompleteSet) {
+  SetPxJattach("exit 0");
+  bcc_.FailOnProbeFn("probe_entry_coroot_java_tls_engine_read");
+  const md::UPID upid = CreateFakeProcess(3021, 100, "/usr/bin/java");
+  DeployUProbes({upid});
+  ASSERT_TRUE(DeployUntil({upid}, [&] { return JavaTLSTargetsSize() == 0; }));
+  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
+  EXPECT_THAT(StirlingMonitor::GetInstance()->ConsumeSourceStatusRecords(), SizeIs(1));
+}
+
+TEST_F(JavaTLSUProbesTest, DetachesFromAProcessThatRunsAnotherProgram) {
+  SetPxJattach("exit 0");
+  const md::UPID upid = CreateFakeProcess(3022, 100, "/usr/bin/java");
+  ASSERT_TRUE(DeployUntil({upid}, [&] { return !bcc_.attached_probes().empty(); }));
+
+  const std::filesystem::path exe = proc_dir_ / "3022" / "exe";
+  std::filesystem::remove(exe);
+  ASSERT_OK(fs::CreateSymlink("/usr/bin/other", exe));
+  EXPECT_TRUE(DeployUntil({upid}, [&] { return bcc_.attached_probes().empty(); }));
+  EXPECT_THAT(java_tls_tgids_, IsEmpty());
+}
+
+TEST_F(JavaTLSUProbesTest, FindsAJVMThatAShellHasStartedInItsPlace) {
+  SetPxJattach("exit 0");
+  const md::UPID upid = CreateFakeProcess(3023, 100, "/usr/bin/other");
+  DeployUProbes({upid});
+  EXPECT_EQ(JavaTLSTargetsSize(), 0U);
+
+  const std::filesystem::path exe = proc_dir_ / "3023" / "exe";
+  std::filesystem::remove(exe);
+  ASSERT_OK(fs::CreateSymlink("/usr/bin/java", exe));
+  EXPECT_TRUE(DeployUntil({upid}, [&] { return bcc_.attached_probes().size() == kNumProbes; }));
+}
+
+TEST_F(JavaTLSUProbesTest, LeavesOtherProcessesAlone) {
+  SetPxJattach("exit 0");
+  const md::UPID other = CreateFakeProcess(3024, 100, "/usr/bin/other");
+  DeployFor({other}, std::chrono::milliseconds(100));
+
+  FLAGS_stirling_enable_java_tls_tracing = false;
+  const md::UPID jvm = CreateFakeProcess(3025, 100, "/usr/bin/java");
+  DeployFor({other, jvm}, std::chrono::milliseconds(100));
+
+  FLAGS_stirling_enable_java_tls_tracing = true;
+  FLAGS_stirling_uprobe_opt_out = "java";
+  InitManager(/*disable_go_tls_tracing*/ true, /*enable_http2_tracing*/ false);
+  DeployFor({other, jvm}, std::chrono::milliseconds(100));
+
+  EXPECT_THAT(Calls(), IsEmpty());
+  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
+  EXPECT_THAT(java_tls_tgids_, IsEmpty());
 }
 
 }  // namespace stirling

@@ -87,6 +87,11 @@ stirling_java_profiling_tools = [
     "//src/stirling/source_connectors/perf_profiler/java/agent:agent",
 ]
 
+# Used by stirling runtime to trace the TLS implementation of the JDK.
+stirling_java_tls_tools = [
+    "//src/stirling/source_connectors/socket_tracer/java_tls:java_tls_agent",
+]
+
 # Use this binary to dynamically turn on/off Stirling runtime's debug logging.
 # See src/stirling/e2e_tests/stirling_signal_test.sh for its usage.
 stirling_ctrl = [
@@ -96,7 +101,7 @@ stirling_ctrl = [
 stirling_collateral = [
     ":stirling_linux_timeconst_files",
     ":offsetgen_offsets",
-] + stirling_ctrl + stirling_java_profiling_tools
+] + stirling_ctrl + stirling_java_profiling_tools + stirling_java_tls_tools
 
 filegroup(
     name = "offsetgen_offsets",

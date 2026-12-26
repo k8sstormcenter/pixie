@@ -150,3 +150,13 @@ cc_binary(
     srcs = ["prom_test.cc"],
     deps = ["@com_github_jupp0r_prometheus_cpp//core"],
 )
+
+filegroup(
+    name = "coroot_java_tls_agent_srcs",
+    srcs = glob(["coroot-node-agent/java-agent/src/main/java/**/*.java"]),
+)
+
+filegroup(
+    name = "coroot_java_tls_native_srcs",
+    srcs = ["coroot-node-agent/java-agent/native/coroot_java_tls.c"],
+)

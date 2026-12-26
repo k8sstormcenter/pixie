@@ -1,0 +1,44 @@
+# Copyright 2018- The Pixie Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+import px
+
+
+def _read(table: str, start_time: str, clickhouse_dsn: str, incident: str):
+    df = px.DataFrame(table, clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    return df[(incident == '') or (df.incident == incident)]
+
+
+def topology(start_time: str, clickhouse_dsn: str, incident: str):
+    df = _read('dx_src__incident_edges', start_time, clickhouse_dsn, incident)
+    df = df[df.rule == 'cause']
+    return df.head(2000)
+
+
+def facts(start_time: str, clickhouse_dsn: str, incident: str):
+    df = _read('dx_src__incident_facts', start_time, clickhouse_dsn, incident)
+    return df.head(2000)
+
+
+def alerts(start_time: str, clickhouse_dsn: str, incident: str):
+    df = _read('dx_src__incident_edges', start_time, clickhouse_dsn, incident)
+    df = df[df.rule != 'cause']
+    return df.head(2000)
+
+
+def incidents(start_time: str, clickhouse_dsn: str):
+    df = px.DataFrame('dx_src__incidents', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    return df.head(500)

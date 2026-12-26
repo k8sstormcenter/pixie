@@ -132,6 +132,7 @@ def _resolve_sender_pods(df, start_time: str):
     ps.ps_pod = ps.ctx['pod']
     ps.ps_svc = ps.ctx['service']
     ps.pid = px.upid_to_pid(ps.upid)
+    ps.start_ts = px.upid_to_start_ts(ps.upid)
     ps = ps[ps.ps_pod != '']
 
     by_upid = ps.groupby('upid').agg(
@@ -140,11 +141,12 @@ def _resolve_sender_pods(df, start_time: str):
     )
     df = df.merge(by_upid, how='left', left_on='upid', right_on='upid', suffixes=['', '_u'])
 
-    by_pid = ps.groupby('pid').agg(
+    by_pid_ts = ps.groupby(['pid', 'start_ts']).agg(
         pid_pod=('ps_pod', px.any),
         pid_svc=('ps_svc', px.any),
     )
-    df = df.merge(by_pid, how='left', left_on='pid', right_on='pid', suffixes=['', '_p'])
+    df = df.merge(by_pid_ts, how='left', left_on=['pid', 'start_ts'],
+                  right_on=['pid', 'start_ts'], suffixes=['', '_p'])
 
     df.pod = px.select(
         df.c_pod != '', df.c_pod,
@@ -167,7 +169,8 @@ def _routes(start_time: str, namespace: str, gateway: str, backend: str, backend
     df.c_pod = px.select(df.ctx['pod'] != '', df.ctx['pod'], px.upid_to_pod_name(df.upid))
     df.c_svc = df.ctx['service']
     df.pid = px.upid_to_pid(df.upid)
-    df = df.groupby(['c_pod', 'c_svc', 'upid', 'pid', 'remote_addr', 'remote_port',
+    df.start_ts = px.upid_to_start_ts(df.upid)
+    df = df.groupby(['c_pod', 'c_svc', 'upid', 'pid', 'start_ts', 'remote_addr', 'remote_port',
                      'otlp_port']).agg(
         sent_hi=('bytes_sent', px.max),
         sent_lo=('bytes_sent', px.min),
@@ -193,7 +196,8 @@ def _routes(start_time: str, namespace: str, gateway: str, backend: str, backend
         px.select(df.ssl, 1, 0)
     )
     df = _resolve_sender_pods(df, start_time)
-    df = df.groupby(['pod', 'svc', 'pid', 'remote_addr', 'remote_port', 'otlp_port']).agg(
+    df = df.groupby(['pod', 'svc', 'pid', 'start_ts', 'remote_addr', 'remote_port',
+                     'otlp_port']).agg(
         bytes_sent=('bytes_sent', px.max),
         bytes_recv=('bytes_recv', px.max),
         conns=('conns', px.max),

@@ -324,21 +324,29 @@ TEST_F(GRPCTraceHeaderCapTest, LargeCompressedResponseArrivesInFull) {
                                        ::grpc::InsecureChannelCredentials());
   auto stub = protocols::http2::testing::Greeter::NewStub(channel);
 
-  // Random letters so the gzip body spans many small pieces: about 3 KiB of gzip, some 12 of the
-  // byte-slices grpc-go hands to one writeData call, well above the old cap of 4. Without the cap
-  // raised to 72 the capture stops at slice 4, so the gzip stream has a gap and decodes to nothing
-  // on every call. With the fix a call decodes in full unless a perf-buffer read drops a piece,
-  // which the 2-CPU qemu does for a body this size often enough that one call is not a reliable
-  // signal. So make several calls and require that at least one decodes: without the fix none ever
-  // can, with the fix the drops only thin the survivors.
+  // Random letters so the gzip body spans more byte-slices than the old cap: about 1.6 KiB of
+  // gzip, some seven of the slices grpc-go hands to one writeData call, above the old cap of 4 but
+  // small enough that one perf-buffer read holds the whole burst. Without the cap raised to 72 the
+  // capture stops at slice 4, so the gzip stream has a gap and decodes to nothing on every call.
+  // With the fix a call decodes in full unless a perf-buffer read drops a piece.
+  //
+  // The 2-CPU qemu drops pieces when the buffer is behind, and back-to-back calls on one connection
+  // all land in the same behind buffer, so retrying alone does not decorrelate. Make several calls
+  // AND space them so the buffer drains between bursts, which makes each call an independent draw;
+  // then require that at least one decodes. Without the fix none ever can, with the fix a spaced,
+  // small-body call almost always does.
   std::minstd_rand rng(1);
   std::string name;
-  for (int i = 0; i < 3000; ++i) {
+  for (int i = 0; i < 1600; ++i) {
     name.push_back('a' + rng() % 26);
   }
 
   constexpr int kCalls = 6;
+  constexpr auto kSpaceBetweenCalls = std::chrono::milliseconds(150);
   for (int i = 0; i < kCalls; ++i) {
+    if (i > 0) {
+      std::this_thread::sleep_for(kSpaceBetweenCalls);
+    }
     ::grpc::ClientContext ctx;
     ctx.set_compression_algorithm(GRPC_COMPRESS_GZIP);
     protocols::http2::testing::HelloRequest req;

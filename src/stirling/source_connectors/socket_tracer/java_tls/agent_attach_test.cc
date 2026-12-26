@@ -322,6 +322,9 @@ TEST_F(JavaTLSAgentTest, HandsOffThePlaintextOfEveryAPI) {
     EXPECT_TRUE(is_socket ? h.fd > 2 : h.engine != 0) << ::testing::PrintToString(h);
   }
 
+  // The connections without TLS are none of the agent's business.
+  EXPECT_THAT(handoffs, Not(Contains(Field(&Handoff::data, HasSubstr("plain")))));
+
   // In every round, the app also tries writes that the JDK rejects. Those fail as they do without
   // the agent, or the round would have failed, and nothing is handed off.
   EXPECT_THAT(handoffs, Not(Contains(AllOf(Field(&Handoff::fn, "write_exit"),

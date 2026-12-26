@@ -54,12 +54,13 @@ import javax.net.ssl.TrustManagerFactory;
 //   socket:        SSLSocket, the blocking stream API.
 //   engine_heap:   SSLEngine with heap buffers.
 //   engine_direct: SSLEngine with direct buffers, which is what Netty uses by default.
+//   plain:         no TLS, to test that the tracing leaves other connections of a JVM alone.
 // The server listens on one port per API and answers every GET with a body that names the API.
-// The client uses SSLSocket for all of its requests.
+// The client uses SSLSocket for all of its requests over TLS.
 //
 // Usage:
-//   TLSTestApp serve <cert> <key> [<socket port> <engine_heap port> <engine_direct port>]
-//     Serves until killed.
+//   TLSTestApp serve <cert> <key> [<port> <port> <port> <port>]
+//     Serves until killed. The ports are for the APIs in the order above.
 //   TLSTestApp loop <cert> <key>
 //     Serves, and every 200 ms sends itself two requests per API: a short one with a short
 //     response, and one that takes several TLS records, as does its response. Writes that the JDK
@@ -69,7 +70,7 @@ import javax.net.ssl.TrustManagerFactory;
 //     Serves, and for one API after the other sends itself requests back to back on a single
 //     connection. Prints the number of requests that were answered in the measured time.
 public class TLSTestApp {
-  private static final String[] MODES = {"socket", "engine_heap", "engine_direct"};
+  private static final String[] MODES = {"socket", "engine_heap", "engine_direct", "plain"};
   private static final String EMPTY_LINE = "\r\n\r\n";
   private static final String CONTENT_LENGTH = "Content-Length: ";
   // File name of the native library that the Java TLS agent loads.
@@ -93,7 +94,7 @@ public class TLSTestApp {
     private final InputStream in;
     private final OutputStream out;
 
-    SocketConnection(SSLSocket socket) throws IOException {
+    SocketConnection(Socket socket) throws IOException {
       in = socket.getInputStream();
       out = socket.getOutputStream();
     }
@@ -257,18 +258,19 @@ public class TLSTestApp {
 
   // An HTTP client with a persistent connection.
   private static final class Client implements Closeable {
-    private final SSLSocket socket;
+    private final Socket socket;
     private final Connection connection;
     private final byte[] buf = new byte[8192];
 
-    Client(SSLContext context, int port, boolean layered) throws IOException {
+    Client(SSLContext context, String mode, int port, boolean layered) throws IOException {
       InetAddress loopback = InetAddress.getLoopbackAddress();
       SSLSocketFactory factory = context.getSocketFactory();
-      if (layered) {
-        Socket tcp = new Socket(loopback, port);
-        socket = (SSLSocket) factory.createSocket(tcp, "localhost", port, true);
+      if (mode.equals("plain")) {
+        socket = new Socket(loopback, port);
+      } else if (layered) {
+        socket = factory.createSocket(new Socket(loopback, port), "localhost", port, true);
       } else {
-        socket = (SSLSocket) factory.createSocket(loopback, port);
+        socket = factory.createSocket(loopback, port);
       }
       connection = new SocketConnection(socket);
     }
@@ -304,9 +306,13 @@ public class TLSTestApp {
       return response.toString("US-ASCII").substring(bodyStart);
     }
 
-    // Closes the connection. Tries writes that the JDK rejects with an exception, before and after
-    // that, and throws if it does not reject them.
+    // Closes the connection. Tries writes that the JDK's TLS implementation rejects with an
+    // exception, before and after that, and throws if it does not reject them.
     void closeWithInvalidWrites() throws IOException {
+      if (!(socket instanceof SSLSocket)) {
+        close();
+        return;
+      }
       OutputStream out = socket.getOutputStream();
       try {
         out.write(null, 0, 0);
@@ -408,16 +414,19 @@ public class TLSTestApp {
     int[] bound = new int[MODES.length];
     for (int i = 0; i < MODES.length; i++) {
       final String mode = MODES[i];
-      if (mode.equals("socket")) {
-        final ServerSocket server = context.getServerSocketFactory().createServerSocket(ports[i]);
+      if (mode.equals("socket") || mode.equals("plain")) {
+        final ServerSocket server =
+            mode.equals("socket")
+                ? context.getServerSocketFactory().createServerSocket(ports[i])
+                : new ServerSocket(ports[i]);
         bound[i] = server.getLocalPort();
         spawn(
             () -> {
               while (true) {
-                final SSLSocket socket = (SSLSocket) server.accept();
+                final Socket socket = server.accept();
                 spawn(
                     () -> {
-                      try (SSLSocket s = socket) {
+                      try (Socket s = socket) {
                         serve(new SocketConnection(s), mode, bodyBytes);
                       }
                     });
@@ -455,7 +464,7 @@ public class TLSTestApp {
         for (int i = 0; i < MODES.length; i++) {
           String body = body(MODES[i], 0);
           String longBody = body(MODES[i], LONG_BODY_BYTES);
-          try (Client client = new Client(context, ports[i], layered)) {
+          try (Client client = new Client(context, MODES[i], ports[i], layered)) {
             if (!client.get("/" + MODES[i] + query).equals(body)
                 || !client.get(LONG_PATH + MODES[i] + query).equals(longBody)) {
               throw new IOException("unexpected response from " + MODES[i]);
@@ -497,7 +506,7 @@ public class TLSTestApp {
     for (int i = 0; i < MODES.length; i++) {
       String path = "/" + MODES[i];
       String body = body(MODES[i], bodyBytes);
-      try (Client client = new Client(context, ports[i], false)) {
+      try (Client client = new Client(context, MODES[i], ports[i], false)) {
         run(client, path, body, warmupSeconds);
         long start = System.nanoTime();
         long requests = run(client, path, body, measureSeconds);
@@ -545,7 +554,8 @@ public class TLSTestApp {
 
   public static void main(String[] args) throws Exception {
     String command = args.length >= 3 ? args[0] : "";
-    boolean serve = command.equals("serve") && (args.length == 3 || args.length == 6);
+    boolean hasPorts = args.length == 3 + MODES.length;
+    boolean serve = command.equals("serve") && (args.length == 3 || hasPorts);
     boolean loop = command.equals("loop") && args.length == 3;
     boolean bench = command.equals("bench") && args.length == 6;
     if (!serve && !loop && !bench) {
@@ -554,15 +564,18 @@ public class TLSTestApp {
     }
 
     int[] ports = new int[MODES.length];
-    for (int i = 0; serve && args.length == 6 && i < MODES.length; i++) {
+    for (int i = 0; serve && hasPorts && i < MODES.length; i++) {
       ports[i] = Integer.parseInt(args[3 + i]);
     }
     int bodyBytes = bench ? Integer.parseInt(args[5]) : 0;
 
     SSLContext context = context(args[1], args[2]);
     ports = startServers(context, ports, bodyBytes);
-    System.out.println(
-        "READY socket=" + ports[0] + " engine_heap=" + ports[1] + " engine_direct=" + ports[2]);
+    StringBuilder ready = new StringBuilder("READY");
+    for (int i = 0; i < MODES.length; i++) {
+      ready.append(' ').append(MODES[i]).append('=').append(ports[i]);
+    }
+    System.out.println(ready);
 
     if (serve) {
       Thread.currentThread().join();

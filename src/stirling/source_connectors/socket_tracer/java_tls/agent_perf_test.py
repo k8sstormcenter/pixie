@@ -26,6 +26,9 @@ is four hand-offs per request; a JVM that is only the server or only the client 
 No uprobe is attached, so the numbers show the cost of the agent alone: its hooks in the bytecode,
 the calls into its native library and the copy of the plaintext that it makes for the tracer.
 
+The app also has a server without TLS. The agent does not touch those requests, so their difference
+shows how much the measurement varies by itself.
+
 The agent is loaded when the JVM starts. Its hooks are the ones that it also puts in place when it
 is loaded into a running JVM, which is what Stirling does.
 

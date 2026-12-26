@@ -20,11 +20,33 @@
 
 #include <clickhouse/client.h>
 
+#include <utility>
+
+#include "src/carnot/clickhouse/tls.h"
 #include "src/carnot/planner/ir/ir.h"
 
 namespace px {
 namespace carnot {
 namespace planner {
+
+namespace {
+
+std::string QuoteClickHouseTableIfNeeded(const std::string& name) {
+  if (name.find('.') == std::string::npos && name.find('-') == std::string::npos) {
+    return name;
+  }
+  std::string escaped;
+  escaped.reserve(name.size() + 2);
+  escaped.push_back('`');
+  for (char c : name) {
+    if (c == '`') escaped.push_back('`');
+    escaped.push_back(c);
+  }
+  escaped.push_back('`');
+  return escaped;
+}
+
+}  // namespace
 
 std::string ClickHouseSourceIR::DebugString() const {
   return absl::Substitute("$0(id=$1, table=$2)", type_string(), id(), table_name_);
@@ -40,6 +62,7 @@ Status ClickHouseSourceIR::ToProto(planpb::Operator* op) const {
   pb->set_username(username_);
   pb->set_password(password_);
   pb->set_database(database_);
+  pb->set_insecure(insecure_);
 
   if (!column_index_map_set()) {
     return error::InvalidArgument("ClickHouseSource columns are not set.");
@@ -59,7 +82,8 @@ Status ClickHouseSourceIR::ToProto(planpb::Operator* op) const {
   }
 
   // Generate SELECT with explicit columns instead of SELECT * to ensure correct column ordering
-  pb->set_query(absl::Substitute("SELECT $0 FROM $1", absl::StrJoin(column_list, ", "), table_name_));
+  pb->set_query(absl::Substitute("SELECT $0 FROM $1", absl::StrJoin(column_list, ", "),
+                                 QuoteClickHouseTableIfNeeded(table_name_)));
 
   if (IsTimeStartSet()) {
     pb->set_start_time(time_start_ns());
@@ -81,9 +105,8 @@ Status ClickHouseSourceIR::ToProto(planpb::Operator* op) const {
 
 Status ClickHouseSourceIR::Init(const std::string& table_name,
                                 const std::vector<std::string>& select_columns,
-                                const std::string& host, int port,
-                                const std::string& username, const std::string& password,
-                                const std::string& database,
+                                const std::string& host, int port, const std::string& username,
+                                const std::string& password, const std::string& database,
                                 const std::string& timestamp_column) {
   table_name_ = table_name;
   column_names_ = select_columns;
@@ -133,6 +156,7 @@ Status ClickHouseSourceIR::CopyFromNodeImpl(const IRNode* node,
   database_ = source_ir->database_;
   port_ = source_ir->port_;
   host_ = source_ir->host_;
+  insecure_ = source_ir->insecure_;
 
   return Status::OK();
 }
@@ -184,18 +208,20 @@ StatusOr<table_store::schema::Relation> ClickHouseSourceIR::InferRelationFromCli
   options.SetUser(username_);
   options.SetPassword(password_);
   options.SetDefaultDatabase(database_);
+  clickhouse_tls::SSLContext ssl_ctx;
+  PX_RETURN_IF_ERROR(clickhouse_tls::Configure(insecure_, &options, &ssl_ctx));
 
   // Create ClickHouse client
   std::unique_ptr<clickhouse::Client> client;
   try {
     client = std::make_unique<clickhouse::Client>(options);
   } catch (const std::exception& e) {
-    return error::Internal("Failed to connect to ClickHouse at $0:$1 - $2",
-                          host_, port_, e.what());
+    return error::Internal("Failed to connect to ClickHouse at $0:$1 - $2", host_, port_, e.what());
   }
 
   // Query ClickHouse for table schema using DESCRIBE TABLE
-  std::string describe_query = absl::Substitute("DESCRIBE TABLE $0", table_name);
+  std::string describe_query =
+      absl::Substitute("DESCRIBE TABLE $0", QuoteClickHouseTableIfNeeded(table_name));
 
   table_store::schema::Relation relation;
   bool query_executed = false;
@@ -222,8 +248,8 @@ StatusOr<table_store::schema::Relation> ClickHouseSourceIR::InferRelationFromCli
         // Convert ClickHouse type to Pixie type
         auto pixie_type_or = ClickHouseTypeToPixieType(col_type);
         if (!pixie_type_or.ok()) {
-          LOG(WARNING) << "Failed to convert ClickHouse type '" << col_type
-                       << "' for column '" << col_name << "'. Using STRING as fallback.";
+          LOG(WARNING) << "Failed to convert ClickHouse type '" << col_type << "' for column '"
+                       << col_name << "'. Using STRING as fallback.";
           relation.AddColumn(types::DataType::STRING, col_name, types::SemanticType::ST_NONE);
         } else {
           types::DataType pixie_type = pixie_type_or.ConsumeValueOrDie();
@@ -237,8 +263,8 @@ StatusOr<table_store::schema::Relation> ClickHouseSourceIR::InferRelationFromCli
       }
     });
   } catch (const std::exception& e) {
-    return error::Internal("Failed to query ClickHouse table schema for '$0': $1",
-                          table_name, e.what());
+    return error::Internal("Failed to query ClickHouse table schema for '$0': $1", table_name,
+                           e.what());
   }
 
   if (!query_executed || relation.NumColumns() == 0) {
@@ -253,20 +279,55 @@ Status ClickHouseSourceIR::ResolveType(CompilerState* compiler_state) {
 
   auto existing_relation = false;
   auto relation_it = compiler_state->relation_map()->find(table_name());
-  if (relation_it == compiler_state->relation_map()->end()) {
-    // Table not found in relation_map, try to infer from ClickHouse
-    VLOG(1) << absl::Substitute("Table '$0' not found in relation_map. Attempting to infer schema from ClickHouse...", table_name());
+  const bool in_relation_map = (relation_it != compiler_state->relation_map()->end());
 
-    auto relation_or = InferRelationFromClickHouse(compiler_state, table_name());
-    if (!relation_or.ok()) {
-      return CreateIRNodeError("Table '$0' not found in relation_map and failed to infer from ClickHouse: $1",
-                              table_name_, relation_or.status().msg());
+  StatusOr<table_store::schema::Relation> relation_or =
+      error::Internal("ClickHouse host is not configured.");
+  if (!host_.empty()) {
+    relation_or = InferRelationFromClickHouse(compiler_state, table_name());
+  }
+
+  if (relation_or.ok()) {
+    auto ch_relation = relation_or.ConsumeValueOrDie();
+    if (in_relation_map) {
+      const auto& mem_rel = relation_it->second;
+      for (size_t i = 0; i < ch_relation.NumColumns(); ++i) {
+        const auto& col_name = ch_relation.GetColumnName(i);
+        const auto ch_type = ch_relation.GetColumnType(i);
+        const auto ch_sem = ch_relation.GetColumnSemanticType(i);
+
+        types::DataType out_type = ch_type;
+        types::SemanticType out_sem = ch_sem;
+        if (mem_rel.HasColumn(col_name)) {
+          const auto mem_type = mem_rel.GetColumnType(col_name);
+          const auto mem_sem = mem_rel.GetColumnSemanticType(col_name);
+          if (mem_type == types::DataType::UINT128 && ch_type == types::DataType::STRING) {
+            out_type = types::DataType::UINT128;
+            out_sem = mem_sem;
+          } else if (mem_type == types::DataType::BOOLEAN && ch_type == types::DataType::INT64) {
+            out_type = types::DataType::BOOLEAN;
+            out_sem = mem_sem;
+          } else if (mem_type == ch_type) {
+            out_type = ch_type;
+            out_sem = (mem_sem != types::SemanticType::ST_NONE) ? mem_sem : ch_sem;
+          }
+        }
+        table_relation.AddColumn(out_type, col_name, out_sem);
+      }
+    } else {
+      table_relation = std::move(ch_relation);
     }
-
-    table_relation = relation_or.ConsumeValueOrDie();
-  } else {
+    existing_relation = false;
+  } else if (in_relation_map) {
+    VLOG(1) << absl::Substitute(
+        "Failed to infer schema from ClickHouse for '$0' ($1); falling back to relation_map.",
+        table_name(), relation_or.status().msg());
     table_relation = relation_it->second;
     existing_relation = true;
+  } else {
+    return CreateIRNodeError(
+        "Table '$0' not found in relation_map and failed to infer from ClickHouse: $1", table_name_,
+        relation_or.status().msg());
   }
   auto full_table_type = TableType::Create(table_relation);
   if (select_all()) {
@@ -281,10 +342,12 @@ Status ClickHouseSourceIR::ResolveType(CompilerState* compiler_state) {
 
     // Add ClickHouse-added columns
     if (existing_relation) {
-      full_table_type->AddColumn("hostname", ValueType::Create(types::DataType::STRING, types::SemanticType::ST_NONE));
+      full_table_type->AddColumn(
+          "hostname", ValueType::Create(types::DataType::STRING, types::SemanticType::ST_NONE));
       column_indices.push_back(table_column_count);  // hostname is after all table columns
 
-      full_table_type->AddColumn("event_time", ValueType::Create(types::DataType::TIME64NS, types::SemanticType::ST_TIME_NS));
+      full_table_type->AddColumn("event_time", ValueType::Create(types::DataType::TIME64NS,
+                                                                 types::SemanticType::ST_TIME_NS));
       column_indices.push_back(table_column_count + 1);  // event_time is after hostname
     }
 
@@ -301,14 +364,16 @@ Status ClickHouseSourceIR::ResolveType(CompilerState* compiler_state) {
 
   for (const auto& col_name : column_names_) {
     // Handle special ClickHouse-added columns that don't exist in the source table
-    if (col_name == "hostname") {
-      new_table->AddColumn(col_name, ValueType::Create(types::DataType::STRING, types::SemanticType::ST_NONE));
+    if (existing_relation && col_name == "hostname") {
+      new_table->AddColumn(
+          col_name, ValueType::Create(types::DataType::STRING, types::SemanticType::ST_NONE));
       // hostname is added by ClickHouse after all table columns
       column_indices.push_back(table_column_count + (next_count++));
       continue;
     }
-    if (col_name == "event_time") {
-      new_table->AddColumn(col_name, ValueType::Create(types::DataType::TIME64NS, types::SemanticType::ST_TIME_NS));
+    if (existing_relation && col_name == "event_time") {
+      new_table->AddColumn(
+          col_name, ValueType::Create(types::DataType::TIME64NS, types::SemanticType::ST_TIME_NS));
       // event_time is added by ClickHouse after hostname
       column_indices.push_back(table_column_count + (next_count++));
       continue;

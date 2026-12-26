@@ -37,6 +37,12 @@ pl_cc_library(
 )
 
 pl_cc_test(
+    name = "clickhouse_dsn_test",
+    srcs = ["clickhouse_dsn_test.cc"],
+    deps = [":cc_library"],
+)
+
+pl_cc_test(
     name = "operators_test",
     srcs = ["operators_test.cc"],
     deps = [

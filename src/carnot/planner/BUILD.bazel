@@ -27,6 +27,7 @@ pl_cc_library(
     ],
     hdrs = ["logical_planner.h"],
     deps = [
+        "//src/carnot/plan:cc_library",
         "//src/carnot/planner/compiler:cc_library",
         "//src/carnot/planner/distributed:cc_library",
         "//src/carnot/planner/distributedpb:distributed_plan_pl_cc_proto",

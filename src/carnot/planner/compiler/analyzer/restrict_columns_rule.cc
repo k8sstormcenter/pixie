@@ -17,10 +17,13 @@
  */
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/carnot/planner/compiler/analyzer/restrict_columns_rule.h"
+#include "src/carnot/planner/ir/clickhouse_source_ir.h"
 #include "src/carnot/planner/ir/map_ir.h"
+#include "src/carnot/planner/ir/pattern_match.h"
 
 namespace px {
 namespace carnot {
@@ -37,22 +40,31 @@ StatusOr<bool> RestrictColumnsRule::Apply(IRNode* ir_node) {
   if (redaction_impl_ == nullptr) {
     return false;
   }
-  if (!Match(ir_node, MemorySource())) {
+  OperatorIR* src = nullptr;
+  std::string table_name;
+  if (Match(ir_node, MemorySource())) {
+    auto memsrc = static_cast<MemorySourceIR*>(ir_node);
+    src = memsrc;
+    table_name = memsrc->table_name();
+  } else if (Match(ir_node, ClickHouseSource())) {
+    auto chsrc = static_cast<ClickHouseSourceIR*>(ir_node);
+    src = chsrc;
+    table_name = chsrc->table_name();
+  } else {
     return false;
   }
-  auto memsrc = static_cast<MemorySourceIR*>(ir_node);
-  if (!memsrc->is_type_resolved()) {
+  if (!src->is_type_resolved()) {
     return false;
   }
   // Early exit if the table is not in the sensitive tables list.
   // TODO(philkuz) optimize out maps that don't do anything.
-  if (!compiler_state_->table_names_to_sensitive_columns()->contains(memsrc->table_name())) {
+  if (!compiler_state_->table_names_to_sensitive_columns()->contains(table_name)) {
     return false;
   }
 
-  PX_ASSIGN_OR_RETURN(auto new_op, redaction_impl_(memsrc));
-  // Update all of memsrc's dependencies to point to the new node.
-  for (const auto& dep : memsrc->Children()) {
+  PX_ASSIGN_OR_RETURN(auto new_op, redaction_impl_(src, table_name));
+  // Update all of src's dependencies to point to the new node.
+  for (const auto& dep : src->Children()) {
     if (!dep->IsOperator()) {
       continue;
     }
@@ -60,58 +72,60 @@ StatusOr<bool> RestrictColumnsRule::Apply(IRNode* ir_node) {
       continue;
     }
     auto casted_node = static_cast<OperatorIR*>(dep);
-    PX_RETURN_IF_ERROR(casted_node->ReplaceParent(memsrc, new_op));
+    PX_RETURN_IF_ERROR(casted_node->ReplaceParent(src, new_op));
   }
 
-  PX_RETURN_IF_ERROR(PropagateTypeChangesFromNode(memsrc->graph(), new_op, compiler_state_));
+  PX_RETURN_IF_ERROR(PropagateTypeChangesFromNode(src->graph(), new_op, compiler_state_));
 
-  // Insert new node in between the memory source and the next operator.
+  // Insert new node in between the source and the next operator.
   return true;
 }
 
-StatusOr<OperatorIR*> RestrictColumnsRule::RedactAllData(MemorySourceIR* memsrc) {
+StatusOr<OperatorIR*> RestrictColumnsRule::RedactAllData(OperatorIR* src,
+                                                         std::string_view table_name) {
   ColExpressionVector col_exprs;
-  for (const auto& input_col_name : memsrc->resolved_table_type()->ColumnNames()) {
-    if (IsRestrictedColumn(compiler_state_, memsrc->table_name(), input_col_name)) {
+  for (const auto& input_col_name : src->resolved_table_type()->ColumnNames()) {
+    if (IsRestrictedColumn(compiler_state_, table_name, input_col_name)) {
       // Replace column with restricted value.
       PX_ASSIGN_OR_RETURN(StringIR * restricted_ir,
-                          memsrc->graph()->CreateNode<StringIR>(memsrc->ast(), "REDACTED"));
+                          src->graph()->CreateNode<StringIR>(src->ast(), "REDACTED"));
       col_exprs.emplace_back(input_col_name, restricted_ir);
       continue;
     }
 
     // Copy the column otherwise.
     PX_ASSIGN_OR_RETURN(ColumnIR * column_ir,
-                        memsrc->graph()->CreateNode<ColumnIR>(memsrc->ast(), input_col_name,
-                                                              /*parent_op_idx*/ 0));
+                        src->graph()->CreateNode<ColumnIR>(src->ast(), input_col_name,
+                                                           /*parent_op_idx*/ 0));
     col_exprs.emplace_back(input_col_name, column_ir);
   }
   // Create the new map.
-  return memsrc->graph()->CreateNode<MapIR>(memsrc->ast(), memsrc, col_exprs,
-                                            /* keep_input_columns */ false);
+  return src->graph()->CreateNode<MapIR>(src->ast(), src, col_exprs,
+                                         /* keep_input_columns */ false);
 }
 
-StatusOr<OperatorIR*> RestrictColumnsRule::RedactPIIData(MemorySourceIR* memsrc) {
+StatusOr<OperatorIR*> RestrictColumnsRule::RedactPIIData(OperatorIR* src,
+                                                         std::string_view table_name) {
   ColExpressionVector col_exprs;
-  for (const auto& input_col_name : memsrc->resolved_table_type()->ColumnNames()) {
+  for (const auto& input_col_name : src->resolved_table_type()->ColumnNames()) {
     PX_ASSIGN_OR_RETURN(ColumnIR * column_ir,
-                        memsrc->graph()->CreateNode<ColumnIR>(memsrc->ast(), input_col_name,
-                                                              /*parent_op_idx*/ 0));
+                        src->graph()->CreateNode<ColumnIR>(src->ast(), input_col_name,
+                                                           /*parent_op_idx*/ 0));
     ExpressionIR* new_col_expr_ir = column_ir;
-    if (IsRestrictedColumn(compiler_state_, memsrc->table_name(), input_col_name)) {
+    if (IsRestrictedColumn(compiler_state_, table_name, input_col_name)) {
       // Replace column with call to px.redact_pii_best_effort.
       PX_ASSIGN_OR_RETURN(
           FuncIR * restricted_ir,
-          memsrc->graph()->CreateNode<FuncIR>(
-              memsrc->ast(), FuncIR::Op{FuncIR::Opcode::non_op, "", "redact_pii_best_effort"},
+          src->graph()->CreateNode<FuncIR>(
+              src->ast(), FuncIR::Op{FuncIR::Opcode::non_op, "", "redact_pii_best_effort"},
               std::vector<ExpressionIR*>{column_ir}));
       new_col_expr_ir = restricted_ir;
     }
     col_exprs.emplace_back(input_col_name, new_col_expr_ir);
   }
   // Create the new map.
-  return memsrc->graph()->CreateNode<MapIR>(memsrc->ast(), memsrc, col_exprs,
-                                            /* keep_input_columns */ false);
+  return src->graph()->CreateNode<MapIR>(src->ast(), src, col_exprs,
+                                         /* keep_input_columns */ false);
 }
 
 }  // namespace compiler

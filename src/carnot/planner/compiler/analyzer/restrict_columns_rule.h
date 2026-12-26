@@ -18,6 +18,9 @@
 
 #pragma once
 
+#include <functional>
+#include <string_view>
+
 #include "src/carnot/planner/compiler_state/compiler_state.h"
 #include "src/carnot/planner/rules/rules.h"
 
@@ -28,26 +31,28 @@ namespace compiler {
 
 class RestrictColumnsRule : public Rule {
   /**
-   * @brief Redacts columnar data from MemorySources when the user compiling the
-   * query does not have access.
+   * @brief Redacts columnar data from MemorySources and ClickHouseSources when the user compiling
+   * the query does not have access.
    */
  public:
   explicit RestrictColumnsRule(CompilerState* compiler_state)
       : Rule(compiler_state, /*use_topo*/ true, /*reverse_topological_execution*/ false) {
     if (compiler_state->redaction_options().use_full_redaction) {
-      redaction_impl_ = std::bind(&RestrictColumnsRule::RedactAllData, this, std::placeholders::_1);
+      redaction_impl_ = std::bind(&RestrictColumnsRule::RedactAllData, this, std::placeholders::_1,
+                                  std::placeholders::_2);
     } else if (compiler_state->redaction_options().use_px_redact_pii_best_effort) {
-      redaction_impl_ = std::bind(&RestrictColumnsRule::RedactPIIData, this, std::placeholders::_1);
+      redaction_impl_ = std::bind(&RestrictColumnsRule::RedactPIIData, this, std::placeholders::_1,
+                                  std::placeholders::_2);
     }
   }
 
   StatusOr<bool> Apply(IRNode* ir_node) override;
 
  private:
-  std::function<StatusOr<OperatorIR*>(MemorySourceIR*)> redaction_impl_;
+  std::function<StatusOr<OperatorIR*>(OperatorIR*, std::string_view)> redaction_impl_;
 
-  StatusOr<OperatorIR*> RedactAllData(MemorySourceIR*);
-  StatusOr<OperatorIR*> RedactPIIData(MemorySourceIR*);
+  StatusOr<OperatorIR*> RedactAllData(OperatorIR* src, std::string_view table_name);
+  StatusOr<OperatorIR*> RedactPIIData(OperatorIR* src, std::string_view table_name);
 };
 
 }  // namespace compiler

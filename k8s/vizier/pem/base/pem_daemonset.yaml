@@ -95,6 +95,10 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: status.hostIP
+        - name: PL_NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
         - name: PL_JWT_SIGNING_KEY
           valueFrom:
             secretKeyRef:
@@ -114,6 +118,26 @@ spec:
               optional: true
         - name: PL_CLOCK_CONVERTER
           value: "default"
+        - name: PX_STIRLING_ENABLE_TLS_TRACING
+          value: "1"
+        - name: PL_CLICKHOUSE_DSN
+          valueFrom:
+            secretKeyRef:
+              key: clickhouse-dsn
+              name: pl-clickhouse-secrets
+              optional: true
+        - name: PL_CLICKHOUSE_EVERYDAY_DSN
+          valueFrom:
+            secretKeyRef:
+              key: clickhouse-everyday-dsn
+              name: pl-clickhouse-secrets
+              optional: true
+        - name: PL_CLICKHOUSE_TLS_CA_CERT
+          value: /clickhouse-certs/ca.crt
+        - name: PL_CLICKHOUSE_TLS_CERT
+          value: /clickhouse-certs/tls.crt
+        - name: PL_CLICKHOUSE_TLS_KEY
+          value: /clickhouse-certs/tls.key
         resources: {}
         securityContext:
           capabilities:
@@ -129,6 +153,9 @@ spec:
           readOnly: true
         - name: certs
           mountPath: /certs
+        - name: clickhouse-certs
+          mountPath: /clickhouse-certs
+          readOnly: true
       securityContext:
         seccompProfile:
           type: RuntimeDefault
@@ -144,3 +171,7 @@ spec:
       - name: certs
         secret:
           secretName: service-tls-certs
+      - name: clickhouse-certs
+        secret:
+          secretName: clickhouse-client-tls
+          optional: true

@@ -297,7 +297,7 @@ void TracepointManager::Poll() {
       // We must have just transitioned into running. We try to apply the new schema.
       // If it fails we will trigger an error and report that to MDS.
       auto publish_pb = s_or_publish.ConsumeValueOrDie();
-      auto s = UpdateSchema(publish_pb);
+      auto s = UpdateSchema(id, publish_pb);
       if (!s.ok()) {
         current_state = statuspb::FAILED_STATE;
         probe_status = s;
@@ -340,25 +340,49 @@ void TracepointManager::Poll() {
   }
 }
 
-Status TracepointManager::UpdateSchema(const stirling::stirlingpb::Publish& publish_pb) {
+Status TracepointManager::UpdateSchema(const sole::uuid& tracepoint_id,
+                                       const stirling::stirlingpb::Publish& publish_pb) {
   auto relation_info_vec = ConvertPublishPBToRelationInfo(publish_pb);
 
-  // TODO(zasgar): Failure here can lead to an inconsistent schema state. We should
-  // figure out how to handle this as part of the data model refactor project.
+  // Validate all output tables before mutating any state so partial updates cannot occur.
   for (const auto& relation_info : relation_info_vec) {
-    auto* existing_table = table_store_->GetTable(relation_info.name);
-    if (existing_table == nullptr) {
-      table_store_->AddTable(table_store::Table::Create(relation_info.name, relation_info.relation),
-                             relation_info.name, relation_info.id);
-    } else {
-      if (relation_info.relation != existing_table->GetRelation()) {
+    auto existing_table = table_store_->GetTableShared(relation_info.name);
+    if (existing_table != nullptr && relation_info.relation != existing_table->GetRelation()) {
+      if (!dynamic_output_tables_.contains(relation_info.name)) {
         return error::Internal(
             "Tracepoint is not compatible with the schema of the specified output table. "
             "[table_name=$0]",
             relation_info.name);
       }
-      PX_RETURN_IF_ERROR(table_store_->AddTableAlias(relation_info.id, relation_info.name));
+      for (const auto& [other_id, other_tp] : tracepoints_) {
+        if (other_id != tracepoint_id && other_tp.current_state == statuspb::RUNNING_STATE &&
+            other_tp.expected_state != statuspb::TERMINATED_STATE &&
+            other_tp.output_tables.contains(relation_info.name)) {
+          return error::Internal(
+              "Tracepoint is not compatible with the schema of the specified output table. "
+              "[table_name=$0]",
+              relation_info.name);
+        }
+      }
     }
+  }
+
+  for (const auto& relation_info : relation_info_vec) {
+    auto existing_table = table_store_->GetTableShared(relation_info.name);
+    if (existing_table == nullptr) {
+      table_store_->AddTable(table_store::Table::Create(relation_info.name, relation_info.relation),
+                             relation_info.name, relation_info.id);
+      dynamic_output_tables_.insert(relation_info.name);
+    } else if (relation_info.relation == existing_table->GetRelation()) {
+      PX_RETURN_IF_ERROR(table_store_->AddTableAlias(relation_info.id, relation_info.name));
+    } else {
+      LOG(INFO) << absl::Substitute(
+          "Replacing dynamic tracepoint output table schema [table_name=$0]", relation_info.name);
+      table_store_->ReplaceTable(
+          table_store::Table::Create(relation_info.name, relation_info.relation),
+          relation_info.name, relation_info.id);
+    }
+    tracepoints_[tracepoint_id].output_tables.insert(relation_info.name);
     if (relation_info_manager_ != nullptr) {
       PX_RETURN_IF_ERROR(relation_info_manager_->AddRelationInfo(relation_info));
     }

@@ -131,6 +131,18 @@ class TableStore {
                 std::optional<uint64_t> table_id = std::nullopt,
                 const types::TabletID& tablet_id = kDefaultTablet);
 
+  /**
+   * Atomically replace an existing table and its schema under the given name.
+   *
+   * Removes all previous name and table-ID mappings for table_name (including stale aliases and
+   * tablets) so callers using old table IDs cannot append mismatched batches, while concurrent
+   * readers holding a shared_ptr<Table> from GetTableShared() continue reading their pinned
+   * snapshot safely.
+   */
+  void ReplaceTable(std::shared_ptr<table_store::Table> table, const std::string& table_name,
+                    std::optional<uint64_t> table_id = std::nullopt,
+                    const types::TabletID& tablet_id = kDefaultTablet);
+
   // Old interface: Deprecated.
   void AddTable(const std::string& table_name, std::shared_ptr<table_store::Table> table) {
     return AddTable(std::move(table), table_name);

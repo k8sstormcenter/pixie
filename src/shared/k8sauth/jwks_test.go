@@ -24,8 +24,12 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,4 +145,70 @@ func TestVerifier_InClusterMissingCAFailsClosed(t *testing.T) {
 	_, _, err = vEmpty.Verify(tok)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "empty in-cluster CA file")
+}
+
+func TestSharedVerifier_ReusesCacheAndBoundedTransport(t *testing.T) {
+	now := time.Now()
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	rsaPubJWK, err := jwk.New(&rsaPriv.PublicKey)
+	require.NoError(t, err)
+	require.NoError(t, rsaPubJWK.Set(jwk.KeyIDKey, "rsa-shared-1"))
+
+	set := jwk.NewSet()
+	set.Add(rsaPubJWK)
+	jwksBytes, err := json.Marshal(set)
+	require.NoError(t, err)
+
+	var fetches atomic.Int64
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(jwksBytes)
+	}))
+	defer srv.Close()
+
+	caPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: srv.Certificate().Raw,
+	})
+	caPath := filepath.Join(t.TempDir(), "ca.crt")
+	require.NoError(t, os.WriteFile(caPath, caPEM, 0o600))
+
+	tok := signToken(t, jwa.RS256, "rsa-shared-1", rsaPriv, "system:serviceaccount:ns:collector", []string{"px-soc"}, now.Add(5*time.Minute))
+
+	var first *Verifier
+	for i := 0; i < 20; i++ {
+		subjects := []string{"system:serviceaccount:ns:other", "system:serviceaccount:ns:collector"}
+		if i%2 == 1 {
+			subjects = []string{" system:serviceaccount:ns:collector , system:serviceaccount:ns:other "}
+		}
+		v, err := SharedVerifier(Config{
+			JWKSURL:         srv.URL + "/openid/v1/jwks",
+			CACertFile:      caPath,
+			Audience:        "px-soc",
+			AllowedSubjects: subjects,
+		})
+		require.NoError(t, err)
+		if first == nil {
+			first = v
+		} else {
+			assert.Same(t, first, v)
+		}
+		sub, _, err := v.Verify(tok)
+		require.NoError(t, err)
+		assert.Equal(t, "system:serviceaccount:ns:collector", sub)
+	}
+
+	assert.Equal(t, int64(1), fetches.Load(), "expected JWKS endpoint to be fetched exactly once across 20 calls")
+
+	require.NotNil(t, first)
+	require.NotNil(t, first.httpClient)
+	tr, ok := first.httpClient.Transport.(*http.Transport)
+	require.True(t, ok, "expected *http.Transport")
+	assert.Equal(t, 1, tr.MaxIdleConnsPerHost)
+	assert.Equal(t, 2, tr.MaxIdleConns)
+	assert.Equal(t, 90*time.Second, tr.IdleConnTimeout)
+	assert.Equal(t, 5*time.Second, tr.TLSHandshakeTimeout)
 }

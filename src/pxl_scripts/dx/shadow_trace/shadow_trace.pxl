@@ -172,6 +172,7 @@ def forest(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str)
     f = f[px.contains(f.container, container)]
     f = f.merge(t, how='inner', left_on=['pod', 'hostname'], right_on=['pod', 'hostname'], suffixes=['', '_t'])
     f.exited = px.select(f.exit_ns > 0, px.int64_to_time(f.exit_ns), px.int64_to_time(f.exit_ns * 0))
+    f = f.head(2000)
     return f[['started_at', 'exited', 'pid', 'ppid', 'comm', 'pcomm', 'file', 'execs', 'attribution', 'depth',
               'boundary', 'exit_code', 'upid', 'pupid', 'container']]
 
@@ -310,6 +311,7 @@ def ns_switches(start_time: str, clickhouse_dsn: str, container: str):
     # make "nothing escaped" and "probe not attaching" render the same.
     df = px.DataFrame('dx_shadow__nsswitch', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
     df = df[px.contains(df.container, container)]
+    df = df.head(1000)
     df = _format_nsswitch(df)
     df.trace = px.script_reference(df.shadow_id, 'dx/shadow_trace', {
         'start_time': start_time,

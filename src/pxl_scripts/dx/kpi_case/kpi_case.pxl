@@ -17,11 +17,13 @@
 import px
 
 
-def _cases(start_time: str, clickhouse_dsn: str, case_table: str, pod: str, kpi_version: str):
+def _cases(start_time: str, end_time: str, clickhouse_dsn: str, case_table: str, pod: str,
+           kpi_version: str):
     df = px.DataFrame(
         case_table,
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
+        end_time=end_time,
         select=[
             'pod', 'kpi_version', 'alert_ts', 'scored_at', 'order_id', 'alert_uid',
             'alert_rule', 'alert_text', 'suspicion', 'class', 'evidence', 'proof_source',
@@ -33,25 +35,28 @@ def _cases(start_time: str, clickhouse_dsn: str, case_table: str, pod: str, kpi_
     return df
 
 
-def _order_uid(start_time: str, clickhouse_dsn: str, orders_table: str):
+def _order_uid(start_time: str, end_time: str, clickhouse_dsn: str, orders_table: str):
     orders = px.DataFrame(
         orders_table,
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
+        end_time=end_time,
         select=['order_id', 'uniqueID', 'event_time'],
     )
     orders = orders.groupby(['order_id', 'uniqueID']).agg(seen=('event_time', px.min))
     return orders[['order_id', 'uniqueID']]
 
 
-def _alert(start_time: str, clickhouse_dsn: str, slim_logs_table: str, pod: str, keys):
+def _alert(start_time: str, end_time: str, clickhouse_dsn: str, slim_logs_table: str, pod: str,
+           alert_uid: str, keys):
     raw = px.DataFrame(
         slim_logs_table,
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
+        end_time=end_time,
         select=['row_time', 'uniqueID', 'pod', 'RuleID', 'alert', 'comm'],
     )
-    raw = raw[px.contains(raw.pod, pod)]
+    raw = raw[((alert_uid == '') or (raw.uniqueID == alert_uid)) and px.contains(raw.pod, pod)]
     raw.uid = raw.uniqueID
     raw = raw[['row_time', 'uid', 'pod', 'RuleID', 'alert', 'comm']]
     raw = raw.merge(
@@ -91,9 +96,9 @@ def alerts(start_time: str, end_time: str, clickhouse_dsn: str, slim_logs_table:
         emissions=('n', px.sum),
         alert=('short_line', px.any),
     )
-    c = _cases(start_time, clickhouse_dsn, case_table, pod, '')
+    c = _cases(start_time, end_time, clickhouse_dsn, case_table, pod, '')
     c = c[(alert_uid == '') and (c.alert_ts > 0)]
-    ou = _order_uid(start_time, clickhouse_dsn, orders_table)
+    ou = _order_uid(start_time, end_time, clickhouse_dsn, orders_table)
     ou = ou[alert_uid == '']
     c = c.merge(ou, how='left', left_on=['order_id'], right_on=['order_id'], suffixes=['', '_o'])
     c.uid = px.select(c.alert_uid != '', c.alert_uid, c.uniqueID)
@@ -132,19 +137,19 @@ def alerts(start_time: str, end_time: str, clickhouse_dsn: str, slim_logs_table:
 
 def cases(start_time: str, end_time: str, clickhouse_dsn: str, case_table: str, orders_table: str,
           slim_logs_table: str, pod: str, kpi_version: str, alert_uid: str):
-    df = _cases(start_time, clickhouse_dsn, case_table, pod, kpi_version)
+    df = _cases(start_time, end_time, clickhouse_dsn, case_table, pod, kpi_version)
     df.at = px.select(df.alert_ts > 0, df.alert_ts, df.scored_at)
     lo = px.now() + px.parse_duration(start_time)
     hi = px.now() + px.parse_duration(end_time)
     df = df[df.at >= lo]
     df = df[df.at <= hi]
-    ou = _order_uid(start_time, clickhouse_dsn, orders_table)
+    ou = _order_uid(start_time, end_time, clickhouse_dsn, orders_table)
     df = df.merge(ou, how='left', left_on=['order_id'], right_on=['order_id'], suffixes=['', '_o'])
     df.uid = px.select(df.alert_uid != '', df.alert_uid, df.uniqueID)
     df = df[(alert_uid == '') or (df.uid == alert_uid)]
     keys = df.groupby(['uid', 'pod']).agg(n=('suspicion', px.count))
     keys = keys[['uid', 'pod']]
-    al = _alert(start_time, clickhouse_dsn, slim_logs_table, pod, keys)
+    al = _alert(start_time, end_time, clickhouse_dsn, slim_logs_table, pod, alert_uid, keys)
     j = df.merge(al, how='inner', left_on=['uid', 'pod'], right_on=['uid', 'pod'],
                  suffixes=['', '_a'])
     j.gap = px.abs(j.emitted - j.alert_ts)
@@ -198,6 +203,7 @@ def proven_checks(start_time: str, end_time: str, clickhouse_dsn: str, case_tabl
         case_table,
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
+        end_time=end_time,
         select=['pod', 'alert_ts', 'scored_at', 'order_id', 'alert_uid', 'suspicion',
                 'class', 'verdict'],
     )
@@ -207,7 +213,7 @@ def proven_checks(start_time: str, end_time: str, clickhouse_dsn: str, case_tabl
     hi = px.now() + px.parse_duration(end_time)
     c = c[c.at >= lo]
     c = c[c.at <= hi]
-    ou = _order_uid(start_time, clickhouse_dsn, orders_table)
+    ou = _order_uid(start_time, end_time, clickhouse_dsn, orders_table)
     ou = ou[alert_uid != '']
     c = c.merge(ou, how='left', left_on=['order_id'], right_on=['order_id'], suffixes=['', '_o'])
     c.uid = px.select(c.alert_uid != '', c.alert_uid, c.uniqueID)
@@ -217,6 +223,7 @@ def proven_checks(start_time: str, end_time: str, clickhouse_dsn: str, case_tabl
         case_rows_table,
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
+        end_time=end_time,
         select=['pod', 'order_id', 'part', 'source', 'at', 'value', 'fields'],
     )
     r = r[(alert_uid != '') and px.contains(r.pod, pod)]

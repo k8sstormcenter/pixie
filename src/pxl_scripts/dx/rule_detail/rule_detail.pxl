@@ -27,7 +27,13 @@ def _rules(clickhouse_dsn: str, rule_id: str):
 
 def definitions(start_time: str, clickhouse_dsn: str, rule_id: str):
     df = _rules(clickhouse_dsn, rule_id)
-    al = px.DataFrame('kubescape_logs', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    al = px.DataFrame(
+        'dx_src__kubescape_logs',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=['RuleID', 'event_time'],
+    )
+    al = al[(rule_id == '') or (al.RuleID == rule_id)]
     al_agg = al.groupby('RuleID').agg(alerts=('RuleID', px.count))
     df = df.merge(al_agg, how='left', left_on=['rule_id'], right_on=['RuleID'], suffixes=['', '_a'])
     df.rule = px.script_reference(df.rule_id, 'dx/rule_detail', {
@@ -41,16 +47,21 @@ def definitions(start_time: str, clickhouse_dsn: str, rule_id: str):
 
 
 def recent_alerts(start_time: str, clickhouse_dsn: str, rule_id: str):
-    df = px.DataFrame('kubescape_logs', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = px.DataFrame(
+        'dx_src__kubescape_mitre',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=[
+            'event_time', 'RuleID', 'severity', 'profile', 'namespace',
+            'workload', 'container', 'pod_name', 'comm', 'alert',
+        ],
+    )
     df = df[(rule_id == '') or (df.RuleID == rule_id)]
     df = df.head(300)
-    df.namespace = px.pluck(df.RuntimeK8sDetails, 'namespace')
-    df.workload = px.pluck(df.RuntimeK8sDetails, 'workloadName')
-    df.container_raw = px.pluck(df.RuntimeK8sDetails, 'containerName')
-    df.pod = px.pluck(df.RuntimeK8sDetails, 'podName')
-    df.sev = px.pluck(df.BaseRuntimeMetadata, 'severity')
-    df.profile = px.pluck(px.pluck(df.BaseRuntimeMetadata, 'profileMetadata'), 'name')
-    df.comm = px.pluck(px.pluck(df.RuntimeProcessDetails, 'processTree'), 'comm')
+    df.sev = df.severity
+    df.container_raw = df.container
+    df.pod = df.pod_name
+    df.message = df.alert
     df.container = px.script_reference(df.container_raw, 'dx/shadow_sbob', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,

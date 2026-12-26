@@ -17,13 +17,22 @@
 import px
 
 
-def _scoped(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm: str, scope: str):
+def _base(start_time: str, clickhouse_dsn: str, namespace: str, comm: str, scope: str):
+    # Keep raw-column filters directly above ClickHouseSourceIR so
+    # ClickHousePushdownRule can push predicates and trailing limits down.
     df = px.DataFrame('dx_forest__process', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
-    df = df[px.contains(df.namespace, namespace)]
-    df.nspod = df.namespace + '/' + df.pod
-    df = df[px.contains(df.nspod, pod)]
-    df = df[px.contains(df.comm, comm)]
+    df = df[(namespace == '') or px.contains(df.namespace, namespace)]
+    df = df[(comm == '') or px.contains(df.comm, comm)]
     df = df[(scope == 'all') or (df.pod != '')]
+    return df
+
+
+def _filter_pod(df, pod: str):
+    df.nspod = df.namespace + '/' + df.pod
+    return df[px.contains(df.nspod, pod)]
+
+
+def _format(df):
     df.exited = px.select(df.exit_ns > 0, px.int64_to_time(df.exit_ns), px.int64_to_time(df.exit_ns * 0))
     df.attr_code = px.select(df.attribution == 'pixie', 1,
                              px.select(df.attribution == 'cgroup', 2,
@@ -34,7 +43,7 @@ def _scoped(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm
 
 
 def summary(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm: str, scope: str):
-    df = _scoped(start_time, clickhouse_dsn, namespace, pod, comm, scope)
+    df = _filter_pod(_base(start_time, clickhouse_dsn, namespace, comm, scope), pod)
     df.is_exec = px.select(df.origin == 'exec', 1, 0)
     df.is_exited = px.select(df.exit_ns > 0, 1, 0)
     df.is_pixie = px.select(df.attribution == 'pixie', 1, 0)
@@ -80,9 +89,10 @@ def summary(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm
 
 
 def forest(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm: str, scope: str):
-    df = _scoped(start_time, clickhouse_dsn, namespace, pod, comm, scope)
-    df.weight = 1
+    df = _filter_pod(_base(start_time, clickhouse_dsn, namespace, comm, scope), pod)
     df = df.head(2000)
+    df = _format(df)
+    df.weight = 1
     return df[['path', 'tree_depth', 'parent', 'node', 'weight', 'attr_code', 'attribution', 'started_at',
                'exited', 'hostname', 'namespace', 'pod', 'container', 'pid', 'ppid', 'comm', 'pcomm', 'file',
                'execs', 'origin', 'anchor_pid', 'depth', 'boundary', 'gap', 'runtime', 'exit_code', 'signal',
@@ -90,17 +100,18 @@ def forest(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm:
 
 
 def processes(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm: str, scope: str):
-    df = _scoped(start_time, clickhouse_dsn, namespace, pod, comm, scope)
+    df = _filter_pod(_base(start_time, clickhouse_dsn, namespace, comm, scope), pod)
     # A table of the whole cluster's processes is thousands of rows; narrow by namespace, pod or
     # comm to see the rest.
     df = df.head(1000)
+    df = _format(df)
     return df[['path', 'tree_depth', 'started_at', 'exited', 'hostname', 'namespace', 'pod', 'container', 'pid',
                'ppid', 'comm', 'pcomm', 'file', 'execs', 'origin', 'attribution', 'depth', 'boundary', 'runtime',
                'exit_code', 'signal', 'upid', 'pupid', 'root_upid']]
 
 
 def _events(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm: str, scope: str):
-    p = _scoped(start_time, clickhouse_dsn, namespace, pod, comm, scope)
+    p = _filter_pod(_base(start_time, clickhouse_dsn, namespace, comm, scope), pod)
     p = p[['hostname', 'pid', 'pid_start']]
     e = px.DataFrame('dx_forest__events', clickhouse_dsn=clickhouse_dsn, start_time=start_time,
                      select=['time_', 'hostname', 'pid', 'pid_start', 'ev'])
@@ -118,31 +129,35 @@ def timeline(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, com
 
 
 def execs(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm: str, scope: str):
-    df = _scoped(start_time, clickhouse_dsn, namespace, pod, comm, scope)
+    df = _base(start_time, clickhouse_dsn, namespace, comm, scope)
     df = df[df.origin == 'exec']
+    df = _filter_pod(df, pod)
     # A table of the whole cluster's processes is thousands of rows; narrow by namespace, pod or
     # comm to see the rest.
     df = df.head(1000)
+    df = _format(df)
     return df[['path', 'started_at', 'exited', 'hostname', 'namespace', 'pod', 'container', 'comm', 'pcomm', 'file',
                'execs', 'pid', 'ppid', 'tree_depth', 'attribution', 'exit_code']]
 
 
 def exits(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm: str, scope: str):
-    df = _scoped(start_time, clickhouse_dsn, namespace, pod, comm, scope)
+    df = _base(start_time, clickhouse_dsn, namespace, comm, scope)
     df = df[df.exit_ns > 0]
-    df.abnormal = (df.exit_code != 0) or (df.signal != 0)
-    df = df[df.abnormal]
+    df = df[(df.exit_code != 0) or (df.signal != 0)]
+    df = _filter_pod(df, pod)
     # A table of the whole cluster's processes is thousands of rows; narrow by namespace, pod or
     # comm to see the rest.
     df = df.head(1000)
+    df = _format(df)
     return df[['exited', 'started_at', 'hostname', 'namespace', 'pod', 'container', 'comm', 'pcomm', 'file',
                'pid', 'ppid', 'exit_code', 'signal']]
 
 
 def lineage(start_time: str, clickhouse_dsn: str, namespace: str, pod: str, comm: str, scope: str):
-    df = _scoped(start_time, clickhouse_dsn, namespace, pod, comm, scope)
+    df = _base(start_time, clickhouse_dsn, namespace, comm, scope)
     df = df[df.attribution != 'pixie']
     df = df[df.pod != '']
+    df = _filter_pod(df, pod)
     # A table of the whole cluster's processes is thousands of rows; narrow by namespace, pod or
     # comm to see the rest.
     df = df.head(1000)

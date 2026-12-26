@@ -527,6 +527,18 @@ bool TakesNothing(const Events& events) {
   return protocols::ParseFramesLoop(TProtocol::kType, data, &frames, &state).end_position == 0;
 }
 
+// Returns the frames that were sent: bytes from the middle of a message can look like a frame. Both
+// lists are sorted.
+std::vector<std::string> OnlySent(const std::vector<std::string>& frames,
+                                  const std::vector<std::string>& sent) {
+  std::vector<std::string> only_sent;
+  std::copy_if(frames.begin(), frames.end(), std::back_inserter(only_sent),
+               [&](const std::string& frame) {
+                 return std::binary_search(sent.begin(), sent.end(), frame);
+               });
+  return only_sent;
+}
+
 std::string DebugString(const std::vector<Events>& iterations) {
   std::string out;
   for (const Events& events : iterations) {
@@ -565,7 +577,9 @@ TYPED_TEST_SUITE(NoLateEventsTest, AllProtocols);
 constexpr int kNumStreams = 10000;
 
 // If nothing behind late events was parsed yet, then the frames are the same, with the same times,
-// as if the events had been in time.
+// as if the events had been in time. If events were lost too, a search for WebSocket frames can
+// find more of them: it trusts a frame that ends where the captured bytes do, and fewer were
+// captured.
 TYPED_TEST(LateEventsTest, AreParsedLikeEventsInTime) {
   int num_checked = 0;
   for (int seed = 0; seed < kNumStreams; ++seed) {
@@ -591,10 +605,12 @@ TYPED_TEST(LateEventsTest, AreParsedLikeEventsInTime) {
     const Events first(events.begin(), events.begin() + gap_begin);
     Events late(events.begin() + gap_begin, events.begin() + gap_end);
     Events rest(events.begin() + end, events.end());
+    const size_t num_events = late.size() + rest.size();
     if (Chance(&rng, 0.3)) {
       late = LoseSome(late, &rng);
       rest = LoseSome(rest, &rng);
     }
+    const bool lost_some = late.size() + rest.size() < num_events;
     if (late.empty()) {
       continue;
     }
@@ -621,10 +637,17 @@ TYPED_TEST(LateEventsTest, AreParsedLikeEventsInTime) {
         break;
     }
 
-    ASSERT_EQ(Run<TypeParam>(iterations, kAllowBeforeGapSize).frames,
-              Run<TypeParam>(iterations_in_time, kAllowBeforeGapSize).frames)
-        << "seed " << seed << "\n"
-        << DebugString(iterations);
+    const auto frames = Run<TypeParam>(iterations, kAllowBeforeGapSize).frames;
+    const auto frames_in_time = Run<TypeParam>(iterations_in_time, kAllowBeforeGapSize).frames;
+    const std::string info = absl::StrCat("seed ", seed, "\n", DebugString(iterations));
+    if (TypeParam::kProtocol == kProtocolWebSocket && lost_some) {
+      const auto sent_in_time = OnlySent(frames_in_time, Run<TypeParam>({events}, 0).frames);
+      ASSERT_TRUE(
+          std::includes(frames.begin(), frames.end(), sent_in_time.begin(), sent_in_time.end()))
+          << info;
+    } else {
+      ASSERT_EQ(frames, frames_in_time) << info;
+    }
     ++num_checked;
   }
   EXPECT_GT(num_checked, kNumStreams / 100);
@@ -641,18 +664,10 @@ TYPED_TEST(LateEventsTest, NeverCostAMessage) {
     const std::vector<Events> iterations = RandomIterations(stream.events, true, &rng);
 
     const std::vector<std::string> sent = Run<TypeParam>({stream.events}, 0).frames;
-    auto messages = [&](size_t allow_before_gap_size) {
-      std::multiset<std::string> messages;
-      for (const std::string& frame : Run<TypeParam>(iterations, allow_before_gap_size).frames) {
-        // Bytes from the middle of a message can look like a frame.
-        if (std::find(sent.begin(), sent.end(), frame) != sent.end()) {
-          messages.insert(frame);
-        }
-      }
-      return messages;
-    };
-    const std::multiset<std::string> found = messages(kAllowBeforeGapSize);
-    const std::multiset<std::string> found_if_ignored = messages(0);
+    const std::vector<std::string> found =
+        OnlySent(Run<TypeParam>(iterations, kAllowBeforeGapSize).frames, sent);
+    const std::vector<std::string> found_if_ignored =
+        OnlySent(Run<TypeParam>(iterations, 0).frames, sent);
     ASSERT_TRUE(
         std::includes(found.begin(), found.end(), found_if_ignored.begin(), found_if_ignored.end()))
         << "seed " << seed << "\n"

@@ -4,7 +4,7 @@
       "name": "start_time",
       "type": "PX_STRING",
       "description": "Relative start time.",
-      "defaultValue": "-1h"
+      "defaultValue": "-6h"
     },
     {
       "name": "clickhouse_dsn",
@@ -99,7 +99,7 @@
   ],
   "widgets": [
     {
-      "name": "Incident Topology — EXPERIMENTAL, DO NOT USE",
+      "name": "Incident Topology",
       "position": {
         "x": 0,
         "y": 0,

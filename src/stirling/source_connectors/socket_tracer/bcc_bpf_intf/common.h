@@ -114,4 +114,5 @@ enum ssl_source_t {
   kLibNettyTcnativeSource,
   kStaticallyLinkedSource,
   kLibWolfSSLSource,
+  kJavaTLSSource,
 };

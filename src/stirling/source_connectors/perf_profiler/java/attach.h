@@ -28,10 +28,17 @@ namespace px {
 namespace stirling {
 namespace java {
 
+// First argument to px_jattach that makes it load the Java TLS agent.
+inline constexpr char kJavaTLSAgentMode[] = "java_tls_agent";
+
 std::filesystem::path AgentArtifactsPath(const struct upid_t& upid);
 std::filesystem::path StirlingArtifactsPath(const struct upid_t& upid);
 std::filesystem::path StirlingTmpPathForUPID(const struct upid_t& upid);
 std::filesystem::path StirlingSymbolFilePath(const struct upid_t& upid);
+
+// Directory that holds the Java TLS agent jar and its native library, as seen by the target
+// process.
+std::filesystem::path JavaTLSAgentArtifactsPath(const struct upid_t& upid);
 
 // AgentAttacher injects a JVMTI agent into a target Java process. The agent itself is a shared
 // library (.so) that will be mapped into the target process by dlopen, and it is responsible
@@ -52,6 +59,11 @@ class AgentAttacher {
   // ... agent_libs: a list of .so files, so we can find one that links in the target namespace.
   AgentAttacher(const struct upid_t& upid, const std::string& agent_libs);
 
+  // Launches px_jattach to load the Java TLS agent into the target JVM. attached() then tells
+  // whether the JVM has mapped the native library of the agent, see LoadJavaTLSAgent().
+  AgentAttacher(const struct upid_t& upid, const std::string& agent_jar,
+                const std::string& native_lib);
+
   // Checks if child process, px_jattach, has finished & returns "true" if so.
   bool Finished();
 
@@ -61,7 +73,12 @@ class AgentAttacher {
   // Used to kill attachers that have run for too long.
   const std::chrono::steady_clock::time_point& start_time() { return start_time_; }
 
+  // Ends the child process if it is still running. Finished() returns true some time later.
+  void Kill();
+
  private:
+  void Launch(std::vector<std::string> args);
+
   const std::chrono::steady_clock::time_point start_time_;
   int child_pid_;
   bool finished_ = false;

@@ -18,7 +18,7 @@
 
 export type AppArmorAttachedMode = 'Complain' | 'Enforce' | 'Unattached';
 
-export type AppArmorRawStatus = 'ALLOWED' | 'AUDIT' | 'DENIED';
+export type AppArmorRawStatus = 'ALLOWED' | 'AUDIT' | 'DENIED' | 'UNKNOWN';
 
 export type AppArmorNoteCategory = 'allowed_beyond' | 'not_expressed' | 'enforce_differences';
 
@@ -169,7 +169,8 @@ function normalizeRawStatus(raw: string): AppArmorRawStatus {
   const u = raw.toUpperCase();
   if (u === 'DENIED') return 'DENIED';
   if (u === 'AUDIT') return 'AUDIT';
-  return 'ALLOWED';
+  if (u === 'ALLOWED') return 'ALLOWED';
+  return 'UNKNOWN';
 }
 
 function normalizeNoteCategory(raw: string): AppArmorNoteCategory {
@@ -228,7 +229,7 @@ export function buildAppArmorCatalog(
       newerProfileAvailable: Boolean(
         attachedSum && latestSum && attachedSum !== latestSum,
       ),
-      spoVersion: asStr(r.spo_version || 'v1.1.3'),
+      spoVersion: asStr(r.spo_version),
       spoStatus,
       complainInstalledNodes: complainNodes,
       enforceInstalledNodes: enforceNodes,

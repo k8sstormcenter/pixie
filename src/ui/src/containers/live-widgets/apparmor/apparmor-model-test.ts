@@ -156,5 +156,41 @@ describe('apparmor-model', () => {
     const shadowPlan = buildAppArmorSwitchPlan(catalog[1], 'Enforce');
     expect(shadowPlan.canExecuteOperatorSwitch).toBe(false);
     expect(shadowPlan.blockReason).toContain('managed-by=user');
+    expect(catalog[1].spoVersion).toBe('');
+  });
+
+  it('maps unexpected kernel status strings to UNKNOWN rather than ALLOWED', () => {
+    const catalog = buildAppArmorCatalog(
+      [
+        {
+          namespace: 'sim-redis',
+          workload_kind: 'Deployment',
+          workload_name: 'sim-redis',
+          container: 'redis',
+          managed_by: 'user',
+          complain_profile: 'redis-sbob-complain',
+          enforce_profile: 'redis-sbob-enforce',
+          attached_mode: 'Complain',
+          spo_status: 'Installed',
+          nodes_total: 1,
+        },
+      ],
+      [],
+      [
+        {
+          namespace: 'sim-redis',
+          workload_name: 'sim-redis',
+          container: 'redis',
+          profile: 'redis-sbob-complain',
+          status: 'CORRUPT_STATUS',
+          operation: 'open',
+          comm: 'redis-server',
+          target: '/data/dump.rdb',
+          count: 1,
+        },
+      ],
+    );
+    expect(catalog[0].events).toHaveLength(1);
+    expect(catalog[0].events[0].status).toBe('UNKNOWN');
   });
 });

@@ -213,6 +213,11 @@ const useStyles = makeStyles(() => createStyles({
     borderColor: '#ef4444',
     color: '#fca5a5',
   },
+  statusUnknown: {
+    backgroundColor: '#1e242d',
+    borderColor: '#64748b',
+    color: '#cbd5e1',
+  },
   actionBtnBlock: {
     padding: '4px 10px',
     borderRadius: 5,
@@ -332,7 +337,10 @@ export interface AppArmorViewProps {
   initialDetailTab?: 'events' | 'deltas';
   initialModalTargetKey?: string;
   initialModalMode?: 'Enforce' | 'Complain';
-  onOperatorSwitch?: (rec: AppArmorContainerRecord, targetMode: 'Enforce' | 'Complain') => void;
+  onOperatorSwitch?: (
+    rec: AppArmorContainerRecord,
+    targetMode: 'Enforce' | 'Complain',
+  ) => Promise<string | void> | string | void;
 }
 
 export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
@@ -376,7 +384,10 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
   ));
   const [ackChecked, setAckChecked] = React.useState<boolean>(false);
   const [showGitopsCli, setShowGitopsCli] = React.useState<boolean>(false);
+  const [submitting, setSubmitting] = React.useState<boolean>(false);
+  const [submitError, setSubmitError] = React.useState<string>('');
   const [appliedToast, setAppliedToast] = React.useState<string>('');
+  const hasOperatorChannel = typeof onOperatorSwitch === 'function';
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -523,7 +534,7 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                         {rec.spoStatus || '—'} ({rec.enforceInstalledNodes}/{rec.nodesTotal} nodes)
                       </div>
                       <div style={{ color: '#94a3b8', fontSize: 11 }}>
-                        pods attached: {rec.podsAttached}/{rec.podsTotal} · SPO {rec.spoVersion}
+                        pods attached: {rec.podsAttached}/{rec.podsTotal} · SPO {rec.spoVersion || 'unknown'}
                       </div>
                       {rec.nodeErrorMessage && (
                         <div style={{ color: '#fca5a5', fontSize: 11 }}>{rec.nodeErrorMessage}</div>
@@ -569,7 +580,8 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                           className={classes.actionBtnStop}
                           onClick={() => {
                             setAckChecked(false);
-                            setShowGitopsCli(false);
+                            setSubmitError('');
+                            setShowGitopsCli(!hasOperatorChannel);
                             setModalState({ key: rec.key, targetMode: 'Complain' });
                           }}
                         >
@@ -581,7 +593,8 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                           className={classes.actionBtnBlock}
                           onClick={() => {
                             setAckChecked(false);
-                            setShowGitopsCli(false);
+                            setSubmitError('');
+                            setShowGitopsCli(!hasOperatorChannel);
                             setModalState({ key: rec.key, targetMode: 'Enforce' });
                           }}
                         >
@@ -651,7 +664,9 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                             ? classes.statusDenied
                             : ev.status === 'AUDIT'
                               ? classes.statusAudit
-                              : classes.statusAllowed;
+                              : ev.status === 'ALLOWED'
+                                ? classes.statusAllowed
+                                : classes.statusUnknown;
                           return (
                             <tr key={ev.key} className={classes.tr}>
                               <td className={classes.td}>
@@ -755,7 +770,7 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
               <div className={classes.noteItem}>
                 • SPO node installation:{' '}
                 <strong>{modalRec.enforceInstalledNodes}/{modalRec.nodesTotal}</strong> nodes{' '}
-                <code>{modalRec.spoStatus}</code> (SPO {modalRec.spoVersion})
+                <code>{modalRec.spoStatus}</code> (SPO {modalRec.spoVersion || 'unknown'})
               </div>
               <div className={classes.noteItem}>
                 • Observed telemetry over {formatObservationDuration(modalRec.observationSeconds)}:{' '}
@@ -776,6 +791,17 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
               {!modalPlan.canExecuteOperatorSwitch && (
                 <div className={classes.noteItem} style={{ color: '#fca5a5', fontWeight: 600 }}>
                   • Blocked: {modalPlan.blockReason}
+                </div>
+              )}
+              {!hasOperatorChannel && (
+                <div className={classes.noteItem} style={{ color: '#94a3b8' }}>
+                  • In-cluster operator mutation channel is not connected in this preview; inspect the declarative{' '}
+                  <code>AppArmorAttachment</code> CR below.
+                </div>
+              )}
+              {submitError && (
+                <div className={classes.noteItem} style={{ color: '#fca5a5', fontWeight: 600 }}>
+                  • Operator submission failed: {submitError}
                 </div>
               )}
             </div>
@@ -838,28 +864,46 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
               <button
                 type='button'
                 disabled={
-                  !modalPlan.canExecuteOperatorSwitch
+                  !hasOperatorChannel
+                  || submitting
+                  || !modalPlan.canExecuteOperatorSwitch
                   || (modalPlan.targetMode === 'Enforce' && !ackChecked)
                 }
                 className={
-                  (!modalPlan.canExecuteOperatorSwitch || (modalPlan.targetMode === 'Enforce' && !ackChecked))
+                  (!hasOperatorChannel
+                    || submitting
+                    || !modalPlan.canExecuteOperatorSwitch
+                    || (modalPlan.targetMode === 'Enforce' && !ackChecked))
                     ? classes.actionBtnDisabled
                     : (modalPlan.targetMode === 'Enforce' ? classes.actionBtnBlock : classes.actionBtnStop)
                 }
-                onClick={() => {
-                  if (onOperatorSwitch) {
-                    onOperatorSwitch(modalRec, modalPlan.targetMode);
+                onClick={async () => {
+                  if (!onOperatorSwitch) return;
+                  setSubmitting(true);
+                  setSubmitError('');
+                  try {
+                    const msg = await onOperatorSwitch(modalRec, modalPlan.targetMode);
+                    setAppliedToast(
+                      msg || (
+                        `Submitted AppArmorAttachment → ${modalPlan.targetMode} `
+                        + `(${modalPlan.targetProfile}) to in-cluster operator`
+                      ),
+                    );
+                    setModalState(null);
+                  } catch (err: any) {
+                    setSubmitError(err?.message ? String(err.message) : 'operator request failed');
+                  } finally {
+                    setSubmitting(false);
                   }
-                  setAppliedToast(
-                    `Submitted AppArmorAttachment → ${modalPlan.targetMode} `
-                    + `(${modalPlan.targetProfile}) to in-cluster operator`,
-                  );
-                  setModalState(null);
                 }}
               >
-                {modalPlan.targetMode === 'Enforce'
-                  ? 'Switch to Enforce (via Operator)'
-                  : 'Revert to Complain (via Operator)'}
+                {!hasOperatorChannel
+                  ? 'Operator channel not connected (preview only)'
+                  : submitting
+                    ? 'Submitting to Operator…'
+                    : modalPlan.targetMode === 'Enforce'
+                      ? 'Switch to Enforce (via Operator)'
+                      : 'Revert to Complain (via Operator)'}
               </button>
             </div>
           </div>

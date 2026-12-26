@@ -57,6 +57,7 @@ using ::px::types::ColumnWrapperRecordBatch;
 using ::testing::Contains;
 using ::testing::HasSubstr;
 using ::testing::StrEq;
+using ::testing::UnorderedElementsAreArray;
 
 constexpr std::string_view kHTTPReqMsg1 =
     "GET /endpoint1 HTTP/1.1\r\n"
@@ -438,7 +439,6 @@ TEST_F(SocketTraceBPFTest, MultipleConnections) {
   }
 }
 
-// Tests that the start time of UPIDs reported in data table are within a specified time window.
 // The number of a socket is free as soon as close() starts, while the socket itself may take longer
 // to close. Tests that a connection that gets the number in the meantime is not taken for closed.
 TEST_F(SocketTraceBPFTest, SocketNumberReusedDuringClose) {
@@ -495,6 +495,56 @@ TEST_F(SocketTraceBPFTest, SocketNumberReusedDuringClose) {
   EXPECT_EQ(records[kHTTPRemotePortIdx]->Get<types::Int64Value>(0).val, ntohs(client2.port()));
 }
 
+// Tests that connections that get the number of a socket right after it was closed keep their
+// address.
+TEST_F(SocketTraceBPFTest, SocketNumberReusedRightAfterClose) {
+  ConfigureBPFCapture(kProtocolHTTP, kRoleServer);
+
+  TCPSocket server;
+  server.BindAndListen();
+  TCPSocket first_client;
+  first_client.Connect(server);
+  std::unique_ptr<TCPSocket> conn = server.Accept();
+
+  StartTransferDataThread();
+  constexpr int kNumConns = 300;
+  int num_reused = 0;
+  std::vector<int64_t> client_ports;
+  for (int i = 0; i < kNumConns; ++i) {
+    // The next connection is waiting already, so accept() returns at once.
+    TCPSocket client;
+    client.Connect(server);
+
+    const int fd = conn->sockfd();
+    std::thread close_thread([closing = std::move(conn)] { closing->Close(); });
+    while (fcntl(fd, F_GETFD) != -1) {
+    }
+    conn = server.Accept();
+    close_thread.join();
+    num_reused += conn->sockfd() == fd;
+
+    std::string received;
+    ASSERT_EQ(client.Write(kHTTPReqMsg1), kHTTPReqMsg1.size());
+    ASSERT_TRUE(conn->Read(&received));
+    ASSERT_EQ(conn->Write(kHTTPRespMsg1), kHTTPRespMsg1.size());
+    ASSERT_TRUE(client.Read(&received));
+    client_ports.push_back(ntohs(client.port()));
+  }
+  StopTransferDataThread();
+  EXPECT_GT(num_reused, kNumConns / 2);
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(kHTTPTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& record_batch, tablets);
+  ColumnWrapperRecordBatch records = FindRecordsMatchingPID(record_batch, kHTTPUPIDIdx, getpid());
+
+  std::vector<int64_t> remote_ports;
+  for (size_t i = 0; i < records[kHTTPRemotePortIdx]->Size(); ++i) {
+    remote_ports.push_back(records[kHTTPRemotePortIdx]->Get<types::Int64Value>(i).val);
+  }
+  EXPECT_THAT(remote_ports, UnorderedElementsAreArray(client_ports));
+}
+
+// Tests that the start time of UPIDs reported in data table are within a specified time window.
 TEST_F(SocketTraceBPFTest, StartTime) {
   ConfigureBPFCapture(traffic_protocol_t::kProtocolHTTP, kRoleClient);
 

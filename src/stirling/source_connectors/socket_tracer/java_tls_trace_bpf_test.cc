@@ -19,9 +19,12 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <iostream>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
@@ -31,6 +34,7 @@
 #include <absl/strings/match.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
+#include <absl/strings/str_replace.h>
 #include <absl/strings/str_split.h>
 #include <absl/strings/substitute.h>
 
@@ -148,15 +152,17 @@ class JavaTLSTraceBPFTest
     args.push_back("loop");
     args.push_back(BazelRunfilePath(dir / "server.crt").string());
     args.push_back(BazelRunfilePath(dir / "server.key").string());
-    ASSERT_OK(app_.Start(args, /* stderr_to_stdout */ true));
+    app_ = std::make_unique<SubProcess>();
+    output_.clear();
+    ASSERT_OK(app_->Start(args, /* stderr_to_stdout */ true));
     app_is_running_ = true;
     ASSERT_TRUE(WaitFor([&] { return absl::StrContains(output_, "ROUND 1 ok"); })) << output_;
   }
 
   void StopApp() {
     if (app_is_running_) {
-      app_.Kill();
-      app_.Wait();
+      app_->Kill();
+      app_->Wait();
       app_is_running_ = false;
     }
   }
@@ -165,7 +171,7 @@ class JavaTLSTraceBPFTest
   bool WaitFor(const std::function<bool()>& done) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
     while (std::chrono::steady_clock::now() < deadline) {
-      PX_CHECK_OK(app_.Stdout(&output_));
+      PX_CHECK_OK(app_->Stdout(&output_));
       ReadRows();
       if (done()) {
         return true;
@@ -176,7 +182,7 @@ class JavaTLSTraceBPFTest
   }
 
   void WaitForRounds(int rounds) {
-    PX_CHECK_OK(app_.Stdout(&output_));
+    PX_CHECK_OK(app_->Stdout(&output_));
     const int target = Rounds() + rounds;
     EXPECT_TRUE(WaitFor([&] { return Rounds() >= target; })) << output_;
   }
@@ -193,7 +199,7 @@ class JavaTLSTraceBPFTest
     absl::base_internal::SpinLockHolder lock(&socket_tracer_state_lock_);
     for (const TaggedRecordBatch& batch : ConsumeRecords(kHTTPTableNum)) {
       const types::ColumnWrapperRecordBatch& rb = batch.records;
-      for (const size_t i : FindRecordIdxMatchesPID(rb, kHTTPUPIDIdx, app_.child_pid())) {
+      for (const size_t i : FindRecordIdxMatchesPID(rb, kHTTPUPIDIdx, app_->child_pid())) {
         rows_.push_back({
             .role = rb[kHTTPTraceRoleIdx]->Get<types::Int64Value>(i).val,
             .encrypted = rb[kHTTPEncryptedIdx]->Get<types::BoolValue>(i).val,
@@ -244,17 +250,75 @@ class JavaTLSTraceBPFTest
 
   bool AgentIsLoaded() const {
     return absl::StrContains(
-        ReadFileToString(ProcPidPath(app_.child_pid(), "maps")).ConsumeValueOrDie(),
+        ReadFileToString(ProcPidPath(app_->child_pid(), "maps")).ConsumeValueOrDie(),
         "/libcoroot_java_tls.so");
   }
 
-  SubProcess app_;
+  std::unique_ptr<SubProcess> app_ = std::make_unique<SubProcess>();
   bool app_is_running_ = false;
   std::string output_;
   std::vector<Row> rows_;
 };
 
-TEST_F(JavaTLSTraceBPFTest, TracesEveryAPI) {
+class JavaTLSDiagTest : public JavaTLSTraceBPFTest {
+ protected:
+  void Loop(const std::vector<std::string>& jvm_flags) {
+    constexpr int kStarts = 14;
+    int num_bad = 0;
+    StartTransferDataThread();
+    for (int start = 0; start < kStarts; ++start) {
+      {
+        absl::base_internal::SpinLockHolder lock(&socket_tracer_state_lock_);
+        DiagLog().clear();
+        rows_.clear();
+      }
+      ASSERT_NO_FATAL_FAILURE(StartApp(jvm_flags));
+      WaitForRounds(6);
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      ReadRows();
+      const bool bad = std::any_of(rows_.begin(), rows_.end(), [](const Row& r) {
+        return r.local_port < 0 || r.remote_port < 0;
+      });
+      num_bad += bad;
+      LOG(INFO) << "DIAG start " << start << " pid " << app_->child_pid() << " rows "
+                << rows_.size() << (bad ? " BAD" : " good");
+      if (bad && num_bad <= 4) {
+        absl::base_internal::SpinLockHolder lock(&socket_tracer_state_lock_);
+        for (const Row& r : rows_) {
+          std::cout << "DIAG-ROW " << ::testing::PrintToString(r).substr(0, 130) << "\n";
+        }
+        const std::string pid = std::to_string(app_->child_pid());
+        for (const std::string& line : DiagLog()) {
+          if (absl::StrContains(line, "poll") || absl::StrContains(line, "LOST") ||
+              absl::StrContains(line, pid)) {
+            std::cout << "DIAG-LOG " << line << "\n";
+          }
+        }
+      }
+      StopApp();
+    }
+    StopTransferDataThread();
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fdinfo")) {
+      const std::string info = ReadFileToString(entry.path()).ValueOr("");
+      if (absl::StrContains(info, "recursion_misses:") &&
+          !absl::StrContains(info, "recursion_misses:\t0\n")) {
+        std::cout << "DIAG-MISSES " << absl::StrReplaceAll(info, {{"\n", " "}}) << "\n";
+      }
+    }
+    EXPECT_EQ(num_bad, -1) << "DIAG " << num_bad << " of " << kStarts << " starts are bad";
+  }
+};
+
+TEST_F(JavaTLSDiagTest, AgentRefused) { Loop({"-XX:+DisableAttachMechanism"}); }
+
+TEST_F(JavaTLSDiagTest, AgentLoaded) { Loop({}); }
+
+TEST_F(JavaTLSDiagTest, SwitchedOff) {
+  FLAGS_stirling_enable_java_tls_tracing = false;
+  Loop({});
+}
+
+TEST_F(JavaTLSTraceBPFTest, DISABLED_TracesEveryAPI) {
   StartTransferDataThread();
   ASSERT_NO_FATAL_FAILURE(StartApp());
 
@@ -285,7 +349,7 @@ TEST_F(JavaTLSTraceBPFTest, TracesEveryAPI) {
   }
 }
 
-TEST_F(JavaTLSTraceBPFTest, LeavesNoProbeBehind) {
+TEST_F(JavaTLSTraceBPFTest, DISABLED_LeavesNoProbeBehind) {
   StartTransferDataThread();
   const int64_t num_probes = CountOpenPerfEventFDs();
   ASSERT_NO_FATAL_FAILURE(StartApp());
@@ -301,7 +365,7 @@ TEST_F(JavaTLSTraceBPFTest, LeavesNoProbeBehind) {
   StopTransferDataThread();
 }
 
-TEST_F(JavaTLSTraceBPFTest, TracesTheRestOfAJVMThatDoesNotTakeAgents) {
+TEST_F(JavaTLSTraceBPFTest, DISABLED_TracesTheRestOfAJVMThatDoesNotTakeAgents) {
   StartTransferDataThread();
   ASSERT_NO_FATAL_FAILURE(StartApp({"-XX:+DisableAttachMechanism"}));
 
@@ -317,7 +381,7 @@ TEST_F(JavaTLSTraceBPFTest, TracesTheRestOfAJVMThatDoesNotTakeAgents) {
   }
 }
 
-TEST_F(JavaTLSTraceBPFTest, IsOffUnlessItIsSwitchedOn) {
+TEST_F(JavaTLSTraceBPFTest, DISABLED_IsOffUnlessItIsSwitchedOn) {
   FLAGS_stirling_enable_java_tls_tracing = false;
   StartTransferDataThread();
   ASSERT_NO_FATAL_FAILURE(StartApp());

@@ -81,6 +81,11 @@ constexpr double kStitchFailureRateThreshold = 0.5;
 // ConnTracker
 //--------------------------------------------------------------
 
+std::vector<std::string>& DiagLog() {
+  static std::vector<std::string> log;
+  return log;
+}
+
 ConnTracker::~ConnTracker() {
   CONN_TRACE(2) << "Being destroyed";
   if (breaker_.open && breaker_.announced) {
@@ -92,6 +97,8 @@ ConnTracker::~ConnTracker() {
 }
 
 void ConnTracker::AddControlEvent(const socket_control_event_t& event) {
+  DiagLog().push_back(absl::StrCat("control ", ::ToString(event), " opened_before=",
+                                   open_info_.timestamp_ns != 0, " data_before=", diag_logged_));
   CheckTracker();
   UpdateTimestamps(event.timestamp_ns);
 
@@ -234,6 +241,10 @@ void ConnTracker::AddDataEvent(std::unique_ptr<SocketDataEvent> event) {
   UpdateDataStats(*event);
 
   CONN_TRACE(1) << absl::Substitute("Data event: $0", event->ToString());
+  if (open_info_.timestamp_ns == 0 && !diag_logged_) {
+    DiagLog().push_back(absl::StrCat("DATA WITHOUT OPEN ", ::ToString(event->attr)));
+  }
+  diag_logged_ = true;
 
   // TODO(yzhao): Change to let userspace resolve the connection type and signal back to BPF.
   // Then we need at least one data event to let ConnTracker know the field descriptor.
@@ -275,6 +286,11 @@ void UpdateProtocolMetrics(traffic_protocol_t protocol, const conn_stats_event_t
 }  // namespace
 
 void ConnTracker::AddConnStats(const conn_stats_event_t& event) {
+  if (open_info_.timestamp_ns == 0) {
+    DiagLog().push_back(absl::StrCat(
+        "STATS WITHOUT OPEN ts=", event.timestamp_ns, " conn_id=", ::ToString(event.conn_id),
+        " family=", event.raddr.sa.sa_family, " wr=", event.wr_bytes, " rd=", event.rd_bytes));
+  }
   SetRole(event.role, "inferred from conn_stats event");
   SetRemoteAddr(event.raddr, "conn_stats event");
   SetLocalAddr(event.laddr, "conn_stats event");

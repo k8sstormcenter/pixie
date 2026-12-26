@@ -850,7 +850,9 @@ void SocketTraceConnector::UpdateCommonState(ConnectorContext* ctx) {
   // so raw data will be pushed to connection trackers more aggressively.
   // No data is lost, but this is a side-effect of sorts that affects timing of transfers.
   // It may be worth noting during debug.
+  DiagLog().push_back(absl::StrCat("poll begins ts=", perf_buffer_drain_time_));
   bcc_->PollPerfBuffers();
+  DiagLog().push_back(absl::StrCat("poll ended  ts=", AdjustedSteadyClockNowNS()));
 
   // Set-up current state for connection inference purposes.
   if (socket_info_mgr_ != nullptr) {
@@ -1123,6 +1125,7 @@ void SocketTraceConnector::HandleControlEventLoss(void* cb_cookie, uint64_t lost
   auto* connector = static_cast<SocketTraceConnector*>(cb_cookie);
   connector->stats_.Increment(StatKey::kLossSocketControlEvent, lost);
   connector->RecordPerfBufferEventsLost("socket_tracer", "socket_control_events", lost);
+  DiagLog().push_back(absl::StrCat("LOST CONTROL EVENTS ", lost));
 }
 
 void SocketTraceConnector::HandleConnStatsEvent(void* cb_cookie, void* data, int /*data_size*/) {

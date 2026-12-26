@@ -60,6 +60,9 @@ DECLARE_int64(stirling_untracked_upid_threshold_seconds);
 namespace px {
 namespace stirling {
 
+// Diagnostics: what happened to connections, in the order in which it was seen.
+std::vector<std::string>& DiagLog();
+
 // Forward declaration to avoid circular include and conn_tracker.h.
 class ConnTrackersManager;
 
@@ -755,6 +758,7 @@ class ConnTracker : NotCopyMoveable {
     stats_.Increment(StatKey::kValidRecords, result.records.size());
   }
 
+  bool diag_logged_ = false;
   int debug_trace_level_ = 0;
 
   // Used to identify the remove endpoint in case the accept/connect was not traced.

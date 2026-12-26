@@ -91,3 +91,82 @@ func TestMonitor_getPVCState(t *testing.T) {
 		})
 	}
 }
+
+func TestMonitor_getPVCState_NilStorageClassName(t *testing.T) {
+	tests := []struct {
+		name           string
+		pvcAnnotations map[string]string
+		storageClasses []storagev1.StorageClass
+		expectedReason status.VizierReason
+	}{
+		{
+			name:           "nil storageClassName with beta annotation matching existing class",
+			pvcAnnotations: map[string]string{legacyStorageClassAnnotation: "fast"},
+			storageClasses: []storagev1.StorageClass{
+				{ObjectMeta: metav1.ObjectMeta{Name: "fast"}},
+			},
+			expectedReason: status.MetadataPVCPendingBinding,
+		},
+		{
+			name:           "nil storageClassName with beta annotation missing class",
+			pvcAnnotations: map[string]string{legacyStorageClassAnnotation: "missing"},
+			storageClasses: []storagev1.StorageClass{},
+			expectedReason: status.MetadataPVCStorageClassUnavailable,
+		},
+		{
+			name: "nil storageClassName uses default storage class annotation",
+			storageClasses: []storagev1.StorageClass{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "local-path",
+						Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"},
+					},
+				},
+			},
+			expectedReason: status.MetadataPVCPendingBinding,
+		},
+		{
+			name: "nil storageClassName uses beta default storage class annotation",
+			storageClasses: []storagev1.StorageClass{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "gp2",
+						Annotations: map[string]string{"storageclass.beta.kubernetes.io/is-default-class": "true"},
+					},
+				},
+			},
+			expectedReason: status.MetadataPVCPendingBinding,
+		},
+		{
+			name: "nil storageClassName with no default storage class",
+			storageClasses: []storagev1.StorageClass{
+				{ObjectMeta: metav1.ObjectMeta{Name: "non-default"}},
+			},
+			expectedReason: status.MetadataPVCStorageClassUnavailable,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pvc := &v1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: tc.pvcAnnotations,
+				},
+				Status: v1.PersistentVolumeClaimStatus{
+					Phase: v1.ClaimPending,
+				},
+				Spec: v1.PersistentVolumeClaimSpec{
+					StorageClassName: nil,
+				},
+			}
+			scList := &storagev1.StorageClassList{Items: tc.storageClasses}
+			clientset := fake.NewSimpleClientset(scList)
+
+			var state *vizierState
+			assert.NotPanics(t, func() {
+				state = metadataPVCState(clientset, pvc)
+			})
+			assert.Equal(t, tc.expectedReason, state.Reason)
+		})
+	}
+}

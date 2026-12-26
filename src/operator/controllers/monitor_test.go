@@ -35,7 +35,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	testclient "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -1574,4 +1576,502 @@ func TestMonitor_repairVizier_UIDMismatch(t *testing.T) {
 	assert.ErrorIs(t, ctx2.Err(), context.Canceled)
 	_, getErr := cs.AppsV1().StatefulSets("pl").Get(context.Background(), "pl-etcd", metav1.GetOptions{})
 	assert.NoError(t, getErr)
+}
+
+func TestMonitor_NATSStartupGraceAndConsecutiveFailures(t *testing.T) {
+	baseTime := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	now := baseTime
+	tracker := &natsHealthTracker{
+		now: func() time.Time { return now },
+	}
+
+	failingClient := &FakeHTTPClient{
+		responses: map[string]string{
+			"http://127-0-0-3.pl.pod.cluster.local:8222": "NATS Failed",
+		},
+	}
+	healthyClient := &FakeHTTPClient{
+		responses: map[string]string{
+			"http://127-0-0-3.pl.pod.cluster.local:8222": "",
+		},
+	}
+
+	startTime := metav1.NewTime(baseTime.Add(-30 * time.Second))
+	pods := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+	pods.write(natsLabel, natsPodName, &podWrapper{
+		pod: &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "pl"},
+			Status: v1.PodStatus{
+				PodIP:     "127.0.0.3",
+				Phase:     v1.PodRunning,
+				StartTime: &startTime,
+			},
+		},
+	})
+
+	// Within 90s startup grace, repeated probe errors stay NATSPodPending and do not count toward threshold.
+	for i := 0; i < 4; i++ {
+		st := getNATSStateWithTracker(failingClient, pods, tracker)
+		assert.Equal(t, status.NATSPodPending, st.Reason)
+	}
+	assert.Equal(t, 0, tracker.consecutiveFailures)
+
+	// Past startup grace, require natsProbeFailureThreshold (5) consecutive failures before returning NATSPodFailed.
+	now = baseTime.Add(2 * time.Minute)
+	for i := 0; i < natsProbeFailureThreshold-1; i++ {
+		assert.Equal(t, status.NATSPodPending, getNATSStateWithTracker(failingClient, pods, tracker).Reason)
+	}
+
+	// A healthy probe resets the consecutive failure counter.
+	assert.Equal(t, status.VizierReason(""), getNATSStateWithTracker(healthyClient, pods, tracker).Reason)
+	assert.Equal(t, 0, tracker.consecutiveFailures)
+
+	for i := 0; i < natsProbeFailureThreshold-1; i++ {
+		assert.Equal(t, status.NATSPodPending, getNATSStateWithTracker(failingClient, pods, tracker).Reason)
+	}
+	assert.Equal(t, status.NATSPodFailed, getNATSStateWithTracker(failingClient, pods, tracker).Reason)
+}
+
+func TestMonitor_repairVizier_TLSCertsExpired_PreservesAllPods(t *testing.T) {
+	pemPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vizier-pem-abc",
+			Namespace: "pl",
+			Labels:    map[string]string{"app": "pl-monitoring", "name": vizierPemLabel},
+		},
+	}
+	qbPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vizier-query-broker-abc",
+			Namespace: "pl",
+			Labels:    map[string]string{"app": "pl-monitoring", "name": vizierQueryBrokerLabel},
+		},
+	}
+	natsPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      natsPodName,
+			Namespace: "pl",
+			Labels:    map[string]string{"app": "pl-monitoring", "name": natsLabel},
+		},
+	}
+	nonVizierPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "clickhouse-0",
+			Namespace: "pl",
+			Labels:    map[string]string{"app": "clickhouse"},
+		},
+	}
+	clusterSecrets := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      clusterSecretsName,
+			Namespace: "pl",
+		},
+		Data: map[string][]byte{
+			clusterSecretJWTKey: []byte("existing-jwt-key"),
+		},
+	}
+	cs := testclient.NewSimpleClientset(pemPod, qbPod, natsPod, nonVizierPod, clusterSecrets)
+
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pixie",
+			Namespace: "pl",
+			UID:       "uid-1",
+		},
+		Spec: v1alpha1.VizierSpec{
+			Pod: &v1alpha1.PodPolicy{
+				Labels:      map[string]string{},
+				Annotations: map[string]string{},
+			},
+		},
+	}
+	monitor := &VizierMonitor{
+		ctx:            context.Background(),
+		clientset:      cs,
+		namespace:      "pl",
+		namespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"},
+		expectedUID:    "uid-1",
+		vzGet: func(ctx context.Context, key k8stypes.NamespacedName, obj client.Object, opts ...client.GetOption) error {
+			vz.DeepCopyInto(obj.(*v1alpha1.Vizier))
+			return nil
+		},
+	}
+
+	err := monitor.repairVizier(&vizierState{Reason: status.TLSCertsExpired})
+	assert.NoError(t, err)
+
+	remaining, err := cs.CoreV1().Pods("pl").List(context.Background(), metav1.ListOptions{})
+	assert.NoError(t, err)
+	assert.Len(t, remaining.Items, 4, "rotating TLS certs in place must not delete any pods")
+
+	sec, err := cs.CoreV1().Secrets("pl").Get(context.Background(), clusterSecretsName, metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("existing-jwt-key"), sec.Data[clusterSecretJWTKey])
+}
+
+func TestMonitor_repairVizier_TLSCertsExpired_RollsVizierWorkloadsOnly(t *testing.T) {
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pl-nats",
+			Namespace: "pl",
+			Labels:    map[string]string{operatorAnnotation: "pixie"},
+		},
+	}
+	ccDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vizier-cloud-connector",
+			Namespace: "pl",
+			Labels:    map[string]string{operatorAnnotation: "pixie"},
+		},
+	}
+	opDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pixie-operator",
+			Namespace: "pl",
+			Labels:    map[string]string{"app": "pixie-operator"},
+		},
+	}
+	pemDS := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vizier-pem",
+			Namespace: "pl",
+			Labels:    map[string]string{operatorAnnotation: "pixie"},
+		},
+	}
+	pemPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vizier-pem-abc",
+			Namespace: "pl",
+			Labels:    map[string]string{"app": "pl-monitoring", "name": vizierPemLabel},
+		},
+	}
+	clusterSecrets := &v1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      clusterSecretsName,
+			Namespace: "pl",
+		},
+		Data: map[string][]byte{
+			clusterSecretJWTKey: []byte("existing-jwt-key"),
+		},
+	}
+	cs := testclient.NewSimpleClientset(sts, ccDep, opDep, pemDS, pemPod, clusterSecrets)
+
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pixie",
+			Namespace: "pl",
+			UID:       "uid-1",
+		},
+		Spec: v1alpha1.VizierSpec{
+			Pod: &v1alpha1.PodPolicy{
+				Labels:      map[string]string{},
+				Annotations: map[string]string{},
+			},
+		},
+	}
+	deployCalled := false
+	monitor := &VizierMonitor{
+		ctx:            context.Background(),
+		clientset:      cs,
+		namespace:      "pl",
+		namespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"},
+		expectedUID:    "uid-1",
+		certState:      &vizierState{Reason: status.TLSCertsExpired},
+		vzGet: func(ctx context.Context, key k8stypes.NamespacedName, obj client.Object, opts ...client.GetOption) error {
+			vz.DeepCopyInto(obj.(*v1alpha1.Vizier))
+			return nil
+		},
+		deployCertsFn: func(ctx context.Context, ns string, vz *v1alpha1.Vizier, c kubernetes.Interface, rc *rest.Config, update bool) error {
+			deployCalled = true
+			assert.True(t, update)
+			return nil
+		},
+	}
+
+	err := monitor.repairVizier(&vizierState{Reason: status.TLSCertsExpired})
+	assert.NoError(t, err)
+	assert.True(t, deployCalled)
+	assert.True(t, isOk(monitor.certState))
+
+	// Raw pods must NOT be deleted.
+	pods, err := cs.CoreV1().Pods("pl").List(context.Background(), metav1.ListOptions{})
+	assert.NoError(t, err)
+	assert.Len(t, pods.Items, 1)
+
+	// jwt-signing-key must be preserved.
+	sec, err := cs.CoreV1().Secrets("pl").Get(context.Background(), clusterSecretsName, metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("existing-jwt-key"), sec.Data[clusterSecretJWTKey])
+
+	// Vizier-owned controllers must receive pixie.px.dev/certs-rotated-at annotation.
+	gotSTS, err := cs.AppsV1().StatefulSets("pl").Get(context.Background(), "pl-nats", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.NotEmpty(t, gotSTS.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
+
+	gotCC, err := cs.AppsV1().Deployments("pl").Get(context.Background(), "vizier-cloud-connector", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.NotEmpty(t, gotCC.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
+
+	gotDS, err := cs.AppsV1().DaemonSets("pl").Get(context.Background(), "vizier-pem", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.NotEmpty(t, gotDS.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
+
+	// pixie-operator (no vizier-name label) must NOT be touched.
+	gotOp, err := cs.AppsV1().Deployments("pl").Get(context.Background(), "pixie-operator", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Empty(t, gotOp.Spec.Template.Annotations["pixie.px.dev/certs-rotated-at"])
+}
+
+type countingHTTPClient struct {
+	calls int
+}
+
+func (c *countingHTTPClient) Get(url string) (*http.Response, error) {
+	c.calls++
+	return &http.Response{
+		Status:     "200",
+		StatusCode: 200,
+		Body:       io.NopCloser(bytes.NewBufferString("")),
+	}, nil
+}
+
+func TestMonitor_500PodRolloutTriggersOnlySingleDataPlaneFlip(t *testing.T) {
+	httpClient := &countingHTTPClient{}
+	vz := &v1alpha1.Vizier{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pixie",
+			Namespace: "pl",
+			UID:       "uid-1",
+		},
+	}
+	statusUpdates := 0
+	m := &VizierMonitor{
+		ctx:             context.Background(),
+		namespace:       "pl",
+		namespacedName:  k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"},
+		expectedUID:     "uid-1",
+		httpClient:      httpClient,
+		podStates:       &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)},
+		nodeState:       okState(),
+		pvcState:        okState(),
+		certState:       okState(),
+		reconcileCh:     make(chan struct{}, 1),
+		dataPlaneFlipCh: make(chan struct{}, 1),
+		vzGet: func(ctx context.Context, key k8stypes.NamespacedName, obj client.Object, opts ...client.GetOption) error {
+			vz.DeepCopyInto(obj.(*v1alpha1.Vizier))
+			return nil
+		},
+		vzUpdate: func(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			statusUpdates++
+			vz = obj.(*v1alpha1.Vizier).DeepCopy()
+			return nil
+		},
+	}
+
+	flipCount := 0
+	drainFlip := func() {
+		select {
+		case <-m.dataPlaneFlipCh:
+			flipCount++
+		default:
+		}
+	}
+
+	// Add 1 Ready vizier-query-broker pod.
+	m.onAddPod(&v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vizier-query-broker-1",
+			Namespace: "pl",
+			Labels:    map[string]string{"app": "pl-monitoring", "name": vizierQueryBrokerLabel},
+		},
+		Status: v1.PodStatus{
+			Phase:      v1.PodRunning,
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+		},
+	})
+	drainFlip()
+
+	// Seed 100 PEM pods as Pending first.
+	for i := 0; i < 100; i++ {
+		m.onAddPod(&v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("vizier-pem-%d", i),
+				Namespace: "pl",
+				Labels:    map[string]string{"app": "pl-monitoring", "name": vizierPemLabel},
+			},
+			Status: v1.PodStatus{
+				Phase:      v1.PodPending,
+				Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}},
+			},
+		})
+		drainFlip()
+	}
+
+	// Reset flipCount after initial seeding; rollout transitions should emit 0 flips until the 100th PEM becomes Ready.
+	flipCount = 0
+	for i := 0; i < 100; i++ {
+		name := fmt.Sprintf("vizier-pem-%d", i)
+		p := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "pl",
+				Labels:    map[string]string{"app": "pl-monitoring", "name": vizierPemLabel},
+			},
+			Status: v1.PodStatus{
+				Phase:      v1.PodRunning,
+				Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}},
+			},
+		}
+		m.onUpdatePod(nil, p)
+		drainFlip()
+
+		pWithIP := p.DeepCopy()
+		pWithIP.Status.PodIP = fmt.Sprintf("10.0.0.%d", i)
+		m.onUpdatePod(p, pWithIP)
+		drainFlip()
+
+		pReady := pWithIP.DeepCopy()
+		pReady.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+		m.onUpdatePod(pWithIP, pReady)
+		drainFlip()
+
+		if i < 99 {
+			assert.Equal(t, 0, flipCount, "must not flip before the 100th PEM is Ready (i=%d)", i)
+		}
+	}
+
+	assert.Equal(t, 1, flipCount, "expected exactly 1 aggregate flip when the 100th PEM became Ready")
+	assert.Empty(t, m.reconcileCh, "pod events must never trigger full reconcileCh")
+
+	// syncDataPlaneConditionOnly must update DataPlaneReady without touching httpClient (:8222 / /statusz).
+	m.syncDataPlaneConditionOnly()
+	assert.Equal(t, 0, httpClient.calls, "syncDataPlaneConditionOnly must never issue HTTP probes")
+	assert.Equal(t, 1, statusUpdates)
+
+	var found *metav1.Condition
+	for i := range vz.Status.Conditions {
+		if vz.Status.Conditions[i].Type == dataPlaneReadyConditionType {
+			found = &vz.Status.Conditions[i]
+			break
+		}
+	}
+	assert.NotNil(t, found)
+	assert.Equal(t, metav1.ConditionTrue, found.Status)
+	assert.Equal(t, "DataPlaneReady", found.Reason)
+
+	// Calling syncDataPlaneConditionOnly again with unchanged condition must be a no-op.
+	m.syncDataPlaneConditionOnly()
+	assert.Equal(t, 1, statusUpdates)
+}
+
+func TestMonitor_DataPlaneReadyCondition(t *testing.T) {
+	readyPod := func(name, label string) *podWrapper {
+		return &podWrapper{
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "pl", Labels: map[string]string{"name": label}},
+				Status: v1.PodStatus{
+					Phase: v1.PodRunning,
+					Conditions: []v1.PodCondition{
+						{Type: v1.PodReady, Status: v1.ConditionTrue},
+					},
+				},
+			},
+		}
+	}
+	notReadyPod := func(name, label string) *podWrapper {
+		return &podWrapper{
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "pl", Labels: map[string]string{"name": label}},
+				Status: v1.PodStatus{
+					Phase: v1.PodRunning,
+					Conditions: []v1.PodCondition{
+						{Type: v1.PodReady, Status: v1.ConditionFalse},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("ready independently of cloud connector", func(t *testing.T) {
+		pods := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+		pods.write(vizierPemLabel, "vizier-pem-1", readyPod("vizier-pem-1", vizierPemLabel))
+		pods.write(vizierQueryBrokerLabel, "vizier-query-broker-1", readyPod("vizier-query-broker-1", vizierQueryBrokerLabel))
+
+		cond := computeDataPlaneReadyCondition(pods)
+		assert.Equal(t, dataPlaneReadyConditionType, cond.Type)
+		assert.Equal(t, metav1.ConditionTrue, cond.Status)
+		assert.Equal(t, "DataPlaneReady", cond.Reason)
+	})
+
+	t.Run("query broker not ready", func(t *testing.T) {
+		pods := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+		pods.write(vizierPemLabel, "vizier-pem-1", readyPod("vizier-pem-1", vizierPemLabel))
+		pods.write(vizierQueryBrokerLabel, "vizier-query-broker-1", notReadyPod("vizier-query-broker-1", vizierQueryBrokerLabel))
+
+		cond := computeDataPlaneReadyCondition(pods)
+		assert.Equal(t, metav1.ConditionFalse, cond.Status)
+		assert.Equal(t, "QueryBrokerNotReady", cond.Reason)
+	})
+
+	t.Run("pem not ready", func(t *testing.T) {
+		pods := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+		pods.write(vizierPemLabel, "vizier-pem-1", notReadyPod("vizier-pem-1", vizierPemLabel))
+		pods.write(vizierQueryBrokerLabel, "vizier-query-broker-1", readyPod("vizier-query-broker-1", vizierQueryBrokerLabel))
+
+		cond := computeDataPlaneReadyCondition(pods)
+		assert.Equal(t, metav1.ConditionFalse, cond.Status)
+		assert.Equal(t, "PEMsNotReady", cond.Reason)
+	})
+}
+
+func TestMonitor_TriggerReconcile_NonBlocking(t *testing.T) {
+	m := &VizierMonitor{reconcileCh: make(chan struct{}, 1)}
+	m.TriggerReconcile()
+	m.TriggerReconcile()
+	select {
+	case <-m.reconcileCh:
+	default:
+		t.Fatal("expected reconcileCh to contain a wakeup signal")
+	}
+}
+
+func TestMonitor_repairVizier_RunningNATSNotDeleted(t *testing.T) {
+	runningNATS := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      natsPodName,
+			Namespace: "pl",
+			Labels:    map[string]string{"name": natsLabel},
+		},
+		Status: v1.PodStatus{Phase: v1.PodRunning},
+	}
+	cs := testclient.NewSimpleClientset(runningNATS)
+	deleted := false
+	cs.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		deleted = true
+		return false, nil, nil
+	})
+
+	pods := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+	pods.write(natsLabel, natsPodName, &podWrapper{pod: runningNATS})
+
+	m := &VizierMonitor{
+		clientset: cs,
+		namespace: "pl",
+		podStates: pods,
+	}
+	err := m.repairVizier(&vizierState{Reason: status.NATSPodFailed})
+	assert.NoError(t, err)
+	assert.False(t, deleted, "Running pl-nats-0 pod must never be deleted by operator over HTTP probe blips")
+}
+
+func TestMonitor_getVizierVersionState_DisableAutoUpdateSkipsCloudSkew(t *testing.T) {
+	vz := &v1alpha1.Vizier{
+		Spec:   v1alpha1.VizierSpec{Version: "0.14.21+bpf17", DisableAutoUpdate: true},
+		Status: v1alpha1.VizierStatus{Version: "0.14.21+bpf17"},
+	}
+	// When DisableAutoUpdate is true, version-skew degradation short-circuits cleanly to okState().
+	st := getVizierVersionState(nil, vz)
+	if assert.NotNil(t, st) {
+		assert.Equal(t, status.VizierReason(""), st.Reason)
+	}
 }

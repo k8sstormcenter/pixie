@@ -26,8 +26,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/blang/semver"
@@ -42,10 +44,16 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"px.dev/pixie/src/api/proto/cloudpb"
 	"px.dev/pixie/src/api/proto/vizierconfigpb"
@@ -69,6 +77,8 @@ const (
 	updatingFailedTimeout = 10 * time.Minute
 	// How often we should check whether a Vizier update failed.
 	updatingVizierCheckPeriod = 1 * time.Minute
+	// cloudDialTimeout bounds blocking gRPC dials to Pixie Cloud so Reconcile cannot hang indefinitely.
+	cloudDialTimeout = 15 * time.Second
 )
 
 // defaultClassAnnotationKey is the key in the annotation map which indicates
@@ -88,21 +98,27 @@ type VizierReconciler struct {
 	Clientset  *kubernetes.Clientset
 	RestConfig *rest.Config
 
-	monitor      *VizierMonitor
-	lastChecksum []byte
-	K8sVersion   string
+	monitorMu        sync.RWMutex
+	monitor          *VizierMonitor
+	lastChecksum     []byte
+	deployMu         sync.Mutex
+	deployInProgress bool
+	repairChMu       sync.Mutex
+	repairCh         chan event.GenericEvent
+	K8sVersion       string
 
 	sentryFlush  func()
 	k8sClientset kubernetes.Interface
 	deleteFn     func(context.Context, ctrl.Request) error
 	createFn     func(context.Context, ctrl.Request, *v1alpha1.Vizier) error
 	deployFn     func(context.Context, ctrl.Request, *v1alpha1.Vizier, bool) error
+	repairCoreFn func(context.Context, string, *v1alpha1.Vizier, bool, bool) error
 }
 
 // +kubebuilder:rbac:groups=pixie.px.dev,resources=viziers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=pixie.px.dev,resources=viziers/status,verbs=get;update;patch
 
-func getCloudClientConnection(cloudAddr string, devCloudNS string, extraDialOpts ...grpc.DialOption) (*grpc.ClientConn, error) {
+func getCloudClientConnection(ctx context.Context, cloudAddr string, devCloudNS string, extraDialOpts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	isInternal := false
 
 	if devCloudNS != "" {
@@ -116,7 +132,10 @@ func getCloudClientConnection(cloudAddr string, devCloudNS string, extraDialOpts
 		return nil, err
 	}
 
-	c, err := grpc.Dial(cloudAddr, dialOpts...)
+	dialCtx, cancel := context.WithTimeout(ctx, cloudDialTimeout)
+	defer cancel()
+
+	c, err := grpc.DialContext(dialCtx, cloudAddr, dialOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -233,8 +252,7 @@ func missingNecessaryCSIDriver(clientset *kubernetes.Clientset, k8sVersion strin
 	return !hasDriver
 }
 
-// validateNumDefaultStorageClasses returns a boolean whether there is exactly
-// 1 default storage class or not.
+// validateNumDefaultStorageClasses returns whether at least one default storage class exists.
 func validateNumDefaultStorageClasses(clientset *kubernetes.Clientset) (bool, error) {
 	storageClasses, err := clientset.StorageV1().StorageClasses().List(context.Background(), metav1.ListOptions{})
 	if err != nil {
@@ -255,7 +273,7 @@ func validateNumDefaultStorageClasses(clientset *kubernetes.Clientset) (bool, er
 			}
 		}
 	}
-	return defaultClassCount == 1, nil
+	return defaultClassCount >= 1, nil
 }
 
 func (r *VizierReconciler) coreClientset() kubernetes.Interface {
@@ -268,24 +286,22 @@ func (r *VizierReconciler) coreClientset() kubernetes.Interface {
 	return nil
 }
 
-func (r *VizierReconciler) hasMissingCoreVizierResources(ctx context.Context, namespace string) bool {
+func (r *VizierReconciler) missingCoreVizierResources(ctx context.Context, namespace string) (bool, bool) {
 	cs := r.coreClientset()
 	if cs == nil {
-		return false
+		return false, false
 	}
-	_, err := cs.CoreV1().ConfigMaps(namespace).Get(ctx, cloudConfigMapName, metav1.GetOptions{})
-	if k8serrors.IsNotFound(err) {
-		return true
+	var missingConfigs, missingCerts bool
+	if _, err := cs.CoreV1().ConfigMaps(namespace).Get(ctx, cloudConfigMapName, metav1.GetOptions{}); k8serrors.IsNotFound(err) {
+		missingConfigs = true
 	}
-	_, err = cs.CoreV1().Secrets(namespace).Get(ctx, clusterSecretsName, metav1.GetOptions{})
-	if k8serrors.IsNotFound(err) {
-		return true
+	if _, err := cs.CoreV1().Secrets(namespace).Get(ctx, clusterSecretsName, metav1.GetOptions{}); k8serrors.IsNotFound(err) {
+		missingConfigs = true
 	}
-	_, err = cs.CoreV1().Secrets(namespace).Get(ctx, serviceTLSCertsSecret, metav1.GetOptions{})
-	if k8serrors.IsNotFound(err) {
-		return true
+	if _, err := cs.CoreV1().Secrets(namespace).Get(ctx, serviceTLSCertsSecret, metav1.GetOptions{}); k8serrors.IsNotFound(err) {
+		missingCerts = true
 	}
-	return false
+	return missingConfigs, missingCerts
 }
 
 // Reconcile updates the Vizier running in the cluster to match the expected state.
@@ -294,10 +310,12 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// Fetch vizier CRD to determine what operation should be performed.
 	var vizier v1alpha1.Vizier
 	if err := r.Get(ctx, req.NamespacedName, &vizier); err != nil {
+		r.monitorMu.Lock()
 		if r.monitor != nil && r.monitor.namespace == req.Namespace {
 			r.monitor.Quit()
 			r.monitor = nil
 		}
+		r.monitorMu.Unlock()
 
 		err = r.deleteVizier(ctx, req)
 		if err != nil {
@@ -307,19 +325,23 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
+	r.monitorMu.Lock()
 	if r.monitor != nil && r.monitor.namespace == req.Namespace && r.monitor.expectedUID != vizier.UID {
 		r.monitor.Quit()
 		r.monitor = nil
 	}
+	r.monitorMu.Unlock()
 
 	// Check if vizier already exists, if not create a new vizier.
-	if vizier.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseNone {
+	if vizier.Status.VizierPhase == v1alpha1.VizierPhaseNone &&
+		vizier.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseNone {
 		// We are creating a new vizier instance.
 		err := r.createVizier(ctx, req, &vizier)
 		if err != nil {
 			log.WithError(err).Info("Failed to deploy new Vizier instance")
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
+		return ctrl.Result{Requeue: true}, nil
 	}
 
 	err := r.updateVizier(ctx, req, &vizier)
@@ -328,30 +350,35 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	// Check if we are already monitoring this Vizier.
-	if r.monitor == nil ||
+	r.monitorMu.RLock()
+	needsNewMonitor := r.monitor == nil ||
 		r.monitor.namespace != req.Namespace ||
 		r.monitor.expectedUID != vizier.UID ||
-		r.monitor.devCloudNamespace != vizier.Spec.DevCloudNamespace {
+		r.monitor.devCloudNamespace != vizier.Spec.DevCloudNamespace
+	r.monitorMu.RUnlock()
+
+	if needsNewMonitor {
+		r.monitorMu.Lock()
 		if r.monitor != nil {
 			r.monitor.Quit()
 			r.monitor = nil
 		}
+		r.monitorMu.Unlock()
 
-		r.monitor = &VizierMonitor{
-			namespace:         req.Namespace,
-			namespacedName:    req.NamespacedName,
-			expectedUID:       vizier.UID,
-			devCloudNamespace: vizier.Spec.DevCloudNamespace,
-			vzUpdate:          r.Status().Update,
-			vzGet:             r.Get,
-			clientset:         r.Clientset,
-			vzSpecUpdate:      r.Update,
-			restConfig:        r.RestConfig,
-		}
-
-		cloudClient, err := getCloudClientConnection(vizier.Spec.CloudAddr, vizier.Spec.DevCloudNamespace, grpc.FailOnNonTempDialError(true), grpc.WithBlock())
+		cloudClient, err := getCloudClientConnection(ctx, vizier.Spec.CloudAddr, vizier.Spec.DevCloudNamespace, grpc.FailOnNonTempDialError(true), grpc.WithBlock())
 		if err != nil {
 			vizier.SetStatus(status.UnableToConnectToCloud)
+			var podList v1.PodList
+			if listErr := r.List(ctx, &podList, client.InNamespace(req.Namespace), client.MatchingLabels{"app": "pl-monitoring"}); listErr == nil {
+				podMap := &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)}
+				for i := range podList.Items {
+					pod := &podList.Items[i]
+					if pod.DeletionTimestamp == nil {
+						podMap.write(pod.Labels["name"], pod.Name, &podWrapper{pod: pod})
+					}
+				}
+				setVizierCondition(&vizier.Status.Conditions, computeDataPlaneReadyCondition(podMap))
+			}
 			err := r.Status().Update(ctx, &vizier)
 			if err != nil {
 				if strings.Contains(err.Error(), "timeout") {
@@ -368,7 +395,26 @@ func (r *VizierReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			r.sentryFlush = setupSentry(ctx, cloudClient, r.Clientset)
 		}
 
-		r.monitor.InitAndStartMonitor(cloudClient)
+		nn := req.NamespacedName
+		mon := &VizierMonitor{
+			namespace:         req.Namespace,
+			namespacedName:    nn,
+			expectedUID:       vizier.UID,
+			devCloudNamespace: vizier.Spec.DevCloudNamespace,
+			vzUpdate:          r.Status().Update,
+			vzGet:             r.Get,
+			clientset:         r.Clientset,
+			vzSpecUpdate:      r.Update,
+			restConfig:        r.RestConfig,
+			onCoreDelete: func() {
+				r.enqueueCoreRepair(nn)
+			},
+		}
+		mon.InitAndStartMonitor(cloudClient)
+
+		r.monitorMu.Lock()
+		r.monitor = mon
+		r.monitorMu.Unlock()
 
 		// Update operator version
 		vizier.Status.OperatorVersion = version.GetVersion().ToString()
@@ -395,29 +441,94 @@ func (r *VizierReconciler) updateVizier(ctx context.Context, req ctrl.Request, v
 		return err
 	}
 
-	missingCoreResources := r.hasMissingCoreVizierResources(ctx, req.Namespace)
-	if !missingCoreResources {
-		if bytes.Equal(checksum, vz.Status.Checksum) {
-			log.Info("Checksums matched, no need to reconcile")
-			return nil
-		}
+	checksumMatched := bytes.Equal(checksum, vz.Status.Checksum) ||
+		(len(vz.Status.Checksum) == 0 && bytes.Equal(checksum, r.lastChecksum))
+	missingConfigs, missingCerts := r.missingCoreVizierResources(ctx, req.Namespace)
 
+	if checksumMatched {
 		if len(vz.Status.Checksum) == 0 && bytes.Equal(checksum, r.lastChecksum) {
 			log.Warn("No checksum written to status")
+		}
+		if !missingConfigs && !missingCerts {
 			log.Info("Checksums matched, no need to reconcile")
 			return nil
 		}
-
-		if vz.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseUpdating {
-			log.Info("Already in the process of updating, nothing to do")
-			return nil
-		}
-		log.Infof("Status checksum '%x' does not match spec checksum '%x' - running an update", vz.Status.Checksum, checksum)
-	} else {
-		log.Warn("Core Vizier configs or secrets are missing; running bootstrap reconciliation")
+		log.WithFields(log.Fields{
+			"missingConfigs": missingConfigs,
+			"missingCerts":   missingCerts,
+		}).Warn("Core Vizier configs or secrets are missing; running surgical repair")
+		return r.repairMissingCoreResources(ctx, req.Namespace, vz, missingConfigs, missingCerts)
 	}
 
-	return r.deployVizier(ctx, req, vz, true)
+	r.deployMu.Lock()
+	if r.deployInProgress {
+		r.deployMu.Unlock()
+		log.Info("Already in the process of updating, nothing to do")
+		return nil
+	}
+	r.deployInProgress = true
+	r.deployMu.Unlock()
+	defer func() {
+		r.deployMu.Lock()
+		r.deployInProgress = false
+		r.deployMu.Unlock()
+	}()
+
+	log.Infof("Status checksum '%x' does not match spec checksum '%x' - running an update", vz.Status.Checksum, checksum)
+
+	if err := r.deployVizier(ctx, req, vz, true); err != nil {
+		// Clear ReconciliationPhaseUpdating on transient failure so cloud-connector does not
+		// report VZ_ST_UPDATING (yellow) for 15 minutes and retries can proceed immediately.
+		var latest v1alpha1.Vizier
+		if getErr := r.Get(ctx, req.NamespacedName, &latest); getErr == nil &&
+			latest.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseUpdating {
+			latest.SetReconciliationPhase(v1alpha1.ReconciliationPhaseFailed)
+			_ = r.Status().Update(ctx, &latest)
+		}
+		return err
+	}
+	return nil
+}
+
+func (r *VizierReconciler) repairMissingCoreResources(ctx context.Context, namespace string, vz *v1alpha1.Vizier, missingConfigs, missingCerts bool) error {
+	if r.repairCoreFn != nil {
+		return r.repairCoreFn(ctx, namespace, vz, missingConfigs, missingCerts)
+	}
+	if missingConfigs {
+		cloudClient, err := getCloudClientConnection(ctx, vz.Spec.CloudAddr, vz.Spec.DevCloudNamespace)
+		if err != nil {
+			log.WithError(err).Error("Failed to connect to Pixie cloud for core config repair")
+			return err
+		}
+		configForVizierResp, err := generateVizierYAMLsConfig(ctx, namespace, r.K8sVersion, vz, cloudClient)
+		if err != nil {
+			log.WithError(err).Error("Failed to generate configs for Vizier core repair")
+			return err
+		}
+		if err := r.deployVizierConfigs(ctx, namespace, vz, configForVizierResp.NameToYamlContent); err != nil {
+			log.WithError(err).Error("Failed to repair missing Vizier configs")
+			return err
+		}
+		// If pl-cluster-secrets was recreated (empty jwt-signing-key), ensure deployVizierCerts populates it
+		// while preserving any existing certs (allowUpdate=false).
+		if cs := r.coreClientset(); cs != nil {
+			s := k8s.GetSecret(cs, namespace, clusterSecretsName)
+			if s == nil || len(s.Data[clusterSecretJWTKey]) == 0 {
+				missingCerts = true
+			}
+		}
+	}
+	if missingCerts {
+		if err := r.deployVizierCerts(ctx, namespace, vz); err != nil {
+			log.WithError(err).Error("Failed to repair missing Vizier certs")
+			return err
+		}
+		if err := rolloutVizierWorkloadsForCertRotation(ctx, r.coreClientset(), namespace, vz.Name); err != nil {
+			log.WithError(err).Warn("Failed to trigger workload rollout after cert repair")
+			return err
+		}
+	}
+	return nil
 }
 
 // deleteVizier deletes the vizier instance in the given namespace.
@@ -445,7 +556,7 @@ func (r *VizierReconciler) createVizier(ctx context.Context, req ctrl.Request, v
 	if r.createFn != nil {
 		return r.createFn(ctx, req, vz)
 	}
-	cloudClient, err := getCloudClientConnection(vz.Spec.CloudAddr, vz.Spec.DevCloudNamespace)
+	cloudClient, err := getCloudClientConnection(ctx, vz.Spec.CloudAddr, vz.Spec.DevCloudNamespace)
 	if err != nil {
 		vz.SetStatus(status.UnableToConnectToCloud)
 		err := r.Status().Update(ctx, vz)
@@ -486,7 +597,7 @@ func (r *VizierReconciler) deployVizier(ctx context.Context, req ctrl.Request, v
 	if r.deployFn != nil {
 		return r.deployFn(ctx, req, vz, update)
 	}
-	cloudClient, err := getCloudClientConnection(vz.Spec.CloudAddr, vz.Spec.DevCloudNamespace)
+	cloudClient, err := getCloudClientConnection(ctx, vz.Spec.CloudAddr, vz.Spec.DevCloudNamespace)
 	if err != nil {
 		vz.SetStatus(status.UnableToConnectToCloud)
 		err := r.Status().Update(ctx, vz)
@@ -569,7 +680,8 @@ func (r *VizierReconciler) deployVizier(ctx context.Context, req ctrl.Request, v
 	// vizier pods.
 	vz.Status.SentryDSN = configForVizierResp.SentryDSN
 
-	if !update || r.hasMissingCoreVizierResources(ctx, req.Namespace) {
+	missingConfigs, missingCerts := r.missingCoreVizierResources(ctx, req.Namespace)
+	if !update || missingConfigs || missingCerts {
 		err = r.deployVizierConfigs(ctx, req.Namespace, vz, yamlMap)
 		if err != nil {
 			log.WithError(err).Error("Failed to deploy Vizier configs")
@@ -728,12 +840,6 @@ func (r *VizierReconciler) deployVizierCerts(ctx context.Context, namespace stri
 func deployCerts(ctx context.Context, namespace string, vz *v1alpha1.Vizier, clientset kubernetes.Interface, restConfig *rest.Config, update bool) error {
 	log.Info("Generating certs")
 
-	// Assign JWT signing key.
-	jwtSigningKey := make([]byte, 64)
-	_, err := rand.Read(jwtSigningKey)
-	if err != nil {
-		return err
-	}
 	s := k8s.GetSecret(clientset, namespace, clusterSecretsName)
 	if s == nil {
 		return errors.New("pl-cluster-secrets does not exist")
@@ -741,7 +847,13 @@ func deployCerts(ctx context.Context, namespace string, vz *v1alpha1.Vizier, cli
 	if s.Data == nil {
 		s.Data = make(map[string][]byte)
 	}
-	if _, ok := s.Data[clusterSecretJWTKey]; !ok || update {
+	// Preserve an existing non-empty jwt-signing-key across cert rotations and reconciles.
+	if len(s.Data[clusterSecretJWTKey]) == 0 {
+		jwtSigningKey := make([]byte, 64)
+		_, err := rand.Read(jwtSigningKey)
+		if err != nil {
+			return err
+		}
 		s.Data[clusterSecretJWTKey] = []byte(fmt.Sprintf("%x", jwtSigningKey))
 		_, err = clientset.CoreV1().Secrets(namespace).Update(ctx, s, metav1.UpdateOptions{})
 		if err != nil {
@@ -1157,19 +1269,158 @@ func (r *VizierReconciler) watchForFailedVizierUpdates() {
 	}
 }
 
+func (r *VizierReconciler) ensureRepairChannel() chan event.GenericEvent {
+	r.repairChMu.Lock()
+	defer r.repairChMu.Unlock()
+	if r.repairCh == nil {
+		r.repairCh = make(chan event.GenericEvent, 16)
+	}
+	return r.repairCh
+}
+
+func (r *VizierReconciler) enqueueCoreRepair(nn k8stypes.NamespacedName) {
+	ch := r.ensureRepairChannel()
+	select {
+	case ch <- event.GenericEvent{
+		Object: &v1alpha1.Vizier{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      nn.Name,
+				Namespace: nn.Namespace,
+			},
+		},
+	}:
+	default:
+	}
+}
+
+// rolloutVizierWorkloadsForCertRotation triggers a rolling restart of all StatefulSets,
+// Deployments, and DaemonSets belonging to vzName in namespace by setting a fresh
+// pod-template annotation. It intentionally selects only vizier-name=<vzName> so
+// unrelated workloads (including pixie-operator itself) are never restarted.
+func rolloutVizierWorkloadsForCertRotation(ctx context.Context, clientset kubernetes.Interface, namespace, vzName string) error {
+	if clientset == nil || vzName == "" {
+		return nil
+	}
+	labelSelector := fmt.Sprintf("%s=%s", operatorAnnotation, vzName)
+	patchBytes, err := json.Marshal(map[string]any{
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"annotations": map[string]string{
+						"pixie.px.dev/certs-rotated-at": time.Now().UTC().Format(time.RFC3339Nano),
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	listOpts := metav1.ListOptions{LabelSelector: labelSelector}
+	var firstErr error
+	recordErr := func(kind, name string, patchErr error) {
+		log.WithError(patchErr).WithFields(log.Fields{
+			"kind":      kind,
+			"name":      name,
+			"namespace": namespace,
+		}).Warn("Failed to patch workload for cert rotation rollout")
+		if firstErr == nil {
+			firstErr = patchErr
+		}
+	}
+
+	stsList, err := clientset.AppsV1().StatefulSets(namespace).List(ctx, listOpts)
+	if err != nil {
+		recordErr("StatefulSet", "*", err)
+	} else {
+		for _, sts := range stsList.Items {
+			if _, patchErr := clientset.AppsV1().StatefulSets(namespace).Patch(ctx, sts.Name, k8stypes.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}); patchErr != nil {
+				recordErr("StatefulSet", sts.Name, patchErr)
+			}
+		}
+	}
+
+	depList, err := clientset.AppsV1().Deployments(namespace).List(ctx, listOpts)
+	if err != nil {
+		recordErr("Deployment", "*", err)
+	} else {
+		for _, dep := range depList.Items {
+			if _, patchErr := clientset.AppsV1().Deployments(namespace).Patch(ctx, dep.Name, k8stypes.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}); patchErr != nil {
+				recordErr("Deployment", dep.Name, patchErr)
+			}
+		}
+	}
+
+	dsList, err := clientset.AppsV1().DaemonSets(namespace).List(ctx, listOpts)
+	if err != nil {
+		recordErr("DaemonSet", "*", err)
+	} else {
+		for _, ds := range dsList.Items {
+			if _, patchErr := clientset.AppsV1().DaemonSets(namespace).Patch(ctx, ds.Name, k8stypes.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}); patchErr != nil {
+				recordErr("DaemonSet", ds.Name, patchErr)
+			}
+		}
+	}
+
+	return firstErr
+}
+
+// vizierSpecOrInitPredicate filters out pure .status updates on Vizier CRs so
+// monitor status writes do not trigger redundant Reconcile loops.
+func vizierSpecOrInitPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return true },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return true },
+		GenericFunc: func(e event.GenericEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return true
+			}
+			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+				return true
+			}
+			if e.ObjectNew.GetDeletionTimestamp() != nil {
+				return true
+			}
+			if !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) {
+				return true
+			}
+			if !maps.Equal(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()) {
+				return true
+			}
+			oldVz, ok1 := e.ObjectOld.(*v1alpha1.Vizier)
+			newVz, ok2 := e.ObjectNew.(*v1alpha1.Vizier)
+			return ok1 && ok2 &&
+				oldVz.Status.ReconciliationPhase == v1alpha1.ReconciliationPhaseNone &&
+				newVz.Status.ReconciliationPhase != v1alpha1.ReconciliationPhaseNone
+		},
+	}
+}
+
 // SetupWithManager sets up the reconciler.
+// Core Secret/ConfigMap delete watches are scoped strictly to the Vizier namespace inside
+// VizierMonitor (via PartialObjectMetadata metadatainformer) and bridged through repairCh,
+// avoiding cluster-wide Secret/ConfigMap list/watch RBAC requirements and Secret .Data caching.
 func (r *VizierReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	go r.watchForFailedVizierUpdates()
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.Vizier{}).
+		For(&v1alpha1.Vizier{}, builder.WithPredicates(vizierSpecOrInitPredicate())).
+		Watches(
+			&source.Channel{Source: r.ensureRepairChannel()},
+			&handler.EnqueueRequestForObject{},
+		).
 		Complete(r)
 }
 
 // Stop performs any necessary cleanup before shutdown.
 func (r *VizierReconciler) Stop() {
-	if r.monitor != nil {
-		r.monitor.Quit()
-		r.monitor = nil
+	r.monitorMu.Lock()
+	mon := r.monitor
+	r.monitor = nil
+	r.monitorMu.Unlock()
+	if mon != nil {
+		mon.Quit()
 	}
 	if r.sentryFlush != nil {
 		r.sentryFlush()

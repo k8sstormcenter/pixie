@@ -105,6 +105,15 @@ type nodeWatcher struct {
 	state chan<- *vizierState
 }
 
+func (nw *nodeWatcher) emitState(ctx context.Context) {
+	st := nw.compatTracker.state()
+	select {
+	case nw.state <- st:
+	case <-ctx.Done():
+	default:
+	}
+}
+
 func (nw *nodeWatcher) start(ctx context.Context) {
 	nw.compatTracker = nodeCompatTracker{
 		numIncompatible:   0.0,
@@ -113,26 +122,30 @@ func (nw *nodeWatcher) start(ctx context.Context) {
 	}
 
 	informer := nw.factory.Core().V1().Nodes().Informer()
-	stopper := make(chan struct{})
-	defer close(stopper)
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    nw.onAdd,
-		UpdateFunc: nw.onUpdate,
-		DeleteFunc: nw.onDelete,
+		AddFunc: func(obj interface{}) {
+			nw.onAdd(ctx, obj)
+		},
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			nw.onUpdate(ctx, oldObj, newObj)
+		},
+		DeleteFunc: func(obj interface{}) {
+			nw.onDelete(ctx, obj)
+		},
 	})
-	informer.Run(stopper)
+	informer.Run(ctx.Done())
 }
 
-func (nw *nodeWatcher) onAdd(obj interface{}) {
+func (nw *nodeWatcher) onAdd(ctx context.Context, obj interface{}) {
 	node, ok := obj.(*v1.Node)
 	if !ok {
 		return
 	}
 	nw.compatTracker.addNode(node)
-	nw.state <- nw.compatTracker.state()
+	nw.emitState(ctx)
 }
 
-func (nw *nodeWatcher) onUpdate(oldObj, newObj interface{}) {
+func (nw *nodeWatcher) onUpdate(ctx context.Context, oldObj, newObj interface{}) {
 	oldNode, ok := oldObj.(*v1.Node)
 	if ok {
 		nw.compatTracker.removeNode(oldNode)
@@ -141,14 +154,14 @@ func (nw *nodeWatcher) onUpdate(oldObj, newObj interface{}) {
 	if ok {
 		nw.compatTracker.addNode(newNode)
 	}
-	nw.state <- nw.compatTracker.state()
+	nw.emitState(ctx)
 }
 
-func (nw *nodeWatcher) onDelete(obj interface{}) {
+func (nw *nodeWatcher) onDelete(ctx context.Context, obj interface{}) {
 	node, ok := obj.(*v1.Node)
 	if !ok {
 		return
 	}
 	nw.compatTracker.removeNode(node)
-	nw.state <- nw.compatTracker.state()
+	nw.emitState(ctx)
 }

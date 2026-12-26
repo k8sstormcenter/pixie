@@ -30,6 +30,8 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"px.dev/pixie/src/carnot/planner/distributedpb"
 	pixie "px.dev/pixie/src/operator/apis/px.dev/v1alpha1"
@@ -231,7 +233,8 @@ func (dp *vizierCachedDataPrivacy) RedactionOptions(ctx context.Context) (*distr
 	switch decision.Reason {
 	case "jwks_unavailable":
 		p2AuthFailuresTotal.WithLabelValues("jwks_unavailable").Inc()
-		log.WithField("reason", decision.Reason).Warn("Kubernetes JWKS unavailable during P2 auth check; falling back to redacted mode")
+		log.WithField("reason", decision.Reason).Warn("Kubernetes JWKS unavailable during P2 auth check; failing closed with Unavailable")
+		return nil, status.Errorf(codes.Unavailable, "p2filter: unable to verify service token: %s", decision.Reason)
 	case "invalid_token":
 		p2AuthFailuresTotal.WithLabelValues("invalid_token").Inc()
 	}

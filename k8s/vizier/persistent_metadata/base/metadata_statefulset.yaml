@@ -47,7 +47,7 @@ spec:
           URL="${PROTOCOL}://${SERVICE_NAME}:${SERVICE_PORT}${HEALTH_PATH}";
           until [ $(curl -m 0.5 -s -o /dev/null -w "%{http_code}" -k ${URL}) -eq 200 ]; do
             echo "waiting for ${URL}";
-            sleep 2;
+            sleep 0.5;
           done;']
         env:
         - name: SERVICE_NAME
@@ -104,9 +104,9 @@ spec:
             scheme: HTTPS
             path: /healthz
             port: 50400
-          initialDelaySeconds: 30
-          failureThreshold: 5
-          periodSeconds: 10
+          initialDelaySeconds: 2
+          failureThreshold: 20
+          periodSeconds: 2
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:

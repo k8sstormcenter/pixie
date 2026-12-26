@@ -73,6 +73,9 @@ class AgentAttacher {
   // Used to kill attachers that have run for too long.
   const std::chrono::steady_clock::time_point& start_time() { return start_time_; }
 
+  // Ends the child process if it is still running. Finished() returns true some time later.
+  void Kill();
+
  private:
   void Launch(std::vector<std::string> args);
 

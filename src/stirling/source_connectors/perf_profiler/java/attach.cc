@@ -17,6 +17,7 @@
  */
 
 #include <dlfcn.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
@@ -97,6 +98,12 @@ bool AgentAttacher::Finished() {
     }
   }
   return finished_;
+}
+
+void AgentAttacher::Kill() {
+  if (!Finished()) {
+    kill(child_pid_, SIGKILL);
+  }
 }
 
 void AgentAttacher::Launch(std::vector<std::string> args) {

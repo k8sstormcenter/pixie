@@ -345,6 +345,8 @@ class UProbeManagerTest : public ::testing::Test {
         std::make_unique<InMemoryBCCMap<uint32_t, struct go_http2_symaddrs_t>>(&go_http2_symaddrs_);
     uprobe_mgr_->grpc_c_versions_map_ =
         std::make_unique<InMemoryBCCMap<uint32_t, uint64_t>>(&grpc_c_versions_);
+    uprobe_mgr_->java_tls_tgids_map_ =
+        std::make_unique<InMemoryBCCMap<uint32_t, uint8_t>>(&java_tls_tgids_);
   }
 
   md::UPID CreateFakeProcess(uint32_t pid, int64_t start_time_ticks,
@@ -393,6 +395,9 @@ class UProbeManagerTest : public ::testing::Test {
     }
     for (const auto& tmpl : UProbeManager::kGoTLSUProbeTmpls) {
       fns.emplace_back(tmpl.probe_fn);
+    }
+    for (const auto& spec : UProbeManager::kJavaTLSUProbes) {
+      fns.push_back(spec.probe_fn);
     }
     for (const auto& tmpl : UProbeManager::kNodeOpenSSLUProbeTmplsV12_3_1) {
       fns.emplace_back(tmpl.probe_fn);
@@ -443,6 +448,7 @@ class UProbeManagerTest : public ::testing::Test {
   absl::flat_hash_map<uint32_t, struct go_tls_symaddrs_t> go_tls_symaddrs_;
   absl::flat_hash_map<uint32_t, struct go_http2_symaddrs_t> go_http2_symaddrs_;
   absl::flat_hash_map<uint32_t, uint64_t> grpc_c_versions_;
+  absl::flat_hash_map<uint32_t, uint8_t> java_tls_tgids_;
 };
 
 TEST_F(UProbeManagerTest, DynamicOpenSSLWithUndefinedSSLWriteAcrossForkedPIDs) {

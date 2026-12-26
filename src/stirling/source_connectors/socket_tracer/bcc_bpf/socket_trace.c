@@ -1347,6 +1347,9 @@ static __inline void process_syscall_close(struct pt_regs* ctx, uint64_t id,
   conn_info_map.delete(&tgid_fd);
 }
 
+// Java TLS tracing probes, and what the syscall probes do for them.
+#include "src/stirling/source_connectors/socket_tracer/bcc_bpf/java_tls_trace.c"
+
 /***********************************************************
  * BPF syscall probe function entry-points
  ***********************************************************/
@@ -1530,6 +1533,7 @@ int syscall__probe_ret_read(struct pt_regs* ctx) {
     // validated to be a sock_event before propagating a socket fd to the
     // tls tracing probes
     propagate_fd_to_user_space_call(id, read_args->fd);
+    process_java_tls_record(id, read_args, bytes_count);
     process_syscall_data(ctx, id, kIngress, read_args, bytes_count);
   }
 
@@ -1672,6 +1676,7 @@ int syscall__probe_ret_recvfrom(struct pt_regs* ctx) {
   // Unstash arguments, and process syscall.
   struct data_args_t* read_args = active_read_args_map.lookup(&id);
   if (read_args != NULL) {
+    process_java_tls_record(id, read_args, bytes_count);
     process_syscall_data(ctx, id, kIngress, read_args, bytes_count);
   }
   active_read_args_map.delete(&id);

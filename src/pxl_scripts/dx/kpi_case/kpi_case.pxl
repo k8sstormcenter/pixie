@@ -57,6 +57,7 @@ def _alert(start_time: str, end_time: str, clickhouse_dsn: str, slim_logs_table:
         select=['row_time', 'uniqueID', 'pod', 'RuleID', 'alert', 'comm'],
     )
     raw = raw[((alert_uid == '') or (raw.uniqueID == alert_uid)) and px.contains(raw.pod, pod)]
+    raw = raw.head(25000)
     raw.uid = raw.uniqueID
     raw = raw[['row_time', 'uid', 'pod', 'RuleID', 'alert', 'comm']]
     raw = raw.merge(
@@ -84,9 +85,12 @@ def alerts(start_time: str, end_time: str, clickhouse_dsn: str, slim_logs_table:
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
         end_time=end_time,
-        select=['row_time', 'uniqueID', 'pod', 'RuleID', 'alert', 'comm'],
+        select=['row_time', 'uniqueID', 'pod', 'RuleID', 'alert', 'comm', 'hostname'],
     )
     raw = raw[(alert_uid == '') and px.contains(raw.pod, pod)]
+    raw = raw.head(25000)
+    raw.one = 1
+    tot = raw.groupby(['one']).agg(sampled=('one', px.count))
     raw.short_line = px.select(raw.comm == '', raw.alert, raw.alert + ' (' + raw.comm + ')')
     raw.short_line = px.substring(raw.short_line, 0, 240)
     raw.n = 1
@@ -110,6 +114,13 @@ def alerts(start_time: str, end_time: str, clickhouse_dsn: str, slim_logs_table:
     a = a.merge(cc, how='left', left_on=['uniqueID', 'pod'], right_on=['uid', 'pod'],
                 suffixes=['', '_c'])
     a = a.head(10000)
+    a.one = 1
+    a = a.merge(tot, how='left', left_on=['one'], right_on=['one'], suffixes=['', '_t'])
+    a.note = px.select(
+        a.sampled >= 25000,
+        'truncated at 25,000 raw alerts; narrow window or pod filter',
+        '',
+    )
     a.uid = px.script_reference(a.uniqueID, 'dx/kpi_case', {
         'start_time': start_time,
         'end_time': end_time,
@@ -132,7 +143,7 @@ def alerts(start_time: str, end_time: str, clickhouse_dsn: str, slim_logs_table:
     a.first_seen = px.int64_to_time(a.first)
     a.last_seen = px.int64_to_time(a.last)
     return a[['first_seen', 'last_seen', 'emissions', 'uid', 'run', 'rule',
-              'alert', 'cases', 'malicious']]
+              'alert', 'cases', 'malicious', 'note']]
 
 
 def cases(start_time: str, end_time: str, clickhouse_dsn: str, case_table: str, orders_table: str,

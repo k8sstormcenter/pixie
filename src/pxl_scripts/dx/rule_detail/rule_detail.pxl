@@ -28,40 +28,52 @@ def _rules(clickhouse_dsn: str, rule_id: str):
 def definitions(start_time: str, clickhouse_dsn: str, rule_id: str):
     df = _rules(clickhouse_dsn, rule_id)
     al = px.DataFrame(
-        'dx_src__kubescape_logs',
+        'kubescape_logs',
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
         select=['RuleID', 'event_time'],
     )
     al = al[(rule_id == '') or (al.RuleID == rule_id)]
+    al = al[al.RuleID != '']
+    al = al.head(50000)
+    al.one = 1
+    tot = al.groupby(['one']).agg(sampled=('one', px.count))
     al_agg = al.groupby('RuleID').agg(alerts=('RuleID', px.count))
     df = df.merge(al_agg, how='left', left_on=['rule_id'], right_on=['RuleID'], suffixes=['', '_a'])
+    df.one = 1
+    df = df.merge(tot, how='left', left_on=['one'], right_on=['one'], suffixes=['', '_t'])
+    df.alerts_note = px.select(df.sampled >= 50000, 'capped at 50,000 alerts in window', '')
     df.rule = px.script_reference(df.rule_id, 'dx/rule_detail', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
         'rule_id': df.rule_id,
     })
-    return df[['rule', 'name', 'severity', 'enabled', 'event_types', 'alerts',
+    return df[['rule', 'name', 'severity', 'enabled', 'event_types', 'alerts', 'alerts_note',
                'mitre_tactic', 'mitre_technique', 'profile_dependency',
                'tags', 'description', 'expression', 'message_expr', 'source_cr']]
 
 
 def recent_alerts(start_time: str, clickhouse_dsn: str, rule_id: str):
     df = px.DataFrame(
-        'dx_src__kubescape_mitre',
+        'kubescape_logs',
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
         select=[
-            'event_time', 'RuleID', 'severity', 'profile', 'namespace',
-            'workload', 'container', 'pod_name', 'comm', 'alert',
+            'event_time', 'RuleID', 'message',
+            'BaseRuntimeMetadata', 'RuntimeK8sDetails', 'RuntimeProcessDetails',
         ],
     )
     df = df[(rule_id == '') or (df.RuleID == rule_id)]
     df = df.head(300)
-    df.sev = df.severity
-    df.container_raw = df.container
-    df.pod = df.pod_name
-    df.message = df.alert
+    df.namespace = px.pluck(df.RuntimeK8sDetails, 'namespace')
+    df.pod_ns = px.pluck(df.RuntimeK8sDetails, 'podNamespace')
+    df.namespace = px.select(df.pod_ns != '', df.pod_ns, df.namespace)
+    df.workload = px.pluck(df.RuntimeK8sDetails, 'workloadName')
+    df.container_raw = px.pluck(df.RuntimeK8sDetails, 'containerName')
+    df.pod = px.pluck(df.RuntimeK8sDetails, 'podName')
+    df.sev = px.pluck(df.BaseRuntimeMetadata, 'severity')
+    df.profile = px.pluck(px.pluck(df.BaseRuntimeMetadata, 'profileMetadata'), 'name')
+    df.comm = px.pluck(px.pluck(df.RuntimeProcessDetails, 'processTree'), 'comm')
     df.container = px.script_reference(df.container_raw, 'dx/shadow_sbob', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,

@@ -159,6 +159,10 @@ Status BCCWrapperImpl::InitBPFProgram(std::string_view bpf_program, std::vector<
       auto offsets_or = ComputeTaskStructOffsets();
       if (offsets_or.ok()) {
         offsets = offsets_or.ConsumeValueOrDie();
+      } else if (utils::g_packaged_headers_installed) {
+        return error::Internal(
+            "Failed to resolve task_struct offsets required for packaged headers: $0",
+            offsets_or.msg());
       } else {
         LOG(WARNING) << absl::Substitute(
             "Failed to obtain task_struct offsets, will not override the task_struct offsets, "

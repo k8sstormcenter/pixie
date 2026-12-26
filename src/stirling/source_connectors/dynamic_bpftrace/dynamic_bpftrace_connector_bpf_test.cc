@@ -104,7 +104,15 @@ TEST(DynamicBPFTraceConnectorTest, Basic) {
   }
 
   // Should've gotten something in the records.
-  ASSERT_FALSE(tablets.empty());
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& records, tablets);
+
+  const int64_t event_time_ns = records[0]->Get<types::Time64NSValue>(0).val;
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+  constexpr int64_t kMaxSkewNs = 60LL * 1000000000LL;
+  EXPECT_GE(event_time_ns, now_ns - kMaxSkewNs);
+  EXPECT_LE(event_time_ns, now_ns + kMaxSkewNs);
 
   // Check that we can gracefully wrap-up.
   ASSERT_OK(connector->Stop());

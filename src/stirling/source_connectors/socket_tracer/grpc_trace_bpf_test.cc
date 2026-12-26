@@ -68,7 +68,7 @@ class GRPCServer {
 
   GRPCServer() = default;
 
-  void LaunchServer(std::string go_version, bool use_https, bool use_creds) {
+  void LaunchServer(std::string go_version, bool use_https, bool use_creds, int conn_wrappers = 0) {
     std::string server_path = absl::Substitute(kServerPath, go_version);
     server_path = px::testing::BazelRunfilePath(server_path).string();
     CHECK(fs::Exists(server_path));
@@ -78,7 +78,8 @@ class GRPCServer {
     const std::string port_flag = "--port=0";
 
     const std::string creds_flag = use_creds ? "--creds=true" : "--creds=false";
-    PX_CHECK_OK(s_.Start({server_path, https_flag, port_flag, creds_flag}));
+    PX_CHECK_OK(s_.Start({server_path, https_flag, port_flag, creds_flag,
+                          absl::StrCat("--conn_wrappers=", conn_wrappers)}));
     LOG(INFO) << "Server PID: " << s_.child_pid();
 
     std::string port_str;
@@ -126,6 +127,8 @@ struct TestParams {
   bool use_compression;
   bool use_https;
   bool use_creds = false;
+  // Servers such as etcd wrap an accepted connection more than once before gRPC gets it.
+  int conn_wrappers = 0;
 };
 
 using TestFixture = testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false>;
@@ -148,7 +151,7 @@ TEST_P(GRPCTraceTest, CaptureRPCTraceRecord) {
   auto params = GetParam();
 
   PX_SET_FOR_SCOPE(FLAGS_socket_tracer_enable_http2_gzip, params.use_compression);
-  server_.LaunchServer(params.go_version, params.use_https, params.use_creds);
+  server_.LaunchServer(params.go_version, params.use_https, params.use_creds, params.conn_wrappers);
 
   // Deploy uprobes on the newly launched server.
   RefreshContext(/* blocking_deploy_uprobes */ true);
@@ -203,7 +206,10 @@ INSTANTIATE_TEST_SUITE_P(SecurityModeTest, GRPCTraceTest,
                              TestParams{"1_23", true, true}, TestParams{"1_23", true, false},
                              TestParams{"1_24", true, true}, TestParams{"1_24", true, false},
                              TestParams{"boringcrypto", true, true},
-                             TestParams{"1_24", true, true, true}));
+                             TestParams{"1_24", true, true, true},
+                             TestParams{"1_24", true, false, false, 2},
+                             TestParams{"1_24", true, false, false, 4},
+                             TestParams{"1_24", true, true, true, 2}));
 
 class GRPCTraceHeaderCapTest : public TestFixture {
  protected:
@@ -229,8 +235,8 @@ TEST_F(GRPCTraceHeaderCapTest, LargeHeaderArrivesInFullAndOversizedTokenHasNoPre
   const std::string kLargeCustomVal(1200, 'v');
   const std::string jwt_payload = absl::StrCat(
       R"({"iss":"https://kubernetes.default.svc","sub":"system:serviceaccount:ns:pod-sa",)",
-      R"("kubernetes.io":{"namespace":"ns","pod":{"name":"pod-1","uid":"uid-1"}},)",
-      R"("pad":")", std::string(550, 'p'), R"("})");
+      R"("kubernetes.io":{"namespace":"ns","pod":{"name":"pod-1","uid":"uid-1"}},)", R"("pad":")",
+      std::string(550, 'p'), R"("})");
   const std::string jwt_sig = absl::WebSafeBase64Escape(std::string(256, 's'));
   const std::string jwt_token =
       absl::StrCat(absl::WebSafeBase64Escape(R"({"alg":"RS256","kid":"k1"})"), ".",

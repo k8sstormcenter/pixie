@@ -43,6 +43,7 @@ func init() {
 	pflag.String("dev_sentry", "", "Key for dev Viziers that is used to send errors and stacktraces to Sentry.")
 	pflag.String("operator_sentry", "", "Key for prod Operators that is used to send errors and stacktraces to Sentry.")
 	pflag.String("ld_sdk_key", "", "LaunchDarkly SDK key for feature flags.")
+	pflag.String("companion_workloads_json", "", "Optional JSON configuration of companion workloads to update alongside Vizier.")
 }
 
 func newArtifactTrackerClient() (atpb.ArtifactTrackerClient, error) {

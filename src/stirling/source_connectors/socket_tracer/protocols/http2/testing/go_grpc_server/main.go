@@ -145,7 +145,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("failed to load certs: %v", err)
 		}
-		tlsConfig := &tls.Config{Certificates: []tls.Certificate{c}}
+		tlsConfig := &tls.Config{Certificates: []tls.Certificate{c}, NextProtos: []string{"h2"}}
 
 		log.Printf("Starting https server on port : %s cert: %s key: %s", portStr, certFile, keyFile)
 		if *creds {

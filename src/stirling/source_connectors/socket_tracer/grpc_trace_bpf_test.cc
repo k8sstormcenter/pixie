@@ -21,6 +21,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <thread>
 
@@ -309,6 +310,48 @@ TEST_F(GRPCTraceHeaderCapTest, LargeHeaderArrivesInFullAndOversizedTokenHasNoPre
   }
   EXPECT_TRUE(saw_large);
   EXPECT_TRUE(saw_oversized);
+}
+
+// The gzip writer hands its output over in small pieces, so gRPC writes many of them per data
+// frame.
+TEST_F(GRPCTraceHeaderCapTest, LargeCompressedResponseArrivesInFull) {
+  PX_SET_FOR_SCOPE(FLAGS_socket_tracer_enable_http2_gzip, true);
+  server_.LaunchServer("1_24", /*use_https=*/false, /*use_creds=*/false);
+  RefreshContext(/* blocking_deploy_uprobes */ true);
+  StartTransferDataThread();
+
+  auto channel = ::grpc::CreateChannel(absl::StrCat("localhost:", server_.port()),
+                                       ::grpc::InsecureChannelCredentials());
+  auto stub = protocols::http2::testing::Greeter::NewStub(channel);
+
+  // Random letters, so that the compressed message is still large.
+  std::minstd_rand rng(1);
+  std::string name;
+  for (int i = 0; i < 12000; ++i) {
+    name.push_back('a' + rng() % 26);
+  }
+
+  ::grpc::ClientContext ctx;
+  ctx.set_compression_algorithm(GRPC_COMPRESS_GZIP);
+  protocols::http2::testing::HelloRequest req;
+  req.set_name(name);
+  protocols::http2::testing::HelloReply reply;
+  ASSERT_TRUE(stub->SayHello(&ctx, req, &reply).ok());
+  ASSERT_EQ(reply.message(), absl::StrCat("Hello ", name));
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  StopTransferDataThread();
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kHTTPTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& rb, tablets);
+  const std::vector<size_t> indices = FindRecordIdxMatchesPID(rb, kHTTPUPIDIdx, server_.pid());
+  ASSERT_EQ(indices.size(), 1U);
+
+  // The table holds the start of a long body only. A gzip stream with a gap yields no text at all.
+  EXPECT_THAT(std::string(rb[kHTTPRespHeadersIdx]->Get<types::StringValue>(indices[0])),
+              HasSubstr(R"("grpc-encoding":"gzip")"));
+  EXPECT_THAT(std::string(rb[kHTTPRespBodyIdx]->Get<types::StringValue>(indices[0])),
+              HasSubstr(absl::StrCat(R"(1: "Hello )", name.substr(0, 32))));
 }
 
 class PyGRPCTraceTest : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {

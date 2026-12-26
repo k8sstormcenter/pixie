@@ -399,4 +399,68 @@ describe('incident-topology-model', () => {
     const alertNode = gAlerts.nodes.find((n) => n.role === 'alert');
     expect(alertNode?.tone).toBe('gap');
   });
+
+  it('colors nodes red by reported flag (or RE1 fallback) rather than verdict=malicious', () => {
+    const factsRows = [
+      {
+        src_entity: 'shop/counterpart',
+        dst_entity: '/etc/hosts',
+        protocol: 'FILE',
+        dst_kind: 'external',
+        incident: 'shop/counterpart',
+        event_time: 1000,
+        check_id: 'C05',
+        check_text: 'file read',
+        alerts: 1,
+        witness_table: 'dentry_cache',
+        unique_id: 'u-mal-unrep',
+        link: 'none',
+        set_off_by: '',
+        order_ids: 'ord-mal-1',
+        suspicions: 'D1',
+        verdict: 'malicious',
+        reported: 0,
+      },
+    ];
+    const alertsRows = [
+      {
+        src_entity: 'shop/counterpart',
+        dst_entity: '/etc/hosts',
+        protocol: 'FILE',
+        port: 0,
+        dst_kind: 'external',
+        incident: 'shop/counterpart',
+        event_time: 1000,
+        suspicions: 'D1',
+        verdict: 'malicious',
+        reported: 0,
+        rule: 'R0002',
+        uid: 'u-mal-unrep',
+        set_off_by: '',
+        link: 'none',
+        order_id: 'ord-mal-1',
+        text: 'read /etc/hosts',
+      },
+    ];
+    const { catalog, phaseOrder } = buildTtpCatalog(undefined, [factsRows, alertsRows]);
+    const [inc] = buildIncidentCatalogFromTables(
+      { topologyRows: [], factsRows, alertsRows, incidentsRows: [] },
+      catalog,
+      phaseOrder,
+    );
+    expect(inc.reportedPods).toEqual([]);
+    expect(inc.facts[0].reported).toBe(false);
+    expect(inc.facts[0].tone).toBe('yellow');
+
+    const gProven = buildIncidentGraph(inc, [inc], allKinds, false, 1, 'proven');
+    const podNode = gProven.nodes.find((n) => n.id === 'p:shop/counterpart');
+    const factNode = gProven.nodes.find((n) => n.role === 'fact');
+    expect(podNode?.reported).toBe(false);
+    expect(podNode?.tone).toBe('grey');
+    expect(factNode?.tone).toBe('yellow');
+
+    const gAlerts = buildIncidentGraph(inc, [inc], allKinds, false, 1, 'alerts');
+    const alertNode = gAlerts.nodes.find((n) => n.role === 'alert');
+    expect(alertNode?.tone).toBe('yellow');
+  });
 });

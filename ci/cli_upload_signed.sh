@@ -1,4 +1,4 @@
-#!/bin/bash -ex
+#!/bin/bash -e
 
 # Copyright 2018- The Pixie Authors.
 #
@@ -21,10 +21,10 @@ repo_path=$(bazel info workspace)
 # shellcheck source=ci/artifact_utils.sh
 . "${repo_path}/ci/artifact_utils.sh"
 
-printenv
-
 release_tag=${TAG_NAME##*/v}
 manifest_updates="${MANIFEST_UPDATES:?}"
+
+echo "==> Uploading signed macOS CLI artifacts for ${release_tag}"
 
 for arch in amd64 arm64 universal
 do

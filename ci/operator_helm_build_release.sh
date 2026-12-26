@@ -16,7 +16,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-set -ex
+set -e
 
 usage() {
     echo "Usage: $0 <version>"
@@ -59,6 +59,7 @@ faq -f yaml -o yaml --slurp \
   --kwargs version="${VERSION}" > "${tmp_dir}/values.yaml"
 mv "${tmp_dir}/values.yaml" "${helm_path}/values.yaml"
 
+echo "==> Packaging operator Helm chart ${VERSION}"
 helm package "${helm_path}" -d "${tmp_dir}/helm_chart"
 
 if [[ "${SKIP_UPLOAD:-0}" != "1" ]]; then

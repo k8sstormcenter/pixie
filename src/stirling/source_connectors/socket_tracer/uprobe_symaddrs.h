@@ -41,6 +41,7 @@
 DECLARE_bool(openssl_force_raw_fptrs);
 DECLARE_bool(openssl_raw_fptrs_enabled);
 DECLARE_bool(disable_dwarf_parsing);
+DECLARE_string(stirling_go_symaddrs);
 
 namespace px {
 namespace stirling {
@@ -202,6 +203,18 @@ class GoOffsetLocator {
 
   std::string vendor_prefix_;
 };
+
+struct ManualGoBinaryOverride {
+  std::string bin_match;
+  std::string sha256;
+  std::string go_version;
+  std::vector<obj_tools::ElfReader::SymbolInfo> symbols;
+};
+
+std::optional<ManualGoBinaryOverride> FindManualGoBinaryOverride(const std::string& binary_path);
+
+bool PopulateManualGoSymbols(const std::string& binary, obj_tools::ElfReader* elf_reader,
+                             std::string* go_version_out = nullptr);
 
 struct GoBinaryInfo {
   std::unique_ptr<obj_tools::DwarfReader> dwarf_reader;

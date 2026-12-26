@@ -24,6 +24,9 @@ import (
 	"fmt"
 	"net/http"
 	_ "net/http/pprof"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/gofrs/uuid"
@@ -50,8 +53,8 @@ import (
 func init() {
 	pflag.String("cluster_id", "", "The Cluster ID to use for Pixie Cloud")
 	pflag.String("nats_url", "pl-nats", "The URL of NATS")
-	pflag.Duration("max_expected_clock_skew", 2000, "Duration in ms of expected maximum clock skew in a cluster")
-	pflag.Duration("renew_period", 5000, "Duration in ms of the time to wait to renew lease")
+	pflag.Duration("max_expected_clock_skew", 5000, "Duration in ms of expected maximum clock skew in a cluster")
+	pflag.Duration("renew_period", 30000, "Duration in ms of the time to wait to renew lease")
 	pflag.String("pod_namespace", "pl", "The namespace this pod runs in.")
 	pflag.String("qb_service", "vizier-query-broker-svc", "The querybroker service url (load balancer/list is ok)")
 	pflag.String("qb_port", "50300", "The querybroker service port")
@@ -139,14 +142,33 @@ func main() {
 	}
 	// Cancel callback causes leader to resign.
 	leaderCtx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	campaignDoneCh := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-sigCh:
+			log.WithField("signal", sig).Info("Received shutdown signal while campaigning for leadership")
+			cancel()
+		case <-campaignDoneCh:
+		}
+	}()
 	err = leaderMgr.Campaign(leaderCtx)
+	signal.Stop(sigCh)
+	close(campaignDoneCh)
 	if err != nil {
+		if leaderCtx.Err() != nil {
+			cancel()
+			leaderMgr.WaitStopped(5 * time.Second)
+			return
+		}
 		log.WithError(err).Fatal("Failed to become leader")
 	}
 
 	resign := func() {
 		log.Info("Resigning leadership")
 		cancel()
+		leaderMgr.WaitStopped(5 * time.Second)
 	}
 	// Resign leadership after the server stops.
 	defer resign()

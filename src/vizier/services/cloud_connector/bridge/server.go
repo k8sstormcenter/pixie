@@ -127,7 +127,12 @@ spec:
 const (
 	heartbeatIntervalS = 5 * time.Second
 	// HeartbeatTopic is the topic that heartbeats are written to.
-	HeartbeatTopic                = "heartbeat"
+	HeartbeatTopic = "heartbeat"
+	// Fallback C2V echo threshold (>25s Cloud heartbeatAck, <60s NGINX grpc_read_timeout) so
+	// updated Clouds never hit cron_script while older Clouds still stay alive across proxies.
+	bridgeKeepaliveInterval       = 40 * time.Second
+	bridgeKeepaliveTopic          = "bridge-keepalive"
+	bridgeKeepaliveResponseTopic  = "GetCronScriptsCheckSumResponse:" + bridgeKeepaliveTopic
 	registrationTimeout           = 30 * time.Second
 	passthroughReplySubjectPrefix = "v2c.reply-"
 	vizStatusCheckFailInterval    = 10 * time.Second
@@ -905,6 +910,8 @@ func (s *Bridge) HandleNATSBridging(stream vzconnpb.VZConnService_NATSBridgeClie
 
 	log.Info("Starting NATS bridge.")
 	hbChan := s.generateHeartbeats(done)
+	var lastC2VRecvNano int64
+	atomic.StoreInt64(&lastC2VRecvNano, time.Now().UnixNano())
 
 	for {
 		select {
@@ -941,6 +948,10 @@ func (s *Bridge) HandleNATSBridging(stream vzconnpb.VZConnService_NATSBridgeClie
 		case bridgeMsg := <-s.grpcInCh:
 			if bridgeMsg == nil {
 				return nil
+			}
+			atomic.StoreInt64(&lastC2VRecvNano, time.Now().UnixNano())
+			if bridgeMsg.Topic == bridgeKeepaliveResponseTopic || bridgeMsg.Topic == "heartbeatAck" {
+				continue
 			}
 
 			if bridgeMsg.Topic == "VizierUpdate" {
@@ -996,6 +1007,13 @@ func (s *Bridge) HandleNATSBridging(stream vzconnpb.VZConnService_NATSBridgeClie
 			err := s.publishProtoToBridgeCh(HeartbeatTopic, hbMsg)
 			if err != nil {
 				return err
+			}
+			// Keep the C2V direction of NATSBridge active across reverse proxies with 60s upstream
+			// read timeouts (e.g., default NGINX Ingress grpc_read_timeout) when C2V traffic is idle.
+			if time.Since(time.Unix(0, atomic.LoadInt64(&lastC2VRecvNano))) >= bridgeKeepaliveInterval {
+				_ = s.publishProtoToBridgeCh(cvmsgs.CronScriptChecksumRequestChannel, &cvmsgspb.GetCronScriptsChecksumRequest{
+					Topic: bridgeKeepaliveTopic,
+				})
 			}
 
 		case natsMetricsMsg := <-s.natsMetricsCh:

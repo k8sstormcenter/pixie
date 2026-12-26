@@ -1043,6 +1043,7 @@ func (g *Guard) parseVerifiedToken(rawJWT string) (jwt.Token, time.Time, error) 
 	parseOpts := []jwt.ParseOption{
 		jwt.WithVerify(jwa.HS256, g.jwkKey),
 		jwt.WithValidate(true),
+		jwt.WithAcceptableSkew(60 * time.Second),
 		jwt.WithClock(jwt.ClockFunc(func() time.Time { return now })),
 	}
 	if g.audience != "" {

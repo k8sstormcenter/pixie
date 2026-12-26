@@ -5,6 +5,9 @@ metadata:
   name: vizier-metadata
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
+    rollingUpdate: null
   selector:
     matchLabels:
       name: vizier-metadata
@@ -93,9 +96,9 @@ spec:
             fieldRef:
               fieldPath: metadata.namespace
         - name: PL_MAX_EXPECTED_CLOCK_SKEW
-          value: "2000"
+          value: "5000"
         - name: PL_RENEW_PERIOD
-          value: "7500"
+          value: "30000"
         - name: PL_MD_ETCD_SERVER
           value: "https://pl-etcd-client.$(PL_POD_NAMESPACE).svc:2379"
         - name: PL_ETCD_OPERATOR_ENABLED

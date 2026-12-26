@@ -15,11 +15,12 @@ To update this README, run `make update_readme` in this directory.
 - bpftrace/[sync_snoop](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/sync_snoop): Tracing file system sync events.
 - bpftrace/[tcp_drops](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/tcp_drops): Shows TCP drop counts in the cluster.
 - bpftrace/[tcp_retransmits](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/tcp_retransmits): Shows TCP retransmission counts in the cluster.
+- dx/[apparmor](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/apparmor): AppArmor
 - dx/[dns_resolve](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/dns_resolve): SOC DNS Resolution
 - dx/[external_contacts](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/external_contacts): External contacts
 - dx/[fragment_detail](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/fragment_detail): Full content of a selected host or container fragment split into bound and residual
 - dx/[fullchain](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/fullchain): SOC Full-Chain
-- dx/[incident_topology](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/incident_topology): EXPERIMENTAL, DO NOT USE. One incident as a graph of what was proven, with the requests that set it off.
+- dx/[incident_topology](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/incident_topology): One incident as a graph of what was proven, with the requests that set it off.
 - dx/[kpi_case](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kpi_case): SOC KPI Cases
 - dx/[kpi_proof](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kpi_proof): SOC KPI Proof
 - dx/[kube_api](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kube_api): Shows the requests served by the Kubernetes API server and the kubelets.

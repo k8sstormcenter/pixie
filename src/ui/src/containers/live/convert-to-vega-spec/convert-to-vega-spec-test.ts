@@ -16,7 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Spec } from 'vega';
+import { Spec } from 'vega-typings';
 
 import { DARK_THEME } from 'app/components';
 import { Relation, SemanticType } from 'app/types/generated/vizierapi_pb';

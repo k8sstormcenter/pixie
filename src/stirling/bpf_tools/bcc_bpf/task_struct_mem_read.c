@@ -59,6 +59,16 @@ int task_struct_probe(struct pt_regs* ctx) {
   return 0;
 }
 
+// Uprobe run by the child subprocess immediately before exiting so that proc_exit_target_pid
+// records the kernel's root-PID-namespace PID/TGID (matching bpf_get_current_pid_tgid() in
+// sched:sched_process_exit even when userspace runs in a nested PID namespace).
+int task_struct_exit_pid_probe(struct pt_regs* ctx) {
+  int kIndex = 0;
+  uint32_t pid = bpf_get_current_pid_tgid();
+  proc_exit_target_pid.update(&kIndex, &pid);
+  return 0;
+}
+
 // This is used as a probe on sched:sched_process_exit kernel tracepoint.
 // This probe only report the task_struct memory for the specified PID, which was configured by
 // stirling from inside userspace.

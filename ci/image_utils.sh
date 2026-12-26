@@ -62,6 +62,9 @@ push_multiarch_image() {
 
   pushed_digest=$(crane digest "${multiarch_image}")
   sign_image "${multiarch_image}" "${pushed_digest}"
+  if [[ -n "${PUBLISHED_IMAGES_FILE:-}" ]]; then
+    echo "${multiarch_image}@${pushed_digest}" >> "${PUBLISHED_IMAGES_FILE}"
+  fi
 }
 
 push_all_multiarch_images() {

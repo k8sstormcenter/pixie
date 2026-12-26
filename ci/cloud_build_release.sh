@@ -51,6 +51,9 @@ while read -r image;
 do
   image_digest=$(crane digest "${image}")
   sign_image "${image}" "${image_digest}"
+  if [[ -n "${PUBLISHED_IMAGES_FILE:-}" ]]; then
+    echo "${image}@${image_digest}" >> "${PUBLISHED_IMAGES_FILE}"
+  fi
 done < <(bazel run -c opt \
   --//k8s:image_repository="${image_repo}" \
   --//k8s:image_version="${release_tag}" \

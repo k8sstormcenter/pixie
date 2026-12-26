@@ -18,17 +18,28 @@
 
 #include "src/stirling/source_connectors/socket_tracer/uprobe_symaddrs.h"
 #include <dlfcn.h>
+#include <openssl/sha.h>
 #include <rapidjson/error/en.h>
 #include <rapidjson/istreamwrapper.h>
 #include <rapidjson/reader.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include <absl/strings/ascii.h>
+#include <absl/strings/escaping.h>
+#include <absl/strings/match.h>
+#include <absl/strings/str_join.h>
+#include <absl/strings/str_split.h>
+#include <absl/strings/strip.h>
+#include <absl/synchronization/mutex.h>
 
 #include "src/common/base/base.h"
 #include "src/common/fs/fs_wrapper.h"
@@ -55,6 +66,14 @@ DEFINE_bool(openssl_raw_fptrs_enabled, false,
 DEFINE_bool(disable_dwarf_parsing, false,
             "If true, disables parsing of DWARF information. This is useful for using lower memory "
             "uprobe instrumentation.");
+
+DEFINE_string(
+    stirling_go_symaddrs, gflags::StringFromEnv("PL_STIRLING_GO_SYMADDRS", ""),
+    "Semicolon-separated manual Go symbol/version overrides for stripped binaries without "
+    "standard .gopclntab (or @/path/to/file). Format per entry: "
+    "bin=<name_or_path_suffix>[,sha256=<hex>],go=<semver>,write=<vaddr>+<size>,"
+    "read=<vaddr>+<size>,tcp_itab=<vaddr>,tls_itab=<vaddr>"
+    "[,syscall_itab=<vaddr>][,asmcgocall=<vaddr>+<size>][,sym=<name>@<vaddr>[+<size>]]");
 
 namespace px {
 namespace stirling {
@@ -939,7 +958,267 @@ std::optional<std::string> ResolveOffsetVersion(const std::vector<std::string>& 
   return std::nullopt;
 }
 
+namespace {
+
+bool ParseUint64(std::string_view s, uint64_t* out) {
+  std::string_view trimmed = absl::StripAsciiWhitespace(s);
+  if (trimmed.empty() || trimmed.front() == '-') {
+    return false;
+  }
+  std::string buf(trimmed);
+  char* end = nullptr;
+  errno = 0;
+  // NOLINTNEXTLINE(runtime/int): std::strtoull returns unsigned long long.
+  unsigned long long val = std::strtoull(buf.c_str(), &end, 0);
+  if (errno != 0 || end != buf.c_str() + buf.size()) {
+    return false;
+  }
+  *out = static_cast<uint64_t>(val);
+  return true;
+}
+
+bool ParseAddrAndSize(std::string_view spec, bool require_size, uint64_t default_size,
+                      uint64_t* addr, uint64_t* size) {
+  size_t plus = spec.find('+');
+  if (plus == std::string_view::npos) {
+    if (require_size) {
+      return false;
+    }
+    *size = default_size;
+    return ParseUint64(spec, addr);
+  }
+  return ParseUint64(spec.substr(0, plus), addr) && ParseUint64(spec.substr(plus + 1), size);
+}
+
+std::optional<std::string> ReadManualGoSymaddrsFile(const std::string& path) {
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) {
+    LOG(WARNING) << absl::Substitute("Failed to open PL_STIRLING_GO_SYMADDRS file: $0", path);
+    return std::nullopt;
+  }
+  std::vector<std::string> lines;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    std::string_view trimmed = absl::StripAsciiWhitespace(line);
+    if (trimmed.empty() || trimmed.front() == '#') {
+      continue;
+    }
+    lines.emplace_back(trimmed);
+  }
+  return absl::StrJoin(lines, ";");
+}
+
+std::optional<std::string> ComputeFileSHA256Hex(const std::string& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) {
+    return std::nullopt;
+  }
+  SHA256_CTX ctx;
+  if (SHA256_Init(&ctx) != 1) {
+    return std::nullopt;
+  }
+  std::array<char, 65536> buf;
+  while (ifs.read(buf.data(), buf.size()) || ifs.gcount() > 0) {
+    SHA256_Update(&ctx, buf.data(), static_cast<size_t>(ifs.gcount()));
+  }
+  std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
+  if (SHA256_Final(digest.data(), &ctx) != 1) {
+    return std::nullopt;
+  }
+  return absl::BytesToHexString(
+      std::string_view(reinterpret_cast<const char*>(digest.data()), digest.size()));
+}
+
+std::vector<ManualGoBinaryOverride> ParseManualGoSymaddrs(std::string_view raw_spec) {
+  std::vector<ManualGoBinaryOverride> result;
+  std::string loaded_spec;
+  if (absl::StartsWith(raw_spec, "@")) {
+    auto file_spec = ReadManualGoSymaddrsFile(std::string(raw_spec.substr(1)));
+    if (!file_spec.has_value()) {
+      return result;
+    }
+    loaded_spec = std::move(*file_spec);
+    raw_spec = loaded_spec;
+  }
+
+  for (std::string_view entry_str : absl::StrSplit(raw_spec, ';', absl::SkipEmpty())) {
+    std::string_view trimmed_entry = absl::StripAsciiWhitespace(entry_str);
+    if (trimmed_entry.empty()) {
+      continue;
+    }
+    ManualGoBinaryOverride entry;
+    bool valid = true;
+    for (std::string_view token : absl::StrSplit(trimmed_entry, ',', absl::SkipEmpty())) {
+      std::string_view trimmed_token = absl::StripAsciiWhitespace(token);
+      if (trimmed_token.empty()) {
+        continue;
+      }
+      size_t eq = trimmed_token.find('=');
+      if (eq == std::string_view::npos) {
+        LOG(WARNING) << absl::Substitute("Ignoring malformed PL_STIRLING_GO_SYMADDRS token: $0",
+                                         trimmed_token);
+        valid = false;
+        break;
+      }
+      std::string_view key = absl::StripAsciiWhitespace(trimmed_token.substr(0, eq));
+      std::string_view val = absl::StripAsciiWhitespace(trimmed_token.substr(eq + 1));
+
+      if (key == "bin") {
+        entry.bin_match = std::string(val);
+      } else if (key == "sha256") {
+        entry.sha256 = absl::AsciiStrToLower(val);
+      } else if (key == "go") {
+        entry.go_version = std::string(absl::StripPrefix(val, "go"));
+      } else if (key == "write" || key == "read" || key == "asmcgocall") {
+        uint64_t vaddr = 0;
+        uint64_t size = 0;
+        if (!ParseAddrAndSize(val, /*require_size=*/true, 0, &vaddr, &size)) {
+          LOG(WARNING) << absl::Substitute("Invalid address+size for $0 in override: $1", key, val);
+          valid = false;
+          break;
+        }
+        std::string sym_name = "runtime.asmcgocall";
+        if (key == "write") {
+          sym_name = "crypto/tls.(*Conn).Write";
+        } else if (key == "read") {
+          sym_name = "crypto/tls.(*Conn).Read";
+        }
+        entry.symbols.push_back(ElfReader::SymbolInfo{sym_name, ELFIO::STT_FUNC, vaddr, size});
+      } else if (key == "tcp_itab" || key == "tls_itab" || key == "syscall_itab") {
+        uint64_t vaddr = 0;
+        if (!ParseUint64(val, &vaddr)) {
+          LOG(WARNING) << absl::Substitute("Invalid address for $0 in override: $1", key, val);
+          valid = false;
+          break;
+        }
+        std::string sym_name = "go:itab.*net.TCPConn,net.Conn";
+        if (key == "tls_itab") {
+          sym_name = "go:itab.*crypto/tls.Conn,net.Conn";
+        } else if (key == "syscall_itab") {
+          sym_name = "go:itab.*google.golang.org/grpc/credentials/internal.syscallConn,net.Conn";
+        }
+        entry.symbols.push_back(ElfReader::SymbolInfo{sym_name, ELFIO::STT_OBJECT, vaddr, 8});
+      } else if (key == "sym") {
+        size_t at = val.find('@');
+        if (at == std::string_view::npos) {
+          LOG(WARNING) << absl::Substitute("Invalid sym entry in PL_STIRLING_GO_SYMADDRS: $0", val);
+          valid = false;
+          break;
+        }
+        std::string sym_name(absl::StripAsciiWhitespace(val.substr(0, at)));
+        const bool is_itab =
+            absl::StartsWith(sym_name, "go:itab.") || absl::StartsWith(sym_name, "go.itab.");
+        const int sym_type = is_itab ? ELFIO::STT_OBJECT : ELFIO::STT_FUNC;
+        const uint64_t default_size = is_itab ? 8 : 0;
+        uint64_t vaddr = 0;
+        uint64_t size = 0;
+        if (sym_name.empty() || !ParseAddrAndSize(val.substr(at + 1), /*require_size=*/false,
+                                                  default_size, &vaddr, &size)) {
+          LOG(WARNING) << absl::Substitute("Invalid sym entry in PL_STIRLING_GO_SYMADDRS: $0", val);
+          valid = false;
+          break;
+        }
+        entry.symbols.push_back(ElfReader::SymbolInfo{sym_name, sym_type, vaddr, size});
+      } else {
+        LOG(WARNING) << absl::Substitute("Unknown PL_STIRLING_GO_SYMADDRS key: $0", key);
+      }
+    }
+
+    if (!valid || entry.bin_match.empty() || entry.symbols.empty()) {
+      continue;
+    }
+    result.push_back(std::move(entry));
+  }
+  return result;
+}
+
+std::vector<ManualGoBinaryOverride> GetManualGoBinaryOverrides() {
+  static absl::Mutex mu;
+  static std::string last_flag_value;
+  static std::vector<ManualGoBinaryOverride> cached_entries;
+
+  const std::string current_flag_value = FLAGS_stirling_go_symaddrs;
+  absl::MutexLock lock(&mu);
+  if (current_flag_value != last_flag_value) {
+    last_flag_value = current_flag_value;
+    if (current_flag_value.empty()) {
+      cached_entries.clear();
+    } else {
+      cached_entries = ParseManualGoSymaddrs(current_flag_value);
+    }
+  }
+  return cached_entries;
+}
+
+}  // namespace
+
+std::optional<ManualGoBinaryOverride> FindManualGoBinaryOverride(const std::string& binary_path) {
+  const std::vector<ManualGoBinaryOverride> entries = GetManualGoBinaryOverrides();
+  if (entries.empty()) {
+    return std::nullopt;
+  }
+
+  const std::string filename = std::filesystem::path(binary_path).filename().string();
+  std::optional<std::string> binary_sha256;
+  bool computed_sha256 = false;
+  std::optional<ManualGoBinaryOverride> fallback_match;
+
+  for (const auto& entry : entries) {
+    if (filename != entry.bin_match && !absl::EndsWith(binary_path, entry.bin_match)) {
+      continue;
+    }
+    if (!entry.sha256.empty()) {
+      if (!computed_sha256) {
+        binary_sha256 = ComputeFileSHA256Hex(binary_path);
+        computed_sha256 = true;
+      }
+      if (binary_sha256.has_value() && *binary_sha256 == entry.sha256) {
+        return entry;
+      }
+      continue;
+    }
+    if (!fallback_match.has_value()) {
+      fallback_match = entry;
+    }
+  }
+  return fallback_match;
+}
+
+bool PopulateManualGoSymbols(const std::string& binary, ElfReader* elf_reader,
+                             std::string* go_version_out) {
+  std::optional<ManualGoBinaryOverride> override_entry = FindManualGoBinaryOverride(binary);
+  if (!override_entry.has_value()) {
+    return false;
+  }
+  elf_reader->SetFallbackSymbols(override_entry->symbols);
+  if (go_version_out != nullptr) {
+    *go_version_out = override_entry->go_version;
+  }
+  return true;
+}
+
 StatusOr<GoBinaryInfo> AnalyzeGoBinary(const std::string& binary, ElfReader* elf_reader) {
+  std::string manual_go_version;
+  if (PopulateManualGoSymbols(binary, elf_reader, &manual_go_version)) {
+    GoBinaryInfo info;
+    if (!manual_go_version.empty()) {
+      info.go_version = std::move(manual_go_version);
+    } else {
+      auto build_info_or = obj_tools::ReadGoBuildInfo(elf_reader);
+      if (build_info_or.ok()) {
+        auto& build_info_pair = build_info_or.ValueOrDie();
+        info.go_version = std::move(build_info_pair.first);
+        info.build_info = std::move(build_info_pair.second);
+      } else {
+        VLOG(1) << absl::Substitute("Failed to read build info from binary $0. Message = $1",
+                                    binary, build_info_or.msg());
+      }
+    }
+    VLOG(1) << absl::Substitute("Using manual Go symbol overrides for binary $0 (go=$1)", binary,
+                                info.go_version);
+    return info;
+  }
+
   if (!obj_tools::IsGoExecutable(elf_reader)) {
     return error::NotFound("Binary $0 is not a Go executable", binary);
   }

@@ -87,7 +87,7 @@ void GoBinaryCache::Insert(const FileVersion& version, GoUProbeSymAddrs value) {
 GoUProbeSymAddrs AnalyzeGoUProbeBinary(const std::string& binary, obj_tools::ElfReader* elf_reader,
                                        bool tls, bool http2) {
   GoUProbeSymAddrs result;
-  if (!obj_tools::IsGoExecutable(elf_reader)) {
+  if (!FindManualGoBinaryOverride(binary).has_value() && !obj_tools::IsGoExecutable(elf_reader)) {
     result.status = error::NotFound("Binary $0 is not a Go executable", binary);
     return result;
   }

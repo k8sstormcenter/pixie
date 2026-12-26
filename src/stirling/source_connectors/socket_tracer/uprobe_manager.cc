@@ -1454,7 +1454,8 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
         if ((need_tls_probes || need_http2_probes) && fs::Exists(binary)) {
           StatusOr<std::unique_ptr<ElfReader>> cached_elf_or = ElfReader::Create(binary);
           if (cached_elf_or.ok() &&
-              obj_tools::PopulateGoPclntabSymbols(cached_elf_or.ValueOrDie().get()).ok()) {
+              (PopulateManualGoSymbols(binary, cached_elf_or.ValueOrDie().get()) ||
+               obj_tools::PopulateGoPclntabSymbols(cached_elf_or.ValueOrDie().get()).ok())) {
             uprobe_count += AttachGoUProbesForBinary(binary, binary_key, *cached,
                                                      cached_elf_or.ValueOrDie().get());
           }

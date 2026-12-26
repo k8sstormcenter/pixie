@@ -17,20 +17,29 @@
  */
 
 #include <dlfcn.h>
+#include <openssl/sha.h>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <absl/strings/escaping.h>
+
+#include "src/common/testing/temp_dir.h"
 #include "src/common/testing/testing.h"
 #include "src/stirling/obj_tools/dwarf_reader.h"
 #include "src/stirling/obj_tools/elf_reader.h"
 #include "src/stirling/obj_tools/go_syms.h"
+#include "src/stirling/source_connectors/socket_tracer/go_binary_cache.h"
 #include "src/stirling/source_connectors/socket_tracer/uprobe_symaddrs.h"
 #include "src/stirling/testing/go_https_server_fixture.h"
 
@@ -699,6 +708,163 @@ TEST(AnalyzeGoBinaryTest, NonGoBinaryIsAnError) {
       px::testing::BazelRunfilePath("src/stirling/obj_tools/testdata/cc/stripped_test_exe");
   ASSERT_OK_AND_ASSIGN(auto elf_reader, ElfReader::Create(path));
   EXPECT_NOT_OK(AnalyzeGoBinary(path, elf_reader.get()));
+}
+
+namespace {
+
+std::filesystem::path CreateStrippedObfuscatedCopy(const std::filesystem::path& src,
+                                                   const std::filesystem::path& dst_dir,
+                                                   std::string_view filename) {
+  const std::filesystem::path dst = dst_dir / filename;
+  std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing);
+
+  auto src_elf = ElfReader::Create(src.string()).ConsumeValueOrDie();
+  std::fstream fs(dst, std::ios::in | std::ios::out | std::ios::binary);
+
+  // Corrupt .gopclntab magic.
+  auto pclntab_or = src_elf->SectionWithName(".gopclntab");
+  if (pclntab_or.ok()) {
+    const uint32_t bad_magic = 0x12345678U;
+    fs.seekp(pclntab_or.ValueOrDie()->get_offset());
+    fs.write(reinterpret_cast<const char*>(&bad_magic), sizeof(bad_magic));
+  }
+
+  // Zero .go.buildinfo header.
+  auto buildinfo_or = src_elf->SectionWithName(".go.buildinfo");
+  if (buildinfo_or.ok()) {
+    std::array<char, 32> zeros = {};
+    fs.seekp(buildinfo_or.ValueOrDie()->get_offset());
+    fs.write(zeros.data(), zeros.size());
+  }
+
+  // Change .symtab section header sh_type to SHT_NULL so ElfReader::HasSymtab() returns false.
+  auto symtab_or = src_elf->SectionWithName(".symtab");
+  if (symtab_or.ok()) {
+    const auto symtab_idx = symtab_or.ValueOrDie()->get_index();
+    uint64_t e_shoff = 0;
+    uint16_t e_shentsize = 0;
+    fs.seekg(40);
+    fs.read(reinterpret_cast<char*>(&e_shoff), sizeof(e_shoff));
+    fs.seekg(58);
+    fs.read(reinterpret_cast<char*>(&e_shentsize), sizeof(e_shentsize));
+    const uint32_t sht_null = ELFIO::SHT_NULL;
+    fs.seekp(static_cast<std::streamoff>(e_shoff + symtab_idx * e_shentsize + 4));
+    fs.write(reinterpret_cast<const char*>(&sht_null), sizeof(sht_null));
+  }
+
+  fs.close();
+  return dst;
+}
+
+std::string FileSHA256Hex(const std::filesystem::path& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  SHA256_CTX ctx;
+  SHA256_Init(&ctx);
+  std::array<char, 65536> buf;
+  while (ifs.read(buf.data(), buf.size()) || ifs.gcount() > 0) {
+    SHA256_Update(&ctx, buf.data(), static_cast<size_t>(ifs.gcount()));
+  }
+  std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
+  SHA256_Final(digest.data(), &ctx);
+  return absl::BytesToHexString(
+      std::string_view(reinterpret_cast<const char*>(digest.data()), digest.size()));
+}
+
+}  // namespace
+
+TEST(ManualGoSymAddrsTest, AnalyzeObfuscatedStrippedGoBinary) {
+  if (GetGoStructOffsets().empty()) {
+    ParseGoOffsetgenFile(px::testing::BazelRunfilePath(kOffsetgenOffsetsFile));
+  }
+  ASSERT_GT(GetGoStructOffsets().size(), 0U);
+
+  const std::string src_path = px::testing::BazelRunfilePath(
+      "src/stirling/testing/demo_apps/go_grpc_tls_pl/server/golang_1_24_grpc_tls_server_binary");
+  ASSERT_OK_AND_ASSIGN(auto src_elf, ElfReader::Create(src_path));
+  ASSERT_OK_AND_ASSIGN(auto build_info_pair, obj_tools::ReadGoBuildInfo(src_elf.get()));
+  const std::string go_version = build_info_pair.first;
+
+  ASSERT_OK_AND_ASSIGN(auto write_sym, src_elf->SearchTheOnlySymbol("crypto/tls.(*Conn).Write"));
+  ASSERT_OK_AND_ASSIGN(auto read_sym, src_elf->SearchTheOnlySymbol("crypto/tls.(*Conn).Read"));
+  auto tcp_itab = src_elf->SymbolAddress("go:itab.*net.TCPConn,net.Conn");
+  auto tls_itab = src_elf->SymbolAddress("go:itab.*crypto/tls.Conn,net.Conn");
+  ASSERT_TRUE(tcp_itab.has_value());
+  ASSERT_TRUE(tls_itab.has_value());
+
+  ::px::testing::TempDir dir;
+  const std::filesystem::path stripped_path =
+      CreateStrippedObfuscatedCopy(src_path, dir.path(), "my-tls-gateway");
+
+  // Without manual override, analyzing the stripped obfuscated binary must fail.
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_go_symaddrs, "");
+    ASSERT_OK_AND_ASSIGN(auto elf_reader, ElfReader::Create(stripped_path.string()));
+    EXPECT_FALSE(elf_reader->HasSymtab());
+    GoUProbeSymAddrs symaddrs =
+        AnalyzeGoUProbeBinary(stripped_path.string(), elf_reader.get(), /*tls=*/true,
+                              /*http2=*/false);
+    EXPECT_NOT_OK(symaddrs.status);
+  }
+
+  // With manual override, analysis succeeds using fallback symbols and offsetgen offsets.
+  const std::string spec = absl::StrFormat(
+      "bin=my-tls-gateway,go=go%s,write=0x%x+%u,read=0x%x+%u,tcp_itab=0x%x,tls_itab=0x%x",
+      go_version, write_sym.address, write_sym.size, read_sym.address, read_sym.size, *tcp_itab,
+      *tls_itab);
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_go_symaddrs, spec);
+    ASSERT_OK_AND_ASSIGN(auto elf_reader, ElfReader::Create(stripped_path.string()));
+    GoUProbeSymAddrs symaddrs =
+        AnalyzeGoUProbeBinary(stripped_path.string(), elf_reader.get(), /*tls=*/true,
+                              /*http2=*/false);
+    ASSERT_OK(symaddrs.status);
+    EXPECT_TRUE(elf_reader->UsesFallbackSymbols());
+    EXPECT_EQ(symaddrs.common.net_TCPConn, *tcp_itab);
+    EXPECT_EQ(symaddrs.common.tls_Conn, *tls_itab);
+    EXPECT_GT(symaddrs.common.FD_Sysfd_offset, 0);
+    EXPECT_GT(symaddrs.common.g_goid_offset, 0);
+    ASSERT_TRUE(symaddrs.tls.has_value());
+    EXPECT_NE(symaddrs.tls->Write_c_loc.type, kLocationTypeInvalid);
+    EXPECT_NE(symaddrs.tls->Write_b_loc.type, kLocationTypeInvalid);
+    EXPECT_NE(symaddrs.tls->Read_c_loc.type, kLocationTypeInvalid);
+    EXPECT_NE(symaddrs.tls->Read_b_loc.type, kLocationTypeInvalid);
+
+    ASSERT_OK_AND_ASSIGN(auto write_fallback,
+                         elf_reader->SearchTheOnlySymbol("crypto/tls.(*Conn).Write"));
+    ASSERT_OK_AND_ASSIGN(auto read_fallback,
+                         elf_reader->SearchTheOnlySymbol("crypto/tls.(*Conn).Read"));
+    ASSERT_OK_AND_ASSIGN(auto write_rets, elf_reader->FuncRetInstAddrs(write_fallback));
+    ASSERT_OK_AND_ASSIGN(auto read_rets, elf_reader->FuncRetInstAddrs(read_fallback));
+    EXPECT_FALSE(write_rets.empty());
+    EXPECT_FALSE(read_rets.empty());
+  }
+}
+
+TEST(ManualGoSymAddrsTest, ParsesFilePrefixAndPrefersSHA256Match) {
+  ::px::testing::TempDir dir;
+  const std::filesystem::path bin_path = dir.path() / "my-tls-gateway";
+  std::ofstream(bin_path) << "sample-binary-content";
+  const std::string sha = FileSHA256Hex(bin_path);
+
+  const std::filesystem::path cfg_path = dir.path() / "symaddrs.conf";
+  std::ofstream(cfg_path) << "# Comment line\n"
+                          << "\n"
+                          << "bin=my-tls-gateway,sha256=deadbeef,go=1.23.0,write=0x100+0x10\n"
+                          << "bin=my-tls-gateway,sha256=" << sha
+                          << ",go=1.24.1,write=0x200+0x20,sym=go:itab.*foo.Bar,net.Conn@0x300\n";
+
+  PX_SET_FOR_SCOPE(FLAGS_stirling_go_symaddrs, absl::StrCat("@", cfg_path.string()));
+  auto match = FindManualGoBinaryOverride(bin_path.string());
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ(match->go_version, "1.24.1");
+  ASSERT_EQ(match->symbols.size(), 2U);
+  EXPECT_EQ(match->symbols[0].name, "crypto/tls.(*Conn).Write");
+  EXPECT_EQ(match->symbols[0].address, 0x200U);
+  EXPECT_EQ(match->symbols[0].size, 0x20U);
+  EXPECT_EQ(match->symbols[1].name, "go:itab.*foo.Bar,net.Conn");
+  EXPECT_EQ(match->symbols[1].type, ELFIO::STT_OBJECT);
+  EXPECT_EQ(match->symbols[1].address, 0x300U);
+  EXPECT_EQ(match->symbols[1].size, 8U);
 }
 
 }  // namespace stirling

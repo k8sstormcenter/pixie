@@ -173,6 +173,22 @@ TEST_F(SpdyDecoderTest, DataFramesOfOneSideAreJoined) {
   EXPECT_EQ(records_[0].output_size, 5U);
 }
 
+// The time of a write is taken when the system call returns, so that the next message of the client
+// can seem to come before the response. The exchanges share a record then, with all of their bytes.
+TEST_F(SpdyDecoderTest, ExchangesAreJoinedIfTheNextMessageSeemsToPrecedeTheResponse) {
+  OpenStreams();
+
+  Decode({Client(SpdyDataFrame(3, "ping-0"), 10), Client(SpdyDataFrame(3, "ping-1"), 11),
+          Server(SpdyDataFrame(3, "pong-0"), 12), Server(SpdyDataFrame(3, "pong-1"), 13)});
+  decoder_.Finish(&records_);
+
+  ASSERT_EQ(records_.size(), 1U);
+  EXPECT_EQ(records_[0].msg.payload, "ping-0ping-1");
+  EXPECT_EQ(records_[0].msg.payload_size, 12U);
+  EXPECT_EQ(records_[0].output, "pong-0pong-1");
+  EXPECT_EQ(records_[0].output_size, 12U);
+}
+
 // The messages of the two sides can overlap: the one that began last is not always the last to end.
 TEST_F(SpdyDecoderTest, ExchangeEndsWithTheLastOfItsMessages) {
   OpenStreams();

@@ -27,6 +27,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"time"
 
 	gorilla "github.com/gorilla/websocket"
 	"github.com/moby/spdystream"
@@ -41,6 +42,10 @@ const (
 	tunnelSubprotocol = "SPDY/3.1+portforward.k8s.io"
 	pushSubprotocol   = "push.pixie"
 	execSubprotocol   = "v5.channel.k8s.io"
+
+	// Pixie takes the time of a write when the system call returns, which can be after the other
+	// side answered. The pause keeps an answer apart from the next message on the stream.
+	pauseBetweenExchanges = 100 * time.Millisecond
 )
 
 type request struct {
@@ -174,6 +179,9 @@ func forward(url string, iters int) {
 		log.Fatal(err)
 	}
 	for i := 0; i < iters; i++ {
+		if i > 0 {
+			time.Sleep(pauseBetweenExchanges)
+		}
 		msg := []byte(fmt.Sprintf("forwarded-hello-%d", i))
 		if _, err := dataStream.Write(msg); err != nil {
 			log.Fatal(err)

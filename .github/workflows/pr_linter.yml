@@ -28,11 +28,11 @@ jobs:
       image: ${{ needs.get-linter-image.outputs.image-with-tag }}
       options: --cpus 7
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
       with:
         fetch-depth: 0
     - name: yarn cache
-      uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ./src/ui/.yarn/cache
         key: yarn-cache-${{ hashFiles('src/ui/yarn.lock', 'src/ui/.yarnrc.yml') }}
@@ -46,6 +46,30 @@ jobs:
       run: git fetch origin "${BASE_REF}:${BASE_REF}" main:main
     - name: Check merge base
       run: git merge-base origin/main HEAD  # This is what arc uses to determine what changes to lint.
+    - name: Install Go 1.25.14 and golangci-lint v2.16.0
+      shell: bash
+      run: |
+        set -euo pipefail
+        GO_VER="1.25.14"
+        GO_SHA="a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712"
+        curl -fsSL -o /tmp/go.tar.gz "https://go.dev/dl/go${GO_VER}.linux-amd64.tar.gz"
+        echo "${GO_SHA}  /tmp/go.tar.gz" | sha256sum -c -
+        rm -rf /opt/px_dev/tools/golang
+        mkdir -p /opt/px_dev/tools/golang
+        tar -xzf /tmp/go.tar.gz -C /opt/px_dev/tools/golang --strip-components=1
+        rm -f /tmp/go.tar.gz
+        GCL_VER="2.16.0"
+        GCL_SHA="9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758"
+        GCL_URL="https://github.com/golangci/golangci-lint/releases/download/v${GCL_VER}"
+        curl -fsSL -o /tmp/golangci-lint.tar.gz "${GCL_URL}/golangci-lint-${GCL_VER}-linux-amd64.tar.gz"
+        echo "${GCL_SHA}  /tmp/golangci-lint.tar.gz" | sha256sum -c -
+        rm -rf /opt/px_dev/tools/golangci-lint
+        mkdir -p /opt/px_dev/tools/golangci-lint
+        tar -xzf /tmp/golangci-lint.tar.gz -C /opt/px_dev/tools/golangci-lint --strip-components=1
+        rm -f /tmp/golangci-lint.tar.gz
+        ln -sf /opt/px_dev/tools/golangci-lint/golangci-lint /opt/px_dev/bin/golangci-lint
+        go version
+        golangci-lint --version
     - name: Run arc lint
       run: arc lint --apply-patches --trace
     - name: Fail if any files changed

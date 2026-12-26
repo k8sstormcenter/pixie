@@ -41,7 +41,7 @@ pl_go_overrides()
 
 go_download_sdk(
     name = "go_sdk",
-    version = "1.24.6",
+    version = "1.25.14",
 )
 
 go_rules_dependencies()
@@ -222,6 +222,11 @@ gazelle_dependencies(go_sdk = "go_sdk")
 go_download_sdk(
     name = "go_sdk_1_23",
     version = "1.23.12",
+)
+
+go_download_sdk(
+    name = "go_sdk_1_24",
+    version = "1.24.6",
 )
 
 # The go_sdk_boringcrypto SDK is used for testing boringcrypto specific functionality (TLS tracing).

@@ -33,6 +33,8 @@ import { isPixieEmbedded } from 'app/common/embed-context';
 import { VizierErrorDetails } from 'app/common/errors';
 import { buildClass, Spinner } from 'app/components';
 import { LiveRouteContext } from 'app/containers/App/live-routing';
+import { isAppArmorProfileColumns } from 'app/containers/live-widgets/apparmor/apparmor-model';
+import { AppArmorView } from 'app/containers/live-widgets/apparmor/apparmor-view';
 import { StatChart, StatChartDisplay } from 'app/containers/live-widgets/charts/stat-chart';
 import { TextChart, TextChartDisplay } from 'app/containers/live-widgets/charts/text-chart';
 import {
@@ -42,8 +44,8 @@ import { GraphDisplay, GraphWidget } from 'app/containers/live-widgets/graph/gra
 import { RequestGraphWidget } from 'app/containers/live-widgets/graph/request-graph';
 import { RequestGraphDisplay } from 'app/containers/live-widgets/graph/request-graph-manager';
 import { QueryResultTableDisplay, QueryResultTable } from 'app/containers/live-widgets/table/query-result-viewer';
-import { isTopologyColumns } from 'app/containers/live-widgets/topology/topology-model';
 import { RelationGraphWidget } from 'app/containers/live-widgets/topology/relation-graph-widget';
+import { isTopologyColumns } from 'app/containers/live-widgets/topology/topology-model';
 import { TopologyWidget } from 'app/containers/live-widgets/topology/topology-widget';
 import Vega from 'app/containers/live-widgets/vega/vega';
 import { LayoutContext } from 'app/context/layout-context';
@@ -262,6 +264,17 @@ const WidgetDisplay: React.FC<{
 
   if (display[DISPLAY_TYPE_KEY] === TABLE_DISPLAY_TYPE) {
     const colNames = table.relation.getColumnsList().map((c) => c.getColumnName());
+    if (isAppArmorProfileColumns(colNames)) {
+      return (
+        <div className={classes.graphContainer}>
+          <WidgetTitlebar title={widgetName} affix={affix} />
+          <AppArmorView
+            data={parsedTable}
+            propagatedArgs={propagatedArgs}
+          />
+        </div>
+      );
+    }
     if (isTopologyColumns(colNames)) {
       return (
         <div className={classes.graphContainer}>

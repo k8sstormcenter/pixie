@@ -19,6 +19,9 @@
 #include <gtest/gtest.h>
 #include <random>
 #include <string>
+#include <vector>
+
+#include <absl/strings/str_cat.h>
 
 #include "src/stirling/core/data_table.h"
 #include "src/stirling/source_connectors/seq_gen/sequence_generator.h"
@@ -67,6 +70,74 @@ TEST_F(DataTableTest, ResultIsSorted) {
     EXPECT_EQ(rb[1]->Get<types::Int64Value>(i), static_cast<int>(i));
     EXPECT_EQ(rb[2]->Get<types::StringValue>(i), std::string(1, 'a' + i));
   }
+}
+
+// A record that is appended with the start time is returned, and one that is older is dropped.
+TEST_F(DataTableTest, StartTime) {
+  auto append = [&](uint64_t time, int x) {
+    DataTable::RecordBuilder<&kSchema> r(data_table_.get(), time);
+    r.Append<r.ColIndex("time_")>(time);
+    r.Append<r.ColIndex("x")>(x);
+    r.Append<r.ColIndex("s")>("");
+  };
+  EXPECT_EQ(data_table_->start_time(), 0U);
+
+  append(30, 0);
+  append(20, 1);
+  append(50, 2);
+  EXPECT_EQ(data_table_->start_time(), 0U);
+
+  // The last record is still to come.
+  data_table_->SetConsumeRecordsCutoffTime(40);
+  std::vector<TaggedRecordBatch> tablets = data_table_->ConsumeRecords();
+  ASSERT_EQ(tablets.size(), 1);
+  ASSERT_EQ(tablets[0].records[0]->Size(), 2);
+  EXPECT_EQ(data_table_->start_time(), 30U);
+
+  append(29, 3);
+  append(data_table_->start_time(), 4);
+  data_table_->SetConsumeRecordsCutoffTime(40);
+  tablets = data_table_->ConsumeRecords();
+  ASSERT_EQ(tablets.size(), 1);
+  ASSERT_EQ(tablets[0].records[0]->Size(), 1);
+  EXPECT_EQ(tablets[0].records[0]->Get<types::Time64NSValue>(0), 30);
+  EXPECT_EQ(tablets[0].records[1]->Get<types::Int64Value>(0), 4);
+  EXPECT_EQ(data_table_->start_time(), 30U);
+}
+
+// Records that are dropped do not change which ones are held back for the next time.
+TEST_F(DataTableTest, ExpiredAndCarryover) {
+  auto append = [&](uint64_t time) {
+    DataTable::RecordBuilder<&kSchema> r(data_table_.get(), time);
+    r.Append<r.ColIndex("time_")>(time);
+    r.Append<r.ColIndex("x")>(time);
+    r.Append<r.ColIndex("s")>(absl::StrCat("record ", time));
+  };
+  // Returns the records up to the cutoff time, each of which has to be whole.
+  auto consume = [&](uint64_t cutoff_time) {
+    std::vector<int64_t> times;
+    data_table_->SetConsumeRecordsCutoffTime(cutoff_time);
+    for (const TaggedRecordBatch& tablet : data_table_->ConsumeRecords()) {
+      for (size_t i = 0; i < tablet.records[0]->Size(); ++i) {
+        const int64_t time = tablet.records[0]->Get<types::Time64NSValue>(i).val;
+        EXPECT_EQ(tablet.records[1]->Get<types::Int64Value>(i), time);
+        EXPECT_EQ(tablet.records[2]->Get<types::StringValue>(i), absl::StrCat("record ", time));
+        times.push_back(time);
+      }
+    }
+    return times;
+  };
+
+  append(30);
+  EXPECT_EQ(consume(30), (std::vector<int64_t>{30}));
+
+  for (const uint64_t time : {10, 20, 40, 50, 60, 70, 80}) {
+    append(time);
+  }
+  EXPECT_EQ(consume(60), (std::vector<int64_t>{40, 50, 60}));
+  EXPECT_EQ(consume(70), (std::vector<int64_t>{70}));
+  EXPECT_EQ(consume(100), (std::vector<int64_t>{80}));
+  EXPECT_TRUE(consume(100).empty());
 }
 
 // No time passed to RecordBuilder, so all timestamps should be zero.

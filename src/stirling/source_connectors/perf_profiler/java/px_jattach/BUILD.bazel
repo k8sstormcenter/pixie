@@ -21,6 +21,8 @@ package(default_visibility = ["//src/stirling:__subpackages__"])
 pl_cc_binary(
     name = "px_jattach",
     srcs = [
+        "java_tls_agent.cc",
+        "java_tls_agent.h",
         "px_jattach.cc",
         "px_jattach.h",
     ],

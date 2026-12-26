@@ -1,0 +1,74 @@
+# Copyright 2018- The Pixie Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_java//java:defs.bzl", "java_binary")
+
+package(default_visibility = ["//src/stirling:__subpackages__"])
+
+genrule(
+    name = "certs",
+    testonly = True,
+    outs = [
+        "ca.crt",
+        "client.crt",
+        "client.key",
+        "server.crt",
+        "server.key",
+    ],
+    cmd = """
+        $(location //src/common/testing/test_utils/cert_generator:cert_generator) \
+        --ca_crt $(location ca.crt) \
+        --client_crt $(location client.crt) \
+        --client_key $(location client.key) \
+        --server_crt $(location server.crt) \
+        --server_key $(location server.key) \
+        --secret_key_type pkcs8
+    """,
+    tools = [
+        "//src/common/testing/test_utils/cert_generator",
+    ],
+)
+
+java_binary(
+    name = "tls_test_app",
+    testonly = True,
+    srcs = ["TLSTestApp.java"],
+    # Runs on every JVM that the agent supports.
+    javacopts = [
+        "--release",
+        "8",
+    ],
+    main_class = "TLSTestApp",
+)
+
+cc_binary(
+    name = "libhandoff_recorder.so",
+    testonly = True,
+    srcs = ["handoff_recorder.c"],
+    # The JVM that this library is preloaded into is not built with a sanitizer.
+    features = [
+        "-asan",
+        "-msan",
+        "-tsan",
+    ],
+    # Like the library that it stands in for, this one brings no C library of its own.
+    linkopts = [
+        "-nostdlib",
+        "-nodefaultlibs",
+    ],
+    linkshared = True,
+)

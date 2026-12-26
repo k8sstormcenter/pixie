@@ -57,6 +57,7 @@ def _alert(start_time: str, end_time: str, clickhouse_dsn: str, slim_logs_table:
         select=['row_time', 'uniqueID', 'pod', 'RuleID', 'alert', 'comm'],
     )
     raw = raw[((alert_uid == '') or (raw.uniqueID == alert_uid)) and px.contains(raw.pod, pod)]
+    raw = raw.head(10000)
     raw.uid = raw.uniqueID
     raw = raw[['row_time', 'uid', 'pod', 'RuleID', 'alert', 'comm']]
     raw = raw.merge(
@@ -87,6 +88,7 @@ def alerts(start_time: str, end_time: str, clickhouse_dsn: str, slim_logs_table:
         select=['row_time', 'uniqueID', 'pod', 'RuleID', 'alert', 'comm'],
     )
     raw = raw[(alert_uid == '') and px.contains(raw.pod, pod)]
+    raw = raw.head(10000)
     raw.short_line = px.select(raw.comm == '', raw.alert, raw.alert + ' (' + raw.comm + ')')
     raw.short_line = px.substring(raw.short_line, 0, 240)
     raw.n = 1

@@ -37,10 +37,20 @@ BPF_ARRAY(task_struct_address_map, uint64_t, 1);
 // sched:sched_process_exit tracepoint.
 BPF_ARRAY(proc_exit_target_pid, uint32_t, 1);
 
+// Random per-invocation cookie passed as arg1 to StirlingProbeTrigger/StirlingExitProbeTrigger so
+// uprobes attached with pid=-1 never collide across concurrent processes running the same binary.
+BPF_ARRAY(trigger_cookie_map, uint64_t, 1);
+
 // This is used as a uprobe to copy task_struct object to userspace to identify the offsets of
 // process's start time and the process group's leader in the task_struct object.
 int task_struct_probe(struct pt_regs* ctx) {
   int kIndex = 0;
+
+  uint64_t* expected_cookie = trigger_cookie_map.lookup(&kIndex);
+  if (expected_cookie == NULL || *expected_cookie == 0 ||
+      (uint64_t)PT_REGS_PARM1(ctx) != *expected_cookie) {
+    return 0;
+  }
 
   // Get the task struct.
   struct task_struct* task = (struct task_struct*)bpf_get_current_task();
@@ -64,6 +74,13 @@ int task_struct_probe(struct pt_regs* ctx) {
 // sched:sched_process_exit even when userspace runs in a nested PID namespace).
 int task_struct_exit_pid_probe(struct pt_regs* ctx) {
   int kIndex = 0;
+
+  uint64_t* expected_cookie = trigger_cookie_map.lookup(&kIndex);
+  if (expected_cookie == NULL || *expected_cookie == 0 ||
+      (uint64_t)PT_REGS_PARM1(ctx) != *expected_cookie) {
+    return 0;
+  }
+
   uint32_t pid = bpf_get_current_pid_tgid();
   proc_exit_target_pid.update(&kIndex, &pid);
   return 0;

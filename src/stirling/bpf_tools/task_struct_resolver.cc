@@ -27,14 +27,19 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <absl/strings/numbers.h>
+
 #include "src/common/base/base.h"
 #include "src/common/exec/subprocess.h"
+#include "src/common/fs/fs_wrapper.h"
 #include "src/common/system/config.h"
 #include "src/common/system/proc_parser.h"
+#include "src/common/system/proc_pid_path.h"
 #include "src/stirling/bpf_tools/bcc_wrapper.h"
 #include "src/stirling/bpf_tools/macros.h"
 #include "src/stirling/obj_tools/address_converter.h"
@@ -49,8 +54,14 @@ OBJ_STRVIEW(bcc_script, task_struct_mem_read);
 // The function itself is irrelevant, but it must not be optimized away.
 // We declare this with C linkage (extern "C") so it has a simple symbol name.
 extern "C" {
-NO_OPT_ATTR void StirlingProbeTrigger() { return; }
-NO_OPT_ATTR void StirlingExitProbeTrigger() { return; }
+NO_OPT_ATTR void StirlingProbeTrigger(uint64_t cookie) {
+  (void)cookie;
+  return;
+}
+NO_OPT_ATTR void StirlingExitProbeTrigger(uint64_t cookie) {
+  (void)cookie;
+  return;
+}
 }
 
 namespace px {
@@ -62,6 +73,28 @@ using ::px::stirling::bpf_tools::UProbeSpec;
 using ::px::stirling::bpf_tools::WrappedBCCArrayTable;
 
 namespace {
+
+// Resolves the calling process's PID in the mounted /proc superblock's PID namespace.
+// Unlike getpid(), reading the /proc/self magic symlink returns the outer PID even inside a
+// nested PID namespace where /proc is still mounted from an ancestor namespace.
+StatusOr<int64_t> ResolveSelfProcPID() {
+  PX_ASSIGN_OR_RETURN(const std::filesystem::path self_link,
+                      fs::ReadSymlink(px::system::ProcPath("self")));
+  int64_t self_pid = 0;
+  if (!absl::SimpleAtoi(self_link.string(), &self_pid) || self_pid <= 0) {
+    return error::Internal("Failed to parse /proc/self symlink target: '$0'.", self_link.string());
+  }
+  return self_pid;
+}
+
+uint64_t GenerateTriggerCookie() {
+  std::random_device rd;
+  uint64_t cookie = 0;
+  while (cookie == 0) {
+    cookie = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+  }
+  return cookie;
+}
 
 // This is how Linux converts nanoseconds to clock ticks.
 // Used to report PID start times in clock ticks, just like /proc/<pid>/stat does.
@@ -224,9 +257,9 @@ StatusOr<TaskStructOffsets> ResolveTaskStructOffsetsCore() {
 
   PX_ASSIGN_OR_RETURN(std::filesystem::path self_path, GetSelfPath());
   PX_ASSIGN_OR_RETURN(auto elf_reader, obj_tools::ElfReader::Create(self_path.string()));
-  const int64_t pid = getpid();
+  PX_ASSIGN_OR_RETURN(const int64_t self_proc_pid, ResolveSelfProcPID());
   PX_ASSIGN_OR_RETURN(auto converter,
-                      obj_tools::ElfAddressConverter::Create(elf_reader.get(), pid));
+                      obj_tools::ElfAddressConverter::Create(elf_reader.get(), self_proc_pid));
 
   // Use address instead of symbol to specify this probe,
   // so that even if debug symbols are stripped, the uprobe can still attach.
@@ -236,6 +269,7 @@ StatusOr<TaskStructOffsets> ResolveTaskStructOffsetsCore() {
   UProbeSpec uprobe{.binary_path = self_path,
                     .symbol = {},  // Keep GCC happy.
                     .address = symbol_addr,
+                    .pid = UProbeSpec::kDefaultPID,
                     .attach_type = BPFProbeAttachType::kEntry,
                     .probe_fn = "task_struct_probe"};
 
@@ -248,8 +282,13 @@ StatusOr<TaskStructOffsets> ResolveTaskStructOffsetsCore() {
   PX_RETURN_IF_ERROR(bcc->InitBPFProgram(bcc_script, cflags, requires_linux_headers));
   PX_RETURN_IF_ERROR(bcc->AttachUProbe(uprobe));
 
+  const uint64_t trigger_cookie = GenerateTriggerCookie();
+  auto trigger_cookie_table =
+      WrappedBCCArrayTable<uint64_t>::Create(bcc.get(), "trigger_cookie_map");
+  PX_RETURN_IF_ERROR(trigger_cookie_table->SetValue(0, trigger_cookie));
+
   // Trigger our uprobe.
-  StirlingProbeTrigger();
+  StirlingProbeTrigger(trigger_cookie);
 
   // Retrieve the task struct address from BPF map.
   auto task_struct_addrs =
@@ -536,22 +575,24 @@ StatusOr<uint64_t> ResolveTaskStructExitCodeOffset() {
 
   PX_ASSIGN_OR_RETURN(std::filesystem::path self_path, GetSelfPath());
   PX_ASSIGN_OR_RETURN(auto elf_reader, obj_tools::ElfReader::Create(self_path.string()));
-  const int64_t pid = getpid();
+  PX_ASSIGN_OR_RETURN(const int64_t self_proc_pid, ResolveSelfProcPID());
   PX_ASSIGN_OR_RETURN(auto converter,
-                      obj_tools::ElfAddressConverter::Create(elf_reader.get(), pid));
+                      obj_tools::ElfAddressConverter::Create(elf_reader.get(), self_proc_pid));
 
   uint64_t exit_trigger_addr =
       converter->VirtualAddrToBinaryAddr(reinterpret_cast<uint64_t>(&StirlingExitProbeTrigger));
   UProbeSpec exit_pid_uprobe{.binary_path = self_path,
                              .symbol = {},
                              .address = exit_trigger_addr,
+                             .pid = UProbeSpec::kDefaultPID,
                              .attach_type = BPFProbeAttachType::kEntry,
                              .probe_fn = "task_struct_exit_pid_probe"};
 
+  const uint64_t trigger_cookie = GenerateTriggerCookie();
   SubProcess proc;
   PX_RETURN_IF_ERROR(proc.Start(
-      []() -> int {
-        StirlingExitProbeTrigger();
+      [trigger_cookie]() -> int {
+        StirlingExitProbeTrigger(trigger_cookie);
         return exit_code;
       },
       {.stop_before_exec = true}));
@@ -562,6 +603,10 @@ StatusOr<uint64_t> ResolveTaskStructExitCodeOffset() {
   PX_RETURN_IF_ERROR(bcc->AttachUProbe(exit_pid_uprobe));
   PX_RETURN_IF_ERROR(bcc->AttachTracepoint({std::string("sched:sched_process_exit"),
                                             std::string("tracepoint__sched__sched_process_exit")}));
+
+  auto trigger_cookie_table =
+      WrappedBCCArrayTable<uint64_t>::Create(bcc.get(), "trigger_cookie_map");
+  PX_RETURN_IF_ERROR(trigger_cookie_table->SetValue(0, trigger_cookie));
 
   const std::string kProcExitTargetPIDTableName = "proc_exit_target_pid";
   auto proc_exit_target_pid_table =

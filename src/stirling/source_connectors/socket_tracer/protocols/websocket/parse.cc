@@ -412,6 +412,14 @@ void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size) {
   }
 }
 
+ParserState ParserStateOf(message_type_t type, StateWrapper* state) {
+  return *Direction(type, state);
+}
+
+void RestoreParserState(message_type_t type, StateWrapper* state, ParserState parser_state) {
+  static_cast<ParserState&>(*Direction(type, state)) = std::move(parser_state);
+}
+
 void HandleUncapturedRanges(message_type_t type, StateWrapper* state, size_t size,
                             const std::vector<std::pair<size_t, size_t>>& ranges) {
   DirectionState* direction = Direction(type, state);

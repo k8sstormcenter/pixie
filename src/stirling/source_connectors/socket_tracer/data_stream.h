@@ -315,6 +315,10 @@ class DataStream : NotCopyMoveable {
   // are dropped in the meantime.
   size_t next_parse_pos_ = 0;
 
+  // The position of the last data behind a gap of which the protocol was made to forget the gap,
+  // because the parser took nothing and what is missing can still arrive.
+  size_t forgotten_gap_pos_ = 0;
+
   // Where the stream has filler in the place of bytes that were not captured: the positions at
   // which the filler begins and ends, for the filler that the parser has not passed yet.
   static constexpr size_t kMaxUncapturedRanges = 64;

@@ -221,7 +221,8 @@ struct State {
   std::shared_ptr<Decoder> decoder;
 };
 
-struct DirectionState {
+// What the parser knows about the place of a direction that it is at.
+struct ParserState {
   // The frame whose payload has not arrived in full: its header fields and its masking key, how
   // many bytes of its payload arrived, how many are still to come and kept, and how many are
   // still to come and not kept.
@@ -249,6 +250,9 @@ struct DirectionState {
   std::vector<std::pair<size_t, size_t>> uncaptured;
   // Whether the message that the last data frame is a part of is compressed.
   bool compressed = false;
+};
+
+struct DirectionState : public ParserState {
   // The message that the direction is in the middle of.
   std::optional<PartialMessage> partial;
   // The control frame that the direction is in the middle of, which can come between the frames
@@ -286,9 +290,12 @@ struct ProtocolTraits : public BaseProtocolTraits<Record> {
   }
 };
 
-// Overload protocols::HandleStreamGap(), protocols::HandleUncapturedBytes() and
+// Overload protocols::HandleStreamGap(), protocols::ParserStateOf(),
+// protocols::RestoreParserState(), protocols::HandleUncapturedBytes() and
 // protocols::HandleUncapturedRanges().
 void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size);
+ParserState ParserStateOf(message_type_t type, StateWrapper* state);
+void RestoreParserState(message_type_t type, StateWrapper* state, ParserState parser_state);
 void HandleUncapturedBytes(Frame* frame, size_t offset);
 void HandleUncapturedRanges(message_type_t type, StateWrapper* state, size_t size,
                             const std::vector<std::pair<size_t, size_t>>& ranges);

@@ -17,6 +17,7 @@
  */
 
 #include <gflags/gflags.h>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -149,8 +150,14 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     // The parser stopped at next_parse_pos_. If the data no longer starts there, then bytes were
     // dropped in between, whatever the reason was.
     const size_t parse_pos = data_buffer_.position();
+    // Not qualified, so that the overloads of the protocol are found.
+    using protocols::ParserStateOf;
+    using protocols::RestoreParserState;
+    std::optional<decltype(ParserStateOf(type, state))> state_before_gap;
     if (parse_pos != next_parse_pos_) {
-      // Not qualified, so that the overload of the protocol is found.
+      if (data_buffer_.HasOpenGap() && parse_pos != forgotten_gap_pos_) {
+        state_before_gap = ParserStateOf(type, state);
+      }
       using protocols::HandleStreamGap;
       HandleStreamGap(type, state, parse_pos > next_parse_pos_ ? parse_pos - next_parse_pos_ : 0);
     }
@@ -165,7 +172,14 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     // Now parse the raw data.
     parse_result =
         protocols::ParseFrames(type, &data_buffer_, &typed_messages, IsSyncRequired(), state);
-    next_parse_pos_ = parse_pos + parse_result.end_position;
+    if (state_before_gap.has_value() && parse_result.end_position == 0) {
+      // What is missing can still arrive, and then has to be parsed as if it had been in time. If
+      // it does not, the protocol is told of the gap again.
+      RestoreParserState(type, state, std::move(state_before_gap.value()));
+      forgotten_gap_pos_ = parse_pos;
+    } else {
+      next_parse_pos_ = parse_pos + parse_result.end_position;
+    }
 
     // Tell the protocol which of the new frames have filler among their bytes.
     for (const auto& [stream, positions] : parse_result.frame_positions) {

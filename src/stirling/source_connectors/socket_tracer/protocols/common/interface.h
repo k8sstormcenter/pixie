@@ -126,6 +126,20 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, TFrameType* fr
 inline void HandleStreamGap(message_type_t /*type*/, void* /*state*/, size_t /*size*/) {}
 
 /**
+ * Returns a copy of what HandleStreamGap() and ParseFrame() change in the state of a protocol, for
+ * RestoreParserState(). A stream uses both if the parser took none of the bytes behind a gap: the
+ * missing bytes can still arrive, and the protocol must then not know of the gap any more. A
+ * protocol that overloads HandleStreamGap() overloads these too.
+ *
+ * @param type Whether the stream carries requests or responses.
+ * @param state The state of the protocol for the connection.
+ */
+inline std::monostate ParserStateOf(message_type_t /*type*/, const void* /*state*/) { return {}; }
+
+inline void RestoreParserState(message_type_t /*type*/, void* /*state*/,
+                               std::monostate /*parser_state*/) {}
+
+/**
  * Whether what a stream still holds is for the protocol that the connection is being upgraded to.
  * It is then left where it is, also if bytes are missing further on. A protocol that connections
  * are upgraded from overloads this for its state, in the namespace and in the header of that

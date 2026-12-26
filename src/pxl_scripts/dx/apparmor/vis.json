@@ -39,18 +39,6 @@
       }
     },
     {
-      "outputName": "g_notes",
-      "func": {
-        "name": "notes",
-        "args": [
-          { "name": "start_time", "variable": "start_time" },
-          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
-          { "name": "namespace", "variable": "namespace" },
-          { "name": "workload", "variable": "workload" }
-        ]
-      }
-    },
-    {
       "outputName": "g_events",
       "func": {
         "name": "events",

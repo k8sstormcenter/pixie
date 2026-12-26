@@ -469,7 +469,7 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                 <th className={classes.th}>Mode</th>
                 <th className={classes.th}>Nodes</th>
                 <th className={classes.th}>Alerts</th>
-                <th className={classes.th}>SBoB / LSM Delta</th>
+                <th className={classes.th}>Delta: SBoB · Behavior · LSM</th>
                 <th className={classes.th} aria-label='Action' />
               </tr>
             </thead>

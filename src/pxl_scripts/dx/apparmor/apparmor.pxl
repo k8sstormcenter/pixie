@@ -23,30 +23,16 @@ def profiles(start_time: str, clickhouse_dsn: str, namespace: str, workload: str
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
         select=[
-            'event_time', 'namespace', 'workload_kind', 'workload_name', 'container',
-            'workload_strategy', 'replicas', 'source_profile', 'managed_by',
-            'complain_profile', 'enforce_profile', 'attached_profile', 'attached_mode',
-            'attached_spec_checksum', 'latest_spec_checksum', 'spo_version', 'spo_status',
-            'complain_installed_nodes', 'enforce_installed_nodes', 'nodes_total',
-            'pods_attached', 'pods_total', 'node_error_message', 'observation_seconds',
-            'starts_under_profile', 'restarts_under_profile', 'allowed_events',
-            'audit_events', 'denied_events', 'nodes_log_reporting', 'ratelimit_suppressed',
-            'not_expressed_count', 'allowed_beyond_count', 'enforce_differences_count',
-        ],
-    )
-    df = df[(namespace == '') or px.contains(df.namespace, namespace)]
-    df = df[(workload == '') or px.contains(df.workload_name, workload)]
-    return df.head(2000)
-
-
-def notes(start_time: str, clickhouse_dsn: str, namespace: str, workload: str):
-    df = px.DataFrame(
-        'dx_apparmor_notes',
-        clickhouse_dsn=clickhouse_dsn,
-        start_time=start_time,
-        select=[
-            'event_time', 'namespace', 'workload_kind', 'workload_name', 'container',
-            'spec_checksum', 'category', 'note_text',
+            'updated_at', 'event_time', 'hostname', 'cluster_name', 'namespace',
+            'workload_kind', 'workload_name', 'container', 'sbob_name',
+            'complain_profile', 'enforce_profile', 'active_profile', 'active_mode',
+            'spo_status', 'nodes_installed', 'nodes_total', 'node_error_message',
+            'pods_attached', 'pods_total', 'observation_since', 'observation_seconds',
+            'allowed_events', 'audit_events', 'denied_events', 'nodes_log_reporting',
+            'ratelimit_suppressed', 'starts_under_profile', 'restarts_under_profile',
+            'not_expressed_count', 'subtract_unexpressed_count',
+            'subtract_overlapping_allow_count', 'enforce_overlap_warnings',
+            'enforce_differences_summary', 'last_mode_change_by', 'last_mode_change_at',
         ],
     )
     df = df[(namespace == '') or px.contains(df.namespace, namespace)]
@@ -60,12 +46,19 @@ def events(start_time: str, clickhouse_dsn: str, namespace: str, workload: str):
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
         select=[
-            'event_time', 'namespace', 'workload_name', 'container', 'node',
-            'profile', 'status', 'mode_at_observation', 'operation', 'class',
-            'comm', 'target', 'requested_mask', 'denied_mask', 'count',
-            'first_seen', 'last_seen', 'ratelimit_suppressed',
+            'time_', 'event_time', 'hostname', 'namespace', 'workload_name',
+            'container', 'profile', 'action', 'operation', 'comm', 'name',
+            'requested_mask', 'denied_mask',
         ],
     )
     df = df[(namespace == '') or px.contains(df.namespace, namespace)]
     df = df[(workload == '') or px.contains(df.workload_name, workload)]
+    df = df.groupby([
+        'namespace', 'workload_name', 'container', 'hostname', 'profile',
+        'action', 'operation', 'comm', 'name', 'requested_mask', 'denied_mask',
+    ]).agg(
+        count=('time_', px.count),
+        first_seen=('event_time', px.min),
+        last_seen=('event_time', px.max),
+    )
     return df.head(2000)

@@ -128,7 +128,7 @@ export function isAppArmorProfileColumns(colNames: string[]): boolean {
   const set = new Set(colNames);
   return set.has('complain_profile')
     && set.has('enforce_profile')
-    && set.has('attached_mode')
+    && (set.has('attached_mode') || set.has('active_mode'))
     && set.has('spo_status');
 }
 
@@ -180,6 +180,25 @@ function normalizeNoteCategory(raw: string): AppArmorNoteCategory {
   return 'not_expressed';
 }
 
+function parseNotesField(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '[]' || trimmed === 'null') return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.map((x) => asStr(x)).filter(Boolean);
+      }
+    } catch {
+      // fall through to delimiter split
+    }
+  }
+  return trimmed
+    .split(/\n+|;\s+/)
+    .map((s) => s.trim().replace(/\.$/, ''))
+    .filter(Boolean);
+}
+
 export function buildAppArmorCatalog(
   profileRows: Array<Record<string, any>>,
   noteRows: Array<Record<string, any>> = [],
@@ -201,13 +220,34 @@ export function buildAppArmorCatalog(
 
     const attachedProfile = asStr(r.attached_profile || r.active_profile);
     const attachedMode = normalizeAttachedMode(asStr(r.attached_mode || r.active_mode), attachedProfile);
+    const sourceProfile = asStr(r.source_profile || r.sbob_name);
     const managedBy = asStr(r.managed_by);
+    const isUserAuthoredBound = managedBy
+      ? managedBy.toLowerCase() === 'user'
+      : Boolean(sourceProfile);
     const attachedSum = asStr(r.attached_spec_checksum);
     const latestSum = asStr(r.latest_spec_checksum || r.spec_checksum);
     const nodesTotal = asInt(r.nodes_total);
     const complainNodes = asInt(r.complain_installed_nodes ?? r.nodes_installed);
     const enforceNodes = asInt(r.enforce_installed_nodes ?? r.nodes_installed);
     const spoStatus = asStr(r.spo_status || 'Pending');
+
+    const notExpressedBase = asInt(r.not_expressed_count);
+    const subtractUnexpressed = asInt(r.subtract_unexpressed_count);
+    const subtractOverlapping = asInt(r.subtract_overlapping_allow_count);
+    const overlapWarnings = parseNotesField(asStr(r.enforce_overlap_warnings));
+    const diffSummaries = parseNotesField(asStr(r.enforce_differences_summary));
+    const notExpressedNotes: string[] = [];
+    if (notExpressedBase > 0) {
+      notExpressedNotes.push(`${notExpressedBase} SBoB entries not expressible in AppArmor`);
+    }
+    if (subtractUnexpressed > 0) {
+      notExpressedNotes.push(`${subtractUnexpressed} SBoB subtract entries not expressed`);
+    }
+    const allowedBeyondNotes = [...overlapWarnings];
+    if (allowedBeyondNotes.length === 0 && subtractOverlapping > 0) {
+      allowedBeyondNotes.push(`${subtractOverlapping} SBoB subtract rules overlap broader AppArmor allow rules`);
+    }
 
     latestByKey.set(key, {
       key,
@@ -217,9 +257,9 @@ export function buildAppArmorCatalog(
       container,
       workloadStrategy: asStr(r.workload_strategy || 'RollingUpdate'),
       replicas: Math.max(1, asInt(r.replicas || r.pods_total || 1)),
-      sourceProfile: asStr(r.source_profile || r.sbob_name),
+      sourceProfile,
       managedBy,
-      isUserAuthoredBound: managedBy.toLowerCase() === 'user',
+      isUserAuthoredBound,
       complainProfile: asStr(r.complain_profile),
       enforceProfile: asStr(r.enforce_profile),
       attachedProfile,
@@ -247,12 +287,16 @@ export function buildAppArmorCatalog(
       deniedEvents: asInt(r.denied_events),
       nodesLogReporting: asInt(r.nodes_log_reporting),
       ratelimitSuppressed: asInt(r.ratelimit_suppressed),
-      notExpressedCount: asInt(r.not_expressed_count),
-      allowedBeyondCount: asInt(r.allowed_beyond_count),
-      enforceDifferencesCount: asInt(r.enforce_differences_count),
-      allowedBeyondNotes: [],
-      notExpressedNotes: [],
-      enforceDifferencesNotes: [],
+      notExpressedCount: notExpressedBase + subtractUnexpressed,
+      allowedBeyondCount: r.allowed_beyond_count !== undefined
+        ? asInt(r.allowed_beyond_count)
+        : subtractOverlapping,
+      enforceDifferencesCount: r.enforce_differences_count !== undefined
+        ? asInt(r.enforce_differences_count)
+        : diffSummaries.length,
+      allowedBeyondNotes,
+      notExpressedNotes,
+      enforceDifferencesNotes: [...diffSummaries],
       events: [],
       eventTimeMs,
     });
@@ -296,7 +340,7 @@ export function buildAppArmorCatalog(
       namespace: ns,
       workloadName: wl,
       container: ct,
-      node: asStr(er.node),
+      node: asStr(er.node || er.hostname),
       profile: rawProf,
       rootProfile,
       hatChild,
@@ -324,7 +368,15 @@ export function buildAppArmorCatalog(
         || rootProfile === rec.attachedProfile
       );
       if (matchWorkload || matchProfile) {
-        rec.events.push(ev);
+        const existing = rec.events.find((x) => x.key === ev.key);
+        if (existing) {
+          existing.count += ev.count;
+          if (ev.lastSeen && (!existing.lastSeen || ev.lastSeen > existing.lastSeen)) {
+            existing.lastSeen = ev.lastSeen;
+          }
+        } else {
+          rec.events.push({ ...ev });
+        }
       }
     }
   }
@@ -382,15 +434,15 @@ export function buildAppArmorSwitchPlan(
     blockReason = 'Only workloads governed by a user-authored bound SBoB (managed-by=user) can switch to Enforce.';
   } else if (!targetProfile) {
     canExecute = false;
-    blockReason = `No staged ${targetMode} SPO AppArmorProfile name recorded for this container.`;
+    blockReason = `No staged ${targetMode} AppArmorProfile name recorded for this container.`;
   } else if (targetMode === 'Enforce' && !rec.enforceInstalledEverywhere) {
     canExecute = false;
-    blockReason = `SPO AppArmorProfile ${targetProfile} is Installed on `
+    blockReason = `AppArmorProfile ${targetProfile} is loaded on `
       + `${rec.enforceInstalledNodes}/${rec.nodesTotal} nodes `
       + '(must reach all nodes first to avoid CreateContainerError).';
   } else if (targetMode === 'Complain' && !rec.complainInstalledEverywhere) {
     canExecute = false;
-    blockReason = `SPO AppArmorProfile ${targetProfile} is Installed on `
+    blockReason = `AppArmorProfile ${targetProfile} is loaded on `
       + `${rec.complainInstalledNodes}/${rec.nodesTotal} nodes.`;
   }
 

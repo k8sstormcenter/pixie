@@ -193,4 +193,76 @@ describe('apparmor-model', () => {
     expect(catalog[0].events).toHaveLength(1);
     expect(catalog[0].events[0].status).toBe('UNKNOWN');
   });
+
+  it('ingests live ClickHouse dx_apparmor_profiles and dx_apparmor_events DDL columns', () => {
+    expect(isAppArmorProfileColumns([
+      'namespace', 'workload_name', 'complain_profile', 'enforce_profile', 'active_mode', 'spo_status',
+    ])).toBe(true);
+
+    const catalog = buildAppArmorCatalog(
+      [
+        {
+          event_time: '2026-12-26 11:55:36.545338000',
+          hostname: 'node-1',
+          namespace: 'sim-redis',
+          workload_kind: 'Deployment',
+          workload_name: 'sim-redis',
+          container: 'redis',
+          sbob_name: 'sim-redis/sim-redis-redis',
+          complain_profile: 'redis-sbob-complain',
+          enforce_profile: 'redis-sbob-enforce',
+          active_profile: 'redis-sbob-complain',
+          active_mode: 'Complain',
+          spo_status: 'Installed',
+          nodes_installed: 1,
+          nodes_total: 1,
+          pods_attached: 1,
+          pods_total: 1,
+          observation_seconds: 1080,
+          allowed_events: 188,
+          audit_events: 0,
+          denied_events: 0,
+          nodes_log_reporting: 1,
+          ratelimit_suppressed: 0,
+          not_expressed_count: 47,
+          subtract_unexpressed_count: 156,
+          subtract_overlapping_allow_count: 37,
+          enforce_overlap_warnings: '[]',
+          enforce_differences_summary:
+            'Includes abstractions/base (allowed beyond SBoB); Enforce adds deny rules on /proc.',
+        },
+      ],
+      [],
+      [
+        {
+          hostname: 'node-1',
+          namespace: 'sim-redis',
+          workload_name: 'sim-redis',
+          container: 'redis',
+          profile: 'redis-sbob-complain//null-/usr/bin/uname',
+          action: 'ALLOWED',
+          operation: 'getattr',
+          comm: 'uname',
+          name: '/etc/ld.so.cache',
+          requested_mask: 'r',
+          denied_mask: 'r',
+          count: 2,
+        },
+      ],
+    );
+
+    expect(catalog).toHaveLength(1);
+    const rec = catalog[0];
+    expect(rec.isUserAuthoredBound).toBe(true);
+    expect(rec.attachedMode).toBe('Complain');
+    expect(rec.allowedBeyondCount).toBe(37);
+    expect(rec.notExpressedCount).toBe(203);
+    expect(rec.enforceDifferencesCount).toBe(2);
+    expect(rec.enforceDifferencesNotes).toHaveLength(2);
+    expect(rec.events).toHaveLength(1);
+    expect(rec.events[0].node).toBe('node-1');
+    expect(rec.events[0].status).toBe('ALLOWED');
+    expect(rec.events[0].hatChild).toBe('/usr/bin/uname');
+    expect(rec.events[0].target).toBe('/etc/ld.so.cache');
+  });
 });

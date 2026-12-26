@@ -4213,6 +4213,7 @@ def pl_go_dependencies():
     go_repository(
         name = "io_etcd_go_raft_v3",
         build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
+        build_file_proto_mode = "disable",
         importpath = "go.etcd.io/raft/v3",
         sum = "h1:5NtvbDVYpnfZWcIHgGRk9DyzkBIXOi8j+DDp1IcnUWQ=",
         version = "v3.6.0",

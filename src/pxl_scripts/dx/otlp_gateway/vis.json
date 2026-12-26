@@ -365,7 +365,7 @@
       "position": {
         "x": 0,
         "y": 1,
-        "w": 8,
+        "w": 12,
         "h": 6
       },
       "globalFuncOutputName": "topology",
@@ -376,9 +376,9 @@
     {
       "name": "Replaced by Data Class",
       "position": {
-        "x": 8,
-        "y": 1,
-        "w": 4,
+        "x": 0,
+        "y": 7,
+        "w": 6,
         "h": 3
       },
       "globalFuncOutputName": "by_class",
@@ -400,9 +400,9 @@
     {
       "name": "Replaced and Refused per Minute",
       "position": {
-        "x": 8,
-        "y": 4,
-        "w": 4,
+        "x": 6,
+        "y": 7,
+        "w": 6,
         "h": 3
       },
       "globalFuncOutputName": "replaced_over_time",
@@ -429,7 +429,7 @@
       "name": "Routes",
       "position": {
         "x": 0,
-        "y": 7,
+        "y": 10,
         "w": 12,
         "h": 3
       },
@@ -442,7 +442,7 @@
       "name": "Gateway Pods",
       "position": {
         "x": 0,
-        "y": 10,
+        "y": 13,
         "w": 12,
         "h": 2
       },

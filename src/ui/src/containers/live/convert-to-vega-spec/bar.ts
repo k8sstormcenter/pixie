@@ -512,6 +512,7 @@ export function convertToBarChart(display: BarDisplay, source: string, relation?
   });
   // Horizontal should be default.
   const horizontalBars = (display.bar.horizontal === undefined) ? true : display.bar.horizontal;
+  const sortField = display.bar.stackBy ? `sum_${display.bar.value}` : display.bar.value;
 
   const formatFuncMD = getVegaFormatFunc(relation, display.bar.value);
   return barChartInternal({
@@ -526,7 +527,11 @@ export function convertToBarChart(display: BarDisplay, source: string, relation?
       domain: {
         data: transformedDataSrc.name,
         field: display.bar.label,
-        sort: true,
+        sort: {
+          op: 'sum',
+          field: sortField,
+          order: horizontalBars ? 'ascending' : 'descending',
+        },
       },
       paddingInner: BAR_PADDING,
       type: 'band',

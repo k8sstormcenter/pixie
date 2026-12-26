@@ -653,6 +653,15 @@ describe('simple bar', () => {
       style: 'bar',
     })]));
   });
+  it('orders horizontal bars with largest value at top of y scale', () => {
+    expect(spec.scales).toEqual(expect.arrayContaining([expect.objectContaining({
+      name: 'y',
+      domain: expect.objectContaining({
+        field: labelFieldName,
+        sort: { op: 'sum', field: valueFieldName, order: 'ascending' },
+      }),
+    })]));
+  });
 });
 
 describe('simple veritcal bar', () => {

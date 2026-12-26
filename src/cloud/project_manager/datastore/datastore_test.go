@@ -26,7 +26,7 @@ import (
 	"github.com/gofrs/uuid"
 	_ "github.com/golang-migrate/migrate/source/go_bindata"
 	bindata "github.com/golang-migrate/migrate/source/go_bindata"
-	_ "github.com/jackc/pgx/v4/stdlib"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jmoiron/sqlx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

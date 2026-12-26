@@ -25,7 +25,7 @@ import (
 	"os"
 	"sync"
 
-	"github.com/sercand/kuberesolver/v3"
+	"github.com/sercand/kuberesolver/v6"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"

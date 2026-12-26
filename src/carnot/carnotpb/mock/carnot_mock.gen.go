@@ -373,7 +373,7 @@ func (mr *MockResultSinkService_TransferResultChunkClientMockRecorder) Header() 
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockResultSinkService_TransferResultChunkClient) RecvMsg(m interface{}) error {
+func (m_2 *MockResultSinkService_TransferResultChunkClient) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -401,7 +401,7 @@ func (mr *MockResultSinkService_TransferResultChunkClientMockRecorder) Send(arg0
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockResultSinkService_TransferResultChunkClient) SendMsg(m interface{}) error {
+func (m_2 *MockResultSinkService_TransferResultChunkClient) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)
@@ -518,7 +518,7 @@ func (mr *MockResultSinkService_TransferResultChunkServerMockRecorder) Recv() *g
 }
 
 // RecvMsg mocks base method.
-func (m_2 *MockResultSinkService_TransferResultChunkServer) RecvMsg(m interface{}) error {
+func (m_2 *MockResultSinkService_TransferResultChunkServer) RecvMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "RecvMsg", m)
 	ret0, _ := ret[0].(error)
@@ -560,7 +560,7 @@ func (mr *MockResultSinkService_TransferResultChunkServerMockRecorder) SendHeade
 }
 
 // SendMsg mocks base method.
-func (m_2 *MockResultSinkService_TransferResultChunkServer) SendMsg(m interface{}) error {
+func (m_2 *MockResultSinkService_TransferResultChunkServer) SendMsg(m any) error {
 	m_2.ctrl.T.Helper()
 	ret := m_2.ctrl.Call(m_2, "SendMsg", m)
 	ret0, _ := ret[0].(error)

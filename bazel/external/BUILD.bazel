@@ -14,4 +14,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-exports_files(["bpftrace_clear_map_enoent.patch"])
+exports_files([
+    "bpftrace_clear_map_enoent.patch",
+    "grpc_go123_compat.patch",
+])

@@ -154,6 +154,7 @@ struct SocketDataEvent {
       filler_event_ptr->attr.msg_buf_size = filler_size;
       filler_event_ptr->attr.msg_size = filler_size;
       filler_event_ptr->msg = std::string_view(kZeros, filler_size);
+      filler_event_ptr->filler = true;
 
       // We've created the filler event, so adjust the original event accordingly.
       attr.msg_size = attr.msg_buf_size;
@@ -169,6 +170,8 @@ struct SocketDataEvent {
 
   socket_data_event_t::attr_t attr;
   std::string_view msg;
+  // Whether the event stands in for bytes that were not captured (see ExtractFillerEvent()).
+  bool filler = false;
 };
 
 }  // namespace stirling

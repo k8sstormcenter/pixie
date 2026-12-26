@@ -84,6 +84,12 @@ class DataTable : public NotCopyable {
   }
 
   /**
+   * Returns the time of the last record that ConsumeRecords() returned. Records that are appended
+   * with an earlier time are dropped.
+   */
+  uint64_t start_time() const { return start_time_; }
+
+  /**
    * Return current occupancy of the Data Table.
    *
    * @return size_t occupancy

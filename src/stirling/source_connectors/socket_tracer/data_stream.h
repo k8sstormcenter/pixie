@@ -23,8 +23,10 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.hpp"
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/data_stream_buffer.h"
@@ -236,6 +238,10 @@ class DataStream : NotCopyMoveable {
     frames_ = std::monostate();
     last_parse_state_ = ParseState::kInvalid;
     has_new_events_ = true;
+    // What could not be parsed as the last protocol says nothing about this one.
+    stat_valid_frames_ = 0;
+    stat_invalid_frames_ = 0;
+    stat_raw_data_gaps_ = 0;
   }
 
   /**
@@ -305,8 +311,45 @@ class DataStream : NotCopyMoveable {
   // Raw data events from BPF.
   protocols::DataStreamBuffer data_buffer_;
 
-  // The positions of data behind a gap that could not be parsed. It is kept for one iteration, in
-  // case that what belongs into the gap is only late.
+  // The position in the stream at which the parser stopped, and at which it goes on if no bytes
+  // are dropped in the meantime.
+  size_t next_parse_pos_ = 0;
+
+  // Where the last gap that the protocol can undo begins and ends: the position at which the
+  // parser stopped before it, and that of the data behind it.
+  size_t undoable_gap_begin_ = 0;
+  size_t undoable_gap_end_ = 0;
+
+  // Where the stream has filler in the place of bytes that were not captured: the positions at
+  // which the filler begins and ends, for the filler that the parser has not passed yet.
+  static constexpr size_t kMaxUncapturedRanges = 64;
+  std::deque<std::pair<size_t, size_t>> uncaptured_;
+
+  // The first position with filler from the first to the last of the given positions, if there
+  // is one.
+  std::optional<size_t> FirstUncaptured(size_t first, size_t last) const {
+    for (const auto& [begin, end] : uncaptured_) {
+      if (begin <= last && first < end) {
+        return std::max(begin, first);
+      }
+    }
+    return std::nullopt;
+  }
+
+  // Where the given number of bytes from the given position on have filler: the offsets from the
+  // position at which the filler begins and ends.
+  std::vector<std::pair<size_t, size_t>> UncapturedRanges(size_t pos, size_t size) const {
+    std::vector<std::pair<size_t, size_t>> ranges;
+    for (const auto& [begin, end] : uncaptured_) {
+      if (begin < pos + size && pos < end) {
+        ranges.emplace_back(std::max(begin, pos) - pos, std::min(end, pos + size) - pos);
+      }
+    }
+    return ranges;
+  }
+
+  // The positions of data behind a gap that could not be parsed, or in which no frame was found.
+  // It is kept for one iteration, in case that what belongs into the gap is only late.
   size_t unparsed_begin_ = 0;
   size_t unparsed_end_ = 0;
 

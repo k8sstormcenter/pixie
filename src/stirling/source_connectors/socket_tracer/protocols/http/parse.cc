@@ -17,14 +17,18 @@
  */
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/parse.h"
-#include "src/stirling/source_connectors/socket_tracer/protocols/http/body_decoder.h"
 
-#include <absl/strings/match.h>
 #include <picohttpparser.h>
 
 #include <algorithm>
+#include <iterator>
 #include <string>
 #include <utility>
+
+#include <absl/strings/match.h>
+
+#include "src/stirling/source_connectors/socket_tracer/protocols/http/body_decoder.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/http/utils.h"
 
 DEFINE_uint32(http_body_limit_bytes,
               gflags::Uint32FromEnv("PX_STIRLING_HTTP_BODY_LIMIT_BYTES", 1024),
@@ -37,10 +41,15 @@ namespace http {
 
 namespace {
 
-bool IsWebSocketUpgrade(const HeadersMap& headers) {
-  const auto upgrade_iter = headers.find(kUpgrade);
-  return upgrade_iter != headers.end() &&
-         absl::EqualsIgnoreCase(upgrade_iter->second, kWebSocketUpgrade);
+// List of all HTTP request methods. All HTTP requests start with one of these.
+// https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods
+constexpr std::string_view kHTTPReqStartPatternArray[] = {
+    "GET ", "HEAD ", "POST ", "PUT ", "DELETE ", "CONNECT ", "OPTIONS ", "TRACE ", "PATCH ",
+};
+
+bool StartsLikeRequest(std::string_view buf) {
+  return std::any_of(std::begin(kHTTPReqStartPatternArray), std::end(kHTTPReqStartPatternArray),
+                     [&](std::string_view pattern) { return absl::StartsWith(buf, pattern); });
 }
 
 }  // namespace
@@ -142,7 +151,39 @@ ParseState ParseRequestBody(std::string_view* buf, Message* result) {
   return ParseState::kSuccess;
 }
 
+// Handles a response with status 101, after which the connection carries another protocol.
+ParseState HandleSwitchingProtocols(const Message& response, State* state) {
+  if (!IsWebSocketUpgrade(response.headers)) {
+    LOG_IF(WARNING, response.headers.find(kUpgrade) == response.headers.end())
+        << "Expected an Upgrade header with HTTP status 101";
+    LOG(WARNING) << "HTTP upgrades are not yet supported";
+    return ParseState::kEOS;
+  }
+
+  state->websocket_upgrade_accepted = true;
+  const auto subprotocol_iter = response.headers.find(kSecWebSocketProtocol);
+  if (subprotocol_iter != response.headers.end()) {
+    state->websocket_subprotocol = subprotocol_iter->second;
+  }
+  // The list of extensions can be spread over several headers (RFC 6455, section 9.1).
+  const auto extensions = response.headers.equal_range(kSecWebSocketExtensions);
+  for (auto iter = extensions.first; iter != extensions.second; ++iter) {
+    if (!state->websocket_extensions.empty()) {
+      state->websocket_extensions.append(", ");
+    }
+    state->websocket_extensions.append(iter->second);
+  }
+  return ParseState::kEOS;
+}
+
 ParseState ParseResponseBody(std::string_view* buf, Message* result, State* state) {
+  // Status 101 comes before all the cases below: whatever the headers say about a body, and also
+  // if the connection was closed right after the response, what follows is not HTTP.
+  if (result->resp_status == 101) {
+    result->body = "";
+    return HandleSwitchingProtocols(*result, state);
+  }
+
   // Case 0: Check for a HEAD response with no body.
   // Responses to HEAD requests are special, because they may include Content-Length
   // or Transfer-Encoding, but the body will still be empty.
@@ -187,26 +228,6 @@ ParseState ParseResponseBody(std::string_view* buf, Message* result, State* stat
   if ((result->resp_status >= 100 && result->resp_status < 200) || result->resp_status == 204 ||
       result->resp_status == 304) {
     result->body = "";
-
-    // Status 101 is an even more special case.
-    if (result->resp_status == 101) {
-      const auto upgrade_iter = result->headers.find(kUpgrade);
-      if (upgrade_iter == result->headers.end()) {
-        LOG(WARNING) << "Expected an Upgrade header with HTTP status 101";
-      }
-      if (IsWebSocketUpgrade(result->headers)) {
-        state->websocket_upgrade_accepted = true;
-        const auto subprotocol_iter = result->headers.find(kSecWebSocketProtocol);
-        if (subprotocol_iter != result->headers.end()) {
-          state->websocket_subprotocol = subprotocol_iter->second;
-        }
-        return ParseState::kEOS;
-      }
-
-      LOG(WARNING) << "HTTP upgrades are not yet supported";
-      return ParseState::kEOS;
-    }
-
     return ParseState::kSuccess;
   }
 
@@ -287,23 +308,22 @@ ParseState ParseResponse(std::string_view* buf, Message* result, State* state) {
 ParseState ParseFrame(message_type_t type, std::string_view* buf, Message* result, State* state) {
   switch (type) {
     case message_type_t::kRequest: {
-      if (state->websocket_upgrade_requested) {
+      // A client that asked for an upgrade sends another request only if the upgrade was refused.
+      // Anything else is for the next protocol: no WebSocket frame starts like a request.
+      if (state->websocket_upgrade_requested && !StartsLikeRequest(*buf)) {
         return ParseState::kNeedsMoreData;
       }
       ParseState parse_state = ParseRequest(buf, result);
-      if (parse_state == ParseState::kSuccess && IsWebSocketUpgrade(result->headers)) {
-        state->websocket_upgrade_requested = true;
-        state->websocket_path = result->req_path;
+      if (parse_state == ParseState::kSuccess) {
+        state->websocket_upgrade_requested = IsWebSocketUpgrade(result->headers);
+        if (state->websocket_upgrade_requested) {
+          state->websocket_path = result->req_path;
+        }
       }
       return parse_state;
     }
-    case message_type_t::kResponse: {
-      ParseState parse_state = ParseResponse(buf, result, state);
-      if (parse_state == ParseState::kSuccess && result->resp_status >= 200) {
-        state->websocket_upgrade_requested = false;
-      }
-      return parse_state;
-    }
+    case message_type_t::kResponse:
+      return ParseResponse(buf, result, state);
     default:
       return ParseState::kInvalid;
   }
@@ -315,12 +335,6 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, Message* resul
 // can actually fail to find any valid boundary by this function. Unfortunately, BPF has many
 // restrictions that likely make this a difficult or impossible goal.
 size_t FindFrameBoundary(message_type_t type, std::string_view buf, size_t start_pos) {
-  // List of all HTTP request methods. All HTTP requests start with one of these.
-  // https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods
-  static constexpr std::string_view kHTTPReqStartPatternArray[] = {
-      "GET ", "HEAD ", "POST ", "PUT ", "DELETE ", "CONNECT ", "OPTIONS ", "TRACE ", "PATCH ",
-  };
-
   // List of supported HTTP protocol versions. HTTP responses typically start with one of these.
   // https://developer.mozilla.org/en-US/docs/Web/HTTP/Messages
   static constexpr std::string_view kHTTPRespStartPatternArray[] = {"HTTP/1.1 ", "HTTP/1.0 "};

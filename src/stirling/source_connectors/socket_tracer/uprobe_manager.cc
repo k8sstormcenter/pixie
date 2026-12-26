@@ -56,7 +56,7 @@ DEFINE_bool(stirling_enable_grpc_c_tracing,
             gflags::BoolFromEnv("STIRLING_ENABLE_GRPC_C_TRACING", false),
             "If true, enable gRPC tracing for C dynamic libraries used for python");
 DEFINE_bool(stirling_enable_java_tls_tracing,
-            gflags::BoolFromEnv("PX_STIRLING_ENABLE_JAVA_TLS_TRACING", false),
+            gflags::BoolFromEnv("PX_STIRLING_ENABLE_JAVA_TLS_TRACING", true),
             "If true, trace the TLS implementation of the JDK. Loads an agent into every JVM.");
 DEFINE_string(stirling_java_tls_agent_jar, "/px/coroot-java-tls-agent.jar",
               "Path to the agent that is loaded into JVMs to trace TLS.");

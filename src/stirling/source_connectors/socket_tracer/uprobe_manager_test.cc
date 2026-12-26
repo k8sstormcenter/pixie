@@ -1049,7 +1049,6 @@ class JavaTLSUProbesTest : public UProbeManagerTest {
   }
 
   void TearDown() override {
-    FLAGS_stirling_enable_java_tls_tracing = false;
     FLAGS_stirling_uprobe_opt_out = orig_opt_out_;
     FLAGS_stirling_profiler_px_jattach_path = orig_px_jattach_path_;
     UProbeManagerTest::TearDown();

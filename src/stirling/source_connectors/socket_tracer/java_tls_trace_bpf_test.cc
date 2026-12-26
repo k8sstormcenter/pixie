@@ -135,7 +135,6 @@ class JavaTLSTraceBPFTest
   void TearDown() override {
     StopApp();
     SocketTraceBPFTestFixture::TearDown();
-    FLAGS_stirling_enable_java_tls_tracing = false;
   }
 
   void StartApp(const std::vector<std::string>& jvm_flags = {}) {
@@ -317,7 +316,7 @@ TEST_F(JavaTLSTraceBPFTest, TracesTheRestOfAJVMThatDoesNotTakeAgents) {
   }
 }
 
-TEST_F(JavaTLSTraceBPFTest, IsOffUnlessItIsSwitchedOn) {
+TEST_F(JavaTLSTraceBPFTest, IsOffIfItIsSwitchedOff) {
   FLAGS_stirling_enable_java_tls_tracing = false;
   StartTransferDataThread();
   ASSERT_NO_FATAL_FAILURE(StartApp());

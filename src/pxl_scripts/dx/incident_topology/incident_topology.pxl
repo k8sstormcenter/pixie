@@ -17,28 +17,61 @@
 import px
 
 
-def _read(table: str, start_time: str, clickhouse_dsn: str, incident: str):
-    df = px.DataFrame(table, clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+# Keep each stream single-consumer (DataFrame -> filter -> head) so
+# ClickHousePushdownRule pushes predicates and trailing limits down;
+# the UI surfaces a truncation notice when a 2,000 / 500 row cap is reached.
+def _edges(start_time: str, clickhouse_dsn: str, incident: str):
+    df = px.DataFrame(
+        'dx_src__incident_edges',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=[
+            'row_kind', 'src_entity', 'dst_entity', 'protocol', 'port',
+            'src_kind', 'dst_kind', 'incident', 't', 'event_time', 'hostname',
+            'suspicions', 'suspicion_text', 'phase', 'phase_rank', 'verdict',
+            'reported', 'rule', 'uid', 'set_off_by', 'link', 'order_id', 'text',
+        ],
+    )
     return df[(incident == '') or (df.incident == incident)]
 
 
 def topology(start_time: str, clickhouse_dsn: str, incident: str):
-    df = _read('dx_src__incident_edges', start_time, clickhouse_dsn, incident)
+    df = _edges(start_time, clickhouse_dsn, incident)
     df = df[df.rule == 'cause']
     return df.head(2000)
 
 
 def facts(start_time: str, clickhouse_dsn: str, incident: str):
-    df = _read('dx_src__incident_facts', start_time, clickhouse_dsn, incident)
+    df = px.DataFrame(
+        'dx_src__incident_facts',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=[
+            'src_entity', 'dst_entity', 'protocol', 'dst_kind', 'incident',
+            't', 'event_time', 'hostname', 'check_id', 'check_text', 'alerts',
+            'witness_table', 'unique_id', 'link', 'set_off_by', 'order_ids',
+            'suspicions', 'suspicion_text', 'phase', 'phase_rank', 'verdict', 'reported',
+        ],
+    )
+    df = df[(incident == '') or (df.incident == incident)]
     return df.head(2000)
 
 
 def alerts(start_time: str, clickhouse_dsn: str, incident: str):
-    df = _read('dx_src__incident_edges', start_time, clickhouse_dsn, incident)
+    df = _edges(start_time, clickhouse_dsn, incident)
     df = df[df.rule != 'cause']
     return df.head(2000)
 
 
 def incidents(start_time: str, clickhouse_dsn: str):
-    df = px.DataFrame('dx_src__incidents', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = px.DataFrame(
+        'dx_src__incidents',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=[
+            'incident', 'first', 'last', 'event_time', 'hostname', 'pods',
+            'alerts', 'facts', 'suspicions', 'suspicion_text', 'phase',
+            'phase_rank', 'reported',
+        ],
+    )
     return df.head(500)

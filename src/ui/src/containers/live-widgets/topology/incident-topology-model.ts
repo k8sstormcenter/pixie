@@ -31,7 +31,7 @@ export type IncidentViewMode = 'proven' | 'alerts';
 
 export type IncidentNodeRole = 'workload' | 'fact' | 'unproven' | 'alert';
 
-export type IncidentTone = 'red' | 'yellow' | 'grey';
+export type IncidentTone = 'red' | 'yellow' | 'gap' | 'grey';
 
 export interface TtpMetadata {
   code: string;
@@ -100,6 +100,7 @@ export interface IncidentEvent {
   what: string;
   rule: string;
   text: string;
+  verdict: string;
   reported: boolean;
   ttps: string[];
   provenTtps: string[];
@@ -124,6 +125,7 @@ export interface IncidentFact {
   checkLabel: string;
   witnessTable: string;
   uniqueId: string;
+  verdict: string;
   reported: boolean;
   tone: IncidentTone;
   epochSec: number;
@@ -249,6 +251,27 @@ export function parseCausalLink(raw: unknown): CausalLinkState {
   if (s === 'before') return 'before';
   if (s === 'none') return 'none';
   return 'missing';
+}
+
+export function extractIncidentEntryCaller(
+  incidentCol: string,
+  srcEntity: string,
+  link: CausalLinkState,
+): string {
+  if (!incidentCol || !srcEntity || (link !== 'one' && link !== 'before')) return '';
+  const prefix = `${srcEntity} from `;
+  return incidentCol.startsWith(prefix) ? incidentCol.slice(prefix.length).trim() : '';
+}
+
+const TONE_PRIORITY: Record<IncidentTone, number> = {
+  grey: 0,
+  gap: 1,
+  yellow: 2,
+  red: 3,
+};
+
+function mergeTone(a: IncidentTone, b: IncidentTone): IncidentTone {
+  return TONE_PRIORITY[b] > TONE_PRIORITY[a] ? b : a;
 }
 
 export function formatCausalLinkLabel(link: CausalLinkState): string {
@@ -623,13 +646,16 @@ export function buildIncidentCatalogFromTables(
         ttps.push(...cause.ttps);
       }
       const provenTtps = parseCsvList(r.proven_suspicions);
+      const verdict = asStr(r.verdict).toLowerCase();
       const reported = parseReportedFlag(r.reported, false);
       registerPod(pod, asStr(r.pod_full), reported);
       const epochSec = toEpochSeconds(r.event_time ?? r.t);
       const rowLink = parseCausalLink(r.link);
       const effectiveLink = rowLink !== 'missing' ? rowLink : (cause ? cause.link : 'missing');
       const setOffBy = asStr(r.set_off_by) || (cause ? cause.setOffBy : '');
-      const caller = cause ? cause.caller : '';
+      const caller = (cause ? cause.caller : '')
+        || extractIncidentEntryCaller(asStr(r.incident) || incKey, pod, effectiveLink);
+      if (caller) registerPod(caller);
       const pFull = asStr(r.pod_full) || podFullByShort[pod] || pod;
 
       const ev: IncidentEvent = {
@@ -644,6 +670,7 @@ export function buildIncidentCatalogFromTables(
         what,
         rule,
         text: asStr(r.text) || what,
+        verdict,
         reported,
         ttps,
         provenTtps,
@@ -692,7 +719,9 @@ export function buildIncidentCatalogFromTables(
       const rawWhat = asStr(r.dst_entity);
       const what = artKind === 'name' ? rawWhat.replace(/\.+$/, '') : rawWhat;
       if (!pod || !what || !checkId) continue;
+      const verdict = asStr(r.verdict).toLowerCase();
       const isReportedFact = parseReportedFlag(r.reported, checkId === 'RE1');
+      const rowTone: IncidentTone = isReportedFact ? 'red' : (verdict === 'gap' ? 'gap' : 'yellow');
       registerPod(pod, asStr(r.pod_full), isReportedFact);
 
       const orderIds = parseCsvList(r.order_ids);
@@ -726,7 +755,9 @@ export function buildIncidentCatalogFromTables(
         ? rowLink
         : (firstOrderCause ? firstOrderCause.link : 'missing');
       const setOffBy = asStr(r.set_off_by) || (firstOrderCause ? firstOrderCause.setOffBy : '');
-      const caller = firstOrderCause ? firstOrderCause.caller : '';
+      const caller = (firstOrderCause ? firstOrderCause.caller : '')
+        || extractIncidentEntryCaller(asStr(r.incident) || incKey, pod, effectiveLink);
+      if (caller) registerPod(caller);
       const pFull = asStr(r.pod_full) || podFullByShort[pod] || pod;
 
       const fKey = `${incKey}|${pod}|${checkId}|${what}`;
@@ -749,9 +780,12 @@ export function buildIncidentCatalogFromTables(
         for (const ia of inlineAlerts) {
           if (!existing.alerts.some((x) => x.id === ia.id)) existing.alerts.push(ia);
         }
+        existing.tone = mergeTone(existing.tone, rowTone);
         if (isReportedFact && !existing.reported) {
           existing.reported = true;
-          existing.tone = 'red';
+        }
+        if (verdict && existing.verdict !== 'malicious') {
+          existing.verdict = verdict;
         }
         const numericAlerts = typeof r.alerts === 'number' || typeof r.alerts === 'string'
           ? Number(r.alerts) || 0
@@ -780,8 +814,9 @@ export function buildIncidentCatalogFromTables(
           checkLabel,
           witnessTable: asStr(r.witness_table),
           uniqueId: asStr(r.unique_id),
+          verdict,
           reported: isReportedFact,
-          tone: isReportedFact ? 'red' : 'yellow',
+          tone: rowTone,
           epochSec,
           relSec: 0,
           alertCount,
@@ -958,7 +993,12 @@ export function buildIncidentGraph(
   const reqTimestampsByEdge: Record<string, Set<string>> = {};
 
   const reportedPodLookup = new Set<string>(incident.reportedPods);
-  const provenOrderLookup = new Set<string>(incident.facts.flatMap((f) => f.orderIds));
+  const provenOrderLookup = new Set<string>(
+    incident.facts.filter((f) => f.tone !== 'gap').flatMap((f) => f.orderIds),
+  );
+  const gapOrderLookup = new Set<string>(
+    incident.facts.filter((f) => f.tone === 'gap').flatMap((f) => f.orderIds),
+  );
   const redOrderLookup = new Set<string>(
     incident.facts.filter((f) => f.reported).flatMap((f) => f.orderIds),
   );
@@ -1166,17 +1206,21 @@ export function buildIncidentGraph(
       const keepExact = ev.ttps.length > 0 && hasLinkedCause && !off;
       const displayWhat = keepExact ? ev.what : collapseDirectoryLabel(ev.kind, ev.what);
       const isEvRed = ev.reported || redOrderLookup.has(ev.orderId);
+      const isEvGap = !isEvRed && (
+        ev.verdict === 'gap'
+        || (gapOrderLookup.has(ev.orderId) && !provenOrderLookup.has(ev.orderId))
+      );
       const evTone: IncidentTone = isEvRed
         ? 'red'
-        : (ev.ttps.length > 0 || ev.provenTtps.length > 0 || provenOrderLookup.has(ev.orderId) ? 'yellow' : 'grey');
+        : isEvGap
+          ? 'gap'
+          : (ev.ttps.length > 0 || ev.provenTtps.length > 0 || provenOrderLookup.has(ev.orderId) ? 'yellow' : 'grey');
       const artId = `${off ? 'o:' : 't:'}${ev.pod}|${ev.kind}|${displayWhat}`;
       const artNode = ensureNode(artId, ev.kind, 'alert', evTone, displayWhat, ev.pod, ev.podFull || ev.pod, off);
       artNode.events.push(ev);
-      if (evTone === 'red') {
-        artNode.tone = 'red';
+      artNode.tone = mergeTone(artNode.tone, evTone);
+      if (artNode.tone === 'red') {
         artNode.reported = true;
-      } else if (evTone === 'yellow' && artNode.tone === 'grey') {
-        artNode.tone = 'yellow';
       }
       artNode.badgeCount = artNode.events.length;
 

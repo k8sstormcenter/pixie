@@ -325,17 +325,18 @@ Status BPFTraceWrapper::Compile(std::string_view script, const std::vector<std::
   bytecode_ = llvm.emit();
 
   compiled_ = true;
-  if (UsesBootTimeClock()) {
+  if (UsesBootTimeClock() && bpftrace_.boottime_.has_value()) {
     const int64_t boot_minus_mono_ns = SampleBootMinusMonoNs();
     boot_minus_mono_ns_ = boot_minus_mono_ns;
     // Adjust bpftrace_.boottime_ so strftime() matches CLOCK_BOOTTIME-based nsecs.
     constexpr int64_t kNanosPerSecond = 1000000000LL;
-    const int64_t boottime_ns = static_cast<int64_t>(bpftrace_.boottime_.tv_sec) * kNanosPerSecond +
-                                static_cast<int64_t>(bpftrace_.boottime_.tv_nsec);
+    const int64_t boottime_ns =
+        static_cast<int64_t>(bpftrace_.boottime_->tv_sec) * kNanosPerSecond +
+        static_cast<int64_t>(bpftrace_.boottime_->tv_nsec);
     const int64_t adjusted_boottime_ns = boottime_ns - boot_minus_mono_ns;
     if (adjusted_boottime_ns > 0) {
-      bpftrace_.boottime_.tv_sec = adjusted_boottime_ns / kNanosPerSecond;
-      bpftrace_.boottime_.tv_nsec = adjusted_boottime_ns % kNanosPerSecond;
+      bpftrace_.boottime_->tv_sec = adjusted_boottime_ns / kNanosPerSecond;
+      bpftrace_.boottime_->tv_nsec = adjusted_boottime_ns % kNanosPerSecond;
     }
   }
 

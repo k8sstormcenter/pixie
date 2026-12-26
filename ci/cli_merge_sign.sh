@@ -16,11 +16,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-set -ex
+set -e
 
 artifacts_dir="${ARTIFACTS_DIR:-?}"
 
-printenv
+echo "==> Configuring macOS signing keychain"
 
 export KEYCHAIN_PATH=pixie.keychain
 
@@ -41,6 +41,7 @@ done
 # Create a universal binary.
 lipo -create -output cli_darwin_universal cli_darwin_arm64 cli_darwin_amd64
 
+echo "==> Signing macOS CLI binaries with gon"
 gon ci/gon.hcl
 
 cp cli_darwin_universal "${artifacts_dir}"

@@ -16,7 +16,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-set -ex
+set -e
 
 usage() {
   echo "Usage: $0 <version> <yaml_tar>"
@@ -58,6 +58,7 @@ mv "${tmp_dir}/pixie_yamls" "${tmp_path}/templates"
 mkdir -p "${tmp_dir}/charts"
 
 # Generates tgz for the new release helm chart.
+echo "==> Packaging vizier Helm chart ${VERSION}"
 helm package "${tmp_path}" -d "${tmp_dir}/charts"
 
 cp "${tmp_dir}/charts/vizier-chart-${VERSION}.tgz" "${artifacts_dir}/vizier-chart-${VERSION}.tgz"

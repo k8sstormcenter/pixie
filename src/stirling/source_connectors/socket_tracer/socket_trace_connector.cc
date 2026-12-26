@@ -393,7 +393,6 @@ const auto kProbeSpecs = MakeArray<bpf_tools::KProbeSpec>({
     {"recvmmsg", ProbeType::kEntry, "syscall__probe_entry_recvmmsg"},
     {"recvmmsg", ProbeType::kReturn, "syscall__probe_ret_recvmmsg"},
     {"close", ProbeType::kEntry, "syscall__probe_entry_close"},
-    {"close", ProbeType::kReturn, "syscall__probe_ret_close"},
     {"sock_alloc", ProbeType::kReturn, "probe_ret_sock_alloc", /*is_syscall*/ false},
     {"tcp_v4_connect", ProbeType::kEntry, "probe_entry_populate_active_connect_sock",
      /*is_syscall*/ false},
@@ -831,7 +830,6 @@ std::string BPFMapsInfo(bpf_tools::BCCWrapper* bcc) {
   out += BPFMapInfo<uint64_t, struct connect_args_t>(bcc, "active_connect_args_map");
   out += BPFMapInfo<uint64_t, struct data_args_t>(bcc, "active_write_args_map");
   out += BPFMapInfo<uint64_t, struct data_args_t>(bcc, "active_read_args_map");
-  out += BPFMapInfo<uint64_t, struct close_args_t>(bcc, "active_close_args_map");
 
   return out;
 }

@@ -31,6 +31,32 @@ def pl_go_overrides():
         sum = "h1:fV6ZwhNocDyBLK0dj+fg8ektcVegBBuEolpbTQyBNVE=",
         version = "v1.36.11",
     )
+    go_repository(
+        name = "org_golang_google_genproto",
+        build_directives = [
+            "gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl",
+            "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/api @org_golang_google_genproto_googleapis_api//:api",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/api/annotations @org_golang_google_genproto_googleapis_api//annotations",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/api/configchange @org_golang_google_genproto_googleapis_api//configchange",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/api/distribution @org_golang_google_genproto_googleapis_api//distribution",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/api/expr/v1alpha1 @org_golang_google_genproto_googleapis_api//expr/v1alpha1",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/api/httpbody @org_golang_google_genproto_googleapis_api//httpbody",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/api/label @org_golang_google_genproto_googleapis_api//label",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/api/metric @org_golang_google_genproto_googleapis_api//metric",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/api/monitoredres @org_golang_google_genproto_googleapis_api//monitoredres",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/api/serviceconfig @org_golang_google_genproto_googleapis_api//serviceconfig",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/rpc/code @org_golang_google_genproto_googleapis_rpc//code",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/rpc/context/attribute_context @org_golang_google_genproto_googleapis_rpc//context/attribute_context",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/rpc/errdetails @org_golang_google_genproto_googleapis_rpc//errdetails",
+            "gazelle:resolve go google.golang.org/genproto/googleapis/rpc/status @org_golang_google_genproto_googleapis_rpc//status",
+        ],
+        build_file_proto_mode = "disable_global",
+        importpath = "google.golang.org/genproto",
+        replace = "google.golang.org/genproto",
+        sum = "h1:I0YcKz0I7OAhddo7ya8kMnvprhcWM045PmkBdMO9zN0=",
+        version = "v0.0.0-20211208223120-3a66f561d7aa",
+    )
 
 def pl_go_dependencies():
     go_repository(

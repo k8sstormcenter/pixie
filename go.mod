@@ -1,6 +1,6 @@
 module px.dev/pixie
 
-go 1.25.14
+go 1.26.12
 
 require (
 	cloud.google.com/go v0.112.2

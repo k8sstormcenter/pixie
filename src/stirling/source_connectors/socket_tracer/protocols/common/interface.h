@@ -114,6 +114,19 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, TFrameType* fr
                       TStateType* state = nullptr);
 
 /**
+ * What becomes of bytes that a protocol was told are lost, if they arrive after all.
+ */
+enum class LateBytes {
+  // They are parsed if none of the bytes that follow them was taken yet.
+  kParse,
+  // They are parsed if no frame was found yet in the bytes that follow them. UndoStreamGap() is
+  // called before that.
+  kUndoGap,
+  // They are ignored.
+  kIgnore,
+};
+
+/**
  * Tells a protocol that bytes of a stream were lost, so that the bytes that come next do not
  * continue the bytes that came before. A protocol whose state depends on the bytes that came
  * before overloads this for its state, in the namespace and in the header of that state.
@@ -123,21 +136,19 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, TFrameType* fr
  * @param size How many bytes were lost between the last byte that the parser took and the byte
  *        that comes next, or 0 if that is not known.
  */
-inline void HandleStreamGap(message_type_t /*type*/, void* /*state*/, size_t /*size*/) {}
+inline LateBytes HandleStreamGap(message_type_t /*type*/, void* /*state*/, size_t /*size*/) {
+  return LateBytes::kParse;
+}
 
 /**
- * Returns a copy of what HandleStreamGap() and ParseFrame() change in the state of a protocol, for
- * RestoreParserState(). A stream uses both if the parser took none of the bytes behind a gap: the
- * missing bytes can still arrive, and the protocol must then not know of the gap any more. A
- * protocol that overloads HandleStreamGap() overloads these too.
+ * Puts the parser of a protocol back to where it was before the last HandleStreamGap(), because
+ * some of the bytes that were taken for lost have arrived. A protocol whose HandleStreamGap()
+ * returns kUndoGap overloads this too.
  *
  * @param type Whether the stream carries requests or responses.
  * @param state The state of the protocol for the connection.
  */
-inline std::monostate ParserStateOf(message_type_t /*type*/, const void* /*state*/) { return {}; }
-
-inline void RestoreParserState(message_type_t /*type*/, void* /*state*/,
-                               std::monostate /*parser_state*/) {}
+inline void UndoStreamGap(message_type_t /*type*/, void* /*state*/) {}
 
 /**
  * Whether what a stream still holds is for the protocol that the connection is being upgraded to.

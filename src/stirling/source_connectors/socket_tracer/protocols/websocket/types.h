@@ -253,6 +253,8 @@ struct ParserState {
 };
 
 struct DirectionState : public ParserState {
+  // What the parser knew before the last bytes that were lost, in case that they are only late.
+  ParserState before_gap;
   // The message that the direction is in the middle of.
   std::optional<PartialMessage> partial;
   // The control frame that the direction is in the middle of, which can come between the frames
@@ -290,12 +292,10 @@ struct ProtocolTraits : public BaseProtocolTraits<Record> {
   }
 };
 
-// Overload protocols::HandleStreamGap(), protocols::ParserStateOf(),
-// protocols::RestoreParserState(), protocols::HandleUncapturedBytes() and
-// protocols::HandleUncapturedRanges().
-void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size);
-ParserState ParserStateOf(message_type_t type, StateWrapper* state);
-void RestoreParserState(message_type_t type, StateWrapper* state, ParserState parser_state);
+// Overload protocols::HandleStreamGap(), protocols::UndoStreamGap(),
+// protocols::HandleUncapturedBytes() and protocols::HandleUncapturedRanges().
+LateBytes HandleStreamGap(message_type_t type, StateWrapper* state, size_t size);
+void UndoStreamGap(message_type_t type, StateWrapper* state);
 void HandleUncapturedBytes(Frame* frame, size_t offset);
 void HandleUncapturedRanges(message_type_t type, StateWrapper* state, size_t size,
                             const std::vector<std::pair<size_t, size_t>>& ranges);

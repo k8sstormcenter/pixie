@@ -25,9 +25,11 @@
 #include <deque>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -153,6 +155,26 @@ struct WebSocketFrames {
   }
   static std::string Describe(const Frame& frame) {
     return absl::StrCat(frame.ToString(), frame.payload);
+  }
+
+  // A frame is parsed as it arrives. This puts the parts of each frame together, and leaves out
+  // the frames of which parts are missing.
+  static std::deque<Frame> WholeFrames(const std::deque<Frame>& parts) {
+    std::deque<Frame> whole;
+    std::optional<Frame> frame;
+    for (const Frame& part : parts) {
+      if (part.first) {
+        frame = part;
+      } else if (frame.has_value()) {
+        frame->payload.append(part.payload);
+        frame->timestamp_ns = part.timestamp_ns;
+      }
+      if (part.last && frame.has_value()) {
+        whole.push_back(std::move(frame.value()));
+        frame.reset();
+      }
+    }
+    return whole;
   }
 };
 
@@ -472,10 +494,17 @@ Result Run(const std::vector<Events>& iterations, size_t allow_before_gap_size,
   iterate({});
   iterate({});
 
-  for (const auto& [key, frames] : stream.Frames<Key, Frame>()) {
+  auto describe = [&](const Key& key, const std::deque<Frame>& frames) {
     for (const Frame& frame : frames) {
       result.frames.push_back(
           absl::StrCat(key, " ", frame.timestamp_ns, " ", TProtocol::Describe(frame)));
+    }
+  };
+  for (const auto& [key, frames] : stream.Frames<Key, Frame>()) {
+    if constexpr (std::is_same_v<TProtocol, WebSocketFrames>) {
+      describe(key, WebSocketFrames::WholeFrames(frames));
+    } else {
+      describe(key, frames);
     }
   }
   std::sort(result.frames.begin(), result.frames.end());

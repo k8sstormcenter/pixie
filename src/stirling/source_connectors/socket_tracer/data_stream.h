@@ -315,9 +315,10 @@ class DataStream : NotCopyMoveable {
   // are dropped in the meantime.
   size_t next_parse_pos_ = 0;
 
-  // The position of the last data behind a gap of which the protocol was made to forget the gap,
-  // because the parser took nothing and what is missing can still arrive.
-  size_t forgotten_gap_pos_ = 0;
+  // Where the last gap that the protocol can undo begins and ends: the position at which the
+  // parser stopped before it, and that of the data behind it.
+  size_t undoable_gap_begin_ = 0;
+  size_t undoable_gap_end_ = 0;
 
   // Where the stream has filler in the place of bytes that were not captured: the positions at
   // which the filler begins and ends, for the filler that the parser has not passed yet.
@@ -347,8 +348,8 @@ class DataStream : NotCopyMoveable {
     return ranges;
   }
 
-  // The positions of data behind a gap that could not be parsed. It is kept for one iteration, in
-  // case that what belongs into the gap is only late.
+  // The positions of data behind a gap that could not be parsed, or in which no frame was found.
+  // It is kept for one iteration, in case that what belongs into the gap is only late.
   size_t unparsed_begin_ = 0;
   size_t unparsed_end_ = 0;
 

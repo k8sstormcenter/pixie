@@ -389,20 +389,25 @@ void HandleUncapturedBytes(Frame* frame, size_t offset) {
   frame->incomplete = frame->incomplete || offset < held;
 }
 
-void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size) {
+LateBytes HandleStreamGap(message_type_t type, StateWrapper* state, size_t size) {
   DirectionState* direction = Direction(type, state);
+  // A search trusts a place where an event starts, which is known of the first of the bytes only.
+  // If late bytes came before them, a frame that starts there could be passed over.
+  const LateBytes late_bytes = direction->searching ? LateBytes::kIgnore : LateBytes::kUndoGap;
+  direction->before_gap = static_cast<const ParserState&>(*direction);
+
   // Where a frame ends is known once its header was parsed. Lost bytes that are all its own
   // leave the parser where it is in the frame; other lost bytes held headers.
   if (size == 0 || size > direction->keep + direction->skip) {
     LoseFrame(direction, /*search_from_event=*/true);
-    return;
+    return late_bytes;
   }
   const uint64_t kept = std::min<uint64_t>(size, direction->keep);
   direction->keep -= kept;
   direction->skip -= size - kept;
   direction->payload_pos += kept;
   if (kept == 0) {
-    return;
+    return late_bytes;
   }
   if (direction->keep > 0) {
     direction->lost = true;
@@ -410,14 +415,12 @@ void HandleStreamGap(message_type_t type, StateWrapper* state, size_t size) {
     // No part of the frame is left to tell that the frame is not whole: the next frame does.
     direction->gap = true;
   }
+  return late_bytes;
 }
 
-ParserState ParserStateOf(message_type_t type, StateWrapper* state) {
-  return *Direction(type, state);
-}
-
-void RestoreParserState(message_type_t type, StateWrapper* state, ParserState parser_state) {
-  static_cast<ParserState&>(*Direction(type, state)) = std::move(parser_state);
+void UndoStreamGap(message_type_t type, StateWrapper* state) {
+  DirectionState* direction = Direction(type, state);
+  static_cast<ParserState&>(*direction) = direction->before_gap;
 }
 
 void HandleUncapturedRanges(message_type_t type, StateWrapper* state, size_t size,

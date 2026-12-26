@@ -18,7 +18,9 @@
 
 #pragma once
 
+#include <filesystem>
 #include <string>
+#include <string_view>
 
 #include "src/common/base/base.h"
 
@@ -31,7 +33,7 @@ struct TaskStructOffsets {
   uint64_t group_leader_offset = 0;
   uint64_t exit_code_offset = 0;
 
-  std::string ToString() {
+  std::string ToString() const {
     return absl::Substitute("{real_start_time=$0, group_leader=$1, exit_code=$2}",
                             real_start_time_offset, group_leader_offset, exit_code_offset);
   }
@@ -44,27 +46,34 @@ struct TaskStructOffsets {
 };
 
 /**
- * Uses BPF probe to try to resolve the task struct offsets of certain fields.
- * This method does not require Linux headers.
- *
- * It determines the values by searching task_struct's memory for predictable values
- * that identify the location of the desired members.
- *
- * In particular, we look for the offset of two values:
- * 1) real_start_time/start_boottime (name changed in Linux 5.5)
- * 2) group_leader
- *
- * The reason we need these offsets is so we can access task->group_leader->real_start_time.
- *
- * We find real_start_time by cross-checking the time value against the value under /proc
- *
- * We find the group_leader by probing the main thread and looking for a pointer to self.
- * This works because the leader of a task with a single thread is itself.
+ * Parses raw little-endian kernel BTF bytes to resolve task_struct field offsets.
+ * Handles direct fields, legacy real_start_time (< Linux 5.5), start_boottime (Linux 5.5+),
+ * and anonymous nested struct/union members (e.g. Linux 5.16+/6.x struct_group()).
+ */
+StatusOr<TaskStructOffsets> ResolveTaskStructOffsetsFromBTFBytes(std::string_view btf_data);
+
+/**
+ * Reads kernel BTF from btf_path (or /sys/kernel/btf/vmlinux and its host-path equivalent when
+ * empty) and resolves task_struct field offsets.
+ */
+StatusOr<TaskStructOffsets> ResolveTaskStructOffsetsFromBTF(
+    const std::filesystem::path& btf_path = "");
+
+/**
+ * Uses BPF probes in a subprocess and exit tracepoint to resolve task_struct offsets by scanning
+ * raw task_struct memory. Exposed for fallback and cross-check testing against BTF resolution.
+ */
+StatusOr<TaskStructOffsets> ResolveTaskStructOffsetsViaProbes();
+
+/**
+ * Resolves task_struct offsets for start_boottime/real_start_time, group_leader, and exit_code.
+ * Prefers /sys/kernel/btf/vmlinux when available and falls back to
+ * ResolveTaskStructOffsetsViaProbes().
  */
 StatusOr<TaskStructOffsets> ResolveTaskStructOffsets();
 
 /**
- * The core logic for ResolveTaskStructOffsets.
+ * The core logic for ResolveTaskStructOffsetsViaProbes (start time and group_leader).
  * This is exposed for testing purposes only.
  */
 StatusOr<TaskStructOffsets> ResolveTaskStructOffsetsCore();

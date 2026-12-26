@@ -189,7 +189,7 @@ func (m *MutationExecutorImpl) Execute(ctx context.Context, req *vizierpb.Execut
 	if len(registerTracepointsReq.Requests) > 0 {
 		guard := m.p2Guard
 		if guard == nil {
-			guard = newConfiguredP2Guard()
+			guard = sharedConfiguredP2Guard()
 		}
 		if _, err := guard.AuthorizeTracepointDeployment(aCtx.AuthToken, allowedTracepointMutationSubjects()...); err != nil {
 			log.WithError(err).Warn("Blocked dynamic tracepoint deployment for caller without sensitive_data_access or allowlisted service")
@@ -327,7 +327,7 @@ func IsTracepointDeploymentAllowed(aCtx *authcontext.AuthContext) bool {
 	if aCtx == nil {
 		return false
 	}
-	guard := newConfiguredP2Guard()
+	guard := sharedConfiguredP2Guard()
 	_, err := guard.AuthorizeTracepointDeployment(
 		aCtx.AuthToken,
 		allowedTracepointMutationSubjects()...,

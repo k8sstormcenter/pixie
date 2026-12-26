@@ -625,3 +625,48 @@ func TestBoundSATokenScopeRestriction(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, codes.PermissionDenied, status.Code(err))
 }
+
+func TestDataPrivacyRedactionOptionsJWKSUnavailableFailsClosed(t *testing.T) {
+	prevSigningKey := viper.GetString("jwt_signing_key")
+	prevScrubberURL := viper.GetString("p2_scrubber_url")
+	prevForceScrub := viper.GetBool("p2_scrub_force_on")
+	prevDataAccess := viper.GetString("data_access")
+	viper.Set("jwt_signing_key", testSigningKey)
+	viper.Set("p2_scrubber_url", "")
+	viper.Set("p2_scrub_force_on", false)
+	viper.Set("data_access", "Full")
+	t.Cleanup(func() {
+		viper.Set("jwt_signing_key", prevSigningKey)
+		viper.Set("p2_scrubber_url", prevScrubberURL)
+		viper.Set("p2_scrub_force_on", prevForceScrub)
+		viper.Set("data_access", prevDataAccess)
+	})
+
+	missingJWKS := filepath.Join(t.TempDir(), "missing-jwks.json")
+	t.Setenv("PL_K8S_JWKS_FILE", missingJWKS)
+	t.Setenv("PL_K8S_BOUND_SA_AUDIENCE", "px-soc")
+	t.Setenv("PL_K8S_BOUND_SA_ALLOWED_SUBJECTS", "system:serviceaccount:honey:dx-daemon")
+
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	boundTok := signBoundES256JWT(t, ecKey, "k8s-sa-missing-key", "system:serviceaccount:honey:dx-daemon", "px-soc")
+
+	dp, err := controllers.CreateDataPrivacyManager("pl")
+	require.NoError(t, err)
+
+	aCtx := authcontext.New()
+	aCtx.AuthToken = boundTok
+	opts, err := dp.RedactionOptions(authcontext.NewContext(context.Background(), aCtx))
+	require.Error(t, err)
+	assert.Nil(t, opts)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.Contains(t, err.Error(), "jwks_unavailable")
+
+	// Invalid (non-JWT) tokens still fall back to redacted options with nil error.
+	badCtx := authcontext.New()
+	badCtx.AuthToken = "not-a-jwt"
+	opts, err = dp.RedactionOptions(authcontext.NewContext(context.Background(), badCtx))
+	require.NoError(t, err)
+	require.NotNil(t, opts)
+	assert.True(t, opts.UsePxRedactPiiBestEffort)
+}

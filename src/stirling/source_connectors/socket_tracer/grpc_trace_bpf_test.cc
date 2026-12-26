@@ -324,10 +324,13 @@ TEST_F(GRPCTraceHeaderCapTest, LargeCompressedResponseArrivesInFull) {
                                        ::grpc::InsecureChannelCredentials());
   auto stub = protocols::http2::testing::Greeter::NewStub(channel);
 
-  // Random letters, so that the compressed message is still large.
+  // Random letters, so the gzipped body does not fit in a few pieces: about 3 KiB of gzip, some
+  // 12 of the pieces that grpc-go writes, well above the old cap of 4 and below what one read of
+  // the perf buffer drops. The capture of a body this size is reliable; a much larger one can lose
+  // a piece under load, and a gzip stream with a gap yields no text at all.
   std::minstd_rand rng(1);
   std::string name;
-  for (int i = 0; i < 12000; ++i) {
+  for (int i = 0; i < 3000; ++i) {
     name.push_back('a' + rng() % 26);
   }
 

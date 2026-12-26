@@ -20,7 +20,15 @@ sign_image() {
   multiarch_image="$1"
   image_digest="$2"
 
-  cosign sign --key env://COSIGN_PRIVATE_KEY --yes -r "${multiarch_image}@${image_digest}"
+  if cosign signing-config create --help >/dev/null 2>&1; then
+    local sc
+    sc="$(mktemp)"
+    cosign signing-config create --out "${sc}"
+    cosign sign --signing-config "${sc}" --key env://COSIGN_PRIVATE_KEY --yes -r "${multiarch_image}@${image_digest}"
+    rm -f "${sc}"
+  else
+    cosign sign --tlog-upload=false --key env://COSIGN_PRIVATE_KEY --yes -r "${multiarch_image}@${image_digest}"
+  fi
 }
 
 push_images_for_arch() {
@@ -50,6 +58,9 @@ push_multiarch_image() {
 
   pushed_digest=$(crane digest "${multiarch_image}")
   sign_image "${multiarch_image}" "${pushed_digest}"
+  if [[ -n "${PUBLISHED_IMAGES_FILE:-}" ]]; then
+    echo "${multiarch_image}@${pushed_digest}" >> "${PUBLISHED_IMAGES_FILE}"
+  fi
 }
 
 push_all_multiarch_images() {

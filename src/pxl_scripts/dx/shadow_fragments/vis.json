@@ -270,7 +270,7 @@
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
-        "title": "Host Fragments (kernel/runtime/custom/pkg)",
+        "title": "Host Fragments (kernel / runtime / other)",
         "stat": {
           "value": "total"
         }
@@ -304,7 +304,7 @@
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.StatChart",
-        "title": "Bound SBoB Profiles (user)",
+        "title": "Authored SBoB Fragments (user)",
         "stat": {
           "value": "total"
         }
@@ -329,7 +329,7 @@
       "globalFuncOutputName": "g_kpi_signed"
     },
     {
-      "name": "Host Fragments by Class and Surface",
+      "name": "Host Fragments by Type:Class and Surface (counted profiles only)",
       "position": {
         "x": 0,
         "y": 1,
@@ -340,7 +340,7 @@
         "@type": "types.px.dev/px.vispb.BarChart",
         "bar": {
           "value": "count",
-          "label": "frag_class",
+          "label": "frag_label",
           "stackBy": "surface",
           "horizontal": true
         },
@@ -348,13 +348,13 @@
           "label": "Unique items"
         },
         "yAxis": {
-          "label": "Host fragment"
+          "label": "Fragment type:class"
         }
       },
       "globalFuncOutputName": "g_host_bars"
     },
     {
-      "name": "Container Fragments by Class and Surface",
+      "name": "Container Fragments by Type:Class and Surface (counted profiles only)",
       "position": {
         "x": 6,
         "y": 1,
@@ -365,7 +365,7 @@
         "@type": "types.px.dev/px.vispb.BarChart",
         "bar": {
           "value": "count",
-          "label": "frag_class",
+          "label": "frag_label",
           "stackBy": "surface",
           "horizontal": true
         },
@@ -373,7 +373,7 @@
           "label": "Unique items"
         },
         "yAxis": {
-          "label": "Container fragment"
+          "label": "Fragment type:class"
         }
       },
       "globalFuncOutputName": "g_container_bars"
@@ -392,7 +392,7 @@
       "globalFuncOutputName": "g_class_summary"
     },
     {
-      "name": "Host Fragments (Kernel / Runtime / Custom / Packages)",
+      "name": "Host Fragments (Kernel / Runtime / Other; -1 = not counted)",
       "position": {
         "x": 0,
         "y": 7,
@@ -405,7 +405,7 @@
       "globalFuncOutputName": "g_host_table"
     },
     {
-      "name": "Container Fragments (Admission / Base / Overlay / Runtime / Bound SBoB)",
+      "name": "Container Fragments (Base / Admission / Overlay; -1 = not counted)",
       "position": {
         "x": 6,
         "y": 7,

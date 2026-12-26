@@ -23,6 +23,18 @@
       "type": "PX_STRING",
       "description": "Substring match on the workload name. Empty shows all.",
       "defaultValue": ""
+    },
+    {
+      "name": "namespace",
+      "type": "PX_STRING",
+      "description": "Exact namespace for the single-profile divergence text panel. Empty returns no rows.",
+      "defaultValue": ""
+    },
+    {
+      "name": "name",
+      "type": "PX_STRING",
+      "description": "Exact profile name (learned_name or sbob_name) for the single-profile divergence text panel. Empty returns no rows.",
+      "defaultValue": ""
     }
   ],
   "globalFuncs": [
@@ -121,6 +133,30 @@
           }
         ]
       }
+    },
+    {
+      "outputName": "divergence_detail",
+      "func": {
+        "name": "divergence_detail",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "name",
+            "variable": "name"
+          }
+        ]
+      }
     }
   ],
   "widgets": [
@@ -151,7 +187,7 @@
       "globalFuncOutputName": "freshness"
     },
     {
-      "name": "Profiles — size of the difference",
+      "name": "Profiles — size of the difference (click a name for full text)",
       "position": {
         "x": 0,
         "y": 3,
@@ -164,17 +200,30 @@
       "globalFuncOutputName": "profiles"
     },
     {
-      "name": "Divergence — in shadow not in SBoB, and in SBoB not seen",
+      "name": "Divergence counts per surface (click a profile name for full text)",
       "position": {
         "x": 0,
         "y": 7,
+        "w": 12,
+        "h": 4
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "divergence"
+    },
+    {
+      "name": "Selected profile divergence text (click a profile name above)",
+      "position": {
+        "x": 0,
+        "y": 11,
         "w": 12,
         "h": 5
       },
       "displaySpec": {
         "@type": "types.px.dev/px.vispb.Table"
       },
-      "globalFuncOutputName": "divergence"
+      "globalFuncOutputName": "divergence_detail"
     }
   ]
 }

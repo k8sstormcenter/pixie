@@ -1,9 +1,31 @@
+/*
+ * Copyright 2018- The Pixie Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import * as React from 'react';
 
-import { makeStyles, createStyles } from '@mui/styles';
 import { Theme } from '@mui/material/styles';
+import { makeStyles, createStyles } from '@mui/styles';
 
 import { LiveRouteContext } from 'app/containers/App/live-routing';
+import { ResultsContext } from 'app/context/results-context';
+
+import { isIncidentTopologyRows } from './incident-topology-model';
+import { IncidentTopologyView } from './incident-topology-view';
 import {
   buildTopologyModel, COVERAGE_META, CoverageState, ENTITY_META, EntityKind,
   PROTOCOL_COLORS, PROTOCOL_SYMBOLS, TopologyEdge, TopologyNode,
@@ -221,7 +243,7 @@ export interface TopologyWidgetProps {
   propagatedArgs?: Record<string, any>;
 }
 
-export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data, propagatedArgs }) => {
+const SbobTopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data, propagatedArgs }) => {
   const classes = useStyles();
   const routeCtx = React.useContext(LiveRouteContext);
   const clusterName = routeCtx?.clusterName || '';
@@ -256,12 +278,20 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
     moved: boolean;
   }>({ mode: null, nodeId: null, startX: 0, startY: 0, camX: 0, camY: 0, moved: false });
   const nodeHitRef = React.useRef<Array<{ id: string; x: number; y: number; w: number; h: number }>>([]);
-  const edgeHitRef = React.useRef<Array<{ id: string; x0: number; y0: number; cx: number; cy: number; x1: number; y1: number }>>([]);
+  const edgeHitRef = React.useRef<Array<{
+    id: string; x0: number; y0: number; cx: number; cy: number; x1: number; y1: number;
+  }>>([]);
 
   const visible = React.useMemo(() => {
     const q = query.trim().toLowerCase();
     const nodeById = new Map<string, TopologyNode>();
     for (const nd of model.nodes) nodeById.set(nd.id, nd);
+    // Edge line style encodes CoverageState (see topology-model.ts):
+    //   bound         -> SOLID  #22c55e (green): observed flow matched a declared rule
+    //   uncovered     -> SOLID  #ef4444 (red)  : observed flow matched no declared rule
+    //   declared_only -> DASHED #38bdf8 (sky)  : declared allowlist rule, 0 observed flows this
+    //                                            window (normal/idle; NOT a capture gap)
+    // DASHED = declared-but-not-observed; SOLID = observed. 'Declared' hides declared_only:
     const edges = model.edges.filter((e) => {
       if (!showDeclared && e.coverage === 'declared_only') return false;
       if (coverageFilter !== 'all' && e.coverage !== coverageFilter) return false;
@@ -274,8 +304,9 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
       if (!s || !d) return false;
       if (!enabledKinds.has(s.kind) || !enabledKinds.has(d.kind)) return false;
       if (q) {
-        const hay = `${e.src} ${e.dst} ${e.protocol} ${e.port} ${e.sbobName} ${e.matchedRule} ${s.namespace} ${d.namespace}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        const hay = `${e.src} ${e.dst} ${e.protocol} ${e.port} ${e.sbobName} `
+          + `${e.matchedRule} ${s.namespace} ${d.namespace}`;
+        if (!hay.toLowerCase().includes(q)) return false;
       }
       return true;
     });
@@ -393,7 +424,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
         const isSel = selectedEdgeId === e.id;
         const touchesSelNode = selectedNodeId !== null && (e.src === selectedNodeId || e.dst === selectedNodeId);
         const dimmed = (selectedNodeId !== null && !touchesSelNode) || (selectedEdgeId !== null && !isSel);
-        const color = COVERAGE_META[e.coverage].color;
+        const { color } = COVERAGE_META[e.coverage];
         const vol = e.bytesSent + e.bytesRecv;
         const lw = isSel ? 3.2 : Math.max(1.2, Math.min(4.2, 1.1 + Math.log10(vol + 1) * 0.4));
 
@@ -442,13 +473,25 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
               : e.pqState === 'classic'
                 ? '○'
                 : (PROTOCOL_SYMBOLS[e.protocol] || '·');
-          const pqTag = e.pqState === 'pq' ? ' PQ' : e.pqState === 'mixed' ? ' mix' : e.pqState === 'classic' ? ' cls' : '';
+          const pqTag = e.pqState === 'pq'
+            ? ' PQ'
+            : e.pqState === 'mixed'
+              ? ' mix'
+              : e.pqState === 'classic'
+                ? ' cls'
+                : '';
           const lbl = e.port > 0 ? `${sym} ${e.protocol}:${e.port}${pqTag}` : `${sym} ${e.protocol}${pqTag}`;
           ctx.font = '600 9.5px Roboto, sans-serif';
           const tw = ctx.measureText(lbl).width + 12;
           const th = 16;
           ctx.fillStyle = '#0e1217';
-          ctx.strokeStyle = e.pqState === 'pq' ? '#34d399' : e.pqState === 'mixed' ? '#f59e0b' : e.pqState === 'classic' ? '#c2854b' : (PROTOCOL_COLORS[e.protocol] || color);
+          ctx.strokeStyle = e.pqState === 'pq'
+            ? '#34d399'
+            : e.pqState === 'mixed'
+              ? '#f59e0b'
+              : e.pqState === 'classic'
+                ? '#c2854b'
+                : (PROTOCOL_COLORS[e.protocol] || color);
           ctx.lineWidth = 1.4;
           ctx.beginPath();
           ctx.roundRect(mx - tw / 2, my - th / 2, tw, th, th / 2);
@@ -634,16 +677,16 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
       <div className={classes.toolbar}>
         <div className={classes.group}>
           <button
-            type="button"
+            type='button'
             className={`${classes.chip} ${coverageFilter === 'all' ? classes.chipActive : ''}`}
             onClick={() => setCoverageFilter('all')}
           >
             All ({model.counts.total})
           </button>
-          {(['covered_exact', 'covered_partial', 'uncovered', 'declared_only'] as CoverageState[]).map((st) => (
+          {(['bound', 'uncovered', 'declared_only'] as CoverageState[]).map((st) => (
             <button
               key={st}
-              type="button"
+              type='button'
               className={`${classes.chip} ${coverageFilter === st ? classes.chipActive : ''}`}
               onClick={() => setCoverageFilter(coverageFilter === st ? 'all' : st)}
             >
@@ -657,7 +700,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
           {model.protocols.map((p) => (
             <button
               key={p}
-              type="button"
+              type='button'
               className={`${classes.chip} ${selectedProtos.has(p) ? classes.chipActive : ''}`}
               onClick={() => toggleProto(p)}
             >
@@ -672,7 +715,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
         {(model.counts.pq_ready > 0 || model.counts.pq_mixed > 0 || model.counts.pq_classical > 0) && (
           <div className={classes.group}>
             <button
-              type="button"
+              type='button'
               className={`${classes.chip} ${pqFilter === 'pq' ? classes.chipActive : ''}`}
               onClick={() => setPqFilter(pqFilter === 'pq' ? 'all' : 'pq')}
             >
@@ -680,7 +723,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
               PQ ({model.counts.pq_ready})
             </button>
             <button
-              type="button"
+              type='button'
               className={`${classes.chip} ${pqFilter === 'mixed' ? classes.chipActive : ''}`}
               onClick={() => setPqFilter(pqFilter === 'mixed' ? 'all' : 'mixed')}
             >
@@ -688,7 +731,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
               Mixed ({model.counts.pq_mixed})
             </button>
             <button
-              type="button"
+              type='button'
               className={`${classes.chip} ${pqFilter === 'classic' ? classes.chipActive : ''}`}
               onClick={() => setPqFilter(pqFilter === 'classic' ? 'all' : 'classic')}
             >
@@ -702,7 +745,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
           {(['workload', 'job', 'node', 'external'] as EntityKind[]).map((k) => (
             <button
               key={k}
-              type="button"
+              type='button'
               className={`${classes.chip} ${enabledKinds.has(k) ? classes.chipActive : ''}`}
               onClick={() => toggleKind(k)}
             >
@@ -713,27 +756,27 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
         </div>
 
         <input
-          type="text"
+          type='text'
           className={classes.search}
-          placeholder="Filter entity, proto, rule..."
+          placeholder='Filter entity, proto, rule...'
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
         <button
-          type="button"
+          type='button'
           className={`${classes.chip} ${showDeclared ? classes.chipActive : ''}`}
           onClick={() => setShowDeclared((v) => !v)}
         >
           Declared
         </button>
         <button
-          type="button"
+          type='button'
           className={`${classes.chip} ${showLabels ? classes.chipActive : ''}`}
           onClick={() => setShowLabels((v) => !v)}
         >
           Labels
         </button>
-        <button type="button" className={classes.chip} onClick={fitView}>Fit</button>
+        <button type='button' className={classes.chip} onClick={fitView}>Fit</button>
         <div className={classes.statsBar}>
           {visible.nodes.length} entities · {visible.edges.length} edges · {model.sbobCount} SBoBs
         </div>
@@ -757,8 +800,7 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
             </span>
           ))}
           <span style={{ color: '#475569' }}>|</span>
-          <span style={{ color: '#22c55e' }}>— exact</span>
-          <span style={{ color: '#f97316' }}>— partial</span>
+          <span style={{ color: '#22c55e' }}>— bound</span>
           <span style={{ color: '#ef4444' }}>— uncovered</span>
           <span style={{ color: '#38bdf8' }}>-- declared</span>
         </div>
@@ -766,9 +808,11 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
         {(selNode || selEdge) && (
           <div className={classes.inspector}>
             <div className={classes.inspectorHeader}>
-              <strong style={{ color: '#f8fafc' }}>{selNode ? selNode.label : `${selEdge.protocol}:${selEdge.port}`}</strong>
+              <strong style={{ color: '#f8fafc' }}>
+                {selNode ? selNode.label : `${selEdge.protocol}:${selEdge.port}`}
+              </strong>
               <button
-                type="button"
+                type='button'
                 className={classes.chip}
                 onClick={() => { setSelectedNodeId(null); setSelectedEdgeId(null); }}
               >
@@ -782,7 +826,9 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
                   <span className={classes.kvKey}>Entity</span>
                   <span className={classes.kvVal}>{selNode.id}</span>
                   <span className={classes.kvKey}>Kind</span>
-                  <span className={classes.kvVal}>{selNode.kind}{selNode.workloadKind ? ` (${selNode.workloadKind})` : ''}</span>
+                  <span className={classes.kvVal}>
+                    {selNode.kind}{selNode.workloadKind ? ` (${selNode.workloadKind})` : ''}
+                  </span>
                   <span className={classes.kvKey}>Namespace</span>
                   <span className={classes.kvVal}>{selNode.namespace || '—'}</span>
                   <span className={classes.kvKey}>Fragment</span>
@@ -793,34 +839,51 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
                   </span>
                   <span className={classes.kvKey}>Edges</span>
                   <span className={classes.kvVal}>
-                    {selNode.coveredCount} covered · {selNode.uncoveredCount} uncovered · {selNode.declaredOnlyCount} declared
+                    {selNode.coveredCount} covered · {selNode.uncoveredCount} uncovered
+                    {' · '}{selNode.declaredOnlyCount} declared
                   </span>
                   <span className={classes.kvKey}>Traffic</span>
                   <span className={classes.kvVal}>{fmtBytes(selNode.bytesTotal)}</span>
                 </div>
                 <div>
                   {selNode.fragmentName && (
-                    <a className={classes.linkBtn} href={buildUrl('dx/fragment_detail', { fragment_name: selNode.fragmentName })}>
+                    <a
+                      className={classes.linkBtn}
+                      href={buildUrl('dx/fragment_detail', { fragment_name: selNode.fragmentName })}
+                    >
                       fragment_detail
                     </a>
                   )}
                   {selNode.sbobName && (
-                    <a className={classes.linkBtn} href={buildUrl('dx/fragment_detail', { fragment_name: selNode.sbobName })}>
+                    <a
+                      className={classes.linkBtn}
+                      href={buildUrl('dx/fragment_detail', { fragment_name: selNode.sbobName })}
+                    >
                       sbob_detail
                     </a>
                   )}
                   {selNode.kind === 'node' && (
-                    <a className={classes.linkBtn} href={buildUrl('px/node', { node: selNode.id.replace(/^node:/, '') })}>
+                    <a
+                      className={classes.linkBtn}
+                      href={buildUrl('px/node', { node: selNode.id.replace(/^node:/, '') })}
+                    >
                       px/node
                     </a>
                   )}
-                  {selNode.kind === 'workload' && selNode.namespace && selNode.id.includes('/') && !selNode.sbobName && (
+                  {selNode.kind === 'workload' && selNode.namespace
+                    && selNode.id.includes('/') && !selNode.sbobName && (
                     <a className={classes.linkBtn} href={buildUrl('px/pod', { pod: selNode.id })}>
                       px/pod
                     </a>
                   )}
                   {selNode.namespace && (
-                    <a className={classes.linkBtn} href={buildUrl('dx/shadow_sbob', { namespace: selNode.namespace, container: selNode.container })}>
+                    <a
+                      className={classes.linkBtn}
+                      href={buildUrl('dx/shadow_sbob', {
+                        namespace: selNode.namespace,
+                        container: selNode.container,
+                      })}
+                    >
                       shadow_sbob
                     </a>
                   )}
@@ -847,13 +910,17 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
                   <span className={classes.kvKey}>Destination</span>
                   <span className={classes.kvVal}>{selEdge.dst}</span>
                   <span className={classes.kvKey}>Protocol</span>
-                  <span className={classes.kvVal}>{selEdge.protocol} (port {selEdge.port || 'any'}{selEdge.ssl ? ', TLS' : ''})</span>
+                  <span className={classes.kvVal}>
+                    {selEdge.protocol} (port {selEdge.port || 'any'}{selEdge.ssl ? ', TLS' : ''})
+                  </span>
                   <span className={classes.kvKey}>Direction</span>
                   <span className={classes.kvVal}>{selEdge.direction}</span>
                   <span className={classes.kvKey}>Connections</span>
                   <span className={classes.kvVal}>{selEdge.connCount}</span>
                   <span className={classes.kvKey}>Bytes</span>
-                  <span className={classes.kvVal}>{fmtBytes(selEdge.bytesSent)} sent · {fmtBytes(selEdge.bytesRecv)} recv</span>
+                  <span className={classes.kvVal}>
+                    {fmtBytes(selEdge.bytesSent)} sent · {fmtBytes(selEdge.bytesRecv)} recv
+                  </span>
                   <span className={classes.kvKey}>SBoB</span>
                   <span className={classes.kvVal}>{selEdge.sbobName || '—'}</span>
                   <span className={classes.kvKey}>Reason</span>
@@ -861,7 +928,17 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
                   {selEdge.pqState !== 'none' && (
                     <>
                       <span className={classes.kvKey}>Quantum Ready</span>
-                      <span className={classes.kvVal} style={{ color: selEdge.pqState === 'pq' ? '#34d399' : selEdge.pqState === 'mixed' ? '#f59e0b' : '#c2854b', fontWeight: 600 }}>
+                      <span
+                        className={classes.kvVal}
+                        style={{
+                          color: selEdge.pqState === 'pq'
+                            ? '#34d399'
+                            : selEdge.pqState === 'mixed'
+                              ? '#f59e0b'
+                              : '#c2854b',
+                          fontWeight: 600,
+                        }}
+                      >
                         {selEdge.pqState === 'pq'
                           ? `YES (all ${selEdge.pqCount} PQ hybrid)`
                           : selEdge.pqState === 'mixed'
@@ -877,17 +954,15 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
                     </>
                   )}
                 </div>
-                {selEdge.unverifiedKeys.length > 0 && (
-                  <div className={classes.codeBox} style={{ borderColor: '#f59e0b', color: '#fbbf24' }}>
-                    Unverified label keys (pod labels not yet mirrored): {selEdge.unverifiedKeys.join(', ')}
-                  </div>
-                )}
                 {selEdge.matchedRule && (
                   <div className={classes.codeBox}>{selEdge.matchedRule}</div>
                 )}
                 <div>
                   {selEdge.sbobName && (
-                    <a className={classes.linkBtn} href={buildUrl('dx/fragment_detail', { fragment_name: selEdge.sbobName })}>
+                    <a
+                      className={classes.linkBtn}
+                      href={buildUrl('dx/fragment_detail', { fragment_name: selEdge.sbobName })}
+                    >
                       sbob_detail
                     </a>
                   )}
@@ -911,4 +986,20 @@ export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data,
   );
 });
 
+SbobTopologyWidget.displayName = 'SbobTopologyWidget';
+
+export const TopologyWidget: React.FC<TopologyWidgetProps> = React.memo(({ data, propagatedArgs }) => {
+  const resultsCtx = React.useContext(ResultsContext);
+  const isIncidentMode = React.useMemo(
+    () => isIncidentTopologyRows(data || [])
+      || Boolean(resultsCtx?.tables?.has('facts'))
+      || Boolean(resultsCtx?.tables?.has('incidents'))
+      || Boolean(resultsCtx?.tables?.has('all_edges')),
+    [data, resultsCtx?.tables],
+  );
+  if (isIncidentMode) {
+    return <IncidentTopologyView data={data || []} propagatedArgs={propagatedArgs} />;
+  }
+  return <SbobTopologyWidget data={data} propagatedArgs={propagatedArgs} />;
+});
 TopologyWidget.displayName = 'TopologyWidget';

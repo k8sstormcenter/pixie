@@ -1,0 +1,69 @@
+{
+  "variables": [
+    {
+      "name": "start_time",
+      "type": "PX_STRING",
+      "description": "Relative start time.",
+      "defaultValue": "-6h"
+    },
+    {
+      "name": "clickhouse_dsn",
+      "type": "PX_STRING",
+      "description": "ClickHouse DSN using TLS client certificate.",
+      "defaultValue": "forensic_analyst@clickhouse-forensic-soc-db.clickhouse.svc.cluster.local:9440/forensic_db"
+    },
+    {
+      "name": "namespace",
+      "type": "PX_STRING",
+      "description": "Optional namespace substring filter.",
+      "defaultValue": ""
+    },
+    {
+      "name": "workload",
+      "type": "PX_STRING",
+      "description": "Optional workload substring filter.",
+      "defaultValue": ""
+    }
+  ],
+  "globalFuncs": [
+    {
+      "outputName": "g_profiles",
+      "func": {
+        "name": "profiles",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "namespace", "variable": "namespace" },
+          { "name": "workload", "variable": "workload" }
+        ]
+      }
+    },
+    {
+      "outputName": "g_events",
+      "func": {
+        "name": "events",
+        "args": [
+          { "name": "start_time", "variable": "start_time" },
+          { "name": "clickhouse_dsn", "variable": "clickhouse_dsn" },
+          { "name": "namespace", "variable": "namespace" },
+          { "name": "workload", "variable": "workload" }
+        ]
+      }
+    }
+  ],
+  "widgets": [
+    {
+      "name": "AppArmor",
+      "position": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 11
+      },
+      "globalFuncOutputName": "g_profiles",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      }
+    }
+  ]
+}

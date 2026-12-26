@@ -1,7 +1,29 @@
+# Copyright 2018- The Pixie Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+
 import px
 
 _PROFILE_WINDOW = '-720h'
 
+# row_kind: 'observed' = a flow seen in telemetry this window (conn_stats/dns/http);
+#           'declared' = a profile allowlist rule (egress/ingress), no observed match required.
+# The UI (topology-model.ts CoverageState) folds these into:
+#   observed & matched a declared rule -> 'bound'         (solid green #22c55e)
+#   observed & matched none            -> 'uncovered'     (solid red   #ef4444)
+#   declared & 0 observed matches      -> 'declared_only' (dashed sky  #38bdf8; idle allowlist)
 _COLS = [
     'row_kind',
     'src_entity',
@@ -9,6 +31,10 @@ _COLS = [
     'src_ns',
     'src_container',
     'src_fragment',
+    'src_fragment_type',
+    'src_fragment_class',
+    'src_bundle',
+    'src_workload',
     'src_sbob',
     'src_workload_kind',
     'src_signed',
@@ -32,6 +58,44 @@ _COLS = [
     'tls_cipher',
     'tls_group',
     'pq_ready',
+]
+
+_RAW_COLS = [
+    'row_kind',
+    'src_entity',
+    'src_kind',
+    'src_ns',
+    'src_container',
+    'src_fragment',
+    'src_fragment_type',
+    'src_fragment_class',
+    'src_bundle',
+    'src_workload',
+    'src_sbob',
+    'src_workload_kind',
+    'src_signed',
+    'src_egress',
+    'src_ingress',
+    'dst_entity',
+    'dst_kind',
+    'dst_ns',
+    'dst_container',
+    'dst_fragment',
+    'dst_sbob',
+    'dst_workload_kind',
+    'protocol',
+    'port',
+    'ssl',
+    'conn_open',
+    'bytes_sent',
+    'bytes_recv',
+    'direction',
+    'tls_version',
+    'tls_cipher',
+    'tls_group',
+    'pq_ready',
+    'egress_count',
+    'ingress_count',
 ]
 
 
@@ -82,13 +146,23 @@ def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
         clickhouse_dsn=clickhouse_dsn,
         start_time=start_time,
     )
-    df.raw_proto = df.protocol
     df = df[px.select(namespace == '', True, df.namespace == namespace)]
     df = df[df.remote_addr != '127.0.0.1']
     df = df[df.remote_addr != '0.0.0.0']
     df = df[df.remote_addr != '::1']
     df = df[df.remote_addr != '']
-    df = df[px.select(df.raw_proto == 'PGSQL', True, df.remote_addr != '-')]
+    df = df[px.select(df.protocol == 'PGSQL', True, df.remote_addr != '-')]
+    # Group before _resolve_peer so IP-to-pod/service lookups run on distinct tuples
+    # without dropping rows from KPI and topology counts.
+    df = df.groupby([
+        'hostname', 'namespace', 'pod',
+        'remote_addr', 'remote_port', 'trace_role',
+        'protocol', 'tls_version_id', 'tls_cipher_id', 'tls_group_id',
+    ]).agg(
+        conn_open=('conn_open', px.sum),
+        bytes_sent=('bytes_sent', px.sum),
+    )
+    df.raw_proto = df.protocol
     df.remote_addr = px.select(
         (df.raw_proto == 'PGSQL') and (df.remote_addr == '-'),
         'psql-clients',
@@ -220,6 +294,10 @@ def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
     df.row_kind = 'observed'
     df.src_container = ''
     df.src_fragment = ''
+    df.src_fragment_type = ''
+    df.src_fragment_class = ''
+    df.src_bundle = ''
+    df.src_workload = ''
     df.src_sbob = ''
     df.src_workload_kind = ''
     df.src_signed = 0
@@ -233,38 +311,123 @@ def _observed(start_time: str, clickhouse_dsn: str, namespace: str):
     df.port = df.port_clean
     df.ssl = df.is_ssl
     df.bytes_recv = 0
-    return df[_COLS].head(220)
+    return df[_COLS]
 
 
-def _declared(clickhouse_dsn: str, namespace: str):
-    df = px.DataFrame(
+def _latest_profiles(df):
+    last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
+    df = df.merge(
+        last,
+        how='inner',
+        left_on=['profile_ns', 'profile_name', 'time_'],
+        right_on=['profile_ns', 'profile_name', 'time_'],
+        suffixes=['', '_l'],
+    )
+    return df.groupby(['profile_ns', 'profile_name']).agg(
+        time_=('time_', px.max),
+        container_name=('container_name', px.any),
+        workload_name=('workload_name', px.any),
+        workload_kind=('workload_kind', px.any),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
+    )
+
+
+def _latest_rules(df):
+    last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
+    df = df.merge(
+        last,
+        how='inner',
+        left_on=['profile_ns', 'profile_name', 'time_'],
+        right_on=['profile_ns', 'profile_name', 'time_'],
+        suffixes=['', '_l'],
+    )
+    return df.groupby([
+        'profile_ns', 'profile_name', 'container_name', 'surface',
+        'match_mode', 'path', 'args_expr', 'is_subtract',
+    ]).agg(
+        time_=('time_', px.max),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
+    )
+
+
+def _rule_counts(namespace: str):
+    rules = px.DataFrame(table='workload_profile_rules', start_time=_PROFILE_WINDOW)
+    rules = rules[px.select(namespace == '', True, rules.profile_ns == namespace)]
+    rules = rules[not rules.is_subtract]
+    rules = _latest_rules(rules)
+    rules.is_egress = px.select(rules.surface == 'egress', 1, 0)
+    rules.is_ingress = px.select(rules.surface == 'ingress', 1, 0)
+    counts = rules.groupby(['profile_ns', 'profile_name']).agg(
+        rule_frag_type=('fragment_type', px.any),
+        rule_frag_class=('fragment_class', px.any),
+        rule_bundle=('bundle', px.any),
+        egress_count=('is_egress', px.sum),
+        ingress_count=('is_ingress', px.sum),
+    )
+    return counts[['profile_ns', 'profile_name', 'rule_frag_type', 'rule_frag_class',
+                   'rule_bundle', 'egress_count', 'ingress_count']]
+
+
+def _declared_raw(clickhouse_dsn: str, namespace: str):
+    df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
+    df = df[px.select(namespace == '', True, df.profile_ns == namespace)]
+    df = _latest_profiles(df)
+    counts = _rule_counts(namespace)
+    df = df.merge(
+        counts,
+        how='left',
+        left_on=['profile_ns', 'profile_name'],
+        right_on=['profile_ns', 'profile_name'],
+        suffixes=['', '_r'],
+    )
+    ch = px.DataFrame(
         'dx_profiles__meta',
-        select=[
-            'kind',
-            'namespace',
-            'name',
-            'workload_container',
-            'workload_kind',
-            'signed',
-            'egress',
-            'ingress',
-        ],
+        select=['kind', 'namespace', 'name', 'workload_name', 'workload_container', 'workload_kind',
+                'fragment_type', 'fragment_class', 'bundle', 'signed', 'egress', 'ingress'],
         clickhouse_dsn=clickhouse_dsn,
         start_time=_PROFILE_WINDOW,
     )
-    df = df[df.kind == 'user']
-    df = df[px.select(namespace == '', True, df.namespace == namespace)]
+    ch = ch[ch.kind == 'user']
+    ch.ch_ns = ch.namespace
+    ch.ch_name = ch.name
+    ch.ch_workload = ch.workload_name
+    ch.ch_container = ch.workload_container
+    ch.ch_workload_kind = ch.workload_kind
+    ch.ch_frag_type = ch.fragment_type
+    ch.ch_frag_class = ch.fragment_class
+    ch.ch_bundle = ch.bundle
+    ch.ch_signed = ch.signed
+    ch.ch_egress = ch.egress
+    ch.ch_ingress = ch.ingress
+    ch = ch[['ch_ns', 'ch_name', 'ch_workload', 'ch_container', 'ch_workload_kind',
+             'ch_frag_type', 'ch_frag_class', 'ch_bundle',
+             'ch_signed', 'ch_egress', 'ch_ingress']]
+    df = df.merge(
+        ch,
+        how='left',
+        left_on=['profile_ns', 'profile_name'],
+        right_on=['ch_ns', 'ch_name'],
+        suffixes=['', '_ch'],
+    )
     df.row_kind = 'declared'
-    df.src_entity = df.name
+    df.src_entity = df.profile_name
     df.src_kind = 'sbob'
-    df.src_ns = df.namespace
-    df.src_container = df.workload_container
-    df.src_fragment = df.name
-    df.src_sbob = df.name
+    df.src_ns = df.profile_ns
+    df.src_container = px.select(df.container_name != '', df.container_name, df.workload_name)
+    df.src_fragment = df.profile_name
+    df.src_fragment_type = px.select(df.fragment_type != '', df.fragment_type, df.rule_frag_type)
+    df.src_fragment_class = px.select(df.fragment_class != '', df.fragment_class, df.rule_frag_class)
+    df.src_bundle = px.select(df.bundle != '', df.bundle, df.rule_bundle)
+    df.src_workload = px.select(df.workload_name != '', df.workload_name, df.ch_workload)
+    df.src_sbob = df.profile_name
     df.src_workload_kind = df.workload_kind
-    df.src_signed = df.signed
-    df.src_egress = df.egress
-    df.src_ingress = df.ingress
+    df.src_signed = px.select(df.ch_signed == 1, 1, 0)
+    df.src_egress = df.ch_egress
+    df.src_ingress = df.ch_ingress
     df.dst_entity = ''
     df.dst_kind = ''
     df.dst_ns = ''
@@ -283,7 +446,59 @@ def _declared(clickhouse_dsn: str, namespace: str):
     df.tls_cipher = ''
     df.tls_group = ''
     df.pq_ready = -1
-    return df[_COLS]
+
+    k_keys = df.groupby(['profile_ns', 'profile_name']).agg(k_present=('profile_name', px.count))
+    ch_only = ch[px.select(namespace == '', True, ch.ch_ns == namespace)]
+    ch_only = ch_only.merge(
+        k_keys,
+        how='left',
+        left_on=['ch_ns', 'ch_name'],
+        right_on=['profile_ns', 'profile_name'],
+        suffixes=['', '_k'],
+    )
+    ch_only.in_k = px.select(ch_only.k_present > 0, 1, 0)
+    ch_only = ch_only[ch_only.in_k == 0]
+    ch_only.row_kind = 'declared'
+    ch_only.src_entity = ch_only.ch_name
+    ch_only.src_kind = 'sbob'
+    ch_only.src_ns = ch_only.ch_ns
+    ch_only.src_container = ch_only.ch_container
+    ch_only.src_fragment = ch_only.ch_name
+    ch_only.src_fragment_type = ch_only.ch_frag_type
+    ch_only.src_fragment_class = ch_only.ch_frag_class
+    ch_only.src_bundle = ch_only.ch_bundle
+    ch_only.src_workload = ch_only.ch_workload
+    ch_only.src_sbob = ch_only.ch_name
+    ch_only.src_workload_kind = ch_only.ch_workload_kind
+    ch_only.src_signed = px.select(ch_only.ch_signed == 1, 1, 0)
+    ch_only.src_egress = ch_only.ch_egress
+    ch_only.src_ingress = ch_only.ch_ingress
+    ch_only.dst_entity = ''
+    ch_only.dst_kind = ''
+    ch_only.dst_ns = ''
+    ch_only.dst_container = ''
+    ch_only.dst_fragment = ''
+    ch_only.dst_sbob = ''
+    ch_only.dst_workload_kind = ''
+    ch_only.protocol = ''
+    ch_only.port = 0
+    ch_only.ssl = 0
+    ch_only.conn_open = 0
+    ch_only.bytes_sent = 0
+    ch_only.bytes_recv = 0
+    ch_only.direction = 'declared'
+    ch_only.tls_version = ''
+    ch_only.tls_cipher = ''
+    ch_only.tls_group = ''
+    ch_only.pq_ready = -1
+    ch_only.egress_count = 0
+    ch_only.ingress_count = 0
+
+    return df[_RAW_COLS].append(ch_only[_RAW_COLS])
+
+
+def _declared(clickhouse_dsn: str, namespace: str):
+    return _declared_raw(clickhouse_dsn, namespace)[_COLS]
 
 
 def topology(start_time: str, clickhouse_dsn: str, namespace: str):
@@ -319,7 +534,7 @@ def kpi_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
 
 
 def edge_table(start_time: str, clickhouse_dsn: str, namespace: str):
-    df = _observed(start_time, clickhouse_dsn, namespace)
+    df = _observed(start_time, clickhouse_dsn, namespace).head(500)
     df.src = df.src_entity
     df.dst = df.dst_entity
     df.proto = df.protocol
@@ -334,7 +549,7 @@ def edge_table(start_time: str, clickhouse_dsn: str, namespace: str):
 
 
 def bound_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
-    df = _declared(clickhouse_dsn, namespace)
+    df = _declared_raw(clickhouse_dsn, namespace)
     df.sbob = px.script_reference(df.src_sbob, 'dx/fragment_detail', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
@@ -352,6 +567,16 @@ def bound_sbobs(start_time: str, clickhouse_dsn: str, namespace: str):
     })
     df.container = df.src_container
     df.signed = df.src_signed
-    df.egress = df.src_egress
-    df.ingress = df.src_ingress
-    return df[['sbob', 'ns', 'container', 'signed', 'egress', 'ingress']]
+    df.egress = px.select(
+        df.src_egress != '', df.src_egress,
+        px.select(df.egress_count > 0, px.itoa(df.egress_count) + ' rules', '0 rules'),
+    )
+    df.ingress = px.select(
+        df.src_ingress != '', df.src_ingress,
+        px.select(df.ingress_count > 0, px.itoa(df.ingress_count) + ' rules', '0 rules'),
+    )
+    df.fragment_type = df.src_fragment_type
+    df.fragment_class = df.src_fragment_class
+    df.bundle = df.src_bundle
+    return df[['sbob', 'fragment_type', 'fragment_class', 'bundle',
+               'ns', 'container', 'signed', 'egress', 'ingress']]

@@ -1,0 +1,455 @@
+{
+  "variables": [
+    {
+      "name": "start_time",
+      "type": "PX_STRING",
+      "description": "The start time of the window in time units before now.",
+      "defaultValue": "-15m"
+    },
+    {
+      "name": "namespace",
+      "type": "PX_STRING",
+      "description": "Show only senders in this namespace. Empty shows all.",
+      "defaultValue": ""
+    },
+    {
+      "name": "gateway",
+      "type": "PX_STRING",
+      "description": "The gateway as namespace/name of its Deployment and Service, exactly.",
+      "defaultValue": "p2-gateway/p2-otlp-gateway"
+    },
+    {
+      "name": "backend",
+      "type": "PX_STRING",
+      "description": "Part of the address or name of the backend the gateway sends to. Needed to see senders that go past the gateway on a port that is not 4317 or 4318.",
+      "defaultValue": ""
+    },
+    {
+      "name": "backend_port",
+      "type": "PX_INT64",
+      "description": "The port of the backend the gateway sends to.",
+      "defaultValue": "4317"
+    }
+  ],
+  "globalFuncs": [
+    {
+      "outputName": "topology",
+      "func": {
+        "name": "topology",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "gateway",
+            "variable": "gateway"
+          },
+          {
+            "name": "backend",
+            "variable": "backend"
+          },
+          {
+            "name": "backend_port",
+            "variable": "backend_port"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "senders",
+      "func": {
+        "name": "senders",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "gateway",
+            "variable": "gateway"
+          },
+          {
+            "name": "backend",
+            "variable": "backend"
+          },
+          {
+            "name": "backend_port",
+            "variable": "backend_port"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_senders",
+      "func": {
+        "name": "kpi_senders",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "gateway",
+            "variable": "gateway"
+          },
+          {
+            "name": "backend",
+            "variable": "backend"
+          },
+          {
+            "name": "backend_port",
+            "variable": "backend_port"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_past",
+      "func": {
+        "name": "kpi_past",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "namespace",
+            "variable": "namespace"
+          },
+          {
+            "name": "gateway",
+            "variable": "gateway"
+          },
+          {
+            "name": "backend",
+            "variable": "backend"
+          },
+          {
+            "name": "backend_port",
+            "variable": "backend_port"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_replaced",
+      "func": {
+        "name": "kpi_replaced",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "gateway",
+            "variable": "gateway"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_refused",
+      "func": {
+        "name": "kpi_refused",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "gateway",
+            "variable": "gateway"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_requests",
+      "func": {
+        "name": "kpi_requests",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "gateway",
+            "variable": "gateway"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "kpi_gateways",
+      "func": {
+        "name": "kpi_gateways",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "gateway",
+            "variable": "gateway"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "by_class",
+      "func": {
+        "name": "by_class",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "gateway",
+            "variable": "gateway"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "replaced_over_time",
+      "func": {
+        "name": "replaced_over_time",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "gateway",
+            "variable": "gateway"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "gateways",
+      "func": {
+        "name": "gateways",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "gateway",
+            "variable": "gateway"
+          }
+        ]
+      }
+    }
+  ],
+  "widgets": [
+    {
+      "name": "Gateway Pods Running",
+      "position": {
+        "x": 0,
+        "y": 0,
+        "w": 2,
+        "h": 1
+      },
+      "globalFuncOutputName": "kpi_gateways",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Gateway Pods Running",
+        "stat": {
+          "value": "total"
+        }
+      }
+    },
+    {
+      "name": "Pods Sending OTLP",
+      "position": {
+        "x": 2,
+        "y": 0,
+        "w": 2,
+        "h": 1
+      },
+      "globalFuncOutputName": "kpi_senders",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Pods Sending OTLP",
+        "stat": {
+          "value": "total"
+        }
+      }
+    },
+    {
+      "name": "Past the Gateway",
+      "position": {
+        "x": 4,
+        "y": 0,
+        "w": 2,
+        "h": 1
+      },
+      "globalFuncOutputName": "kpi_past",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Past the Gateway",
+        "stat": {
+          "value": "total"
+        }
+      }
+    },
+    {
+      "name": "Values Replaced",
+      "position": {
+        "x": 6,
+        "y": 0,
+        "w": 2,
+        "h": 1
+      },
+      "globalFuncOutputName": "kpi_replaced",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Values Replaced",
+        "stat": {
+          "value": "total"
+        }
+      }
+    },
+    {
+      "name": "Requests Scrubbed",
+      "position": {
+        "x": 8,
+        "y": 0,
+        "w": 2,
+        "h": 1
+      },
+      "globalFuncOutputName": "kpi_requests",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Requests Scrubbed",
+        "stat": {
+          "value": "total"
+        }
+      }
+    },
+    {
+      "name": "Requests Refused",
+      "position": {
+        "x": 10,
+        "y": 0,
+        "w": 2,
+        "h": 1
+      },
+      "globalFuncOutputName": "kpi_refused",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.StatChart",
+        "title": "Requests Refused",
+        "stat": {
+          "value": "total"
+        }
+      }
+    },
+    {
+      "name": "Where OTLP Goes",
+      "position": {
+        "x": 0,
+        "y": 1,
+        "w": 8,
+        "h": 6
+      },
+      "globalFuncOutputName": "topology",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      }
+    },
+    {
+      "name": "Replaced by Data Class",
+      "position": {
+        "x": 8,
+        "y": 1,
+        "w": 4,
+        "h": 3
+      },
+      "globalFuncOutputName": "by_class",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.BarChart",
+        "bar": {
+          "value": "replaced",
+          "label": "data_class",
+          "horizontal": true
+        },
+        "xAxis": {
+          "label": "Values replaced"
+        },
+        "yAxis": {
+          "label": "Data class"
+        }
+      }
+    },
+    {
+      "name": "Replaced and Refused per Minute",
+      "position": {
+        "x": 8,
+        "y": 4,
+        "w": 4,
+        "h": 3
+      },
+      "globalFuncOutputName": "replaced_over_time",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.TimeseriesChart",
+        "timeseries": [
+          {
+            "value": "values_replaced",
+            "mode": "MODE_LINE"
+          },
+          {
+            "value": "requests_refused",
+            "mode": "MODE_LINE"
+          }
+        ],
+        "title": "",
+        "yAxis": {
+          "label": "per minute"
+        },
+        "xAxis": null
+      }
+    },
+    {
+      "name": "Routes",
+      "position": {
+        "x": 0,
+        "y": 7,
+        "w": 12,
+        "h": 3
+      },
+      "globalFuncOutputName": "senders",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      }
+    },
+    {
+      "name": "Gateway Pods",
+      "position": {
+        "x": 0,
+        "y": 10,
+        "w": 12,
+        "h": 2
+      },
+      "globalFuncOutputName": "gateways",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      }
+    }
+  ]
+}

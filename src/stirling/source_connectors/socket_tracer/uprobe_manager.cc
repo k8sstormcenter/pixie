@@ -55,6 +55,13 @@ DEFINE_bool(stirling_rescan_for_dlopen, false,
 DEFINE_bool(stirling_enable_grpc_c_tracing,
             gflags::BoolFromEnv("STIRLING_ENABLE_GRPC_C_TRACING", false),
             "If true, enable gRPC tracing for C dynamic libraries used for python");
+DEFINE_bool(stirling_enable_java_tls_tracing,
+            gflags::BoolFromEnv("PX_STIRLING_ENABLE_JAVA_TLS_TRACING", false),
+            "If true, trace the TLS implementation of the JDK. Loads an agent into every JVM.");
+DEFINE_string(stirling_java_tls_agent_jar, "/px/coroot-java-tls-agent.jar",
+              "Path to the agent that is loaded into JVMs to trace TLS.");
+DEFINE_string(stirling_java_tls_native_lib, "/px/libcoroot_java_tls.so",
+              "Path to the native library of the Java TLS agent.");
 DEFINE_double(stirling_rescan_exp_backoff_factor, 2.0,
               "Exponential backoff factor used in decided how often to rescan binaries for "
               "dynamically loaded libraries");
@@ -481,6 +488,7 @@ void UProbeManager::Init(bool disable_go_tls_tracing, bool enable_http2_tracing,
   wolfssl_fd_map_ =
       WrappedBCCMap<struct wolfssl_fd_key_t, int32_t, /* user space managed */ false>::Create(
           bcc_, "wolfssl_fd_map");
+  java_tls_tgids_map_ = MapT<uint8_t>::Create(bcc_, "java_tls_tgids");
 }
 
 void UProbeManager::NotifyMMapEvent(upid_t upid) {
@@ -1376,6 +1384,7 @@ void UProbeManager::CleanupPIDMaps(const absl::flat_hash_set<md::UPID>& deleted_
     if (grpc_c_versions_map_ != nullptr) {
       PX_UNUSED(grpc_c_versions_map_->RemoveValue(pid.pid()));
     }
+    PX_UNUSED(java_tls_tgids_map_->RemoveValue(pid.pid()));
   }
   if (!wolfssl_probed_binaries_.empty() && wolfssl_fd_map_ != nullptr) {
     for (const auto& [key, _] : wolfssl_fd_map_->GetTableOffline(/*clear_table*/ false)) {
@@ -1776,6 +1785,128 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
   return uprobe_count;
 }
 
+namespace {
+
+// A JVM that has just started does not load agents yet. The pause after a failed attempt starts at
+// one second and doubles each time.
+constexpr int kMaxJavaTLSAgentAttempts = 7;
+constexpr int kMaxActiveJavaTLSAgentAttachers = 2;
+constexpr auto kJavaTLSAgentTimeout = std::chrono::seconds(60);
+
+struct upid_t ToStirlingUPID(const md::UPID& upid) {
+  return {{upid.pid()}, static_cast<uint64_t>(upid.start_ts())};
+}
+
+}  // namespace
+
+StatusOr<int> UProbeManager::AttachJavaTLSUProbes(const md::UPID& upid) {
+  const std::filesystem::path lib_name =
+      std::filesystem::path(FLAGS_stirling_java_tls_native_lib).filename();
+  const std::filesystem::path lib =
+      ProcPidRootPath(upid.pid(), java::JavaTLSAgentArtifactsPath(ToStirlingUPID(upid)) / lib_name);
+
+  ScopedUProbeBatch batch(bcc_,
+                          [this](const bpf_tools::UProbeSpec& s) { return LogAndAttachUProbe(s); });
+  for (auto spec : kJavaTLSUProbes) {
+    spec.binary_path = lib.string();
+    PX_RETURN_IF_ERROR(batch.Attach(spec));
+  }
+  batch.Commit(&java_tls_uprobes_[upid]);
+  return batch.count();
+}
+
+void UProbeManager::DetachJavaTLSUProbes(const md::UPID& upid) {
+  const auto it = java_tls_uprobes_.find(upid);
+  if (it == java_tls_uprobes_.end()) {
+    return;
+  }
+  for (const bpf_tools::UProbeSpec& spec : it->second) {
+    const Status s = bcc_->DetachUProbe(spec);
+    LOG_IF(WARNING, !s.ok()) << absl::Substitute("Failed to detach uprobe $0: $1", spec.ToString(),
+                                                 s.msg());
+  }
+  java_tls_uprobes_.erase(it);
+  PX_UNUSED(java_tls_tgids_map_->RemoveValue(upid.pid()));
+}
+
+int UProbeManager::DeployJavaTLSUProbes() {
+  for (const auto& upid : proc_tracker_.deleted_upids()) {
+    DetachJavaTLSUProbes(upid);
+  }
+  for (const auto& upid : proc_tracker_.new_upids()) {
+    // A process is also new when it has changed its executable.
+    DetachJavaTLSUProbes(upid);
+
+    PX_ASSIGN_OR(const auto exe_path, proc_parser_->GetExePath(upid.pid()), continue);
+    if (DetectApplication(exe_path) == Application::kJava &&
+        !uprobe_opt_out_.contains(exe_path.filename().string())) {
+      java_tls_targets_.try_emplace(upid);
+    }
+  }
+
+  int uprobe_count = 0;
+  const auto now = std::chrono::steady_clock::now();
+  int num_active = std::count_if(java_tls_targets_.begin(), java_tls_targets_.end(),
+                                 [](const auto& t) { return t.second.attacher != nullptr; });
+
+  for (auto it = java_tls_targets_.begin(); it != java_tls_targets_.end();) {
+    const auto current = it++;
+    const md::UPID upid = current->first;
+    JavaTLSTarget& target = current->second;
+
+    if (target.attacher != nullptr) {
+      if (!target.attacher->Finished()) {
+        if (now - target.attacher->start_time() > kJavaTLSAgentTimeout) {
+          target.attacher->Kill();
+        }
+        continue;
+      }
+      const bool attached = target.attacher->attached();
+      target.attacher.reset();
+      --num_active;
+
+      if (attached && proc_tracker_.upids().contains(upid)) {
+        const StatusOr<int> count_or = AttachJavaTLSUProbes(upid);
+        if (count_or.ok()) {
+          uprobe_count += count_or.ValueOrDie();
+        } else {
+          monitor_.AppendSourceStatusRecord("socket_tracer", count_or.status(),
+                                            "AttachJavaTLSUProbes");
+        }
+        java_tls_targets_.erase(current);
+        continue;
+      }
+      target.next_attempt = now + std::chrono::seconds(1 << (target.num_attempts - 1));
+    }
+
+    if (!proc_tracker_.upids().contains(upid)) {
+      java_tls_targets_.erase(current);
+      continue;
+    }
+    if (target.num_attempts == kMaxJavaTLSAgentAttempts) {
+      monitor_.AppendSourceStatusRecord(
+          "socket_tracer",
+          error::Internal("The JVM with pid $0 did not load the Java TLS agent.", upid.pid()),
+          "DeployJavaTLSUProbes");
+      PX_UNUSED(java_tls_tgids_map_->RemoveValue(upid.pid()));
+      java_tls_targets_.erase(current);
+      continue;
+    }
+    if (num_active == kMaxActiveJavaTLSAgentAttachers || now < target.next_attempt) {
+      continue;
+    }
+
+    // The probes on socket reads have to know the JVM before the agent hands off anything.
+    PX_UNUSED(java_tls_tgids_map_->SetValue(upid.pid(), 1));
+    target.attacher = std::make_unique<java::AgentAttacher>(ToStirlingUPID(upid),
+                                                            FLAGS_stirling_java_tls_agent_jar,
+                                                            FLAGS_stirling_java_tls_native_lib);
+    ++target.num_attempts;
+    ++num_active;
+  }
+  return uprobe_count;
+}
+
 absl::flat_hash_set<md::UPID> UProbeManager::PIDsToRescanForUProbes() {
   // Count number of calls to this function.
   ++rescan_counter_;
@@ -1847,6 +1978,7 @@ std::set<std::string> UProbeManager::ProbeFuncs() {
   add(kHTTP2ProbeTmpls);
   add(kGoTLSUProbeTmpls);
   add(kOpenSSLFDUProbes);
+  add(kJavaTLSUProbes);
   add(kNodeOpenSSLUProbeTmplsV12_3_1);
   add(kNodeOpenSSLUProbeTmplsV15_0_0);
   probe_fns.emplace(kNodeSSLNewUProbe.probe_fn);
@@ -1889,6 +2021,10 @@ void UProbeManager::DeployUProbes(const absl::flat_hash_set<md::UPID>& pids) {
   }
 
   uprobe_count += DeployGoUProbes(proc_tracker_.new_upids());
+
+  if (FLAGS_stirling_enable_java_tls_tracing) {
+    uprobe_count += DeployJavaTLSUProbes();
+  }
 
   if (uprobe_count > 0) {
     LOG(INFO) << absl::Substitute("Number of uprobes deployed = $0", uprobe_count);

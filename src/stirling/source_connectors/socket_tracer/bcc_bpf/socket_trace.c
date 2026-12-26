@@ -1348,6 +1348,69 @@ static __inline void process_syscall_close(struct pt_regs* ctx, uint64_t id,
 }
 
 /***********************************************************
+ * Java TLS tracing, see java_tls_trace.c
+ ***********************************************************/
+
+// The JVMs that run the agent. User space adds and removes them.
+BPF_HASH(java_tls_tgids, uint32_t, uint8_t);
+
+struct java_tls_key_t {
+  uint64_t tgid;
+  // The tag of a TLS record, or the id that the agent gives an SSLEngine.
+  uint64_t id;
+};
+
+// An SSLEngine has no socket: the application reads TLS records from one and passes them to the
+// engine. The agent hands off what comes out with the tag of the record that went in, and the same
+// tag is taken from the data of the socket reads. Together they tell the socket of the engine.
+BPF_TABLE("lru_hash", struct java_tls_key_t, int32_t, java_tls_record_fd_map, 10240);
+BPF_TABLE("lru_hash", struct java_tls_key_t, int32_t, java_tls_engine_fd_map, 32768);
+
+// The bytes at the start of a TLS record that its tag is made of. The agent uses the same.
+#define JAVA_TLS_RECORD_TAG_SIZE 24
+
+// Looks at the data that a JVM has read from a socket, before that data is processed.
+static __inline void process_java_tls_record(uint64_t id, const struct data_args_t* args,
+                                             ssize_t bytes_count) {
+  uint32_t tgid = id >> 32;
+  if (!ENABLE_JAVA_TLS_TRACING || bytes_count < TLS_RECORD_HEADER_SIZE) {
+    return;
+  }
+  uint8_t* has_agent = java_tls_tgids.lookup(&tgid);
+  if (has_agent == NULL) {
+    return;
+  }
+
+  uint64_t word = 0;
+  if (bpf_probe_read(&word, TLS_RECORD_HEADER_SIZE, args->buf) != 0 ||
+      !is_tls_record_header(word, TLS_RECORD_HEADER_SIZE)) {
+    return;
+  }
+
+  // From here on, only the hand-off functions provide data of this connection. Otherwise, the
+  // protocol would be inferred from ciphertext. A connection with a known protocol carries
+  // plaintext that happens to look like a TLS record.
+  int32_t fd = args->fd;
+  struct conn_info_t* conn_info = get_or_create_conn_info(tgid, fd);
+  if (conn_info != NULL && !conn_info->ssl && conn_info->protocol == kProtocolUnknown) {
+    conn_info->ssl = true;
+    conn_info->ssl_source = kJavaTLSSource;
+  }
+
+  if (bytes_count < JAVA_TLS_RECORD_TAG_SIZE) {
+    return;
+  }
+  struct java_tls_key_t record = {.tgid = tgid, .id = 0};
+  bpf_probe_read(&word, sizeof(word), args->buf);
+  record.id = word;
+  bpf_probe_read(&word, sizeof(word), args->buf + 8);
+  record.id ^= (word << 17) | (word >> 47);
+  bpf_probe_read(&word, sizeof(word), args->buf + 16);
+  record.id ^= (word << 31) | (word >> 33);
+  java_tls_record_fd_map.update(&record, &fd);
+}
+
+/***********************************************************
  * BPF syscall probe function entry-points
  ***********************************************************/
 
@@ -1530,6 +1593,7 @@ int syscall__probe_ret_read(struct pt_regs* ctx) {
     // validated to be a sock_event before propagating a socket fd to the
     // tls tracing probes
     propagate_fd_to_user_space_call(id, read_args->fd);
+    process_java_tls_record(id, read_args, bytes_count);
     process_syscall_data(ctx, id, kIngress, read_args, bytes_count);
   }
 
@@ -1672,6 +1736,7 @@ int syscall__probe_ret_recvfrom(struct pt_regs* ctx) {
   // Unstash arguments, and process syscall.
   struct data_args_t* read_args = active_read_args_map.lookup(&id);
   if (read_args != NULL) {
+    process_java_tls_record(id, read_args, bytes_count);
     process_syscall_data(ctx, id, kIngress, read_args, bytes_count);
   }
   active_read_args_map.delete(&id);
@@ -2082,3 +2147,6 @@ int probe_entry_socket_recvmsg(struct pt_regs* ctx) {
 
 // gRPC-c tracing probes.
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf/grpc_c_trace.c"
+
+// Java TLS tracing probes.
+#include "src/stirling/source_connectors/socket_tracer/bcc_bpf/java_tls_trace.c"

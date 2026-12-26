@@ -28,7 +28,9 @@
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/symaddrs.h"
 
 #define MAX_HEADER_COUNT 58
-#define MAX_GRPC_DATA_SLICE_COUNT 4
+// gRPC writes a compressed message in pieces of at most 248 bytes, and even the shortest one in 5.
+// 72 pieces cover a full data frame (16 KiB). Older kernels limit the size of the program.
+#define MAX_GRPC_DATA_SLICE_COUNT (BPF_LOOP_LIMIT > 41 ? 72 : 8)
 
 BPF_PERF_OUTPUT(go_grpc_events);
 
@@ -843,15 +845,11 @@ int probe_http_http2writeResHeaders_write_frame(struct pt_regs* ctx) {
 // HTTP2 Data Tracing Functions
 //-----------------------------------------------------------------------------
 
-static __inline void go_http2_submit_data(struct pt_regs* ctx, enum http2_probe_type_t probe_type,
-                                          uint32_t tgid, int32_t fd, enum grpc_event_type_t type,
-                                          uint32_t stream_id, bool end_stream, char* data_ptr,
-                                          int64_t data_len) {
-  struct conn_info_t* conn_info = get_or_create_conn_info(tgid, fd);
-  if (conn_info == NULL) {
-    return;
-  }
-
+static __inline void go_http2_submit_conn_data(struct pt_regs* ctx,
+                                               enum http2_probe_type_t probe_type,
+                                               struct conn_info_t* conn_info,
+                                               enum grpc_event_type_t type, uint32_t stream_id,
+                                               bool end_stream, char* data_ptr, int64_t data_len) {
   struct go_grpc_data_event_t* info = get_data_event();
   if (info == NULL) {
     return;
@@ -896,6 +894,19 @@ static __inline void go_http2_submit_data(struct pt_regs* ctx, enum http2_probe_
     go_grpc_events.perf_submit(ctx, info,
                                sizeof(info->attr) + sizeof(info->data_attr) + data_buf_size);
   }
+}
+
+static __inline void go_http2_submit_data(struct pt_regs* ctx, enum http2_probe_type_t probe_type,
+                                          uint32_t tgid, int32_t fd, enum grpc_event_type_t type,
+                                          uint32_t stream_id, bool end_stream, char* data_ptr,
+                                          int64_t data_len) {
+  struct conn_info_t* conn_info = get_or_create_conn_info(tgid, fd);
+  if (conn_info == NULL) {
+    return;
+  }
+
+  go_http2_submit_conn_data(ctx, probe_type, conn_info, type, stream_id, end_stream, data_ptr,
+                            data_len);
 }
 
 static __inline void go_http2_submit_data_slice(struct pt_regs* ctx,
@@ -1100,15 +1111,28 @@ int probe_grpc_framer_write_data(struct pt_regs* ctx) {
     return 0;
   }
 
+  struct conn_info_t* conn_info = get_or_create_conn_info(tgid, fd);
+  if (conn_info == NULL) {
+    return 0;
+  }
+
   const int kSizeOfSlice = 24;
 #pragma unroll
   for (unsigned int i = 0; i < MAX_GRPC_DATA_SLICE_COUNT; ++i) {
-    if (i < slices_len) {
-      const bool last = i + 1 == slices_len || i + 1 == MAX_GRPC_DATA_SLICE_COUNT;
-      go_http2_submit_data_slice(ctx, k_probe_grpc_framer_write_data, tgid, fd,
-                                 kDataFrameEventWrite, stream_id, end_stream && last,
-                                 slices_ptr + i * kSizeOfSlice);
+    if (i >= slices_len) {
+      break;
     }
+    const void* slice_ptr = slices_ptr + i * kSizeOfSlice;
+
+    char* data_ptr = NULL;
+    bpf_probe_read(&data_ptr, sizeof(data_ptr), slice_ptr + kGoArrayPtrOffset);
+
+    int64_t data_len = 0;
+    bpf_probe_read(&data_len, sizeof(data_len), slice_ptr + kGoArrayLenOffset);
+
+    const bool last = i + 1 == slices_len || i + 1 == MAX_GRPC_DATA_SLICE_COUNT;
+    go_http2_submit_conn_data(ctx, k_probe_grpc_framer_write_data, conn_info, kDataFrameEventWrite,
+                              stream_id, end_stream && last, data_ptr, data_len);
   }
 
   return 0;

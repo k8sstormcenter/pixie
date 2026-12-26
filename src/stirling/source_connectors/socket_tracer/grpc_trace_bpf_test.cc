@@ -21,6 +21,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <thread>
 
@@ -68,7 +69,7 @@ class GRPCServer {
 
   GRPCServer() = default;
 
-  void LaunchServer(std::string go_version, bool use_https, bool use_creds) {
+  void LaunchServer(std::string go_version, bool use_https, bool use_creds, int conn_wrappers = 0) {
     std::string server_path = absl::Substitute(kServerPath, go_version);
     server_path = px::testing::BazelRunfilePath(server_path).string();
     CHECK(fs::Exists(server_path));
@@ -78,7 +79,8 @@ class GRPCServer {
     const std::string port_flag = "--port=0";
 
     const std::string creds_flag = use_creds ? "--creds=true" : "--creds=false";
-    PX_CHECK_OK(s_.Start({server_path, https_flag, port_flag, creds_flag}));
+    PX_CHECK_OK(s_.Start({server_path, https_flag, port_flag, creds_flag,
+                          absl::StrCat("--conn_wrappers=", conn_wrappers)}));
     LOG(INFO) << "Server PID: " << s_.child_pid();
 
     std::string port_str;
@@ -126,6 +128,8 @@ struct TestParams {
   bool use_compression;
   bool use_https;
   bool use_creds = false;
+  // Servers such as etcd wrap an accepted connection more than once before gRPC gets it.
+  int conn_wrappers = 0;
 };
 
 using TestFixture = testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false>;
@@ -148,7 +152,7 @@ TEST_P(GRPCTraceTest, CaptureRPCTraceRecord) {
   auto params = GetParam();
 
   PX_SET_FOR_SCOPE(FLAGS_socket_tracer_enable_http2_gzip, params.use_compression);
-  server_.LaunchServer(params.go_version, params.use_https, params.use_creds);
+  server_.LaunchServer(params.go_version, params.use_https, params.use_creds, params.conn_wrappers);
 
   // Deploy uprobes on the newly launched server.
   RefreshContext(/* blocking_deploy_uprobes */ true);
@@ -203,7 +207,10 @@ INSTANTIATE_TEST_SUITE_P(SecurityModeTest, GRPCTraceTest,
                              TestParams{"1_23", true, true}, TestParams{"1_23", true, false},
                              TestParams{"1_24", true, true}, TestParams{"1_24", true, false},
                              TestParams{"boringcrypto", true, true},
-                             TestParams{"1_24", true, true, true}));
+                             TestParams{"1_24", true, true, true},
+                             TestParams{"1_24", true, false, false, 2},
+                             TestParams{"1_24", true, false, false, 4},
+                             TestParams{"1_24", true, true, true, 2}));
 
 class GRPCTraceHeaderCapTest : public TestFixture {
  protected:
@@ -229,8 +236,8 @@ TEST_F(GRPCTraceHeaderCapTest, LargeHeaderArrivesInFullAndOversizedTokenHasNoPre
   const std::string kLargeCustomVal(1200, 'v');
   const std::string jwt_payload = absl::StrCat(
       R"({"iss":"https://kubernetes.default.svc","sub":"system:serviceaccount:ns:pod-sa",)",
-      R"("kubernetes.io":{"namespace":"ns","pod":{"name":"pod-1","uid":"uid-1"}},)",
-      R"("pad":")", std::string(550, 'p'), R"("})");
+      R"("kubernetes.io":{"namespace":"ns","pod":{"name":"pod-1","uid":"uid-1"}},)", R"("pad":")",
+      std::string(550, 'p'), R"("})");
   const std::string jwt_sig = absl::WebSafeBase64Escape(std::string(256, 's'));
   const std::string jwt_token =
       absl::StrCat(absl::WebSafeBase64Escape(R"({"alg":"RS256","kid":"k1"})"), ".",
@@ -303,6 +310,51 @@ TEST_F(GRPCTraceHeaderCapTest, LargeHeaderArrivesInFullAndOversizedTokenHasNoPre
   }
   EXPECT_TRUE(saw_large);
   EXPECT_TRUE(saw_oversized);
+}
+
+// The gzip writer hands its output over in small pieces, so gRPC writes many of them per data
+// frame.
+TEST_F(GRPCTraceHeaderCapTest, LargeCompressedResponseArrivesInFull) {
+  PX_SET_FOR_SCOPE(FLAGS_socket_tracer_enable_http2_gzip, true);
+  server_.LaunchServer("1_24", /*use_https=*/false, /*use_creds=*/false);
+  RefreshContext(/* blocking_deploy_uprobes */ true);
+  StartTransferDataThread();
+
+  auto channel = ::grpc::CreateChannel(absl::StrCat("localhost:", server_.port()),
+                                       ::grpc::InsecureChannelCredentials());
+  auto stub = protocols::http2::testing::Greeter::NewStub(channel);
+
+  // Random letters, so the gzipped body does not fit in a few pieces: about 3 KiB of gzip, some
+  // 12 of the pieces that grpc-go writes, well above the old cap of 4 and below what one read of
+  // the perf buffer drops. The capture of a body this size is reliable; a much larger one can lose
+  // a piece under load, and a gzip stream with a gap yields no text at all.
+  std::minstd_rand rng(1);
+  std::string name;
+  for (int i = 0; i < 3000; ++i) {
+    name.push_back('a' + rng() % 26);
+  }
+
+  ::grpc::ClientContext ctx;
+  ctx.set_compression_algorithm(GRPC_COMPRESS_GZIP);
+  protocols::http2::testing::HelloRequest req;
+  req.set_name(name);
+  protocols::http2::testing::HelloReply reply;
+  ASSERT_TRUE(stub->SayHello(&ctx, req, &reply).ok());
+  ASSERT_EQ(reply.message(), absl::StrCat("Hello ", name));
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  StopTransferDataThread();
+
+  std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kHTTPTableNum);
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& rb, tablets);
+  const std::vector<size_t> indices = FindRecordIdxMatchesPID(rb, kHTTPUPIDIdx, server_.pid());
+  ASSERT_EQ(indices.size(), 1U);
+
+  // The table holds the start of a long body only. A gzip stream with a gap yields no text at all.
+  EXPECT_THAT(std::string(rb[kHTTPRespHeadersIdx]->Get<types::StringValue>(indices[0])),
+              HasSubstr(R"("grpc-encoding":"gzip")"));
+  EXPECT_THAT(std::string(rb[kHTTPRespBodyIdx]->Get<types::StringValue>(indices[0])),
+              HasSubstr(absl::StrCat(R"(1: "Hello )", name.substr(0, 32))));
 }
 
 class PyGRPCTraceTest : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {

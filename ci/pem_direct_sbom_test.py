@@ -76,13 +76,14 @@ class PemDirectSbomTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             deps = root / "deps.txt"
+            # cquery puts the configuration behind each label.
             deps.write_text(
                 "\n".join([
-                    "@pem_distroless_base//image:image",
-                    "@rules_java_builtin//:all",
-                    "@px_deps//:org_ow2_asm_asm",
-                    "@px_deps//:v1/https/repo1.maven.org/maven2/org/ow2/asm/asm/9.11.1/asm-9.11.1.jar",
-                    "@bazel_jar_jar//:jar_jar",
+                    "@pem_distroless_base//image:image (9f87702)",
+                    "@rules_java_builtin//:all (9f87702)",
+                    "@px_deps//:org_ow2_asm_asm (9f87702)",
+                    "@px_deps//:v1/https/repo1.maven.org/maven2/org/ow2/asm/asm/9.11.1/asm-9.11.1.jar (null)",
+                    "@bazel_jar_jar//:jar_jar (9f87702)",
                 ]) + "\n",
                 encoding="utf-8",
             )

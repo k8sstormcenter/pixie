@@ -696,6 +696,31 @@ func (v *K8sVizierInfo) GetVizierCRD() (*v1alpha1.Vizier, error) {
 	return nil, errors.New("No vizier CRD found")
 }
 
+func cleanSemVer(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "v")
+	noMeta, _, _ := strings.Cut(trimmed, "+")
+	return noMeta
+}
+
+// IsMonotonicVizierUpgrade reports whether targetVer is a strict forward semver
+// upgrade relative to currentVer. Invalid or dev (<= 0.0.0) target versions are
+// rejected, and an empty currentVer permits initial installation.
+func IsMonotonicVizierUpgrade(currentVer, targetVer string) bool {
+	targetSemVer, err := semver.Parse(cleanSemVer(targetVer))
+	if err != nil || targetSemVer.LE(semver.Version{}) {
+		return false
+	}
+	if strings.TrimSpace(currentVer) == "" {
+		return true
+	}
+	curSemVer, err := semver.Parse(cleanSemVer(currentVer))
+	if err != nil || curSemVer.LE(semver.Version{}) {
+		return false
+	}
+	return targetSemVer.GT(curSemVer)
+}
+
 // UpdateCRDVizierVersion updates the version of the Vizier CRD in the namespace.
 // Returns an error if the CRD was not found, or if an error occurred while
 // updating the CRD. Returns whether or not an update was actually initiated.
@@ -709,6 +734,21 @@ func (v *K8sVizierInfo) UpdateCRDVizierVersion(version string) (bool, error) {
 	}
 
 	if vz.Spec.Version == version {
+		return false, nil
+	}
+
+	if vz.Spec.Version != "" && !IsMonotonicVizierUpgrade(vz.Spec.Version, version) {
+		log.WithFields(log.Fields{
+			"currentSpecVersion": vz.Spec.Version,
+			"targetVersion":      version,
+		}).Info("Ignoring non-monotonic Vizier auto-update request against spec version")
+		return false, nil
+	}
+	if vz.Status.Version != "" && !IsMonotonicVizierUpgrade(vz.Status.Version, version) {
+		log.WithFields(log.Fields{
+			"currentStatusVersion": vz.Status.Version,
+			"targetVersion":        version,
+		}).Info("Ignoring non-monotonic Vizier auto-update request against status version")
 		return false, nil
 	}
 

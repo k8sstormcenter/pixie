@@ -34,7 +34,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
 	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
+	"golang.org/x/net/http2/h2c" //nolint:staticcheck
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 
@@ -107,7 +107,7 @@ func (s *PLServer) serveHTTP2() {
 	serverAddr := fmt.Sprintf(":%d", viper.GetInt("http2_port"))
 	s.httpServer = &http.Server{
 		Addr:           serverAddr,
-		Handler:        h2c.NewHandler(s.httpHandler, &http2.Server{}),
+		Handler:        h2c.NewHandler(s.httpHandler, &http2.Server{}), //nolint:staticcheck
 		TLSConfig:      tlsConfig,
 		ReadTimeout:    1800 * time.Second,
 		WriteTimeout:   1800 * time.Second,

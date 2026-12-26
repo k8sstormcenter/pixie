@@ -74,7 +74,10 @@ go_library(
 
 pl_go_test(
     name = "bridge_test",
-    srcs = ["server_test.go"],
+    srcs = [
+        "server_test.go",
+        "vzinfo_test.go",
+    ],
     deps = [
         ":bridge",
         "//src/api/proto/vizierpb:vizier_pl_go_proto",

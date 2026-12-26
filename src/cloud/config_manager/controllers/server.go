@@ -20,6 +20,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -128,7 +129,72 @@ const (
 	// sure that the table store size is about 60% of the total requested memory.
 	defaultUncappedTableStoreSizeMB = 1228
 	tableStoreSizePEMFlag           = "PL_TABLE_STORE_DATA_LIMIT_MB"
+	// CompanionWorkloadsYAMLKey is the reserved key in NameToYamlContent carrying optional
+	// companion workload image metadata as a canonical JSON array.
+	CompanionWorkloadsYAMLKey = "__companion_workloads.json"
 )
+
+// CompanionWorkloadSpec describes a companion workload image managed alongside Vizier.
+type CompanionWorkloadSpec struct {
+	Namespace  string `json:"namespace,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	Name       string `json:"name"`
+	Container  string `json:"container,omitempty"`
+	Image      string `json:"image"`
+	PullSecret string `json:"pullSecret,omitempty"`
+}
+
+// ResolveCompanionWorkloadsJSON parses rawJSON as either a JSON array of CompanionWorkloadSpec
+// or a map keyed by Vizier version (falling back to "*" or "default"), filters out incomplete
+// entries, and returns a canonical JSON array string (or "" if none apply).
+func ResolveCompanionWorkloadsJSON(rawJSON, vizierVersion string) (string, error) {
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" {
+		return "", nil
+	}
+
+	var candidates []CompanionWorkloadSpec
+	switch trimmed[0] {
+	case '[':
+		if err := json.Unmarshal([]byte(trimmed), &candidates); err != nil {
+			return "", fmt.Errorf("invalid companion workloads JSON array: %w", err)
+		}
+	case '{':
+		var byVersion map[string][]CompanionWorkloadSpec
+		if err := json.Unmarshal([]byte(trimmed), &byVersion); err != nil {
+			return "", fmt.Errorf("invalid companion workloads JSON object: %w", err)
+		}
+		trimmedVer := strings.TrimPrefix(strings.TrimSpace(vizierVersion), "v")
+		keys := []string{strings.TrimSpace(vizierVersion), trimmedVer, "*", "default"}
+		for _, k := range keys {
+			if k == "" {
+				continue
+			}
+			if list, ok := byVersion[k]; ok {
+				candidates = list
+				break
+			}
+		}
+	default:
+		return "", fmt.Errorf("invalid companion workloads JSON: expected array or object")
+	}
+
+	valid := make([]CompanionWorkloadSpec, 0, len(candidates))
+	for _, c := range candidates {
+		if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Image) == "" {
+			continue
+		}
+		valid = append(valid, c)
+	}
+	if len(valid) == 0 {
+		return "", nil
+	}
+	encoded, err := json.Marshal(valid)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal companion workloads JSON: %w", err)
+	}
+	return string(encoded), nil
+}
 
 // AddDefaultTableStoreSize computes and (if not already provided) adds the PEM flag for table store size.
 func AddDefaultTableStoreSize(pemMemoryRequest string, customPEMFlags map[string]string) {
@@ -283,6 +349,12 @@ func (s *Server) GetConfigForVizier(ctx context.Context,
 	yamlMap := make(map[string]string)
 	for _, y := range vzYamls {
 		yamlMap[y.Name] = y.YAML
+	}
+
+	if encoded, err := ResolveCompanionWorkloadsJSON(viper.GetString("companion_workloads_json"), in.VzSpec.Version); err != nil {
+		log.WithError(err).Warn("Ignoring invalid companion_workloads_json configuration")
+	} else if encoded != "" {
+		yamlMap[CompanionWorkloadsYAMLKey] = encoded
 	}
 
 	return &cpb.ConfigForVizierResponse{

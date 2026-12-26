@@ -23,9 +23,15 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	log "github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"px.dev/pixie/src/carnot/planner/distributedpb"
 	pixie "px.dev/pixie/src/operator/apis/px.dev/v1alpha1"
@@ -39,7 +45,16 @@ const (
 	defaultK8sBoundSASubjects = ""
 )
 
+var p2AuthFailuresTotal *prometheus.CounterVec
+
 func init() {
+	p2AuthFailuresTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "vizier_p2_auth_failures_total",
+			Help: "Total number of P2 auth verification failures grouped by reason.",
+		},
+		[]string{"reason"},
+	)
 	pflag.String("data_access", "Full", "The data access level for queries. Options are 'Full' or 'Restricted' or 'PIIRestricted")
 	pflag.Bool("p2_scrub_force_on", false, "Force P2 PII scrubbing on for all queries regardless of user role or org toggle.")
 	pflag.String("p2_scrubber_url", "", "Optional cluster-internal HTTP endpoint for extended P2 payload scrubbing; falls back to built-in P2 redaction when unset.")
@@ -108,22 +123,75 @@ func allowedTracepointMutationSubjects() []string {
 	return append(base, p2AllowedK8sSubjects()...)
 }
 
+var (
+	cachedP2GuardMu  sync.Mutex
+	cachedP2GuardKey string
+	cachedP2Guard    *p2filter.Guard
+)
+
+func configuredP2GuardConfig() (p2filter.Config, string) {
+	signingKey := viper.GetString("jwt_signing_key")
+	forceScrub := viper.GetBool("p2_scrub_force_on")
+	scrubberURL := viper.GetString("p2_scrubber_url")
+	scrubberCAFile := viper.GetString("p2_scrubber_ca_file")
+	scrubberTLSSkipVerify := viper.GetBool("p2_scrubber_tls_skip_verify")
+	allowedServices := p2AllowedServices()
+	callerTokenFile := p2CallerTokenFile()
+	cloudPubKey := viper.GetString("p2_cloud_capability_pubkey")
+	cloudPubKeyFile := viper.GetString("p2_cloud_capability_pubkey_file")
+	clusterID := viper.GetString("vizier_id")
+	k8sAllowedSubjects := p2AllowedK8sSubjects()
+	k8sAudience := os.Getenv("PL_K8S_BOUND_SA_AUDIENCE")
+	k8sJWKSFile := os.Getenv("PL_K8S_JWKS_FILE")
+
+	cfg := p2filter.Config{
+		SigningKey:                []byte(signingKey),
+		ForceScrub:                forceScrub,
+		ScrubberURL:               scrubberURL,
+		ScrubberCAFile:            scrubberCAFile,
+		ScrubberTLSSkipVerify:     scrubberTLSSkipVerify,
+		AllowedServices:           allowedServices,
+		CallerTokenFile:           callerTokenFile,
+		CloudCapabilityPubKey:     cloudPubKey,
+		CloudCapabilityPubKeyFile: cloudPubKeyFile,
+		ClusterID:                 clusterID,
+		K8sAllowedSubjects:        k8sAllowedSubjects,
+		K8sAudience:               k8sAudience,
+		K8sJWKSFile:               k8sJWKSFile,
+	}
+	key := fmt.Sprintf(
+		"%s\x00%t\x00%s\x00%s\x00%t\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
+		signingKey,
+		forceScrub,
+		scrubberURL,
+		scrubberCAFile,
+		scrubberTLSSkipVerify,
+		strings.Join(allowedServices, ","),
+		callerTokenFile,
+		cloudPubKey,
+		cloudPubKeyFile,
+		clusterID,
+		strings.Join(k8sAllowedSubjects, ","),
+		k8sAudience,
+		k8sJWKSFile,
+	)
+	return cfg, key
+}
+
+func sharedConfiguredP2Guard() *p2filter.Guard {
+	cfg, key := configuredP2GuardConfig()
+	cachedP2GuardMu.Lock()
+	defer cachedP2GuardMu.Unlock()
+	if cachedP2Guard == nil || cachedP2GuardKey != key {
+		cachedP2Guard = p2filter.NewGuardFromConfig(cfg)
+		cachedP2GuardKey = key
+	}
+	return cachedP2Guard
+}
+
 func newConfiguredP2Guard() *p2filter.Guard {
-	return p2filter.NewGuardFromConfig(p2filter.Config{
-		SigningKey:                []byte(viper.GetString("jwt_signing_key")),
-		ForceScrub:                viper.GetBool("p2_scrub_force_on"),
-		ScrubberURL:               viper.GetString("p2_scrubber_url"),
-		ScrubberCAFile:            viper.GetString("p2_scrubber_ca_file"),
-		ScrubberTLSSkipVerify:     viper.GetBool("p2_scrubber_tls_skip_verify"),
-		AllowedServices:           p2AllowedServices(),
-		CallerTokenFile:           p2CallerTokenFile(),
-		CloudCapabilityPubKey:     viper.GetString("p2_cloud_capability_pubkey"),
-		CloudCapabilityPubKeyFile: viper.GetString("p2_cloud_capability_pubkey_file"),
-		ClusterID:                 viper.GetString("vizier_id"),
-		K8sAllowedSubjects:        p2AllowedK8sSubjects(),
-		K8sAudience:               os.Getenv("PL_K8S_BOUND_SA_AUDIENCE"),
-		K8sJWKSFile:               os.Getenv("PL_K8S_JWKS_FILE"),
-	})
+	cfg, _ := configuredP2GuardConfig()
+	return p2filter.NewGuardFromConfig(cfg)
 }
 
 type vizierCachedDataPrivacy struct {
@@ -157,9 +225,18 @@ func (dp *vizierCachedDataPrivacy) RedactionOptions(ctx context.Context) (*distr
 			rawJWT = aCtx.AuthToken
 		}
 	}
-	guard := newConfiguredP2Guard()
-	if !guard.Evaluate(rawJWT).Scrubbed {
+	guard := sharedConfiguredP2Guard()
+	decision := guard.Evaluate(rawJWT)
+	if !decision.Scrubbed {
 		return dp.clusterFloorRedactionOptions(), nil
+	}
+	switch decision.Reason {
+	case "jwks_unavailable":
+		p2AuthFailuresTotal.WithLabelValues("jwks_unavailable").Inc()
+		log.WithField("reason", decision.Reason).Warn("Kubernetes JWKS unavailable during P2 auth check; failing closed with Unavailable")
+		return nil, status.Errorf(codes.Unavailable, "p2filter: unable to verify service token: %s", decision.Reason)
+	case "invalid_token":
+		p2AuthFailuresTotal.WithLabelValues("invalid_token").Inc()
 	}
 	return &distributedpb.RedactionOptions{
 		UseFullRedaction:         dp.dataAccess == pixie.DataAccessRestricted,

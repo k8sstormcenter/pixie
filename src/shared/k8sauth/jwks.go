@@ -88,12 +88,12 @@ type Verifier struct {
 	httpClient  *http.Client
 }
 
-func normalizeConfig(cfg Config) (jwksFile, jwksURL, caFile, tokFile, aud string, allowed map[string]struct{}, cacheKey string) {
-	aud = strings.TrimSpace(cfg.Audience)
+func normalizeConfig(cfg Config) (string, string, string, string, string, map[string]struct{}, string) {
+	aud := strings.TrimSpace(cfg.Audience)
 	if aud == "" {
 		aud = DefaultAudience
 	}
-	allowed = make(map[string]struct{}, len(cfg.AllowedSubjects))
+	allowed := make(map[string]struct{}, len(cfg.AllowedSubjects))
 	for _, s := range cfg.AllowedSubjects {
 		for _, item := range strings.Split(s, ",") {
 			if trimmed := strings.TrimSpace(item); trimmed != "" {
@@ -107,17 +107,17 @@ func normalizeConfig(cfg Config) (jwksFile, jwksURL, caFile, tokFile, aud string
 	}
 	sort.Strings(sortedSubjects)
 
-	jwksFile = strings.TrimSpace(cfg.JWKSFile)
-	jwksURL = strings.TrimSpace(cfg.JWKSURL)
-	caFile = strings.TrimSpace(cfg.CACertFile)
+	jwksFile := strings.TrimSpace(cfg.JWKSFile)
+	jwksURL := strings.TrimSpace(cfg.JWKSURL)
+	caFile := strings.TrimSpace(cfg.CACertFile)
 	if caFile == "" {
 		caFile = inClusterCACertPath
 	}
-	tokFile = strings.TrimSpace(cfg.SATokenFile)
+	tokFile := strings.TrimSpace(cfg.SATokenFile)
 	if tokFile == "" {
 		tokFile = inClusterSATokenPath
 	}
-	cacheKey = strings.Join([]string{
+	cacheKey := strings.Join([]string{
 		jwksFile,
 		jwksURL,
 		caFile,

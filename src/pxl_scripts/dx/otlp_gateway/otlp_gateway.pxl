@@ -148,6 +148,8 @@ def _routes(start_time: str, namespace: str, gateway: str, backend: str, backend
         open_lo=('conn_open', px.min),
         tls=('ssl', px.any),
     )
+    # A connection that never carried a byte is an attempt that was blocked. Nothing went out on it.
+    df = df[df.sent_hi > 0]
     df.bytes_sent = df.sent_hi - df.sent_lo
     df.bytes_recv = df.recv_hi - df.recv_lo
     df.conns = df.open_hi - df.open_lo

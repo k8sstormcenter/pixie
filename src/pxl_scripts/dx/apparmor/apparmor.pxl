@@ -1,0 +1,71 @@
+# Copyright 2018- The Pixie Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+import px
+
+
+def profiles(start_time: str, clickhouse_dsn: str, namespace: str, workload: str):
+    df = px.DataFrame(
+        'dx_apparmor_profiles',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=[
+            'event_time', 'namespace', 'workload_kind', 'workload_name', 'container',
+            'workload_strategy', 'replicas', 'source_profile', 'managed_by',
+            'complain_profile', 'enforce_profile', 'attached_profile', 'attached_mode',
+            'attached_spec_checksum', 'latest_spec_checksum', 'spo_version', 'spo_status',
+            'complain_installed_nodes', 'enforce_installed_nodes', 'nodes_total',
+            'pods_attached', 'pods_total', 'node_error_message', 'observation_seconds',
+            'starts_under_profile', 'restarts_under_profile', 'allowed_events',
+            'audit_events', 'denied_events', 'nodes_log_reporting', 'ratelimit_suppressed',
+            'not_expressed_count', 'allowed_beyond_count', 'enforce_differences_count',
+        ],
+    )
+    df = df[(namespace == '') or px.contains(df.namespace, namespace)]
+    df = df[(workload == '') or px.contains(df.workload_name, workload)]
+    return df.head(2000)
+
+
+def notes(start_time: str, clickhouse_dsn: str, namespace: str, workload: str):
+    df = px.DataFrame(
+        'dx_apparmor_notes',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=[
+            'event_time', 'namespace', 'workload_kind', 'workload_name', 'container',
+            'spec_checksum', 'category', 'note_text',
+        ],
+    )
+    df = df[(namespace == '') or px.contains(df.namespace, namespace)]
+    df = df[(workload == '') or px.contains(df.workload_name, workload)]
+    return df.head(2000)
+
+
+def events(start_time: str, clickhouse_dsn: str, namespace: str, workload: str):
+    df = px.DataFrame(
+        'dx_apparmor_events',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=[
+            'event_time', 'namespace', 'workload_name', 'container', 'node',
+            'profile', 'status', 'mode_at_observation', 'operation', 'class',
+            'comm', 'target', 'requested_mask', 'denied_mask', 'count',
+            'first_seen', 'last_seen', 'ratelimit_suppressed',
+        ],
+    )
+    df = df[(namespace == '') or px.contains(df.namespace, namespace)]
+    df = df[(workload == '') or px.contains(df.workload_name, workload)]
+    return df.head(2000)

@@ -15,7 +15,7 @@
     {
       "name": "kind_filter",
       "type": "PX_STRING",
-      "description": "The partial string to match the 'kind' column (frame, exec, exit, ...).",
+      "description": "The partial string to match the 'kind' column (exec, input, exit, call, stream, data, frame).",
       "defaultValue": ""
     },
     {
@@ -42,6 +42,30 @@
           {
             "name": "kind_filter",
             "variable": "kind_filter"
+          }
+        ]
+      }
+    },
+    {
+      "outputName": "sessions",
+      "func": {
+        "name": "websocket_sessions",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "endpoint_filter",
+            "variable": "endpoint_filter"
+          },
+          {
+            "name": "kind_filter",
+            "variable": "kind_filter"
+          },
+          {
+            "name": "num_head",
+            "variable": "max_num_records"
           }
         ]
       }
@@ -86,12 +110,25 @@
       }
     },
     {
-      "name": "Frames",
+      "name": "Reconstructed sessions & calls",
       "position": {
         "x": 0,
         "y": 2,
         "w": 12,
-        "h": 5
+        "h": 4
+      },
+      "globalFuncOutputName": "sessions",
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      }
+    },
+    {
+      "name": "Raw frames",
+      "position": {
+        "x": 0,
+        "y": 6,
+        "w": 12,
+        "h": 4
       },
       "globalFuncOutputName": "frames",
       "displaySpec": {

@@ -402,8 +402,7 @@ def _trace_pod(start_time: str, clickhouse_dsn: str, shadow_id: str, container: 
     t = t[px.contains(t.container, container)]
     t = t.groupby(['pod']).agg(n=('pod', px.count))
     t.pod_name = px.pluck_array(px.split(t.pod, '/'), 1)
-    t.one = 1
-    return t[['pod', 'pod_name', 'one']]
+    return t[['pod', 'pod_name']]
 
 
 def api_on_pod(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str,
@@ -413,12 +412,40 @@ def api_on_pod(start_time: str, clickhouse_dsn: str, shadow_id: str, container: 
     t = _trace_pod(start_time, clickhouse_dsn, shadow_id, container)
     df = px.DataFrame(table='http_events', start_time=live_window)
     df = df[df.trace_role == 2 and (df.local_port == 6443 or df.local_port == 10250)]
-    df.served_by = px._exec_hostname()
-    df.one = 1
-    df = df.merge(t, how='inner', left_on=['one'], right_on=['one'], suffixes=['', '_t'])
-    df = df[px.contains(df.req_path, df.pod_name)]
+    df = df[
+        (df.local_port == 6443 and px.contains(df.req_path, '/pods/'))
+        or (
+            (df.local_port == 10250 and px.contains(df.req_path, '/'))
+            and not (
+                (((df.req_path == '/healthz') or (df.req_path == '/livez'))
+                 or (df.req_path == '/readyz'))
+                or (px.contains(df.req_path, '/metrics')
+                    or px.contains(df.req_path, '/stats/'))
+            )
+        )
+    ]
     df.ua_h1 = px.pluck(df.req_headers, 'User-Agent')
     df.user_agent = px.select(df.ua_h1 != '', df.ua_h1, px.pluck(df.req_headers, 'user-agent'))
+    df.served_by = px._exec_hostname()
+    df = df[['time_', 'local_port', 'served_by', 'remote_addr', 'user_agent', 'req_method',
+             'req_path', 'resp_status', 'latency']]
+    # Extract candidate pod_name from the URL path so the join is an O(N + M) hash equijoin
+    # instead of a Cartesian cross-join over full http_events rows.
+    after_pods = px.pluck_array(px.split(df.req_path, '/pods/'), 1)
+    p6443 = px.pluck_array(px.split(px.pluck_array(px.split(after_pods, '/'), 0), '?'), 0)
+    seg3 = px.pluck_array(px.split(px.pluck_array(px.split(df.req_path, '/'), 3), '?'), 0)
+    df.pod_name = px.select(df.local_port == 6443, p6443, seg3)
+    df = df[df.pod_name != '']
+    df.req_ns = px.pluck_array(
+        px.split(px.pluck_array(px.split(df.req_path, '/namespaces/'), 1), '/'), 0)
+    df.seg2 = px.pluck_array(px.split(df.req_path, '/'), 2)
+    df = df.merge(t, how='inner', left_on=['pod_name'], right_on=['pod_name'], suffixes=['', '_t'])
+    df = df[((df.local_port != 6443) or (df.req_ns == ''))
+            or (df.pod == df.req_ns + '/' + df.pod_name)]
+    df = df[((df.local_port != 10250) or (df.seg2 == ''))
+            or (df.pod == df.seg2 + '/' + df.pod_name)]
+    df = df[px.contains(df.req_path, df.pod_name)]
+    df = df.head(2000)
     df.component = px.select(df.local_port == 6443, 'apiserver', 'kubelet')
     return df[['time_', 'pod', 'component', 'served_by', 'remote_addr', 'user_agent', 'req_method',
                'req_path', 'resp_status', 'latency']]

@@ -4,9 +4,11 @@ on:
   push:
     branches:
     - main
+    - channel/beta
   pull_request:
     branches:
     - main
+    - channel/beta
   workflow_dispatch:
   schedule:
   - cron: "50 22 * * *"
@@ -42,3 +44,61 @@ jobs:
       with:
         sarif_file: 'trivy-results.sarif'
         category: trivy-fs
+    - name: Emit empty SARIFs for retired Scorecard and CodeQL categories
+      if: github.ref == 'refs/heads/main'
+      run: |
+        set -euo pipefail
+        mkdir -p sarif-retired
+        emit_empty() {
+          local tool="$1"
+          local uri="$2"
+          local out="$3"
+          jq -n --arg tool "${tool}" --arg uri "${uri}" '{
+            version: "2.1.0",
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            runs: [
+              {
+                tool: {
+                  driver: {
+                    name: $tool,
+                    informationUri: $uri,
+                    rules: []
+                  }
+                },
+                results: []
+              }
+            ]
+          }' > "${out}"
+        }
+        emit_empty "Scorecard" "https://github.com/ossf/scorecard" "sarif-retired/scorecard.sarif"
+        emit_empty "CodeQL" "https://github.com/github/codeql" "sarif-retired/codeql.sarif"
+    - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+      if: github.ref == 'refs/heads/main'
+      with:
+        sarif_file: 'sarif-retired/scorecard.sarif'
+        category: supply-chain/online-scm
+    - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+      if: github.ref == 'refs/heads/main'
+      with:
+        sarif_file: 'sarif-retired/scorecard.sarif'
+        category: supply-chain/local
+    - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+      if: github.ref == 'refs/heads/main'
+      with:
+        sarif_file: 'sarif-retired/scorecard.sarif'
+        category: supply-chain/branch-protection
+    - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+      if: github.ref == 'refs/heads/main'
+      with:
+        sarif_file: 'sarif-retired/codeql.sarif'
+        category: /language:go
+    - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+      if: github.ref == 'refs/heads/main'
+      with:
+        sarif_file: 'sarif-retired/codeql.sarif'
+        category: /language:javascript
+    - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+      if: github.ref == 'refs/heads/main'
+      with:
+        sarif_file: 'sarif-retired/codeql.sarif'
+        category: /language:python

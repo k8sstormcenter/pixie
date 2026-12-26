@@ -36,7 +36,7 @@ go_library(
         "//src/shared/services/sentryhook",
         "@com_github_getsentry_sentry_go//:sentry-go",
         "@com_github_gorilla_handlers//:handlers",
-        "@com_github_sercand_kuberesolver_v3//:kuberesolver",
+        "@com_github_sercand_kuberesolver_v6//:kuberesolver",
         "@com_github_sirupsen_logrus//:logrus",
         "@com_github_spf13_pflag//:pflag",
         "@com_github_spf13_viper//:viper",

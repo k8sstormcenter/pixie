@@ -127,18 +127,50 @@ def _reach(routes):
     return df.drop(['key', 'fwd'])
 
 
+def _resolve_sender_pods(df, start_time: str):
+    ps = px.DataFrame(table='process_stats', start_time=start_time)
+    ps.ps_pod = ps.ctx['pod']
+    ps.ps_svc = ps.ctx['service']
+    ps.pid = px.upid_to_pid(ps.upid)
+    ps.start_ts = px.upid_to_start_ts(ps.upid)
+    ps = ps[ps.ps_pod != '']
+
+    by_upid = ps.groupby('upid').agg(
+        up_pod=('ps_pod', px.any),
+        up_svc=('ps_svc', px.any),
+    )
+    df = df.merge(by_upid, how='left', left_on='upid', right_on='upid', suffixes=['', '_u'])
+
+    by_pid_ts = ps.groupby(['pid', 'start_ts']).agg(
+        pid_pod=('ps_pod', px.any),
+        pid_svc=('ps_svc', px.any),
+    )
+    df = df.merge(by_pid_ts, how='left', left_on=['pid', 'start_ts'],
+                  right_on=['pid', 'start_ts'], suffixes=['', '_p'])
+
+    df.pod = px.select(
+        df.c_pod != '', df.c_pod,
+        px.select(df.up_pod != '', df.up_pod, df.pid_pod)
+    )
+    df.svc = px.select(
+        df.c_svc != '', df.c_svc,
+        px.select(df.up_svc != '', df.up_svc, df.pid_svc)
+    )
+    return df[df.pod != '']
+
+
 def _routes(start_time: str, namespace: str, gateway: str, backend: str, backend_port: int):
     df = px.DataFrame(table='conn_stats', start_time=start_time)
     df = df[df.trace_role == 1]
-    df.pod = df.ctx['pod']
-    df = df[df.pod != '']
     df = df[df.remote_addr != '127.0.0.1']
     df = df[df.remote_addr != '::1']
-    df.svc = df.ctx['service']
-    df.is_gateway = _is(_workload(df.pod), gateway)
     df.otlp_port = (df.remote_port == _GRPC_PORT) or (df.remote_port == _HTTP_PORT)
     df = df[df.otlp_port or (df.remote_port == backend_port)]
-    df = df.groupby(['pod', 'svc', 'upid', 'remote_addr', 'remote_port', 'is_gateway',
+    df.c_pod = px.select(df.ctx['pod'] != '', df.ctx['pod'], px.upid_to_pod_name(df.upid))
+    df.c_svc = df.ctx['service']
+    df.pid = px.upid_to_pid(df.upid)
+    df.start_ts = px.upid_to_start_ts(df.upid)
+    df = df.groupby(['c_pod', 'c_svc', 'upid', 'pid', 'start_ts', 'remote_addr', 'remote_port',
                      'otlp_port']).agg(
         sent_hi=('bytes_sent', px.max),
         sent_lo=('bytes_sent', px.min),
@@ -163,6 +195,15 @@ def _routes(start_time: str, namespace: str, gateway: str, backend: str, backend
         px.select((df.wire_tls > 0) and (df.wire_plain == 0), 1, 0),
         px.select(df.ssl, 1, 0)
     )
+    df = _resolve_sender_pods(df, start_time)
+    df = df.groupby(['pod', 'svc', 'pid', 'start_ts', 'remote_addr', 'remote_port',
+                     'otlp_port']).agg(
+        bytes_sent=('bytes_sent', px.max),
+        bytes_recv=('bytes_recv', px.max),
+        conns=('conns', px.max),
+        tls_all=('tls_all', px.min),
+    )
+    df.is_gateway = _is(_workload(df.pod), gateway)
     df.r_pod = px.pod_id_to_pod_name(px.ip_to_pod_id(df.remote_addr))
     df.r_svc = px.service_id_to_service_name(px.ip_to_service_id(df.remote_addr))
     df.in_cluster = (df.r_pod != '') or (df.r_svc != '')
@@ -321,7 +362,7 @@ def _answers(start_time: str, gateway: str):
     df = df[df.trace_role == 2]
     df = df[df.req_path == '/readyz']
     df = df[df.resp_status == 200]
-    df.pod = df.ctx['pod']
+    df.pod = px.select(df.ctx['pod'] != '', df.ctx['pod'], px.upid_to_pod_name(df.upid))
     df = df[_is(_workload(df.pod), gateway)]
     df.p2 = px.pluck_int64(df.resp_body, 'p2')
     df = df[df.p2 == 1]

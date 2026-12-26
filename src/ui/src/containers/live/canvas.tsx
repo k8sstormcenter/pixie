@@ -84,6 +84,8 @@ const useStyles = makeStyles((theme: Theme) => createStyles({
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'stretch',
+    minWidth: 0,
+    overflow: 'hidden',
   },
   editable: {
     border: theme.palette.border.unFocused,
@@ -151,6 +153,8 @@ const useStyles = makeStyles((theme: Theme) => createStyles({
     display: 'flex',
     flexDirection: 'column',
     height: '100%',
+    minWidth: 0,
+    overflow: 'hidden',
   },
   vegaWidget: {
     // Bust out of the extra padding from the <Paper/> container

@@ -23,7 +23,7 @@ import {
   Signal,
   SignalRef,
   Spec as VgSpec,
-} from 'vega';
+} from 'vega-typings';
 
 import { FormatFnMetadata } from 'app/containers/format-data/format-data';
 import { WidgetDisplay } from 'app/containers/live/vis';
@@ -255,7 +255,10 @@ export function barChartInternal(chart: BarChartProps, spec: VgSpec): VegaSpecWi
   const semanticFields: Record<string, string[]> = {
     bucket: ['bound', 'residual'],
     surface: ['execs', 'opens', 'egress', 'ingress', 'syscalls', 'capabilities'],
-    RuleID: ['R0001', 'R0002', 'R0004', 'R0005', 'R0006', 'R0007', 'R0011', 'R0012', 'R0040', 'R1017', 'R1018', 'R1019', 'R1032'],
+    RuleID: [
+      'R0001', 'R0002', 'R0004', 'R0005', 'R0006', 'R0007',
+      'R0011', 'R0012', 'R0040', 'R1017', 'R1018', 'R1019', 'R1032',
+    ],
   };
   const mappedDomain = chart.stackBy ? semanticFields[chart.stackBy] : undefined;
   const colorScale = addScale(spec, mappedDomain ? {
@@ -512,6 +515,7 @@ export function convertToBarChart(display: BarDisplay, source: string, relation?
   });
   // Horizontal should be default.
   const horizontalBars = (display.bar.horizontal === undefined) ? true : display.bar.horizontal;
+  const sortField = display.bar.stackBy ? `sum_${display.bar.value}` : display.bar.value;
 
   const formatFuncMD = getVegaFormatFunc(relation, display.bar.value);
   return barChartInternal({
@@ -526,7 +530,11 @@ export function convertToBarChart(display: BarDisplay, source: string, relation?
       domain: {
         data: transformedDataSrc.name,
         field: display.bar.label,
-        sort: true,
+        sort: {
+          op: 'sum',
+          field: sortField,
+          order: horizontalBars ? 'ascending' : 'descending',
+        },
       },
       paddingInner: BAR_PADDING,
       type: 'band',

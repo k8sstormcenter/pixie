@@ -247,12 +247,12 @@ func WithAllowedServices(serviceIDs ...string) Option {
 // allowlisted tracepoint paths. Service tokens are never accepted by AuthorizeSensitiveMutation.
 func WithK8sBoundServiceAuth(jwksFile, audience string, allowedSubjects ...string) Option {
 	return func(g *Guard) {
-		v := k8sauth.NewVerifier(k8sauth.Config{
+		v, err := k8sauth.SharedVerifier(k8sauth.Config{
 			JWKSFile:        jwksFile,
 			Audience:        audience,
 			AllowedSubjects: allowedSubjects,
 		})
-		if v.Enabled() {
+		if err == nil && v.Enabled() {
 			g.k8sVerifier = v
 		}
 	}
@@ -628,10 +628,8 @@ type Guard struct {
 // NewGuard constructs a Guard using the given HS256 signing key. If signingKey
 // is empty, the Guard still operates and always requires scrubbing (fail-closed).
 func NewGuard(signingKey []byte, opts ...Option) *Guard {
-	hc, _ := NewHTTPClient("", false)
 	g := &Guard{
-		httpClient: hc,
-		now:        time.Now,
+		now: time.Now,
 	}
 	if len(signingKey) > 0 {
 		g.signingKey = make([]byte, len(signingKey))
@@ -644,6 +642,10 @@ func NewGuard(signingKey []byte, opts ...Option) *Guard {
 		if opt != nil {
 			opt(g)
 		}
+	}
+	if g.httpClient == nil && g.tlsConfigErr == nil {
+		hc, _ := NewHTTPClient("", false)
+		g.httpClient = hc
 	}
 	return g
 }
@@ -1079,13 +1081,17 @@ func (g *Guard) evaluate(rawJWT string, allowService bool) Decision {
 	tok, now, err := g.parseVerifiedToken(rawJWT)
 	if err != nil {
 		if allowService && g.k8sVerifier != nil {
-			if sub, _, k8sErr := g.k8sVerifier.Verify(rawJWT); k8sErr == nil {
+			sub, _, k8sErr := g.k8sVerifier.Verify(rawJWT)
+			if k8sErr == nil {
 				return Decision{
 					Scrubbed:               false,
 					AuditedSensitiveAccess: true,
 					ServiceID:              sub,
 					Reason:                 "authorized_k8s_service",
 				}
+			}
+			if errors.Is(k8sErr, k8sauth.ErrJWKSUnavailable) {
+				return Decision{Scrubbed: true, Reason: "jwks_unavailable"}
 			}
 		}
 		return Decision{Scrubbed: true, Reason: err.Error()}

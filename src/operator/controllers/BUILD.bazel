@@ -20,6 +20,7 @@ load("//bazel:pl_build_system.bzl", "pl_go_test")
 go_library(
     name = "controllers",
     srcs = [
+        "companion_workloads.go",
         "monitor.go",
         "node_watcher.go",
         "pvc_watcher.go",
@@ -70,6 +71,7 @@ go_library(
 pl_go_test(
     name = "controllers_test",
     srcs = [
+        "companion_workloads_test.go",
         "monitor_test.go",
         "node_watcher_test.go",
         "pvc_watcher_test.go",

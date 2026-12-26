@@ -65,7 +65,7 @@
   ],
   "widgets": [
     {
-      "name": "AppArmor Profiles (Security Profiles Operator)",
+      "name": "AppArmor",
       "position": {
         "x": 0,
         "y": 0,

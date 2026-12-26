@@ -29,6 +29,10 @@ public class SslTransformer implements ClassFileTransformer {
             "(Ljava/lang/Object;Ljavax/net/ssl/SSLEngineResult;[Ljava/nio/ByteBuffer;JJ)V";
     private static final String HOOKS = "io/coroot/agent/EngineHooks";
 
+    private static final String SOCKET_DESC = "Lsun/security/ssl/SSLSocketImpl;";
+    private static final String SOCKET_HOOK_DESC = "(Ljava/lang/Object;[BII)V";
+    private static final String WRITE_DESC = "([BII)V";
+
     public static boolean isTargetClass(String name) {
         String n = name.replace('.', '/');
         if (n.equals(ENGINE_CLASS)) return true;
@@ -56,12 +60,13 @@ public class SslTransformer implements ClassFileTransformer {
             ClassReader cr = new ClassReader(bytecode);
             ClassWriter cw = new ClassWriter(cr, ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
             ClassVisitor cv;
+            ClassInfo info = new ClassInfo();
+            cr.accept(info, 0);
             if (engine) {
-                Map<String, Integer> maxLocals = new HashMap<>();
-                cr.accept(new MaxLocalsCollector(maxLocals), 0);
-                cv = new EngineVisitor(cw, maxLocals);
+                cv = new EngineVisitor(cw, info.maxLocals);
             } else {
-                cv = out ? new WriteVisitor(cw) : new ReadVisitor(cw);
+                if (info.socketField == null) return null;
+                cv = out ? new WriteVisitor(cw, className, info) : new ReadVisitor(cw, className, info);
             }
             cr.accept(cv, ClassReader.EXPAND_FRAMES);
             return cw.toByteArray();
@@ -70,63 +75,97 @@ public class SslTransformer implements ClassFileTransformer {
         }
     }
 
+    // Calls NativeBridge.<hook>(this.<socketField>, <the array in local 1>, <offset>, <length>).
+    private static void callSocketHook(MethodVisitor mv, String hook, String className, String socketField,
+                                       int offsetVar, int lengthVar) {
+        Label tryStart = new Label(), tryEnd = new Label(), handler = new Label(), done = new Label();
+        mv.visitTryCatchBlock(tryStart, tryEnd, handler, "java/lang/Throwable");
+        mv.visitLabel(tryStart);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitFieldInsn(Opcodes.GETFIELD, className, socketField, SOCKET_DESC);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitVarInsn(Opcodes.ILOAD, offsetVar);
+        mv.visitVarInsn(Opcodes.ILOAD, lengthVar);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "io/coroot/agent/NativeBridge", hook, SOCKET_HOOK_DESC, false);
+        mv.visitLabel(tryEnd);
+        mv.visitJumpInsn(Opcodes.GOTO, done);
+        mv.visitLabel(handler);
+        mv.visitInsn(Opcodes.POP);
+        mv.visitLabel(done);
+    }
+
     private static class WriteVisitor extends ClassVisitor {
-        WriteVisitor(ClassWriter cw) { super(Opcodes.ASM9, cw); }
+        private final String className;
+        private final ClassInfo info;
+
+        WriteVisitor(ClassWriter cw, String className, ClassInfo info) {
+            super(Opcodes.ASM9, cw);
+            this.className = className;
+            this.info = info;
+        }
 
         @Override
         public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] exc) {
             MethodVisitor mv = super.visitMethod(access, name, desc, sig, exc);
-            if (!"write".equals(name) || !"([BII)V".equals(desc)) return mv;
+            Integer locals = info.maxLocals.get(name + desc);
+            if (!"write".equals(name) || !WRITE_DESC.equals(desc) || locals == null) return mv;
+            final int offsetVar = locals, lengthVar = locals + 1;
             return new MethodVisitor(Opcodes.ASM9, mv) {
                 @Override
                 public void visitCode() {
                     super.visitCode();
-                    Label tryStart = new Label(), tryEnd = new Label(), handler = new Label(), done = new Label();
-                    mv.visitTryCatchBlock(tryStart, tryEnd, handler, "java/lang/Throwable");
-                    mv.visitLabel(tryStart);
-                    mv.visitVarInsn(Opcodes.ALOAD, 1);
+                    // Some JDKs count these arguments down while they write.
                     mv.visitVarInsn(Opcodes.ILOAD, 2);
+                    mv.visitVarInsn(Opcodes.ISTORE, offsetVar);
                     mv.visitVarInsn(Opcodes.ILOAD, 3);
-                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "io/coroot/agent/NativeBridge", "tlsWriteEnter", "([BII)V", false);
-                    mv.visitLabel(tryEnd);
-                    mv.visitJumpInsn(Opcodes.GOTO, done);
-                    mv.visitLabel(handler);
-                    mv.visitInsn(Opcodes.POP);
-                    mv.visitLabel(done);
+                    mv.visitVarInsn(Opcodes.ISTORE, lengthVar);
+                }
+
+                @Override
+                public void visitInsn(int opcode) {
+                    if (opcode == Opcodes.RETURN) {
+                        callSocketHook(mv, "tlsWriteExit", className, info.socketField, offsetVar, lengthVar);
+                    }
+                    super.visitInsn(opcode);
                 }
             };
         }
     }
 
     private static class ReadVisitor extends ClassVisitor {
-        ReadVisitor(ClassWriter cw) { super(Opcodes.ASM9, cw); }
+        private final String className;
+        private final ClassInfo info;
+
+        ReadVisitor(ClassWriter cw, String className, ClassInfo info) {
+            super(Opcodes.ASM9, cw);
+            this.className = className;
+            this.info = info;
+        }
 
         @Override
         public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] exc) {
             MethodVisitor mv = super.visitMethod(access, name, desc, sig, exc);
-            if (!"read".equals(name) || !"([BII)I".equals(desc)) return mv;
+            Integer locals = info.maxLocals.get(name + desc);
+            if (!"read".equals(name) || !"([BII)I".equals(desc) || locals == null) return mv;
+            final int offsetVar = locals, resultVar = locals + 1;
             return new MethodVisitor(Opcodes.ASM9, mv) {
+                @Override
+                public void visitCode() {
+                    super.visitCode();
+                    mv.visitVarInsn(Opcodes.ILOAD, 2);
+                    mv.visitVarInsn(Opcodes.ISTORE, offsetVar);
+                }
+
                 @Override
                 public void visitInsn(int opcode) {
                     if (opcode == Opcodes.IRETURN) {
-                        mv.visitVarInsn(Opcodes.ISTORE, 4);
-                        Label tryStart = new Label(), tryEnd = new Label(), handler = new Label(), done = new Label();
-                        mv.visitTryCatchBlock(tryStart, tryEnd, handler, "java/lang/Throwable");
-                        mv.visitLabel(tryStart);
-                        mv.visitVarInsn(Opcodes.ILOAD, 4);
                         Label skip = new Label();
+                        mv.visitVarInsn(Opcodes.ISTORE, resultVar);
+                        mv.visitVarInsn(Opcodes.ILOAD, resultVar);
                         mv.visitJumpInsn(Opcodes.IFLE, skip);
-                        mv.visitVarInsn(Opcodes.ALOAD, 1);
-                        mv.visitVarInsn(Opcodes.ILOAD, 2);
-                        mv.visitVarInsn(Opcodes.ILOAD, 4);
-                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "io/coroot/agent/NativeBridge", "tlsReadExit", "([BII)V", false);
+                        callSocketHook(mv, "tlsReadExit", className, info.socketField, offsetVar, resultVar);
                         mv.visitLabel(skip);
-                        mv.visitLabel(tryEnd);
-                        mv.visitJumpInsn(Opcodes.GOTO, done);
-                        mv.visitLabel(handler);
-                        mv.visitInsn(Opcodes.POP);
-                        mv.visitLabel(done);
-                        mv.visitVarInsn(Opcodes.ILOAD, 4);
+                        mv.visitVarInsn(Opcodes.ILOAD, resultVar);
                     }
                     super.visitInsn(opcode);
                 }
@@ -142,17 +181,23 @@ public class SslTransformer implements ClassFileTransformer {
         return "unwrap".equals(name) && ENGINE_UNWRAP_DESC.equals(desc);
     }
 
-    private static class MaxLocalsCollector extends ClassVisitor {
-        private final Map<String, Integer> maxLocals;
+    // What the hooks need to know about a class before it is rewritten.
+    private static class ClassInfo extends ClassVisitor {
+        // The number of local variables of each method, by name and descriptor.
+        final Map<String, Integer> maxLocals = new HashMap<>();
+        // The field that holds the SSLSocket of a stream.
+        String socketField;
 
-        MaxLocalsCollector(Map<String, Integer> maxLocals) {
-            super(Opcodes.ASM9);
-            this.maxLocals = maxLocals;
+        ClassInfo() { super(Opcodes.ASM9); }
+
+        @Override
+        public FieldVisitor visitField(int access, String name, String desc, String sig, Object value) {
+            if (SOCKET_DESC.equals(desc) && (access & Opcodes.ACC_STATIC) == 0) socketField = name;
+            return null;
         }
 
         @Override
         public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] exc) {
-            if (!isEngineWrap(name, desc) && !isEngineUnwrap(name, desc)) return null;
             return new MethodVisitor(Opcodes.ASM9) {
                 @Override
                 public void visitMaxs(int maxStack, int locals) {

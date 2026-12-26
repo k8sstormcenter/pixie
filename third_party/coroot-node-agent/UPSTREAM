@@ -11,9 +11,10 @@ Pixie's own code that builds on these files lives under src/stirling/.
 Changes that Pixie made to the imported files, each in a commit of its own:
   java-agent/src/main/java/io/coroot/agent/TlsAgent.java
     The agent does not print to stdout.
-  java-agent/native/coroot_java_tls.c
-    The hook of SSLSocket's write passes nothing on for arguments that the JDK
-    rejects: a null array, or a range outside of the array.
+  java-agent/native/coroot_java_tls.c, NativeBridge.java, SslTransformer.java
+    The plaintext of an SSLSocket comes with the file descriptor of its connection,
+    which the native library gets from the socket. The hook of a write runs when the
+    write has returned, so that a write that fails passes nothing on.
 
 Imported upstream commits, oldest first:
   579eef8cb6c01db3c1356155b0cba472c8b925d5  2026-03-20  Nikolay Sivko  add Java TLS instrumentation via Java agent + eBPF uprobes

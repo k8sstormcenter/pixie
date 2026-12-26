@@ -266,8 +266,15 @@ class UnitConnector {
     }
     transfer_exited_ = true;
 
+    // Finish any in-progress multi-slice sweep before draining the final BPF buffer window.
+    while (source_->HasPendingTransferWork()) {
+      source_->TransferData(ctx_.get());
+    }
+
     // Transfer any remaining data from eBPF to user space.
-    source_->TransferData(ctx_.get());
+    do {
+      source_->TransferData(ctx_.get());
+    } while (source_->HasPendingTransferWork());
 
     return Status::OK();
   }

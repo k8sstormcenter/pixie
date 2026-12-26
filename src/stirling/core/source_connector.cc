@@ -37,8 +37,10 @@ Status SourceConnector::Init() {
   Status s = InitImpl();
   state_ = s.ok() ? State::kActive : State::kErrors;
 
-  DCHECK_NE(sampling_freq_mgr_.period().count(), 0) << "Sampling period has not been initialized";
-  DCHECK_NE(push_freq_mgr_.period().count(), 0) << "Push period has not been initialized";
+  if (s.ok()) {
+    DCHECK_NE(sampling_freq_mgr_.period().count(), 0) << "Sampling period has not been initialized";
+    DCHECK_NE(push_freq_mgr_.period().count(), 0) << "Push period has not been initialized";
+  }
 
   return s;
 }

@@ -84,6 +84,14 @@ pl_cc_bpf_test(
 )
 
 pl_cc_test(
+    name = "perf_profile_connector_test",
+    srcs = ["perf_profile_connector_test.cc"],
+    deps = [
+        ":cc_library",
+    ],
+)
+
+pl_cc_test(
     name = "stack_trace_id_cache_test",
     srcs = ["stack_trace_id_cache_test.cc"],
     deps = [

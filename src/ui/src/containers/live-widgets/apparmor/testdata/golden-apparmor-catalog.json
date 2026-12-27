@@ -17,6 +17,9 @@
         "attached_mode": "Complain",
         "attached_spec_checksum": "11111111aaaa",
         "latest_spec_checksum": "22222222bbbb",
+        "image_digest": "docker.io/library/redis@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "attachment_phase": "Applied",
+        "attachment_message": "",
         "spo_version": "v1.1.3",
         "spo_status": "Installed",
         "complain_installed_nodes": 1,
@@ -57,6 +60,10 @@
         "enforce_profile": "sbob_redis_demo.process",
         "active_profile": "sbob_redis_demo.process",
         "active_mode": "Enforce",
+        "spec_checksum": "fedcba9876543210",
+        "image_digest": "docker.io/library/python@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "attachment_phase": "Blocked",
+        "attachment_message": "expectedImageDigest mismatch after rollout",
         "spo_status": "Installed",
         "nodes_installed": 1,
         "nodes_total": 1
@@ -316,7 +323,7 @@
         "targetProfile": "redis-sbob-enforce",
         "canExecuteOperatorSwitch": true,
         "blockReason": "",
-        "operatorManifestYaml": "apiVersion: sbob.k8sstormcenter.io/v1alpha1\nkind: AppArmorAttachment\nmetadata:\n  name: sim-redis-redis\n  namespace: sim-redis\nspec:\n  workloadRef:\n    kind: Deployment\n    name: sim-redis\n  container: redis\n  mode: Enforce\n  localhostProfile: redis-sbob-enforce\n  expectedSpecChecksum: 22222222bbbb"
+        "operatorManifestYaml": "apiVersion: sbob.k8sstormcenter.io/v1alpha1\nkind: AppArmorAttachment\nmetadata:\n  name: sim-redis-redis\n  namespace: sim-redis\nspec:\n  workloadRef:\n    kind: Deployment\n    name: sim-redis\n  container: redis\n  mode: Enforce\n  localhostProfile: redis-sbob-enforce\n  expectedSpecChecksum: 22222222bbbb\n  expectedImageDigest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
       },
       "redisOff": {
         "targetMode": "Off",
@@ -330,7 +337,7 @@
         "targetProfile": "sbob_redis_demo.process",
         "canExecuteOperatorSwitch": true,
         "blockReason": "",
-        "operatorManifestYaml": "kubectl patch pod/demo-selinux-enforcing -n lsm-showcase --type=strategic -p '{\"spec\":{\"template\":{\"spec\":{\"securityContext\":{\"seLinuxOptions\":{\"type\":\"sbob_redis_demo.process\"}}}}}}'"
+        "operatorManifestYaml": "apiVersion: sbob.k8sstormcenter.io/v1alpha1\nkind: AppArmorAttachment\nmetadata:\n  name: demo-selinux-enforcing-demo\n  namespace: lsm-showcase\nspec:\n  workloadRef:\n    kind: Pod\n    name: demo-selinux-enforcing\n  container: demo\n  mode: Enforce\n  localhostProfile: sbob_redis_demo.process\n  expectedSpecChecksum: fedcba9876543210\n  expectedImageDigest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       }
     },
     "overlayPatch": {

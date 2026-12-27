@@ -757,9 +757,23 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                       )}
                     </td>
                     <td className={classes.td}>
-                      {rec.isUserAuthoredBound
-                        ? renderModeLabel(rec.attachedMode)
-                        : <span className={classes.muted}>—</span>}
+                      {rec.isUserAuthoredBound ? (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          {renderModeLabel(rec.attachedMode)}
+                          {(rec.attachmentPhase === 'Blocked' || rec.attachmentPhase === 'Error') && (
+                            <span
+                              className={classes.pill}
+                              title={rec.attachmentMessage || `Attachment ${rec.attachmentPhase}`}
+                              style={{
+                                backgroundColor: 'rgba(239, 68, 68, 0.18)',
+                                color: COLOR_RED,
+                              }}
+                            >
+                              ! {rec.attachmentPhase}
+                            </span>
+                          )}
+                        </span>
+                      ) : <span className={classes.muted}>—</span>}
                     </td>
                     <td className={classes.td}>
                       {rec.isUserAuthoredBound && rec.nodesTotal > 0 ? (
@@ -823,6 +837,12 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                       {activeRec.observationSeconds > 0
                         ? ` · ${formatObservationDuration(activeRec.observationSeconds)}`
                         : ''}
+                      {activeRec.imageDigest
+                        ? ` · img:${activeRec.imageDigest.slice(0, 15)}`
+                        : ''}
+                      {activeRec.attachmentPhase === 'Applied'
+                        ? ' · Applied'
+                        : ''}
                     </span>
                   </div>
 
@@ -877,6 +897,22 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                     </div>
                   </div>
                 </div>
+
+                {(activeRec.attachmentPhase === 'Blocked' || activeRec.attachmentPhase === 'Error') && (
+                  <div
+                    role='alert'
+                    style={{
+                      padding: '5px 12px',
+                      backgroundColor: 'rgba(239, 68, 68, 0.14)',
+                      borderBottom: '1px solid rgba(239, 68, 68, 0.35)',
+                      color: '#fecaca',
+                      fontSize: 11.5,
+                    }}
+                  >
+                    <strong style={{ color: COLOR_RED }}>Attachment {activeRec.attachmentPhase}:</strong>{' '}
+                    {activeRec.attachmentMessage || 'Verification check blocked workload update.'}
+                  </div>
+                )}
 
                 {/* Exact LSM + SBoB Profile Syntax & 3 Event Status Columns */}
                 <div className={classes.inspBody}>
@@ -1087,6 +1123,7 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
               Nodes loaded: {modalRec.enforceInstalledNodes}/{modalRec.nodesTotal}
               {' · '}
               Alerts in window: {modalRec.windowTotalAlerts}
+              {modalRec.imageDigest ? ` · ${modalRec.imageDigest.slice(0, 19)}…` : ''}
             </div>
 
             {!modalPlan.canExecuteOperatorSwitch && (
@@ -1139,7 +1176,7 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                       : (modalPlan.targetMode === 'Enforce' ? classes.btnDanger : '')
                   }`}
                   onClick={() => {
-                    const isRawCmd = modalPlan.targetMode === 'Off' || modalEngine === 'selinux';
+                    const isRawCmd = modalPlan.targetMode === 'Off';
                     const cmd = isRawCmd
                       ? modalPlan.operatorManifestYaml
                       : `cat <<'EOF' | kubectl apply -f -\n${modalPlan.operatorManifestYaml}\nEOF`;

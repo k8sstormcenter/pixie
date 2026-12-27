@@ -40,6 +40,34 @@ const COLOR_RED = '#ef4444';
 const COLOR_VIOLET = '#a78bfa';
 const COLOR_SKY = '#38bdf8';
 const COLOR_MUTED = '#94a3b8';
+const SPLIT_STORAGE_KEY = 'px-lsm-split-pct';
+const SPLIT_DEFAULT_PCT = 38;
+const SPLIT_MIN_PCT = 18;
+const SPLIT_MAX_PCT = 82;
+
+function clampSplitPct(pct: number): number {
+  return Math.max(SPLIT_MIN_PCT, Math.min(SPLIT_MAX_PCT, pct));
+}
+
+function readStoredSplitPct(): number {
+  try {
+    const raw = window.localStorage.getItem(SPLIT_STORAGE_KEY);
+    if (raw === null) return SPLIT_DEFAULT_PCT;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return SPLIT_DEFAULT_PCT;
+    return clampSplitPct(parsed);
+  } catch {
+    return SPLIT_DEFAULT_PCT;
+  }
+}
+
+function writeStoredSplitPct(pct: number): void {
+  try {
+    window.localStorage.setItem(SPLIT_STORAGE_KEY, String(Math.round(pct * 10) / 10));
+  } catch {
+    // Ignore storage errors in restricted browsing contexts.
+  }
+}
 
 const useStyles = makeStyles(() => createStyles({
   root: {
@@ -48,13 +76,13 @@ const useStyles = makeStyles(() => createStyles({
     flexDirection: 'column',
     width: '100%',
     height: '100%',
-    minHeight: 420,
+    minHeight: 360,
     backgroundColor: '#12161c',
     color: '#e2e8f0',
     overflow: 'hidden',
     fontFamily: 'Roboto, system-ui, sans-serif',
     fontSize: 12.5,
-    lineHeight: 1.4,
+    lineHeight: 1.3,
   },
   sampleBar: {
     display: 'flex',
@@ -69,9 +97,9 @@ const useStyles = makeStyles(() => createStyles({
   toolbar: {
     display: 'flex',
     flexWrap: 'wrap',
-    gap: 8,
+    gap: 6,
     alignItems: 'center',
-    padding: '7px 12px',
+    padding: '4px 10px',
     backgroundColor: '#181d25',
     borderBottom: '1px solid #262e3a',
     fontSize: 12,
@@ -87,11 +115,11 @@ const useStyles = makeStyles(() => createStyles({
   segBtn: {
     border: 0,
     borderRadius: 4,
-    padding: '3px 9px',
+    padding: '2px 8px',
     backgroundColor: 'transparent',
     color: COLOR_MUTED,
     cursor: 'pointer',
-    fontSize: 11.5,
+    fontSize: 11,
     fontWeight: 500,
     fontFamily: 'Roboto, system-ui, sans-serif',
     whiteSpace: 'nowrap',
@@ -124,15 +152,45 @@ const useStyles = makeStyles(() => createStyles({
   main: {
     flex: 1,
     display: 'grid',
-    gridTemplateColumns: 'minmax(340px, 0.92fr) minmax(520px, 1.38fr)',
     minHeight: 0,
     '@media (max-width: 980px)': {
-      gridTemplateColumns: '1fr',
+      gridTemplateColumns: '1fr !important',
     },
+  },
+  splitter: {
+    position: 'relative',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'col-resize',
+    touchAction: 'none',
+    userSelect: 'none',
+    backgroundColor: '#181d25',
+    borderLeft: '1px solid #262e3a',
+    borderRight: '1px solid #262e3a',
+    outline: 'none',
+    '&:hover > $splitterGrip, &:focus-visible > $splitterGrip': {
+      backgroundColor: COLOR_SKY,
+    },
+    '@media (max-width: 980px)': {
+      display: 'none',
+    },
+  },
+  splitterActive: {
+    '& > $splitterGrip': {
+      backgroundColor: COLOR_SKY,
+    },
+  },
+  splitterGrip: {
+    width: 2,
+    height: 28,
+    borderRadius: 2,
+    backgroundColor: '#475569',
+    transition: 'background-color 120ms ease',
   },
   tableWrap: {
     overflow: 'auto',
-    borderRight: '1px solid #262e3a',
+    minWidth: 0,
   },
   table: {
     width: '100%',
@@ -146,8 +204,8 @@ const useStyles = makeStyles(() => createStyles({
     color: COLOR_MUTED,
     textAlign: 'left',
     fontWeight: 500,
-    fontSize: 11.5,
-    padding: '7px 9px',
+    fontSize: 11,
+    padding: '4px 7px',
     borderBottom: '1px solid #262e3a',
     whiteSpace: 'nowrap',
     zIndex: 1,
@@ -163,7 +221,8 @@ const useStyles = makeStyles(() => createStyles({
     backgroundColor: '#1e2633',
   },
   td: {
-    padding: '7px 9px',
+    padding: '3px 7px',
+    lineHeight: 1.25,
     verticalAlign: 'middle',
     whiteSpace: 'nowrap',
   },
@@ -178,56 +237,74 @@ const useStyles = makeStyles(() => createStyles({
     display: 'flex',
     flexDirection: 'column',
     minHeight: 0,
+    minWidth: 0,
     backgroundColor: '#151a21',
   },
   inspTitleBar: {
     display: 'flex',
-    flexWrap: 'wrap',
+    flexWrap: 'nowrap',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8,
-    padding: '9px 12px',
+    gap: 6,
+    padding: '5px 10px',
     borderBottom: '1px solid #262e3a',
     backgroundColor: '#181d25',
+    '@media (max-width: 720px)': {
+      flexWrap: 'wrap',
+    },
   },
   inspIdentity: {
+    flex: '1 1 auto',
     minWidth: 0,
     display: 'flex',
-    flexWrap: 'wrap',
+    flexWrap: 'nowrap',
     alignItems: 'baseline',
+    overflow: 'hidden',
     gap: '4px 10px',
   },
   inspTitleText: {
     fontSize: 12.5,
     fontWeight: 600,
     color: '#f1f5f9',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   inspMetaText: {
-    fontSize: 11.5,
+    fontSize: 11,
     color: COLOR_MUTED,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  inspSwitches: {
+    flexShrink: 0,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
   },
   inspBody: {
     flex: 1,
     overflow: 'auto',
-    padding: '4px 12px 8px',
+    padding: '2px 10px 4px',
   },
   inspFooter: {
     display: 'flex',
     flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8,
-    padding: '7px 12px',
+    gap: 6,
+    padding: '4px 10px',
     borderTop: '1px solid #262e3a',
     backgroundColor: '#181d25',
-    fontSize: 11,
+    fontSize: 10.5,
     color: COLOR_MUTED,
   },
   legendGroup: {
     display: 'flex',
     flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 10,
+    gap: 8,
   },
   pill: {
     display: 'inline-block',
@@ -402,6 +479,74 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
   const [showReadonly, setShowReadonly] = React.useState<boolean>(false);
   const [statusMessage, setStatusMessage] = React.useState<string>('');
   const [overlayModalOpen, setOverlayModalOpen] = React.useState<boolean>(false);
+  const [splitPct, setSplitPct] = React.useState<number>(readStoredSplitPct);
+  const [isDraggingSplit, setIsDraggingSplit] = React.useState<boolean>(false);
+  const mainRef = React.useRef<HTMLDivElement | null>(null);
+  const splitPctRef = React.useRef<number>(splitPct);
+  splitPctRef.current = splitPct;
+
+  const updateSplitFromClientX = React.useCallback((clientX: number): number | null => {
+    if (!Number.isFinite(clientX)) return null;
+    const el = mainRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return null;
+    const next = clampSplitPct(((clientX - rect.left) / rect.width) * 100);
+    setSplitPct(next);
+    splitPctRef.current = next;
+    return next;
+  }, []);
+
+  const handleSplitterPointerDown = React.useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const target = e.currentTarget;
+    if (typeof target.setPointerCapture === 'function') {
+      try {
+        target.setPointerCapture(e.pointerId);
+      } catch {
+        // Synthetic pointer events in tests may not register an active pointer id.
+      }
+    }
+    setIsDraggingSplit(true);
+    const onMove = (me: PointerEvent) => {
+      updateSplitFromClientX(me.clientX);
+    };
+    const onUp = (ue: PointerEvent) => {
+      const finalPct = updateSplitFromClientX(ue.clientX) ?? splitPctRef.current;
+      writeStoredSplitPct(finalPct);
+      setIsDraggingSplit(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }, [updateSplitFromClientX]);
+
+  const handleSplitterKeyDown = React.useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
+    let next: number | null = null;
+    if (e.key === 'ArrowLeft') {
+      next = clampSplitPct(splitPctRef.current - 3);
+    } else if (e.key === 'ArrowRight') {
+      next = clampSplitPct(splitPctRef.current + 3);
+    } else if (e.key === 'Home') {
+      next = SPLIT_MIN_PCT;
+    } else if (e.key === 'End') {
+      next = SPLIT_MAX_PCT;
+    }
+    if (next === null) return;
+    e.preventDefault();
+    setSplitPct(next);
+    splitPctRef.current = next;
+    writeStoredSplitPct(next);
+  }, []);
+
+  const handleSplitterDoubleClick = React.useCallback(() => {
+    setSplitPct(SPLIT_DEFAULT_PCT);
+    splitPctRef.current = SPLIT_DEFAULT_PCT;
+    writeStoredSplitPct(SPLIT_DEFAULT_PCT);
+  }, []);
 
   const [modalState, setModalState] = React.useState<{
     key: string;
@@ -567,7 +712,11 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
         </span>
       </div>
 
-      <div className={classes.main}>
+      <div
+        ref={mainRef}
+        className={classes.main}
+        style={{ gridTemplateColumns: `${splitPct}% 7px minmax(0, 1fr)` }}
+      >
         <div className={classes.tableWrap}>
           <table className={classes.table}>
             <thead>
@@ -631,6 +780,23 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
           </table>
         </div>
 
+        <div
+          role='separator'
+          tabIndex={0}
+          aria-label='Resize workload and profile panels'
+          aria-orientation='vertical'
+          aria-valuemin={SPLIT_MIN_PCT}
+          aria-valuemax={SPLIT_MAX_PCT}
+          aria-valuenow={Math.round(splitPct)}
+          title='Drag to resize panels (double-click to reset)'
+          className={`${classes.splitter} ${isDraggingSplit ? classes.splitterActive : ''}`}
+          onPointerDown={handleSplitterPointerDown}
+          onKeyDown={handleSplitterKeyDown}
+          onDoubleClick={handleSplitterDoubleClick}
+        >
+          <span className={classes.splitterGrip} />
+        </div>
+
         <aside className={classes.inspector}>
           {activeRec ? (
             !activeRec.isUserAuthoredBound ? (
@@ -660,7 +826,7 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                     </span>
                   </div>
 
-                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                  <div className={classes.inspSwitches}>
                     <div className={classes.segmented} role='group' aria-label='LSM engine syntax'>
                       <button
                         type='button'

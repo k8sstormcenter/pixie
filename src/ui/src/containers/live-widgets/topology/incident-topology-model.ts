@@ -298,13 +298,46 @@ export function inferArtifactKind(protocol: string, dstKind: string): Exclude<In
   if (dk === 'address') return 'address';
   if (dk === 'name') return 'name';
   if (dk === 'right') return 'right';
-  const p = protocol.toUpperCase();
-  if (p === 'FILE') return 'file';
-  if (p === 'EXEC') return 'program';
-  if (p === 'NET') return 'address';
-  if (p === 'DNS') return 'name';
-  if (p === 'RIGHT') return 'right';
+  const p = protocol.trim().toLowerCase();
+  if (
+    p === 'file' || p === 'open' || p === 'openat' || p === 'openat2'
+    || p === 'creat' || p === 'symlink' || p === 'hardlink' || p === 'rename'
+  ) {
+    return 'file';
+  }
+  if (p === 'exec' || p === 'execve' || p === 'fork' || p === 'program') return 'program';
+  if (
+    p === 'net' || p === 'http' || p === 'https' || p === 'http2' || p === 'grpc'
+    || p === 'tcp' || p === 'udp' || p === 'tls' || p === 'ssh'
+    || p === 'ws' || p === 'wss' || p === 'address'
+  ) {
+    return 'address';
+  }
+  if (p === 'dns' || p === 'name') return 'name';
+  if (
+    p === 'right' || p === 'cap' || p === 'capability' || p === 'capabilities'
+    || p === 'ptrace' || p === 'syscall' || p === 'kmod' || p === 'bpf' || p === 'unshare'
+  ) {
+    return 'right';
+  }
   return 'other';
+}
+
+function findCauseForPodAt(
+  causesByPod: Map<string, IncidentCause[]>,
+  pod: string,
+  epochSec: number,
+): IncidentCause | undefined {
+  const list = causesByPod.get(pod);
+  if (!list || list.length === 0) return undefined;
+  if (epochSec <= 0) return list[0];
+  let best: IncidentCause | undefined;
+  for (const c of list) {
+    if (c.reqEpochSec > 0 && c.reqEpochSec <= epochSec + 1) {
+      best = c;
+    }
+  }
+  return best || list[0];
 }
 
 export function isIncidentTopologyRows(rows: Array<Record<string, any>>): boolean {
@@ -554,11 +587,82 @@ export function buildIncidentCatalogFromTables(
     }
   }
 
-  const summaryByInc = new Map<string, Record<string, any>>();
+  const summaryByIncHost = new Map<string, Map<string, Record<string, any>>>();
   for (const r of incidentsRows) {
     const k = asStr(r?.incident);
-    if (k) summaryByInc.set(k, r);
+    if (!k) continue;
+    const host = asStr(r?.hostname) || '__default__';
+    let hostMap = summaryByIncHost.get(k);
+    if (!hostMap) {
+      hostMap = new Map<string, Record<string, any>>();
+      summaryByIncHost.set(k, hostMap);
+    }
+    const prev = hostMap.get(host);
+    if (!prev) {
+      hostMap.set(host, { ...r });
+      continue;
+    }
+    const prevLast = toEpochSeconds(prev.last);
+    const curLast = toEpochSeconds(r.last);
+    const prevFirst = toEpochSeconds(prev.first);
+    const curFirst = toEpochSeconds(r.first);
+    const mergedFirst = prevFirst > 0 && curFirst > 0
+      ? Math.min(prevFirst, curFirst)
+      : (prevFirst || curFirst);
+    hostMap.set(host, {
+      ...prev,
+      first: mergedFirst,
+      last: Math.max(prevLast, curLast),
+      pods: Math.max(Number(prev.pods) || 0, Number(r.pods) || 0),
+      facts: Math.max(Number(prev.facts) || 0, Number(r.facts) || 0),
+      alerts: Math.max(Number(prev.alerts ?? prev.edges) || 0, Number(r.alerts ?? r.edges) || 0),
+      reported: (parseReportedFlag(prev.reported, false) || parseReportedFlag(r.reported, false)) ? 1 : 0,
+      suspicions: Array.from(new Set([
+        ...parseCsvList(prev.suspicions),
+        ...parseCsvList(r.suspicions),
+      ])).join(','),
+      phase_rank: Array.from(new Set([
+        ...parseCsvList(prev.phase_rank),
+        ...parseCsvList(r.phase_rank),
+      ])).join(','),
+    });
   }
+
+  const summaryByInc = new Map<string, Record<string, any>>();
+  summaryByIncHost.forEach((hostMap, k) => {
+    let merged: Record<string, any> | undefined;
+    hostMap.forEach((r) => {
+      if (!merged) {
+        merged = { ...r };
+        return;
+      }
+      const prevFirst = toEpochSeconds(merged.first);
+      const curFirst = toEpochSeconds(r.first);
+      const mergedFirst = prevFirst > 0 && curFirst > 0
+        ? Math.min(prevFirst, curFirst)
+        : (prevFirst || curFirst);
+      merged = {
+        ...merged,
+        first: mergedFirst,
+        last: Math.max(toEpochSeconds(merged.last), toEpochSeconds(r.last)),
+        pods: Math.max(Number(merged.pods) || 0, Number(r.pods) || 0),
+        facts: (Number(merged.facts) || 0) + (Number(r.facts) || 0),
+        alerts: (Number(merged.alerts ?? merged.edges) || 0) + (Number(r.alerts ?? r.edges) || 0),
+        reported: (parseReportedFlag(merged.reported, false) || parseReportedFlag(r.reported, false)) ? 1 : 0,
+        suspicions: Array.from(new Set([
+          ...parseCsvList(merged.suspicions),
+          ...parseCsvList(r.suspicions),
+        ])).join(','),
+        phase_rank: Array.from(new Set([
+          ...parseCsvList(merged.phase_rank),
+          ...parseCsvList(r.phase_rank),
+        ])).join(','),
+      };
+    });
+    if (merged) {
+      summaryByInc.set(k, merged);
+    }
+  });
 
   const records: IncidentRecord[] = [];
 
@@ -570,7 +674,7 @@ export function buildIncidentCatalogFromTables(
 
     const causes: IncidentCause[] = [];
     const causeByOrder = new Map<string, IncidentCause>();
-    const causeByPod = new Map<string, IncidentCause>();
+    const causesByPod = new Map<string, IncidentCause[]>();
     const podSet = new Set<string>();
     const reportedPodSet = new Set<string>();
     const podFullByShort: Record<string, string> = {};
@@ -612,11 +716,18 @@ export function buildIncidentCatalogFromTables(
         };
         causes.push(cObj);
         if (orderId) causeByOrder.set(orderId, cObj);
-        if (pod && !causeByPod.has(pod)) causeByPod.set(pod, cObj);
+        if (pod) {
+          const list = causesByPod.get(pod) || [];
+          list.push(cObj);
+          causesByPod.set(pod, list);
+        }
       } else {
         registerPod(asStr(r.src_entity), asStr(r.pod_full));
       }
     }
+    causesByPod.forEach((list) => {
+      list.sort((a, b) => a.reqEpochSec - b.reqEpochSec);
+    });
 
     // Build alert events from explicit `alerts` table if present, else from non-cause `topology` rows
     const rawEvents: IncidentEvent[] = [];
@@ -640,7 +751,8 @@ export function buildIncidentCatalogFromTables(
       const dedupKey = `${uid}|${orderId}|${rule}|${asStr(r.event_time ?? r.t)}|${what}`;
       seq += 1;
 
-      const cause = causeByOrder.get(orderId) || causeByPod.get(pod);
+      const epochSec = toEpochSeconds(r.event_time ?? r.t);
+      const cause = causeByOrder.get(orderId) || findCauseForPodAt(causesByPod, pod, epochSec);
       const ttps = parseCsvList(r.suspicions);
       if (ttps.length === 0 && cause) {
         ttps.push(...cause.ttps);
@@ -649,7 +761,6 @@ export function buildIncidentCatalogFromTables(
       const verdict = asStr(r.verdict).toLowerCase();
       const reported = parseReportedFlag(r.reported, false);
       registerPod(pod, asStr(r.pod_full), reported);
-      const epochSec = toEpochSeconds(r.event_time ?? r.t);
       const rowLink = parseCausalLink(r.link);
       const effectiveLink = rowLink !== 'missing' ? rowLink : (cause ? cause.link : 'missing');
       const setOffBy = asStr(r.set_off_by) || (cause ? cause.setOffBy : '');
@@ -749,7 +860,8 @@ export function buildIncidentCatalogFromTables(
       for (const oid of orderIds) provenOrderIds.add(oid);
 
       const epochSec = toEpochSeconds(r.event_time ?? r.t);
-      const firstOrderCause = orderIds.map((oid) => causeByOrder.get(oid)).find(Boolean) || causeByPod.get(pod);
+      const firstOrderCause = orderIds.map((oid) => causeByOrder.get(oid)).find(Boolean)
+        || findCauseForPodAt(causesByPod, pod, epochSec);
       const rowLink = parseCausalLink(r.link);
       const effectiveLink = rowLink !== 'missing'
         ? rowLink
@@ -929,12 +1041,25 @@ export function buildIncidentCatalogFromTables(
       if (!f.reported) continue;
       if (f.checkId === 'RE1' && catalog.RE1 && catalog.RE1.phaseRank >= 0) {
         redRankSet.add(catalog.RE1.phaseRank);
-      } else {
-        for (const t of f.ttps) {
-          const rk = catalog[t]?.phaseRank;
-          if (rk !== undefined && rk >= 0) redRankSet.add(rk);
-        }
       }
+      for (const t of f.ttps) {
+        const rk = catalog[t]?.phaseRank;
+        if (rk !== undefined && rk >= 0) redRankSet.add(rk);
+      }
+    }
+    for (const ev of rawEvents) {
+      if (!ev.reported) continue;
+      for (const t of ev.ttps) {
+        const rk = catalog[t]?.phaseRank;
+        if (rk !== undefined && rk >= 0) redRankSet.add(rk);
+      }
+    }
+    if (
+      redRankSet.size === 0
+      && phaseRanks.length === 1
+      && (reportedPodSet.size > 0 || (incSummary && parseReportedFlag(incSummary.reported, false)))
+    ) {
+      redRankSet.add(phaseRanks[0]);
     }
     const redPhaseRanks = Array.from(redRankSet).sort((a, b) => a - b);
     const phases = phaseRanks.length > 0

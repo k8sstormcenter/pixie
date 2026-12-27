@@ -67,29 +67,6 @@ const useStyles = makeStyles(() => createStyles({
     fontSize: 13,
     lineHeight: 1.45,
   },
-  expBanner: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-    padding: '6px 14px',
-    backgroundColor: '#3b1818',
-    borderBottom: '1px solid #b91c1c',
-    color: '#fecaca',
-    fontSize: 12,
-    letterSpacing: '0.02em',
-    zIndex: 4,
-  },
-  expBadge: {
-    display: 'inline-block',
-    padding: '2px 8px',
-    borderRadius: 4,
-    backgroundColor: '#dc2626',
-    color: '#ffffff',
-    fontWeight: 700,
-    fontSize: 11.5,
-    letterSpacing: '0.04em',
-  },
   bar: {
     display: 'flex',
     flexWrap: 'wrap',
@@ -509,13 +486,14 @@ function readInitialMode(): IncidentViewMode {
 interface LiveScriptFallbackProps {
   scriptId: string;
   args: Record<string, string>;
+  startTime: string;
   dsn: string;
   recordedExample: boolean;
   classes: ReturnType<typeof useStyles>;
 }
 
 const LiveScriptFallback: React.FC<LiveScriptFallbackProps> = React.memo(({
-  scriptId, args, dsn, recordedExample, classes,
+  scriptId, args, startTime, dsn, recordedExample, classes,
 }) => {
   const apiClient = React.useContext(PixieAPIContext);
   const scriptsCtx = React.useContext(ScriptsContext);
@@ -541,6 +519,9 @@ const LiveScriptFallback: React.FC<LiveScriptFallbackProps> = React.memo(({
     }
 
     const parsedArgs: Record<string, string> = JSON.parse(argsJson);
+    if (startTime && !parsedArgs.start_time) {
+      parsedArgs.start_time = startTime;
+    }
     if (dsn && (dsn.includes('@') || dsn.includes(':')) && !parsedArgs.clickhouse_dsn) {
       parsedArgs.clickhouse_dsn = dsn;
     }
@@ -588,7 +569,7 @@ const LiveScriptFallback: React.FC<LiveScriptFallbackProps> = React.memo(({
         },
       });
     return () => sub.unsubscribe();
-  }, [apiClient, clusterConfig, scriptsCtx?.scripts, scriptId, argsJson, dsn, recordedExample]);
+  }, [apiClient, clusterConfig, scriptsCtx?.scripts, scriptId, argsJson, startTime, dsn, recordedExample]);
 
   if (state.loading) {
     return <div style={{ color: '#94a3b8' }}>Loading preview from {scriptId}…</div>;
@@ -636,7 +617,33 @@ const TONE_STATUS_LABELS: Record<string, string> = {
 
 function processForestArgsForTarget(podFull: string): Record<string, string> {
   if (!podFull) return {};
-  return podFull.includes('/') ? { pod: podFull } : { scope: 'all' };
+  const slashIdx = podFull.indexOf('/');
+  if (slashIdx >= 0) {
+    return {
+      namespace: podFull.slice(0, slashIdx),
+      pod: podFull.slice(slashIdx + 1),
+    };
+  }
+  return { scope: 'all', pod: podFull };
+}
+
+function podAlertCount(inc: IncidentRecord, pod: string, fallbackEventsLen: number): number {
+  const seenIds = new Set<string>();
+  let unexpandedFactAlerts = 0;
+  for (const f of inc.facts) {
+    if (f.pod !== pod) continue;
+    if (f.alerts.length > 0) {
+      for (const a of f.alerts) {
+        seenIds.add(a.uid || a.orderId || a.id);
+      }
+    } else {
+      unexpandedFactAlerts += f.alertCount;
+    }
+  }
+  for (const ev of inc.unprovenByPod[pod] || []) {
+    seenIds.add(ev.uid || ev.orderId || ev.id);
+  }
+  return Math.max(fallbackEventsLen, seenIds.size + unexpandedFactAlerts);
 }
 
 export interface IncidentTopologyViewProps {
@@ -819,7 +826,9 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
     if (!activeIncident || !routeCtx?.clusterName || !routeCtx?.scriptId) return;
     const hasLoadedDetail = activeIncident.facts.length > 0 || activeIncident.events.length > 0;
     const expectsDetail = activeIncident.factCountSummary > 0 || activeIncident.alertCountSummary > 0;
-    if (!hasLoadedDetail && expectsDetail && argIncident !== activeIncident.incident) {
+    const shouldFetchSelected = (!isRecordedExample && incidentsRows.length > 0 && expectsDetail)
+      || (!hasLoadedDetail && expectsDetail);
+    if (shouldFetchSelected && argIncident !== activeIncident.incident) {
       pushLiveRoute(
         routeCtx.clusterName,
         routeCtx.scriptId,
@@ -827,7 +836,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
         routeCtx.embedState,
       );
     }
-  }, [activeIncident, argIncident, routeCtx]);
+  }, [activeIncident, argIncident, isRecordedExample, incidentsRows.length, routeCtx]);
 
   const graph = React.useMemo(() => {
     if (!activeIncident) {
@@ -1160,6 +1169,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
           <LiveScriptFallback
             scriptId={p.fullScript || 'px/http_data'}
             args={p.fullArgs}
+            startTime={startTime}
             dsn={dsn}
             recordedExample={isRecordedExample}
             classes={classes}
@@ -1195,6 +1205,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
           <LiveScriptFallback
             scriptId={p.fullScript || 'dx/process_forest'}
             args={p.fullArgs}
+            startTime={startTime}
             dsn={dsn}
             recordedExample={isRecordedExample}
             classes={classes}
@@ -1252,6 +1263,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
         <LiveScriptFallback
           scriptId={p.fullScript || 'px/pod'}
           args={p.fullArgs}
+          startTime={startTime}
           dsn={dsn}
           recordedExample={isRecordedExample}
           classes={classes}
@@ -1389,7 +1401,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
       if (podFacts.length > 0) {
         kvPairs.push(['Proven facts', String(podFacts.length)]);
       }
-      kvPairs.push(['Alerts', String(selNode.events.length)]);
+      kvPairs.push(['Alerts', String(podAlertCount(activeIncident, selNode.pod, selNode.events.length))]);
       if (podUnproven.length > 0) {
         kvPairs.push(['Without proof', String(podUnproven.length)]);
       }
@@ -1619,13 +1631,6 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
 
   return (
     <div className={classes.root}>
-      <div className={classes.expBanner} role='status'>
-        <span>
-          <span className={classes.expBadge}>EXPERIMENTAL, DO NOT USE</span>
-          {'  '}First trial version of the incident topology view — do not rely on this page for decisions.
-        </span>
-      </div>
-
       <div className={classes.bar}>
         <span className={classes.grp}>
           <div className={classes.modeSwitch} role='group' aria-label='Node view mode'>
@@ -1740,7 +1745,8 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
                   setSelection(null);
                   setTimePct(100);
                   const hasDetail = inc.facts.length > 0 || inc.events.length > 0;
-                  if (!hasDetail && routeCtx?.clusterName && routeCtx?.scriptId && argIncident !== inc.incident) {
+                  const needsFetch = !hasDetail || (!isRecordedExample && incidentsRows.length > 0);
+                  if (needsFetch && routeCtx?.clusterName && routeCtx?.scriptId && argIncident !== inc.incident) {
                     pushLiveRoute(
                       routeCtx.clusterName,
                       routeCtx.scriptId,
@@ -1914,8 +1920,13 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
 
                 const firstEv = n.events[0];
                 let subText = '';
+                const podTotalAlerts = n.kind === 'workload'
+                  ? podAlertCount(activeIncident, n.pod, n.events.length)
+                  : n.events.length;
                 if (n.kind === 'workload') {
-                  subText = `${n.id === graph.rootPodId ? 'start of the incident' : `${n.events.length} alerts`}${
+                  subText = `${n.id === graph.rootPodId
+                    ? `start of the incident · ${podTotalAlerts} alerts`
+                    : `${podTotalAlerts} alerts`}${
                     n.moreCount > 0 ? ` · ${n.moreCount} more` : ''
                   }`;
                 } else if (n.role === 'fact' && n.fact) {
@@ -1942,7 +1953,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
                 }
 
                 const nodeTooltip = n.kind === 'workload'
-                  ? `${n.podFull || n.label} (${n.events.length} alerts)`
+                  ? `${n.podFull || n.label} (${podTotalAlerts} alerts)`
                   : n.role === 'fact' && n.fact
                     ? `${n.label}\ncheck: ${n.fact.checkId} (${n.fact.witnessTable || 'row'})\n`
                       + `alerts: ${n.badgeCount} · link: ${formatCausalLinkLabel(n.fact.link)}`

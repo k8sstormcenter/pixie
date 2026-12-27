@@ -24,6 +24,7 @@ import {
   extractIncidentEntryCaller,
   formatCausalLinkLabel,
   INCIDENT_TOGGLE_KINDS,
+  inferArtifactKind,
   isIncidentTopologyRows,
   parseCausalLink,
   parseCheckRow,
@@ -462,5 +463,148 @@ describe('incident-topology-model', () => {
     const gAlerts = buildIncidentGraph(inc, [inc], allKinds, false, 1, 'alerts');
     const alertNode = gAlerts.nodes.find((n) => n.role === 'alert');
     expect(alertNode?.tone).toBe('yellow');
+  });
+
+  it('merges multi-node incident summary rows, infers kinds from protocol, and picks temporal cause', () => {
+    expect(inferArtifactKind('http', 'external')).toBe('address');
+    expect(inferArtifactKind('execve', 'external')).toBe('program');
+    expect(inferArtifactKind('openat2', 'external')).toBe('file');
+    expect(inferArtifactKind('ptrace', 'external')).toBe('right');
+
+    const topologyRows = [
+      {
+        src_entity: 'shop/late-caller',
+        dst_entity: 'shop/api',
+        protocol: 'HTTP',
+        port: 8080,
+        dst_kind: 'workload',
+        incident: 'shop/api',
+        event_time: 2000,
+        rule: 'cause',
+        link: 'one',
+        order_id: 'ord-late',
+      },
+      {
+        src_entity: 'shop/early-caller',
+        dst_entity: 'shop/api',
+        protocol: 'HTTP',
+        port: 8080,
+        dst_kind: 'workload',
+        incident: 'shop/api',
+        event_time: 900,
+        rule: 'cause',
+        link: 'one',
+        order_id: 'ord-early',
+      },
+    ];
+    const factsRows = [
+      {
+        src_entity: 'shop/api',
+        dst_entity: '/etc/shadow',
+        protocol: 'openat2',
+        dst_kind: 'external',
+        incident: 'shop/api',
+        event_time: 1000,
+        check_id: 'RE1',
+        check_text: 'reported access',
+        alerts: 2,
+        order_ids: 'ord-f1',
+        suspicions: 'S1',
+        phase: 'Credential access',
+        phase_rank: '3',
+        reported: 1,
+      },
+    ];
+    const alertsRows = [
+      {
+        src_entity: 'shop/api',
+        dst_entity: '/etc/shadow',
+        protocol: 'openat2',
+        dst_kind: 'external',
+        incident: 'shop/api',
+        event_time: 1000,
+        suspicions: 'S1',
+        phase: 'Credential access',
+        phase_rank: '3',
+        reported: 1,
+        rule: 'R0010',
+        uid: 'u-1',
+        order_id: 'ord-f1',
+        text: 'read shadow',
+      },
+      {
+        src_entity: 'shop/api',
+        dst_entity: '10.0.0.5',
+        protocol: 'http',
+        dst_kind: 'external',
+        incident: 'shop/api',
+        event_time: 1100,
+        suspicions: 'S2',
+        phase: 'Exfiltration',
+        phase_rank: '5',
+        reported: 1,
+        rule: 'R0011',
+        uid: 'u-2',
+        order_id: 'ord-ev2',
+        text: 'http post',
+      },
+    ];
+    const incidentsRows = [
+      {
+        incident: 'shop/api',
+        hostname: 'worker-1',
+        first: 900,
+        last: 1100,
+        pods: 2,
+        alerts: 2,
+        facts: 1,
+        suspicions: 'S1',
+        phase: 'Credential access',
+        phase_rank: '3',
+        reported: 0,
+      },
+      {
+        incident: 'shop/api',
+        hostname: 'worker-1',
+        first: 950,
+        last: 1100,
+        pods: 2,
+        alerts: 2,
+        facts: 1,
+        suspicions: 'S1',
+        phase: 'Credential access',
+        phase_rank: '3',
+        reported: 0,
+      },
+      {
+        incident: 'shop/api',
+        hostname: 'worker-2',
+        first: 1000,
+        last: 2500,
+        pods: 3,
+        alerts: 4,
+        facts: 2,
+        suspicions: 'S2',
+        phase: 'Exfiltration',
+        phase_rank: '5',
+        reported: 1,
+      },
+    ];
+
+    const { catalog, phaseOrder } = buildTtpCatalog(undefined, [factsRows, alertsRows, incidentsRows]);
+    const [inc] = buildIncidentCatalogFromTables(
+      { topologyRows, factsRows, alertsRows, incidentsRows },
+      catalog,
+      phaseOrder,
+    );
+    expect(inc.factCountSummary).toBe(3);
+    expect(inc.alertCountSummary).toBe(6);
+    expect(inc.podCountSummary).toBe(3);
+    expect(inc.minEpochSec).toBe(900);
+    expect(inc.maxEpochSec).toBe(2500);
+    expect(inc.ttps).toEqual(expect.arrayContaining(['S1', 'S2']));
+    expect(inc.facts[0].kind).toBe('file');
+    expect(inc.facts[0].caller).toBe('shop/early-caller');
+    expect(inc.redPhaseRanks).toEqual([3, 5]);
   });
 });

@@ -21,6 +21,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <thread>
 
@@ -311,15 +312,72 @@ TEST_F(GRPCTraceHeaderCapTest, LargeHeaderArrivesInFullAndOversizedTokenHasNoPre
   EXPECT_TRUE(saw_oversized);
 }
 
-// The DATA-slice cap was raised from 4 to 72 so a gzip response body, which grpc-go hands over as
-// many small byte-slices, is captured past the fourth slice instead of truncated there. This has
-// no deterministic kernel test. The only user-space signal of how many slices were captured is
-// whether the gzip body decodes, and a gzip stream with one missing piece decodes to nothing.
-// Capturing more slices is itself more perf-buffer events, so on the 2-CPU qemu runner a body big
-// enough to exceed the old cap drops a piece often enough -- about a third of runs, even when the
-// body is shrunk to a few slices and spread over several spaced calls -- that no stable assertion
-// exists. The opposite direction is deterministic and was used to confirm the fix: before it, such
-// a body truncated at slice 4 and never decoded at all.
+class GRPCTraceLargeGzipTest : public GRPCTraceHeaderCapTest {
+ protected:
+  // Sends one compressed call and returns the captured response body.
+  void CaptureLargeResponse(const std::string& name, std::string* resp_body) {
+    server_.LaunchServer("1_24", /*use_https=*/false, /*use_creds=*/false);
+    RefreshContext(/* blocking_deploy_uprobes */ true);
+    StartTransferDataThread();
+
+    auto channel = ::grpc::CreateChannel(absl::StrCat("localhost:", server_.port()),
+                                         ::grpc::InsecureChannelCredentials());
+    auto stub = protocols::http2::testing::Greeter::NewStub(channel);
+
+    ::grpc::ClientContext ctx;
+    ctx.set_compression_algorithm(GRPC_COMPRESS_GZIP);
+    protocols::http2::testing::HelloRequest req;
+    req.set_name(name);
+    protocols::http2::testing::HelloReply reply;
+    const bool call_ok = stub->SayHello(&ctx, req, &reply).ok();
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    StopTransferDataThread();
+    ASSERT_TRUE(call_ok);
+    ASSERT_EQ(reply.message(), absl::StrCat("Hello ", name));
+
+    std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kHTTPTableNum);
+    ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& rb, tablets);
+    const std::vector<size_t> indices = FindRecordIdxMatchesPID(rb, kHTTPUPIDIdx, server_.pid());
+    ASSERT_EQ(indices.size(), 1U);
+    ASSERT_THAT(std::string(rb[kHTTPRespHeadersIdx]->Get<types::StringValue>(indices[0])),
+                HasSubstr(R"("grpc-encoding":"gzip")"));
+    *resp_body = std::string(rb[kHTTPRespBodyIdx]->Get<types::StringValue>(indices[0]));
+  }
+
+  // Random letters, so that the compressed response needs many of the pieces of at most 248 bytes
+  // that the gzip writer hands to gRPC.
+  static std::string RandomName(size_t size) {
+    std::minstd_rand rng(1);
+    std::string name;
+    for (size_t i = 0; i < size; ++i) {
+      name.push_back('a' + rng() % 26);
+    }
+    return name;
+  }
+};
+
+// The body limit is above the size of the response, so a piece that is missing, doubled or out of
+// order breaks the gzip checksum.
+TEST_F(GRPCTraceLargeGzipTest, EveryPieceIsCaptured) {
+  PX_SET_FOR_SCOPE(FLAGS_socket_tracer_enable_http2_gzip, true);
+  PX_SET_FOR_SCOPE(FLAGS_max_body_bytes, 16384);
+  const std::string name = RandomName(12000);
+  std::string resp_body;
+  ASSERT_NO_FATAL_FAILURE(CaptureLargeResponse(name, &resp_body));
+  EXPECT_THAT(resp_body, HasSubstr(absl::StrCat(R"(1: "Hello )", name.substr(0, 32))));
+  EXPECT_THAT(resp_body, Not(HasSubstr(DataTable::kTruncatedMsg)));
+}
+
+// With the default body limit only the start of the compressed response is kept.
+TEST_F(GRPCTraceLargeGzipTest, StartOfBodyIsDecodedAtDefaultLimit) {
+  PX_SET_FOR_SCOPE(FLAGS_socket_tracer_enable_http2_gzip, true);
+  const std::string name = RandomName(12000);
+  std::string resp_body;
+  ASSERT_NO_FATAL_FAILURE(CaptureLargeResponse(name, &resp_body));
+  EXPECT_THAT(resp_body, HasSubstr(absl::StrCat(R"(1: "Hello )", name.substr(0, 32))));
+  EXPECT_THAT(resp_body, HasSubstr(DataTable::kTruncatedMsg));
+}
 
 class PyGRPCTraceTest : public testing::SocketTraceBPFTestFixture</* TClientSideTracing */ false> {
  protected:

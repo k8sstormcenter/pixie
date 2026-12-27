@@ -35,5 +35,16 @@ namespace zlib {
  */
 StatusOr<std::string> Inflate(std::string_view in, size_t output_block_size = 16384);
 
+/**
+ * @brief Like Inflate(), but stops after max_output_bytes and returns the output up to there, so
+ * that a small input cannot expand to an arbitrary size.
+ *
+ * @param accept_truncated_input If true, a source buffer that holds only the start of a gzip stream
+ *        returns what that start decompresses to. Invalid data, or a start too short to yield any
+ *        output, is still an error.
+ */
+StatusOr<std::string> InflateBounded(std::string_view in, size_t max_output_bytes,
+                                     bool accept_truncated_input);
+
 }  // namespace zlib
 }  // namespace px

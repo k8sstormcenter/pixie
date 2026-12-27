@@ -66,6 +66,8 @@ Status GRPCPBWireToText(std::string_view message, bool is_gzipped, std::string* 
                         std::optional<int> str_field_truncation_len) {
   // 1 byte compression flag, and 4 bytes length field.
   constexpr size_t kGRPCMessageHeaderSizeBytes = 1 + sizeof(int32_t);
+  // Gzip can expand its input about a thousandfold.
+  constexpr size_t kMaxGunzippedBytes = 1024 * 1024;
   if (message.size() < kGRPCMessageHeaderSizeBytes) {
     return error::InvalidArgument(
         "The gRPC message does not have enough data. "
@@ -104,8 +106,8 @@ Status GRPCPBWireToText(std::string_view message, bool is_gzipped, std::string* 
     std::string gunzipped_data;
     if (is_compressed && is_gzipped) {
       // The body limit may have cut off the end of the message.
-      const bool truncated = data.size() < len;
-      auto data_or = truncated ? px::zlib::InflateTruncated(data) : px::zlib::Inflate(data);
+      auto data_or = px::zlib::InflateBounded(data, kMaxGunzippedBytes,
+                                              /*accept_truncated_input*/ data.size() < len);
       if (data_or.ok()) {
         gunzipped_data = data_or.ConsumeValueOrDie();
       } else {

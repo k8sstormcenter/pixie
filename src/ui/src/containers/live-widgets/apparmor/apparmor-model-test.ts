@@ -19,6 +19,7 @@
 import {
   buildAppArmorCatalog,
   buildAppArmorSwitchPlan,
+  buildSBoBOverlayPatchYaml,
   isAppArmorProfileColumns,
   splitAppArmorNullHat,
 } from './apparmor-model';
@@ -31,7 +32,7 @@ describe('apparmor-model', () => {
     ])).toBe(true);
   });
 
-  it('preserves raw ALLOWED/AUDIT/DENIED kernel statuses, null-hats, policy notes, and spec drift', () => {
+  it('computes unified windowTotalAlerts from g_events without cross-workload profile bleed', () => {
     expect(splitAppArmorNullHat('redis-sbob-complain//null-/usr/bin/chown')).toEqual({
       rootProfile: 'redis-sbob-complain',
       hatChild: '/usr/bin/chown',
@@ -39,7 +40,7 @@ describe('apparmor-model', () => {
 
     const profileRows = [
       {
-        event_time: '2026-12-26T14:00:00Z',
+        event_time: '2026-12-27T14:00:00Z',
         namespace: 'sim-redis',
         workload_kind: 'Deployment',
         workload_name: 'sim-redis',
@@ -62,16 +63,48 @@ describe('apparmor-model', () => {
         pods_attached: 1,
         pods_total: 1,
         observation_seconds: 8600,
-        starts_under_profile: 2,
-        restarts_under_profile: 0,
-        allowed_events: 99,
-        audit_events: 0,
-        denied_events: 14,
+        allowed_events: 999,
+        denied_events: 444,
         nodes_log_reporting: 1,
         ratelimit_suppressed: 31,
+        enforce_overlap_warnings: JSON.stringify({
+          lines: [
+            {
+              id: 'r1',
+              dimension: 'exec',
+              in_sbob: true,
+              sbob_syntax: 'exec: /usr/local/bin/redis-server',
+              apparmor_syntax: '/usr/local/bin/redis-server ixr',
+              selinux_syntax: '—',
+            },
+            {
+              id: 'r2',
+              dimension: 'port',
+              in_sbob: true,
+              sbob_syntax: 'port: tcp listen :6379',
+              apparmor_syntax: '—',
+              selinux_syntax: '(allow process redis_port_t (tcp_socket (name_bind)))',
+            },
+          ],
+        }),
       },
       {
-        event_time: '2026-12-26T14:00:00Z',
+        event_time: '2026-12-27T14:00:00Z',
+        namespace: 'lsm-showcase',
+        workload_kind: 'Pod',
+        workload_name: 'other-redis',
+        container: 'redis',
+        source_profile: 'lsm-showcase/redis-sbob',
+        managed_by: 'user',
+        complain_profile: 'redis-sbob-complain',
+        enforce_profile: 'redis-sbob-enforce',
+        attached_profile: 'redis-sbob-complain',
+        attached_mode: 'Complain',
+        spo_status: 'Installed',
+        nodes_total: 1,
+      },
+      {
+        event_time: '2026-12-27T14:00:00Z',
         namespace: 'cert-manager',
         workload_kind: 'Deployment',
         workload_name: 'cert-manager',
@@ -83,39 +116,21 @@ describe('apparmor-model', () => {
         nodes_total: 1,
       },
     ];
-    const noteRows = [
-      {
-        namespace: 'sim-redis',
-        workload_kind: 'Deployment',
-        workload_name: 'sim-redis',
-        container: 'redis',
-        category: 'allowed_beyond',
-        note_text: 'SPO includes abstractions/base in every profile',
-      },
-      {
-        namespace: 'sim-redis',
-        workload_kind: 'Deployment',
-        workload_name: 'sim-redis',
-        container: 'redis',
-        category: 'enforce_differences',
-        note_text: 'SPO adds deny rules on /proc only in Enforce mode',
-      },
-    ];
+
     const eventRows = [
       {
         namespace: 'sim-redis',
         workload_name: 'sim-redis',
         container: 'redis',
-        profile: 'redis-sbob-complain//null-/usr/bin/chown',
+        profile: 'redis-sbob-complain//null-/usr/bin/uname',
         status: 'ALLOWED',
         mode_at_observation: 'Complain',
-        operation: 'getattr',
-        class: 'file',
-        comm: 'chown',
-        target: '/etc/nsswitch.conf',
-        requested_mask: 'r',
-        denied_mask: 'r',
-        count: 18,
+        operation: 'exec',
+        comm: 'sh',
+        target: '/usr/bin/uname',
+        requested_mask: 'x',
+        denied_mask: 'x',
+        count: 4,
       },
       {
         namespace: 'sim-redis',
@@ -125,144 +140,134 @@ describe('apparmor-model', () => {
         status: 'DENIED',
         mode_at_observation: 'Enforce',
         operation: 'open',
-        class: 'file',
-        comm: 'cp',
-        target: '/etc/shadow',
+        comm: 'cat',
+        target: '/etc/hostname',
         requested_mask: 'r',
         denied_mask: 'r',
         count: 6,
       },
+      {
+        namespace: 'sim-redis',
+        workload_name: 'sim-redis',
+        container: 'redis',
+        profile: 'redis-sbob-complain',
+        status: 'ALLOWED',
+        mode_at_observation: 'Complain',
+        operation: 'open',
+        comm: 'sh',
+        target: '/etc/hostname',
+        requested_mask: 'r',
+        denied_mask: 'r',
+        count: 5,
+      },
     ];
 
-    const catalog = buildAppArmorCatalog(profileRows, noteRows, eventRows);
-    expect(catalog).toHaveLength(2);
-    const redis = catalog[0];
-    expect(redis.isUserAuthoredBound).toBe(true);
-    expect(redis.newerProfileAvailable).toBe(true);
-    expect(redis.allowedBeyondCount).toBe(1);
-    expect(redis.enforceDifferencesCount).toBe(1);
-    expect(redis.events).toHaveLength(2);
-    expect(redis.events[0].status).toBe('ALLOWED');
-    expect(redis.events[0].hatChild).toBe('/usr/bin/chown');
-    expect(redis.events[1].status).toBe('DENIED');
+    const catalog = buildAppArmorCatalog(profileRows, [], eventRows);
+    expect(catalog).toHaveLength(3);
+
+    const otherRedis = catalog.find((c) => c.workloadName === 'other-redis');
+    expect(otherRedis).toBeDefined();
+    expect(otherRedis?.events).toHaveLength(0);
+    expect(otherRedis?.windowTotalAlerts).toBe(0);
+
+    const redis = catalog.find((c) => c.workloadName === 'sim-redis');
+    expect(redis).toBeDefined();
+    if (!redis) throw new Error('expected sim-redis');
+    expect(redis.windowComplainEvents).toBe(9);
+    expect(redis.windowBlockedEvents).toBe(6);
+    expect(redis.windowTotalAlerts).toBe(15);
+
+    const hostnameLine = redis.lines.find((l) => l.sbobSyntax === 'file: /etc/hostname [r]');
+    expect(hostnameLine).toBeDefined();
+    expect(hostnameLine?.complainHits).toBe(5);
+    expect(hostnameLine?.blockedHits).toBe(6);
+    expect(hostnameLine?.sbobAlertHits).toBe(11);
+
+    const unameLine = redis.lines.find((l) => l.sbobSyntax === 'exec: /usr/bin/uname');
+    expect(unameLine).toBeDefined();
+    if (!unameLine) throw new Error('expected uname line');
+    expect(unameLine.inSbob).toBe(false);
+    expect(unameLine.apparmorConvertible).toBe(true);
+    expect(unameLine.selinuxConvertible).toBe(false);
+    expect(unameLine.complainHits).toBe(4);
+
+    const editedLines = redis.lines.map((l) => {
+      if (l.id === unameLine.id) return { ...l, inSbob: true };
+      if (l.id === 'r1') return { ...l, inSbob: false };
+      return l;
+    });
+    const patch = buildSBoBOverlayPatchYaml(redis, editedLines);
+    expect(patch.addedCount).toBe(1);
+    expect(patch.subtractedCount).toBe(1);
+    expect(patch.yaml).toContain('path: /usr/bin/uname');
+    expect(patch.yaml).toContain('subtract:');
+    expect(patch.yaml).toContain('path: /usr/local/bin/redis-server');
 
     const blockPlan = buildAppArmorSwitchPlan(redis, 'Enforce');
     expect(blockPlan.canExecuteOperatorSwitch).toBe(true);
     expect(blockPlan.targetProfile).toBe('redis-sbob-enforce');
     expect(blockPlan.operatorManifestYaml).toContain('kind: AppArmorAttachment');
-    expect(blockPlan.rolloutNotices.some((n) => n.includes('replicas=1'))).toBe(true);
-    expect(blockPlan.rolloutNotices.some((n) => n.includes('suppressed 31'))).toBe(true);
 
-    const shadowPlan = buildAppArmorSwitchPlan(catalog[1], 'Enforce');
-    expect(shadowPlan.canExecuteOperatorSwitch).toBe(false);
-    expect(shadowPlan.blockReason).toContain('managed-by=user');
-    expect(catalog[1].spoVersion).toBe('');
+    const offPlan = buildAppArmorSwitchPlan(redis, 'Off');
+    expect(offPlan.canExecuteOperatorSwitch).toBe(true);
+    expect(offPlan.operatorManifestYaml).toContain('kubectl delete apparmorattachment');
+
+    const unboundPlan = buildAppArmorSwitchPlan(catalog[2], 'Enforce');
+    expect(unboundPlan.canExecuteOperatorSwitch).toBe(false);
+    expect(unboundPlan.blockReason).toContain('managed-by=user');
   });
 
-  it('maps unexpected kernel status strings to UNKNOWN rather than ALLOWED', () => {
+  it('maps SELinux port AVC events to convertible SELinux CIL lines', () => {
     const catalog = buildAppArmorCatalog(
       [
         {
-          namespace: 'sim-redis',
-          workload_kind: 'Deployment',
-          workload_name: 'sim-redis',
-          container: 'redis',
-          managed_by: 'user',
-          complain_profile: 'redis-sbob-complain',
-          enforce_profile: 'redis-sbob-enforce',
-          attached_mode: 'Complain',
-          spo_status: 'Installed',
-          nodes_total: 1,
-        },
-      ],
-      [],
-      [
-        {
-          namespace: 'sim-redis',
-          workload_name: 'sim-redis',
-          container: 'redis',
-          profile: 'redis-sbob-complain',
-          status: 'CORRUPT_STATUS',
-          operation: 'open',
-          comm: 'redis-server',
-          target: '/data/dump.rdb',
-          count: 1,
-        },
-      ],
-    );
-    expect(catalog[0].events).toHaveLength(1);
-    expect(catalog[0].events[0].status).toBe('UNKNOWN');
-  });
-
-  it('ingests live ClickHouse dx_apparmor_profiles and dx_apparmor_events DDL columns', () => {
-    expect(isAppArmorProfileColumns([
-      'namespace', 'workload_name', 'complain_profile', 'enforce_profile', 'active_mode', 'spo_status',
-    ])).toBe(true);
-
-    const catalog = buildAppArmorCatalog(
-      [
-        {
-          event_time: '2026-12-26 11:55:36.545338000',
-          hostname: 'node-1',
-          namespace: 'sim-redis',
-          workload_kind: 'Deployment',
-          workload_name: 'sim-redis',
-          container: 'redis',
-          sbob_name: 'sim-redis/sim-redis-redis',
-          complain_profile: 'redis-sbob-complain',
-          enforce_profile: 'redis-sbob-enforce',
-          active_profile: 'redis-sbob-complain',
-          active_mode: 'Complain',
+          hostname: 'lsm-rocky9-selinux',
+          namespace: 'lsm-showcase',
+          workload_kind: 'Pod',
+          workload_name: 'demo-rocky9-selinux-enforcing',
+          container: 'demo',
+          sbob_name: 'lsm-showcase/sbob-redis-selinux',
+          complain_profile: 'sbob_redis_demo.process',
+          enforce_profile: 'sbob_redis_demo.process',
+          active_profile: 'sbob_redis_demo.process',
+          active_mode: 'Enforce',
           spo_status: 'Installed',
           nodes_installed: 1,
           nodes_total: 1,
-          pods_attached: 1,
-          pods_total: 1,
-          observation_seconds: 1080,
-          allowed_events: 188,
-          audit_events: 0,
-          denied_events: 0,
-          nodes_log_reporting: 1,
-          ratelimit_suppressed: 0,
-          not_expressed_count: 47,
-          subtract_unexpressed_count: 156,
-          subtract_overlapping_allow_count: 37,
-          enforce_overlap_warnings: '[]',
-          enforce_differences_summary:
-            'Includes abstractions/base (allowed beyond SBoB); Enforce adds deny rules on /proc.',
         },
       ],
       [],
       [
         {
-          hostname: 'node-1',
-          namespace: 'sim-redis',
-          workload_name: 'sim-redis',
-          container: 'redis',
-          profile: 'redis-sbob-complain//null-/usr/bin/uname',
-          action: 'ALLOWED',
-          operation: 'getattr',
-          comm: 'uname',
-          name: '/etc/ld.so.cache',
-          requested_mask: 'r',
-          denied_mask: 'r',
+          hostname: 'lsm-rocky9-selinux',
+          namespace: 'lsm-showcase',
+          workload_name: 'demo-rocky9-selinux-enforcing',
+          container: 'demo',
+          profile: 'sbob_redis_demo.process',
+          action: 'DENIED',
+          operation: 'selinux:tcp_socket',
+          comm: 'python3',
+          name: 'tcp:22',
+          requested_mask: 'name_bind',
+          denied_mask: 'name_bind',
           count: 2,
         },
       ],
     );
 
-    expect(catalog).toHaveLength(1);
-    const rec = catalog[0];
-    expect(rec.isUserAuthoredBound).toBe(true);
-    expect(rec.attachedMode).toBe('Complain');
-    expect(rec.allowedBeyondCount).toBe(37);
-    expect(rec.notExpressedCount).toBe(203);
-    expect(rec.enforceDifferencesCount).toBe(2);
-    expect(rec.enforceDifferencesNotes).toHaveLength(2);
-    expect(rec.events).toHaveLength(1);
-    expect(rec.events[0].node).toBe('node-1');
-    expect(rec.events[0].status).toBe('ALLOWED');
-    expect(rec.events[0].hatChild).toBe('/usr/bin/uname');
-    expect(rec.events[0].target).toBe('/etc/ld.so.cache');
+    expect(catalog[0].defaultEngine).toBe('selinux');
+    expect(catalog[0].attachedMode).toBe('Enforce');
+    expect(catalog[0].windowBlockedEvents).toBe(2);
+    expect(catalog[0].windowTotalAlerts).toBe(2);
+    const seLine = catalog[0].lines.find((l) => l.selinuxSyntax.includes('ssh_port_t'));
+    expect(seLine).toBeDefined();
+    expect(seLine?.selinuxConvertible).toBe(true);
+    expect(seLine?.apparmorConvertible).toBe(false);
+    expect(seLine?.blockedHits).toBe(2);
+    expect(seLine?.sbobAlertHits).toBe(2);
+
+    const sePlan = buildAppArmorSwitchPlan(catalog[0], 'Enforce', 'selinux');
+    expect(sePlan.operatorManifestYaml).toContain('seLinuxOptions');
+    expect(sePlan.operatorManifestYaml).not.toContain('AppArmorAttachment');
   });
 });

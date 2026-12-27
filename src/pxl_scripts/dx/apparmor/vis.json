@@ -53,12 +53,12 @@
   ],
   "widgets": [
     {
-      "name": "AppArmor",
+      "name": "LSM Profiles",
       "position": {
         "x": 0,
         "y": 0,
         "w": 12,
-        "h": 11
+        "h": 8
       },
       "globalFuncOutputName": "g_profiles",
       "displaySpec": {

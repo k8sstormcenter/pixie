@@ -16,11 +16,32 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-export type AppArmorAttachedMode = 'Complain' | 'Enforce' | 'Unattached';
+export type AppArmorAttachedMode = 'Complain' | 'Enforce' | 'Off';
 
-export type AppArmorRawStatus = 'ALLOWED' | 'AUDIT' | 'DENIED' | 'UNKNOWN';
+export type LSMEngineKind = 'apparmor' | 'selinux';
+
+export type AppArmorRawStatus = 'ALLOWED' | 'AUDIT' | 'DENIED' | 'SBOB_ALERT' | 'UNKNOWN';
 
 export type AppArmorNoteCategory = 'allowed_beyond' | 'not_expressed' | 'enforce_differences';
+
+export type ProfileRuleDimension = 'exec' | 'file' | 'cap' | 'port' | 'base' | 'other';
+
+export interface LSMProfileLine {
+  id: string;
+  dimension: ProfileRuleDimension;
+  inSbob: boolean;
+  origInSbob: boolean;
+  sbobSyntax: string;
+  apparmorSyntax: string;
+  selinuxSyntax: string;
+  apparmorConvertible: boolean;
+  selinuxConvertible: boolean;
+  apparmorMapNote: string;
+  selinuxMapNote: string;
+  sbobAlertHits: number;
+  complainHits: number;
+  blockedHits: number;
+}
 
 export interface AppArmorKernelEvent {
   key: string;
@@ -56,6 +77,7 @@ export interface AppArmorContainerRecord {
   sourceProfile: string;
   managedBy: string;
   isUserAuthoredBound: boolean;
+  defaultEngine: LSMEngineKind;
   complainProfile: string;
   enforceProfile: string;
   attachedProfile: string;
@@ -79,6 +101,11 @@ export interface AppArmorContainerRecord {
   allowedEvents: number;
   auditEvents: number;
   deniedEvents: number;
+  windowComplainEvents: number;
+  windowBlockedEvents: number;
+  windowSbobAlerts: number;
+  windowTotalAlerts: number;
+  hasEventWindowSource: boolean;
   nodesLogReporting: number;
   ratelimitSuppressed: number;
   notExpressedCount: number;
@@ -88,11 +115,12 @@ export interface AppArmorContainerRecord {
   notExpressedNotes: string[];
   enforceDifferencesNotes: string[];
   events: AppArmorKernelEvent[];
+  lines: LSMProfileLine[];
   eventTimeMs: number;
 }
 
 export interface AppArmorSwitchPlan {
-  targetMode: 'Enforce' | 'Complain';
+  targetMode: 'Enforce' | 'Complain' | 'Off';
   targetProfile: string;
   canExecuteOperatorSwitch: boolean;
   blockReason: string;
@@ -134,15 +162,28 @@ export function isAppArmorProfileColumns(colNames: string[]): boolean {
 
 export function normalizeAttachedMode(rawMode: string, attachedProfile: string): AppArmorAttachedMode {
   const m = rawMode.toLowerCase();
-  if (m === 'enforce') return 'Enforce';
-  if (m === 'complain') return 'Complain';
-  if (m === 'none' || m === 'unattached' || m === '') {
-    if (!attachedProfile) return 'Unattached';
+  if (m === 'enforce' || m === 'enforcing' || m === 'block') return 'Enforce';
+  if (m === 'complain' || m === 'permissive') return 'Complain';
+  if (m === 'none' || m === 'unattached' || m === 'unconfined' || m === 'off' || m === '') {
+    if (!attachedProfile) return 'Off';
     if (attachedProfile.endsWith('-e') || attachedProfile.includes('enforce')) return 'Enforce';
     if (attachedProfile.endsWith('-c') || attachedProfile.includes('complain')) return 'Complain';
-    return 'Unattached';
+    return 'Off';
   }
-  return 'Unattached';
+  return 'Off';
+}
+
+export function detectDefaultEngine(
+  hostname: string,
+  complainProfile: string,
+  enforceProfile: string,
+  attachedProfile: string,
+): LSMEngineKind {
+  const combined = `${hostname} ${complainProfile} ${enforceProfile} ${attachedProfile}`.toLowerCase();
+  if (combined.includes('selinux') || combined.includes('.process') || combined.includes('rocky')) {
+    return 'selinux';
+  }
+  return 'apparmor';
 }
 
 export function splitAppArmorNullHat(profile: string): { rootProfile: string; hatChild: string } {
@@ -167,9 +208,10 @@ export function formatObservationDuration(seconds: number): string {
 
 function normalizeRawStatus(raw: string): AppArmorRawStatus {
   const u = raw.toUpperCase();
-  if (u === 'DENIED') return 'DENIED';
+  if (u === 'DENIED' || u === 'BLOCKED') return 'DENIED';
   if (u === 'AUDIT') return 'AUDIT';
-  if (u === 'ALLOWED') return 'ALLOWED';
+  if (u === 'ALLOWED' || u === 'COMPLAIN') return 'ALLOWED';
+  if (u === 'SBOB_ALERT' || u === 'SHADOW') return 'SBOB_ALERT';
   return 'UNKNOWN';
 }
 
@@ -178,6 +220,92 @@ function normalizeNoteCategory(raw: string): AppArmorNoteCategory {
   if (s === 'allowed_beyond' || s === 'allowedbeyond') return 'allowed_beyond';
   if (s === 'enforce_differences' || s === 'enforcedifferences') return 'enforce_differences';
   return 'not_expressed';
+}
+
+interface ParsedOverlapPayload {
+  legacyWarnings: string[];
+  structuredLines: LSMProfileLine[];
+}
+
+function hydrateStructuredLine(raw: any, idx: number): LSMProfileLine | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const dimRaw = asStr(raw.dimension || raw.kind || 'file').toLowerCase();
+  const dimension: ProfileRuleDimension = (
+    dimRaw === 'exec' || dimRaw === 'file' || dimRaw === 'cap' || dimRaw === 'port' || dimRaw === 'base'
+  ) ? dimRaw : 'other';
+  const sbobSyntax = asStr(raw.sbob_syntax || raw.sbobSyntax || '—');
+  const apparmorSyntax = asStr(raw.apparmor_syntax || raw.apparmorSyntax || '—');
+  const selinuxSyntax = asStr(raw.selinux_syntax || raw.selinuxSyntax || '—');
+  const inSbob = Boolean(raw.in_sbob ?? raw.inSbob);
+  const defaultAaConv = dimension === 'exec' || dimension === 'file' || dimension === 'cap';
+  const aaConv = raw.apparmor_convertible !== undefined
+    ? Boolean(raw.apparmor_convertible)
+    : (raw.apparmorConvertible !== undefined ? Boolean(raw.apparmorConvertible) : defaultAaConv);
+  const defaultSeConv = dimension === 'port' || dimension === 'cap';
+  const seConv = raw.selinux_convertible !== undefined
+    ? Boolean(raw.selinux_convertible)
+    : (raw.selinuxConvertible !== undefined ? Boolean(raw.selinuxConvertible) : defaultSeConv);
+  return {
+    id: asStr(raw.id) || `line-${idx}-${sbobSyntax}-${apparmorSyntax}`,
+    dimension,
+    inSbob,
+    origInSbob: inSbob,
+    sbobSyntax,
+    apparmorSyntax,
+    selinuxSyntax,
+    apparmorConvertible: aaConv,
+    selinuxConvertible: seConv,
+    apparmorMapNote: asStr(raw.apparmor_map_note || raw.apparmorMapNote || '= Match'),
+    selinuxMapNote: asStr(raw.selinux_map_note || raw.selinuxMapNote || '= Match'),
+    sbobAlertHits: asInt(raw.sbob_alert_hits ?? raw.sbobAlertHits),
+    complainHits: asInt(raw.complain_hits ?? raw.complainHits),
+    blockedHits: asInt(raw.blocked_hits ?? raw.blockedHits),
+  };
+}
+
+function isNonNullLine(x: LSMProfileLine | null): x is LSMProfileLine {
+  return Boolean(x);
+}
+
+function parseOverlapAndStructuredLines(raw: string): ParsedOverlapPayload {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '[]' || trimmed === 'null') {
+    return { legacyWarnings: [], structuredLines: [] };
+  }
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.lines)) {
+        return {
+          legacyWarnings: Array.isArray(parsed.warnings)
+            ? parsed.warnings.map((x: unknown) => asStr(x)).filter(Boolean)
+            : [],
+          structuredLines: parsed.lines.map(hydrateStructuredLine).filter(isNonNullLine),
+        };
+      }
+      if (Array.isArray(parsed)) {
+        if (parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
+          return {
+            legacyWarnings: [],
+            structuredLines: parsed.map(hydrateStructuredLine).filter(isNonNullLine),
+          };
+        }
+        return {
+          legacyWarnings: parsed.map((x) => asStr(x)).filter(Boolean),
+          structuredLines: [],
+        };
+      }
+    } catch {
+      // fall through to plain text split
+    }
+  }
+  return {
+    legacyWarnings: trimmed
+      .split(/\n+|;\s+/)
+      .map((s) => s.trim().replace(/\.$/, ''))
+      .filter(Boolean),
+    structuredLines: [],
+  };
 }
 
 function parseNotesField(raw: string): string[] {
@@ -190,7 +318,7 @@ function parseNotesField(raw: string): string[] {
         return parsed.map((x) => asStr(x)).filter(Boolean);
       }
     } catch {
-      // fall through to delimiter split
+      // fall through
     }
   }
   return trimmed
@@ -199,12 +327,150 @@ function parseNotesField(raw: string): string[] {
     .filter(Boolean);
 }
 
+export function deriveLineFromKernelEvent(ev: AppArmorKernelEvent): LSMProfileLine {
+  const op = ev.operation.toLowerCase();
+  const target = ev.target || ev.comm || 'unknown';
+  const mask = (ev.deniedMask || ev.requestedMask || 'r').toLowerCase();
+  const complainHits = (ev.status === 'ALLOWED' || ev.status === 'AUDIT') ? ev.count : 0;
+  const blockedHits = ev.status === 'DENIED' ? ev.count : 0;
+  const sbobAlertHits = ev.count;
+
+  const isSelinuxPortEvent = op.startsWith('selinux:tcp_socket')
+    || op.startsWith('selinux:udp_socket')
+    || target.startsWith('tcp:')
+    || target.startsWith('udp:');
+  if (isSelinuxPortEvent) {
+    const portMatch = target.match(/(\d+)/);
+    const port = portMatch ? portMatch[1] : target;
+    const proto = op.includes('udp') || target.startsWith('udp:') ? 'udp' : 'tcp';
+    const portType = port === '22' ? 'ssh_port_t' : (port === '6379' ? 'redis_port_t' : `port_${port}_t`);
+    const perm = mask || 'name_bind';
+    return {
+      id: `ev-port-${proto}-${port}-${perm}`,
+      dimension: 'port',
+      inSbob: false,
+      origInSbob: false,
+      sbobSyntax: `port: ${proto} ${perm.includes('connect') ? 'connect' : 'listen'} :${port}`,
+      apparmorSyntax: '—',
+      selinuxSyntax: `(allow process ${portType} (${proto}_socket (${perm})))`,
+      apparmorConvertible: false,
+      selinuxConvertible: true,
+      apparmorMapNote: 'SBoB only (no ports in AA)',
+      selinuxMapNote: '≠ Not in SBoB',
+      sbobAlertHits,
+      complainHits,
+      blockedHits,
+    };
+  }
+
+  if (op === 'capable' || op === 'selinux:capability' || op === 'selinux:cap_userns') {
+    const capName = (target || mask || 'net_admin').toLowerCase();
+    return {
+      id: `ev-cap-${capName}`,
+      dimension: 'cap',
+      inSbob: false,
+      origInSbob: false,
+      sbobSyntax: `cap: [${capName}]`,
+      apparmorSyntax: `capability ${capName}`,
+      selinuxSyntax: `(allow process self (capability (${capName})))`,
+      apparmorConvertible: true,
+      selinuxConvertible: true,
+      apparmorMapNote: '≠ Not in SBoB',
+      selinuxMapNote: '≠ Not in SBoB',
+      sbobAlertHits,
+      complainHits,
+      blockedHits,
+    };
+  }
+
+  if (op === 'exec' || (ev.hatChild !== '' && ev.hatChild === target)) {
+    const execPath = ev.hatChild || target;
+    return {
+      id: `ev-exec-${execPath}`,
+      dimension: 'exec',
+      inSbob: false,
+      origInSbob: false,
+      sbobSyntax: `exec: ${execPath}`,
+      apparmorSyntax: `${execPath} ixr`,
+      selinuxSyntax: '—',
+      apparmorConvertible: true,
+      selinuxConvertible: false,
+      apparmorMapNote: '≠ Not in SBoB',
+      selinuxMapNote: 'SBoB only (no paths in CIL)',
+      sbobAlertHits,
+      complainHits,
+      blockedHits,
+    };
+  }
+
+  const cleanMask = mask.includes('w') ? (mask.includes('r') ? 'rw' : 'w') : 'r';
+  const aaMask = cleanMask === 'rw' ? 'rwk' : (cleanMask === 'w' ? 'wk' : (op === 'file_mmap' ? 'mr' : 'r'));
+  return {
+    id: `ev-file-${target}-${cleanMask}`,
+    dimension: 'file',
+    inSbob: false,
+    origInSbob: false,
+    sbobSyntax: `file: ${target} [${cleanMask}]`,
+    apparmorSyntax: `${target} ${aaMask}`,
+    selinuxSyntax: '—',
+    apparmorConvertible: target.startsWith('/'),
+    selinuxConvertible: false,
+    apparmorMapNote: target.startsWith('/') ? '≠ Not in SBoB' : 'Kernel object (non-path)',
+    selinuxMapNote: 'SBoB only (no paths in CIL)',
+    sbobAlertHits,
+    complainHits,
+    blockedHits,
+  };
+}
+
+function ensureBaseBoilerplateLines(lines: LSMProfileLine[]): LSMProfileLine[] {
+  const out = [...lines];
+  if (!out.some((l) => l.apparmorSyntax.includes('abstractions/base'))) {
+    out.push({
+      id: 'base-apparmor-abstractions',
+      dimension: 'base',
+      inSbob: false,
+      origInSbob: false,
+      sbobSyntax: '— (loader base)',
+      apparmorSyntax: '#include <abstractions/base>',
+      selinuxSyntax: '—',
+      apparmorConvertible: false,
+      selinuxConvertible: false,
+      apparmorMapNote: 'Mandatory AppArmor base (always on)',
+      selinuxMapNote: 'AppArmor-only loader base',
+      sbobAlertHits: 0,
+      complainHits: 0,
+      blockedHits: 0,
+    });
+  }
+  if (!out.some((l) => l.selinuxSyntax.includes('blockinherit'))) {
+    out.push({
+      id: 'base-selinux-domain',
+      dimension: 'base',
+      inSbob: false,
+      origInSbob: false,
+      sbobSyntax: '— (loader base)',
+      apparmorSyntax: '—',
+      selinuxSyntax: '(blockinherit container_net_domain)',
+      apparmorConvertible: false,
+      selinuxConvertible: false,
+      apparmorMapNote: 'SELinux-only loader base',
+      selinuxMapNote: 'Mandatory base domain (always on)',
+      sbobAlertHits: 0,
+      complainHits: 0,
+      blockedHits: 0,
+    });
+  }
+  return out;
+}
+
 export function buildAppArmorCatalog(
   profileRows: Array<Record<string, any>>,
   noteRows: Array<Record<string, any>> = [],
-  eventRows: Array<Record<string, any>> = [],
+  eventRows: Array<Record<string, any>> | undefined = undefined,
 ): AppArmorContainerRecord[] {
   const latestByKey = new Map<string, AppArmorContainerRecord>();
+  const hasEventWindowSource = Array.isArray(eventRows);
 
   for (const r of profileRows || []) {
     const namespace = asStr(r.namespace);
@@ -218,6 +484,8 @@ export function buildAppArmorCatalog(
     const prev = latestByKey.get(key);
     if (prev && prev.eventTimeMs > eventTimeMs) continue;
 
+    const complainProfile = asStr(r.complain_profile);
+    const enforceProfile = asStr(r.enforce_profile);
     const attachedProfile = asStr(r.attached_profile || r.active_profile);
     const attachedMode = normalizeAttachedMode(asStr(r.attached_mode || r.active_mode), attachedProfile);
     const sourceProfile = asStr(r.source_profile || r.sbob_name);
@@ -231,11 +499,13 @@ export function buildAppArmorCatalog(
     const complainNodes = asInt(r.complain_installed_nodes ?? r.nodes_installed);
     const enforceNodes = asInt(r.enforce_installed_nodes ?? r.nodes_installed);
     const spoStatus = asStr(r.spo_status || 'Pending');
+    const hostname = asStr(r.hostname);
 
     const notExpressedBase = asInt(r.not_expressed_count);
     const subtractUnexpressed = asInt(r.subtract_unexpressed_count);
     const subtractOverlapping = asInt(r.subtract_overlapping_allow_count);
-    const overlapWarnings = parseNotesField(asStr(r.enforce_overlap_warnings));
+    const parsedOverlap = parseOverlapAndStructuredLines(asStr(r.enforce_overlap_warnings));
+    const overlapWarnings = parsedOverlap.legacyWarnings;
     const diffSummaries = parseNotesField(asStr(r.enforce_differences_summary));
     const notExpressedNotes: string[] = [];
     if (notExpressedBase > 0) {
@@ -249,6 +519,10 @@ export function buildAppArmorCatalog(
       allowedBeyondNotes.push(`${subtractOverlapping} SBoB subtract rules overlap broader AppArmor allow rules`);
     }
 
+    const allowedEvents = asInt(r.allowed_events);
+    const auditEvents = asInt(r.audit_events);
+    const deniedEvents = asInt(r.denied_events);
+
     latestByKey.set(key, {
       key,
       namespace,
@@ -260,8 +534,9 @@ export function buildAppArmorCatalog(
       sourceProfile,
       managedBy,
       isUserAuthoredBound,
-      complainProfile: asStr(r.complain_profile),
-      enforceProfile: asStr(r.enforce_profile),
+      defaultEngine: detectDefaultEngine(hostname, complainProfile, enforceProfile, attachedProfile),
+      complainProfile,
+      enforceProfile,
       attachedProfile,
       attachedMode,
       attachedSpecChecksum: attachedSum,
@@ -282,9 +557,14 @@ export function buildAppArmorCatalog(
       observationSeconds: asInt(r.observation_seconds),
       startsUnderProfile: asInt(r.starts_under_profile),
       restartsUnderProfile: asInt(r.restarts_under_profile),
-      allowedEvents: asInt(r.allowed_events),
-      auditEvents: asInt(r.audit_events),
-      deniedEvents: asInt(r.denied_events),
+      allowedEvents,
+      auditEvents,
+      deniedEvents,
+      windowComplainEvents: 0,
+      windowBlockedEvents: 0,
+      windowSbobAlerts: 0,
+      windowTotalAlerts: hasEventWindowSource ? 0 : (allowedEvents + auditEvents + deniedEvents),
+      hasEventWindowSource,
       nodesLogReporting: asInt(r.nodes_log_reporting),
       ratelimitSuppressed: asInt(r.ratelimit_suppressed),
       notExpressedCount: notExpressedBase + subtractUnexpressed,
@@ -298,6 +578,7 @@ export function buildAppArmorCatalog(
       notExpressedNotes,
       enforceDifferencesNotes: [...diffSummaries],
       events: [],
+      lines: [...parsedOverlap.structuredLines],
       eventTimeMs,
     });
   }
@@ -359,10 +640,11 @@ export function buildAppArmorCatalog(
       ratelimitSuppressed: asInt(er.ratelimit_suppressed),
     };
 
+    const hasWorkloadAttribution = Boolean(ns && wl && ct);
     for (const rec of records) {
-      const matchWorkload = ns && wl && ct
+      const matchWorkload = hasWorkloadAttribution
         && rec.namespace === ns && rec.workloadName === wl && rec.container === ct;
-      const matchProfile = rootProfile !== '' && (
+      const matchProfile = !hasWorkloadAttribution && rootProfile !== '' && (
         rootProfile === rec.complainProfile
         || rootProfile === rec.enforceProfile
         || rootProfile === rec.attachedProfile
@@ -383,6 +665,48 @@ export function buildAppArmorCatalog(
 
   for (const rec of records) {
     rec.events.sort((a, b) => b.count - a.count || a.target.localeCompare(b.target));
+
+    let winComplain = 0;
+    let winBlocked = 0;
+    let winSbob = 0;
+
+    for (const ev of rec.events) {
+      if (ev.status === 'DENIED') {
+        winBlocked += ev.count;
+      } else if (ev.status === 'ALLOWED' || ev.status === 'AUDIT') {
+        winComplain += ev.count;
+      } else if (ev.status === 'SBOB_ALERT') {
+        winSbob += ev.count;
+      }
+
+      const derived = deriveLineFromKernelEvent(ev);
+      const matchLine = rec.lines.find((l) => (
+        l.sbobSyntax === derived.sbobSyntax
+        || (derived.apparmorSyntax !== '—' && l.apparmorSyntax === derived.apparmorSyntax)
+        || (derived.selinuxSyntax !== '—' && l.selinuxSyntax === derived.selinuxSyntax)
+      ));
+      if (matchLine) {
+        matchLine.complainHits += derived.complainHits;
+        matchLine.blockedHits += derived.blockedHits;
+        const deltaSbob = ev.status === 'SBOB_ALERT'
+          ? ev.count
+          : (derived.complainHits + derived.blockedHits);
+        matchLine.sbobAlertHits += deltaSbob;
+      } else {
+        rec.lines.push(derived);
+      }
+    }
+
+    rec.windowComplainEvents = winComplain;
+    rec.windowBlockedEvents = winBlocked;
+    rec.windowSbobAlerts = winSbob;
+    if (rec.hasEventWindowSource) {
+      rec.windowTotalAlerts = winComplain + winBlocked + winSbob;
+    }
+
+    if (rec.isUserAuthoredBound) {
+      rec.lines = ensureBaseBoilerplateLines(rec.lines);
+    }
   }
 
   return records.sort((a, b) => (
@@ -393,13 +717,112 @@ export function buildAppArmorCatalog(
   ));
 }
 
+export function buildSBoBOverlayPatchYaml(
+  rec: AppArmorContainerRecord,
+  lines: LSMProfileLine[],
+): { yaml: string; addedCount: number; subtractedCount: number } {
+  const addedExecs: string[] = [];
+  const addedFiles: Array<{ path: string; caps: string[] }> = [];
+  const addedCaps: string[] = [];
+  const addedPorts: string[] = [];
+  const subExecs: string[] = [];
+  const subFiles: string[] = [];
+  const subCaps: string[] = [];
+  const subPorts: string[] = [];
+
+  for (const l of lines) {
+    if (l.inSbob === l.origInSbob) continue;
+    if (l.inSbob && !l.origInSbob) {
+      if (l.dimension === 'exec') {
+        addedExecs.push(l.sbobSyntax.replace(/^exec:\s*/, '').trim());
+      } else if (l.dimension === 'file') {
+        const m = l.sbobSyntax.match(/^file:\s*(\S+)\s*\[([^\]]+)\]/);
+        if (m) {
+          const caps = m[2].includes('w') ? (m[2].includes('r') ? ['read', 'write'] : ['write']) : ['read'];
+          addedFiles.push({ path: m[1], caps });
+        }
+      } else if (l.dimension === 'cap') {
+        addedCaps.push(l.sbobSyntax.replace(/^cap:\s*\[|\]$/g, '').trim());
+      } else if (l.dimension === 'port') {
+        addedPorts.push(l.sbobSyntax.replace(/^port:\s*/, '').trim());
+      }
+    } else if (!l.inSbob && l.origInSbob) {
+      if (l.dimension === 'exec') {
+        subExecs.push(l.sbobSyntax.replace(/^exec:\s*/, '').trim());
+      } else if (l.dimension === 'file') {
+        const m = l.sbobSyntax.match(/^file:\s*(\S+)/);
+        if (m) subFiles.push(m[1]);
+      } else if (l.dimension === 'cap') {
+        subCaps.push(l.sbobSyntax.replace(/^cap:\s*\[|\]$/g, '').trim());
+      } else if (l.dimension === 'port') {
+        subPorts.push(l.sbobSyntax.replace(/^port:\s*/, '').trim());
+      }
+    }
+  }
+
+  const addedCount = addedExecs.length + addedFiles.length + addedCaps.length + addedPorts.length;
+  const subtractedCount = subExecs.length + subFiles.length + subCaps.length + subPorts.length;
+  const overlayName = `${rec.workloadName}-${rec.container}-lsm-overlay`;
+
+  const out: string[] = [
+    'apiVersion: profiles.sbob/v1beta1',
+    'kind: RuntimeProfile',
+    'metadata:',
+    `  name: ${overlayName}`,
+    `  namespace: ${rec.namespace}`,
+    '  annotations:',
+    '    sbob/managed-by: user',
+    'spec:',
+  ];
+  if (addedExecs.length > 0) {
+    out.push('  execs:');
+    addedExecs.forEach((p) => out.push(`    - path: ${p}`));
+  }
+  if (addedFiles.length > 0) {
+    out.push('  files:');
+    addedFiles.forEach((f) => out.push(`    - path: ${f.path}`, `      capabilities: [${f.caps.join(', ')}]`));
+  }
+  if (addedCaps.length > 0) {
+    out.push(`  capabilities: [${addedCaps.join(', ')}]`);
+  }
+  if (addedPorts.length > 0) {
+    out.push('  ports:');
+    addedPorts.forEach((p) => out.push(`    - ${p}`));
+  }
+  if (subtractedCount > 0) {
+    out.push('  subtract:');
+    if (subExecs.length > 0) {
+      out.push('    execs:');
+      subExecs.forEach((p) => out.push(`      - path: ${p}`));
+    }
+    if (subFiles.length > 0) {
+      out.push('    files:');
+      subFiles.forEach((p) => out.push(`      - path: ${p}`));
+    }
+    if (subCaps.length > 0) {
+      out.push(`    capabilities: [${subCaps.join(', ')}]`);
+    }
+    if (subPorts.length > 0) {
+      out.push('    ports:');
+      subPorts.forEach((p) => out.push(`      - ${p}`));
+    }
+  }
+
+  return { yaml: out.join('\n'), addedCount, subtractedCount };
+}
+
 export function buildAppArmorSwitchPlan(
   rec: AppArmorContainerRecord,
-  targetMode: 'Enforce' | 'Complain',
+  targetMode: 'Enforce' | 'Complain' | 'Off',
+  engine: LSMEngineKind = rec.defaultEngine,
 ): AppArmorSwitchPlan {
-  const targetProfile = targetMode === 'Enforce' ? rec.enforceProfile : rec.complainProfile;
+  const targetProfile = targetMode === 'Enforce'
+    ? rec.enforceProfile
+    : targetMode === 'Complain'
+      ? rec.complainProfile
+      : '';
   const rolloutNotices: string[] = [
-    'Updating pod-template AppArmor securityContext triggers a pod restart for this workload.',
+    'Updating pod-template LSM securityContext triggers a pod restart for this workload.',
   ];
   if (rec.workloadStrategy.toLowerCase() === 'recreate') {
     rolloutNotices.push(
@@ -412,7 +835,7 @@ export function buildAppArmorSwitchPlan(
   }
   if (rec.workloadKind.toLowerCase() === 'statefulset') {
     rolloutNotices.push(
-      'StatefulSet ordered rollout stalls at the updated ordinal if the container fails under Enforce.',
+      'StatefulSet ordered rollout stalls at the updated ordinal if the container fails under Block mode.',
     );
   }
   if (rec.ratelimitSuppressed > 0) {
@@ -423,7 +846,7 @@ export function buildAppArmorSwitchPlan(
   }
   if (rec.nodesTotal > 0 && rec.nodesLogReporting < rec.nodesTotal) {
     rolloutNotices.push(
-      `Kernel AppArmor logs reported from ${rec.nodesLogReporting}/${rec.nodesTotal} nodes.`,
+      `Kernel LSM logs reported from ${rec.nodesLogReporting}/${rec.nodesTotal} nodes.`,
     );
   }
 
@@ -431,60 +854,73 @@ export function buildAppArmorSwitchPlan(
   let blockReason = '';
   if (!rec.isUserAuthoredBound) {
     canExecute = false;
-    blockReason = 'Only workloads governed by a user-authored bound SBoB (managed-by=user) can switch to Enforce.';
-  } else if (!targetProfile) {
+    blockReason = 'Only workloads governed by a user-authored bound SBoB (managed-by=user) can attach an LSM profile.';
+  } else if (targetMode !== 'Off' && !targetProfile) {
     canExecute = false;
-    blockReason = `No staged ${targetMode} AppArmorProfile name recorded for this container.`;
+    blockReason = `No staged ${targetMode} profile name recorded for this container.`;
   } else if (targetMode === 'Enforce' && !rec.enforceInstalledEverywhere) {
     canExecute = false;
-    blockReason = `AppArmorProfile ${targetProfile} is loaded on `
+    blockReason = `Profile ${targetProfile} is loaded on `
       + `${rec.enforceInstalledNodes}/${rec.nodesTotal} nodes `
       + '(must reach all nodes first to avoid CreateContainerError).';
   } else if (targetMode === 'Complain' && !rec.complainInstalledEverywhere) {
     canExecute = false;
-    blockReason = `AppArmorProfile ${targetProfile} is loaded on `
+    blockReason = `Profile ${targetProfile} is loaded on `
       + `${rec.complainInstalledNodes}/${rec.nodesTotal} nodes.`;
   }
 
-  const operatorManifestYaml = [
-    'apiVersion: sbob.k8sstormcenter.io/v1alpha1',
-    'kind: AppArmorAttachment',
-    'metadata:',
-    `  name: ${rec.workloadName}-${rec.container}`,
-    `  namespace: ${rec.namespace}`,
-    'spec:',
-    '  workloadRef:',
-    `    kind: ${rec.workloadKind}`,
-    `    name: ${rec.workloadName}`,
-    `  container: ${rec.container}`,
-    `  mode: ${targetMode}`,
-    `  localhostProfile: ${targetProfile}`,
-    `  expectedSpecChecksum: ${rec.latestSpecChecksum}`,
-  ].join('\n');
-
+  const kindLower = rec.workloadKind.toLowerCase();
   const patchJson = JSON.stringify({
     spec: {
       template: {
-        spec: {
-          containers: [
-            {
-              name: rec.container,
-              securityContext: {
-                appArmorProfile: {
-                  type: 'Localhost',
-                  localhostProfile: targetProfile,
-                },
+        spec: engine === 'selinux'
+          ? {
+            securityContext: targetMode === 'Off'
+              ? { seLinuxOptions: null }
+              : { seLinuxOptions: { type: targetProfile } },
+          }
+          : {
+            containers: [
+              {
+                name: rec.container,
+                securityContext: targetMode === 'Off'
+                  ? { appArmorProfile: null }
+                  : {
+                    appArmorProfile: {
+                      type: 'Localhost',
+                      localhostProfile: targetProfile,
+                    },
+                  },
               },
-            },
-          ],
-        },
+            ],
+          },
       },
     },
   });
 
-  const kindLower = rec.workloadKind.toLowerCase();
   const gitopsPatchCommand = `kubectl patch ${kindLower}/${rec.workloadName} `
     + `-n ${rec.namespace} --type=strategic -p '${patchJson}'`;
+
+  const attName = `${rec.workloadName}-${rec.container}`;
+  const operatorManifestYaml = engine === 'selinux'
+    ? gitopsPatchCommand
+    : targetMode === 'Off'
+      ? `kubectl delete apparmorattachment -n ${rec.namespace} ${attName} --ignore-not-found`
+      : [
+        'apiVersion: sbob.k8sstormcenter.io/v1alpha1',
+        'kind: AppArmorAttachment',
+        'metadata:',
+        `  name: ${attName}`,
+        `  namespace: ${rec.namespace}`,
+        'spec:',
+        '  workloadRef:',
+        `    kind: ${rec.workloadKind}`,
+        `    name: ${rec.workloadName}`,
+        `  container: ${rec.container}`,
+        `  mode: ${targetMode}`,
+        `  localhostProfile: ${targetProfile}`,
+        `  expectedSpecChecksum: ${rec.latestSpecChecksum}`,
+      ].join('\n');
 
   return {
     targetMode,

@@ -237,11 +237,187 @@ export function toEpochSeconds(v: unknown): number {
   return n;
 }
 
+export interface TimeWindowBounds {
+  startEpochSec: number;
+  endEpochSec: number;
+  spanSec: number;
+  isWallClock: boolean;
+}
+
+export function isWallClockEpoch(sec: number): boolean {
+  return Number.isFinite(sec) && sec >= 1_000_000_000;
+}
+
+export function parseLookbackSeconds(raw: string): number | null {
+  const s = asStr(raw);
+  const m = s.match(/^-\s*(\d+(?:\.\d+)?)\s*(ns|us|µs|ms|s|sec|secs|m|min|mins|h|hr|hrs|d|w)$/i);
+  if (!m) return null;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const unit = m[2].toLowerCase();
+  const mult: Record<string, number> = {
+    ns: 1e-9,
+    us: 1e-6,
+    'µs': 1e-6,
+    ms: 1e-3,
+    s: 1,
+    sec: 1,
+    secs: 1,
+    m: 60,
+    min: 60,
+    mins: 60,
+    h: 3600,
+    hr: 3600,
+    hrs: 3600,
+    d: 86400,
+    w: 604800,
+  };
+  return val * (mult[unit] ?? 1);
+}
+
+export function widenLookbackForCase(startTimeArg: string): string {
+  const lookback = parseLookbackSeconds(startTimeArg);
+  if (lookback !== null && lookback < 86400) {
+    return '-24h';
+  }
+  return asStr(startTimeArg) || '-24h';
+}
+
+export function computeTimeWindowBounds(
+  startTimeArg: string,
+  incidents: IncidentRecord[],
+  nowEpochSec: number,
+  recordedExample = false,
+): TimeWindowBounds {
+  let dataMin = 0;
+  let dataMax = 0;
+  for (const inc of incidents) {
+    if (inc.minEpochSec > 0 && (dataMin === 0 || inc.minEpochSec < dataMin)) {
+      dataMin = inc.minEpochSec;
+    }
+    if (inc.maxEpochSec > dataMax) {
+      dataMax = inc.maxEpochSec;
+    }
+  }
+
+  const lookbackSec = parseLookbackSeconds(startTimeArg);
+  const trimmed = asStr(startTimeArg);
+  const absStart = trimmed && !trimmed.startsWith('-') ? toEpochSeconds(trimmed) : 0;
+
+  let endEpochSec: number;
+  if (recordedExample || (dataMax > 0 && !isWallClockEpoch(dataMax))) {
+    endEpochSec = dataMax > 0 ? dataMax : Math.max(1, nowEpochSec);
+  } else if (
+    dataMax > 0
+    && nowEpochSec > 0
+    && dataMax < nowEpochSec - Math.max((lookbackSec ?? 3600) * 2, 86400)
+  ) {
+    endEpochSec = dataMax;
+  } else {
+    endEpochSec = Math.max(nowEpochSec, dataMax);
+  }
+
+  let startEpochSec: number;
+  if (absStart > 0) {
+    startEpochSec = absStart;
+    if (endEpochSec <= startEpochSec) {
+      endEpochSec = Math.max(dataMax, startEpochSec + 60);
+    }
+  } else if (lookbackSec !== null && lookbackSec > 0) {
+    startEpochSec = Math.max(0, endEpochSec - lookbackSec);
+  } else if (dataMin > 0) {
+    startEpochSec = dataMin;
+  } else {
+    startEpochSec = Math.max(0, endEpochSec - 3600);
+  }
+
+  const spanSec = Math.max(1, endEpochSec - startEpochSec);
+  return {
+    startEpochSec,
+    endEpochSec,
+    spanSec,
+    isWallClock: isWallClockEpoch(endEpochSec),
+  };
+}
+
 export function formatMinutesSeconds(sec: number): string {
   const clamped = Math.max(0, sec);
   const mins = Math.floor(clamped / 60);
   const rem = Math.floor(clamped % 60);
   return `${mins}:${String(rem).padStart(2, '0')}`;
+}
+
+export function formatHumanDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '0s';
+  if (sec < 1) return '<1s';
+  const roundedSec = Math.round(sec);
+  if (roundedSec < 60) return `${roundedSec}s`;
+  if (roundedSec < 3600) {
+    const mins = Math.floor(roundedSec / 60);
+    const rem = Math.floor(roundedSec % 60);
+    return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  }
+  if (roundedSec < 86400) {
+    const hrs = Math.floor(roundedSec / 3600);
+    const mins = Math.floor((roundedSec % 3600) / 60);
+    return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+  }
+  const days = Math.floor(roundedSec / 86400);
+  const hrs = Math.floor((roundedSec % 86400) / 3600);
+  return hrs > 0 ? `${days}d ${hrs}h` : `${days}d`;
+}
+
+export function formatIncidentSpan(minEpochSec: number, maxEpochSec: number): string {
+  if (minEpochSec <= 0 || maxEpochSec <= minEpochSec) return '<1s';
+  return `span ${formatHumanDuration(maxEpochSec - minEpochSec)}`;
+}
+
+function pad2(n: number): string {
+  return String(Math.floor(n)).padStart(2, '0');
+}
+
+export function formatUtcTimestamp(epochSec: number, includeSeconds = true, includeDate = false): string {
+  if (!isWallClockEpoch(epochSec)) {
+    return `+${formatHumanDuration(epochSec)}`;
+  }
+  const d = new Date(epochSec * 1000);
+  const timePart = includeSeconds
+    ? `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`
+    : `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+  const datePart = includeDate ? `${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ` : '';
+  return `${datePart}${timePart} UTC`;
+}
+
+export function formatEndTimeReadout(cutoffEpochSec: number, bounds: TimeWindowBounds): string {
+  const agoSec = Math.max(0, bounds.endEpochSec - cutoffEpochSec);
+  const showSec = bounds.spanSec <= 900;
+  const showDate = bounds.spanSec >= 86400;
+  if (agoSec < 1) {
+    return bounds.isWallClock
+      ? `now (${formatUtcTimestamp(bounds.endEpochSec, showSec, showDate)})`
+      : `end (+${formatHumanDuration(bounds.spanSec)})`;
+  }
+  if (bounds.isWallClock) {
+    return `${formatUtcTimestamp(cutoffEpochSec, showSec, showDate)} (-${formatHumanDuration(agoSec)})`;
+  }
+  const rel = Math.max(0, cutoffEpochSec - bounds.startEpochSec);
+  return `+${formatHumanDuration(rel)} (-${formatHumanDuration(agoSec)})`;
+}
+
+export function formatEventTimeDetail(epochSec: number, relSec: number): string {
+  const relLabel = `+${formatHumanDuration(relSec)}`;
+  return isWallClockEpoch(epochSec)
+    ? `${formatUtcTimestamp(epochSec, true, false)} (${relLabel})`
+    : relLabel;
+}
+
+export function formatNodeTimeCompact(epochSec: number, relSec: number): string {
+  if (isWallClockEpoch(epochSec)) {
+    const d = new Date(epochSec * 1000);
+    const clock = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+    return relSec >= 1 ? `${clock} (+${formatHumanDuration(relSec)})` : clock;
+  }
+  return `+${formatHumanDuration(relSec)}`;
 }
 
 export function parseCausalLink(raw: unknown): CausalLinkState {
@@ -1111,8 +1287,14 @@ export function buildIncidentGraph(
   showOtherIncidents: boolean,
   timeFraction: number,
   viewMode: IncidentViewMode = 'proven',
+  cutoffEpochSec?: number,
 ): IncidentGraphLayout {
   const limitSec = Math.max(0, Math.min(1, timeFraction)) * incident.durationSec;
+  const withinTime = (epochSec: number, relSec: number): boolean => (
+    cutoffEpochSec !== undefined && epochSec > 0
+      ? epochSec <= cutoffEpochSec + 1e-6
+      : relSec <= limitSec + 1e-6
+  );
   const nodeById: Record<string, IncidentGraphNode> = {};
   const edgeMap: Record<string, IncidentGraphEdge> = {};
   const reqTimestampsByEdge: Record<string, Set<string>> = {};
@@ -1214,7 +1396,7 @@ export function buildIncidentGraph(
   // Explicit cause rows always establish caller -> pod edges within the time limit
   for (const c of incident.causes) {
     const cRelSec = Math.max(0, c.reqEpochSec - incident.minEpochSec);
-    if (cRelSec <= limitSec + 1e-6) {
+    if (withinTime(c.reqEpochSec, cRelSec)) {
       const summary = c.setOffBy || (c.proto ? `${c.proto}${c.port ? `:${c.port}` : ''}` : '');
       addCausalEdge(c.caller, c.pod, c.link, c.reqEpochSec, summary);
     }
@@ -1225,14 +1407,20 @@ export function buildIncidentGraph(
 
   if (useProvenMode) {
     const addFact = (f: IncidentFact, off: boolean) => {
-      if (!off && f.relSec > limitSec + 1e-6) return;
+      if (!off && !withinTime(f.epochSec, f.relSec)) return;
+      const visibleAlerts = off
+        ? f.alerts
+        : f.alerts.filter((al) => withinTime(al.epochSec, al.relSec));
       const podId = `p:${f.pod}`;
       const podNode = ensureNode(podId, 'workload', 'workload', 'grey', f.pod, f.pod, f.podFull || f.pod, false);
       if (!off) {
-        for (const al of f.alerts) {
+        for (const al of visibleAlerts) {
           if (!podNode.events.includes(al)) podNode.events.push(al);
         }
-        addCausalEdge(f.caller, f.pod, f.link, f.reqEpochSec, f.reqSummary, f.alerts[0]);
+        const causeEv = cutoffEpochSec !== undefined
+          ? visibleAlerts[0]
+          : (visibleAlerts[0] || f.alerts[0]);
+        addCausalEdge(f.caller, f.pod, f.link, f.reqEpochSec, f.reqSummary, causeEv);
       }
 
       if (!enabledKinds.has(f.kind)) return;
@@ -1241,8 +1429,10 @@ export function buildIncidentGraph(
       factNode.fact = f;
       factNode.tone = f.tone;
       factNode.reported = f.reported;
-      factNode.badgeCount = f.alertCount;
-      factNode.events = f.alerts;
+      factNode.badgeCount = (!off && f.alerts.length > 0 && visibleAlerts.length < f.alerts.length)
+        ? Math.max(1, visibleAlerts.length)
+        : f.alertCount;
+      factNode.events = visibleAlerts;
 
       const edgeKey = `${podId}>${factNodeId}${off ? '!' : ''}`;
       if (!edgeMap[edgeKey]) {
@@ -1257,7 +1447,7 @@ export function buildIncidentGraph(
           link: f.link,
           requestCount: 0,
           requests: [],
-          events: [...f.alerts],
+          events: [...visibleAlerts],
         };
       }
     };
@@ -1268,7 +1458,7 @@ export function buildIncidentGraph(
 
     // Folded per-pod node for alerts that lead to no named fact ('n alerts without a proof')
     for (const [pod, upList] of Object.entries(incident.unprovenByPod)) {
-      const visible = upList.filter((ev) => ev.relSec <= limitSec + 1e-6);
+      const visible = upList.filter((ev) => withinTime(ev.epochSec, ev.relSec));
       if (visible.length === 0) continue;
       const podFull = visible[0].podFull || incident.podFullByShort[pod] || pod;
       const podId = `p:${pod}`;
@@ -1279,11 +1469,20 @@ export function buildIncidentGraph(
       }
 
       if (!enabledKinds.has('other')) continue;
-      const foldLabel = visible.length === 1
-        ? '1 alert without a proof'
-        : `${visible.length} alerts without a proof`;
+      const hasProvenTtp = visible.some((ev) => ev.ttps.length > 0 || ev.reported);
+      const anyReported = visible.some((ev) => ev.reported);
+      const foldTone: IncidentTone = hasProvenTtp ? (anyReported ? 'red' : 'yellow') : 'grey';
+      const foldLabel = hasProvenTtp
+        ? (visible.length === 1
+          ? '1 proven alert (case evidence)'
+          : `${visible.length} proven alerts (case evidence)`)
+        : (visible.length === 1
+          ? '1 alert without a proof'
+          : `${visible.length} alerts without a proof`);
       const foldId = `u:${pod}`;
-      const foldNode = ensureNode(foldId, 'other', 'unproven', 'grey', foldLabel, pod, podFull, false);
+      const foldNode = ensureNode(foldId, 'other', 'unproven', foldTone, foldLabel, pod, podFull, false);
+      foldNode.tone = foldTone;
+      foldNode.reported = anyReported;
       foldNode.badgeCount = visible.length;
       foldNode.events = visible;
 
@@ -1293,9 +1492,9 @@ export function buildIncidentGraph(
         src: podId,
         dst: foldId,
         cause: false,
-        tone: 'grey',
+        tone: foldTone,
         off: false,
-        hit: false,
+        hit: hasProvenTtp,
         link: visible[0].link,
         requestCount: 0,
         requests: [],
@@ -1318,7 +1517,7 @@ export function buildIncidentGraph(
   } else {
     // 'Alerts' mode (today's form: one node per alerted entity)
     const addAlertEvent = (ev: IncidentEvent, off: boolean) => {
-      if (!off && ev.relSec > limitSec + 1e-6) return;
+      if (!off && !withinTime(ev.epochSec, ev.relSec)) return;
       const podId = `p:${ev.pod}`;
       const podNode = ensureNode(podId, 'workload', 'workload', 'grey', ev.pod, ev.pod, ev.podFull || ev.pod, false);
       if (!off) {

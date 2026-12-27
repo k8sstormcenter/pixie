@@ -33,8 +33,14 @@ import {
   buildIncidentGraph,
   buildTtpCatalog,
   cleanAlertCaption,
+  computeTimeWindowBounds,
   formatCausalLinkLabel,
-  formatMinutesSeconds,
+  formatEndTimeReadout,
+  formatEventTimeDetail,
+  formatHumanDuration,
+  formatIncidentSpan,
+  formatNodeTimeCompact,
+  formatUtcTimestamp,
   INCIDENT_KIND_COLORS,
   INCIDENT_TOGGLE_KINDS,
   IncidentCheckItem,
@@ -50,6 +56,7 @@ import {
   relatedFactsForFact,
   shortWorkloadName,
   sortIncidents,
+  widenLookbackForCase,
 } from './incident-topology-model';
 
 const useStyles = makeStyles(() => createStyles({
@@ -485,15 +492,18 @@ function readInitialMode(): IncidentViewMode {
 
 interface LiveScriptFallbackProps {
   scriptId: string;
+  funcName?: string;
   args: Record<string, string>;
   startTime: string;
   dsn: string;
+  preferredCols?: string[];
+  emptyMessage?: string;
   recordedExample: boolean;
   classes: ReturnType<typeof useStyles>;
 }
 
 const LiveScriptFallback: React.FC<LiveScriptFallbackProps> = React.memo(({
-  scriptId, args, startTime, dsn, recordedExample, classes,
+  scriptId, funcName, args, startTime, dsn, preferredCols, emptyMessage, recordedExample, classes,
 }) => {
   const apiClient = React.useContext(PixieAPIContext);
   const scriptsCtx = React.useContext(ScriptsContext);
@@ -506,6 +516,7 @@ const LiveScriptFallback: React.FC<LiveScriptFallbackProps> = React.memo(({
   }>({ loading: !recordedExample, error: '', rows: [], cols: [] });
 
   const argsJson = JSON.stringify(args);
+  const prefColsJson = JSON.stringify(preferredCols || []);
 
   React.useEffect(() => {
     if (recordedExample) {
@@ -519,6 +530,7 @@ const LiveScriptFallback: React.FC<LiveScriptFallbackProps> = React.memo(({
     }
 
     const parsedArgs: Record<string, string> = JSON.parse(argsJson);
+    const wantedCols: string[] = JSON.parse(prefColsJson);
     if (startTime && !parsedArgs.start_time) {
       parsedArgs.start_time = startTime;
     }
@@ -529,7 +541,17 @@ const LiveScriptFallback: React.FC<LiveScriptFallbackProps> = React.memo(({
     for (const v of scriptObj.vis?.variables || []) {
       varDefaults.set(v.name, String(v.defaultValue ?? ''));
     }
-    const funcs: VizierQueryFunc[] = (scriptObj.vis?.globalFuncs || []).slice(0, 1).map((gf) => ({
+    const widgetFuncs = (scriptObj.vis?.widgets || [])
+      .filter((w) => Boolean(w?.func))
+      .map((w) => ({
+        func: w.func,
+        outputName: w.name || w.func.name,
+      }));
+    const allCandidates = [...(scriptObj.vis?.globalFuncs || []), ...widgetFuncs];
+    const selected = funcName
+      ? allCandidates.filter((gf) => gf.func.name === funcName).slice(0, 1)
+      : allCandidates.slice(0, 1);
+    const funcs: VizierQueryFunc[] = selected.map((gf) => ({
       name: gf.func.name,
       outputTablePrefix: gf.outputName,
       args: (gf.func.args || []).map((a) => ({
@@ -539,6 +561,10 @@ const LiveScriptFallback: React.FC<LiveScriptFallbackProps> = React.memo(({
           ?? String(a.value ?? ''),
       })),
     }));
+    if (funcs.length === 0) {
+      setState({ loading: false, error: 'No query function available for this preview.', rows: [], cols: [] });
+      return undefined;
+    }
 
     setState({ loading: true, error: '', rows: [], cols: [] });
     const sub = apiClient
@@ -555,9 +581,13 @@ const LiveScriptFallback: React.FC<LiveScriptFallbackProps> = React.memo(({
               setState({ loading: false, error: '', rows: [], cols: [] });
               return;
             }
-            const cols = firstTbl.relation
-              ? firstTbl.relation.getColumnsList().map((c) => c.getColumnName()).slice(0, 5)
+            const rawCols = firstTbl.relation
+              ? firstTbl.relation.getColumnsList().map((c) => c.getColumnName())
               : [];
+            const matchedCols = wantedCols.length > 0
+              ? wantedCols.filter((c) => rawCols.includes(c))
+              : [];
+            const cols = matchedCols.length > 0 ? matchedCols : rawCols.slice(0, 5);
             const parsed = firstTbl.relation && firstTbl.batches
               ? dataFromProto(firstTbl.relation, firstTbl.batches).slice(0, 40)
               : [];
@@ -569,7 +599,8 @@ const LiveScriptFallback: React.FC<LiveScriptFallbackProps> = React.memo(({
         },
       });
     return () => sub.unsubscribe();
-  }, [apiClient, clusterConfig, scriptsCtx?.scripts, scriptId, argsJson, startTime, dsn, recordedExample]);
+  }, [apiClient, clusterConfig, scriptsCtx?.scripts, scriptId, funcName, argsJson, prefColsJson, startTime, dsn,
+    recordedExample]);
 
   if (state.loading) {
     return <div style={{ color: '#94a3b8' }}>Loading preview from {scriptId}…</div>;
@@ -578,7 +609,7 @@ const LiveScriptFallback: React.FC<LiveScriptFallbackProps> = React.memo(({
     return <div style={{ color: '#94a3b8' }}>{state.error}</div>;
   }
   if (state.rows.length === 0) {
-    return <div style={{ color: '#94a3b8' }}>No rows returned in current window.</div>;
+    return <div style={{ color: '#94a3b8' }}>{emptyMessage || 'No rows returned in current window.'}</div>;
   }
   return (
     <table className={classes.table}>
@@ -607,6 +638,9 @@ const TONE_BORDER_COLORS: Record<string, string> = {
   gap: '#f97316',
   grey: '#64748b',
 };
+
+const PROVEN_CHECKS_COLS = ['check', 'check_in_words', 'what', 'surface', 'answer'];
+const CASES_COLS = ['class', 'suspicion', 'verdict', 'evidence'];
 
 const TONE_STATUS_LABELS: Record<string, string> = {
   red: 'reported',
@@ -805,7 +839,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
     const hp = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
     return hp.get('other') === '1';
   });
-  const [timePct, setTimePct] = React.useState<number>(100);
+  const [endPermille, setEndPermille] = React.useState<number>(1000);
   const [selection, setSelection] = React.useState<SelectionState>(null);
   const [popups, setPopups] = React.useState<PreviewPopupItem[]>([]);
   const seqRef = React.useRef<number>(1);
@@ -818,6 +852,18 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
   }, [activeIncidentKey, initialIncidentKey]);
 
   const activeIncident: IncidentRecord | null = incidents[activeIdx] || incidents[0] || null;
+
+  const queryNowSec = React.useMemo(
+    () => Math.floor(Date.now() / 1000),
+    // Anchor `now` per query result / start_time change so re-renders do not jitter the slider readout.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [topologyRows, factsRows, alertsRows, incidentsRows, startTime],
+  );
+  const windowBounds = React.useMemo(
+    () => computeTimeWindowBounds(startTime, incidents, queryNowSec, isRecordedExample),
+    [startTime, incidents, queryNowSec, isRecordedExample],
+  );
+  const cutoffEpochSec = windowBounds.startEpochSec + (endPermille / 1000) * windowBounds.spanSec;
 
   // When the script filters `topology`, `facts`, and `alerts` by `incident == $incident` (default ""),
   // `incidents` still lists every incident (`factCountSummary > 0` or `alertCountSummary > 0`).
@@ -847,10 +893,11 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
       incidents,
       enabledKinds,
       showOther,
-      timePct / 100,
+      endPermille / 1000,
       viewMode,
+      endPermille < 1000 ? cutoffEpochSec : undefined,
     );
-  }, [activeIncident, incidents, enabledKinds, showOther, timePct, viewMode]);
+  }, [activeIncident, incidents, enabledKinds, showOther, endPermille, viewMode, cutoffEpochSec]);
 
   const stageRef = React.useRef<HTMLDivElement | null>(null);
   const svgRef = React.useRef<SVGSVGElement | null>(null);
@@ -1051,7 +1098,66 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
       if (!rows || rows.length === 0) {
         const orderFacts = (activeIncident?.facts || []).filter((f) => f.orderIds.includes(p.arg));
         if (orderFacts.length === 0) {
-          return <div style={{ color: '#94a3b8' }}>No check proved a named row fact for this alert.</div>;
+          const matchingEvents = (activeIncident?.events || []).filter((ev) => (
+            ev.orderId === p.arg
+            || ev.id === p.arg
+            || (p.nodeUids && p.nodeUids.includes(ev.uid))
+          ));
+          const evTtps = Array.from(new Set(matchingEvents.flatMap((ev) => ev.ttps)));
+          const ttpSummary = evTtps
+            .map((code) => ttpCatalog[code]?.label || code)
+            .join(', ');
+          const evRules = Array.from(new Set(matchingEvents.map((ev) => ev.rule).filter(Boolean))).join(', ');
+          const canQueryCase = !isRecordedExample && (
+            p.fullScript === 'dx/kpi_case'
+            || Boolean(p.fullArgs.pod && p.fullArgs.alert_uid)
+          );
+          if (!canQueryCase && evTtps.length === 0) {
+            return <div style={{ color: '#94a3b8' }}>No check proved a named row fact for this alert.</div>;
+          }
+          const caseStartTime = widenLookbackForCase(startTime);
+          return (
+            <div>
+              {evTtps.length > 0 && (
+                <div style={{ marginBottom: 8, fontSize: 11.5, color: '#e2e8f0' }}>
+                  <span style={{ color: '#94a3b8' }}>Suspicions on alert: </span>
+                  {ttpSummary}
+                  {evRules ? <span style={{ color: '#94a3b8' }}> ({evRules})</span> : null}
+                </div>
+              )}
+              {canQueryCase && (
+                <>
+                  <div className={classes.sectionHeading} style={{ borderTop: 0, marginTop: 0, paddingTop: 0 }}>
+                    Proven check rows (dx/kpi_case)
+                  </div>
+                  <LiveScriptFallback
+                    scriptId='dx/kpi_case'
+                    funcName='proven_checks'
+                    args={p.fullArgs}
+                    startTime={caseStartTime}
+                    dsn={dsn}
+                    preferredCols={PROVEN_CHECKS_COLS}
+                    emptyMessage='No row-level check atoms (see case evidence below).'
+                    recordedExample={isRecordedExample}
+                    classes={classes}
+                  />
+                  <div className={classes.sectionHeading}>
+                    Case verdict &amp; evidence (dx/kpi_case)
+                  </div>
+                  <LiveScriptFallback
+                    scriptId='dx/kpi_case'
+                    funcName='cases'
+                    args={p.fullArgs}
+                    startTime={caseStartTime}
+                    dsn={dsn}
+                    preferredCols={CASES_COLS}
+                    recordedExample={isRecordedExample}
+                    classes={classes}
+                  />
+                </>
+              )}
+            </div>
+          );
         }
         const uidSet = new Set(p.nodeUids || []);
         const ownedFacts = orderFacts.filter((f) => (
@@ -1274,70 +1380,143 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
     const targetInc = incidents[p.incidentIdx] || activeIncident;
     if (!targetInc) return null;
     const W = 400;
-    const xAt = (sec: number) => 96 + (sec / targetInc.durationSec) * (W - 108);
+    const coveredOrderIds = new Set(targetInc.events.map((ev) => ev.orderId).filter(Boolean));
+    interface TimelinePoint {
+      id: string;
+      relSec: number;
+      epochSec: number;
+      ttps: string[];
+      reported: boolean;
+      verdict: string;
+      pod: string;
+      podFull: string;
+      what: string;
+      uid: string;
+      orderId: string;
+      factId?: string;
+      link: IncidentEvent['link'];
+    }
+    const timelinePoints: TimelinePoint[] = targetInc.events.map((ev) => ({
+      id: ev.id,
+      relSec: ev.relSec,
+      epochSec: ev.epochSec,
+      ttps: ev.ttps,
+      reported: ev.reported,
+      verdict: ev.verdict,
+      pod: ev.pod,
+      podFull: ev.podFull,
+      what: ev.what,
+      uid: ev.uid,
+      orderId: ev.orderId,
+      link: ev.link,
+    }));
+    for (const f of targetInc.facts) {
+      if (f.orderIds.some((oid) => coveredOrderIds.has(oid))) continue;
+      timelinePoints.push({
+        id: f.id,
+        relSec: f.relSec,
+        epochSec: f.epochSec,
+        ttps: f.ttps,
+        reported: f.reported,
+        verdict: f.verdict,
+        pod: f.pod,
+        podFull: f.podFull,
+        what: f.what,
+        uid: f.uniqueId,
+        orderId: f.orderIds[0] || '',
+        factId: f.id,
+        link: f.link,
+      });
+    }
+    const axisMinRel = timelinePoints.length > 0
+      ? Math.min(...timelinePoints.map((pt) => pt.relSec))
+      : 0;
+    const axisMaxRel = timelinePoints.length > 0
+      ? Math.max(...timelinePoints.map((pt) => pt.relSec))
+      : Math.max(1, targetInc.maxEpochSec - targetInc.minEpochSec);
+    const axisSpan = Math.max(1, axisMaxRel - axisMinRel);
+    const xAt = (relSec: number) => 96 + ((relSec - axisMinRel) / axisSpan) * (W - 108);
     const activePhases = phaseOrder.filter((ph, rk) => (
       targetInc.phaseRanks.length > 0 ? targetInc.phaseRanks.includes(rk) : targetInc.phases.includes(ph)
     ));
     const redOrderSet = new Set(
       targetInc.facts.filter((f) => f.reported).flatMap((f) => f.orderIds),
     );
+    const missingCount = targetInc.alertCountSummary > targetInc.events.length;
     return (
-      <svg width={W} height={28 + Math.max(1, activePhases.length) * 26}>
-        {activePhases.map((ph, idx) => {
-          const rowY = 18 + idx * 26;
-          const phaseEvents = targetInc.events.filter((ev) => ev.ttps.some((t) => ttpCatalog[t]?.phase === ph));
-          return (
-            <g key={ph}>
-              <text x={0} y={rowY + 4} fill='#94a3b8' fontSize={10.5}>
-                {cutStr(ph, 16)}
+      <div>
+        {missingCount && (
+          <div style={{ color: '#94a3b8', fontSize: 11, marginBottom: 6 }}>
+            Loaded {targetInc.events.length} of {targetInc.alertCountSummary} alerts in {startTime}{' '}
+            (widen start_time for earlier activity)
+          </div>
+        )}
+        <svg width={W} height={28 + Math.max(1, activePhases.length) * 26}>
+          {activePhases.map((ph, idx) => {
+            const rowY = 18 + idx * 26;
+            const phasePoints = timelinePoints.filter((pt) => pt.ttps.some((t) => ttpCatalog[t]?.phase === ph));
+            return (
+              <g key={ph}>
+                <text x={0} y={rowY + 4} fill='#94a3b8' fontSize={10.5}>
+                  {cutStr(ph, 16)}
+                </text>
+                <line x1={96} x2={W - 8} y1={rowY} y2={rowY} stroke='#262e3a' />
+                {phasePoints.length === 0 && (
+                  <text x={102} y={rowY - 4} fill='#64748b' fontSize={9.5}>
+                    {`(earlier than ${startTime})`}
+                  </text>
+                )}
+                {phasePoints.map((pt) => {
+                  const isRedDot = pt.reported || (pt.orderId !== '' && redOrderSet.has(pt.orderId));
+                  const dotColor = isRedDot ? '#ef4444' : (pt.verdict === 'gap' ? '#f97316' : '#eab308');
+                  const canLinkCase = Boolean(pt.podFull && pt.uid);
+                  return (
+                    <circle
+                      key={pt.id}
+                      cx={xAt(pt.relSec)}
+                      cy={rowY}
+                      r={4.5}
+                      fill={dotColor}
+                      stroke='#161b23'
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => openPopup(
+                        'chk',
+                        pt.orderId || pt.id,
+                        `Checks: ${pt.what}`,
+                        canLinkCase ? 'dx/kpi_case' : '',
+                        canLinkCase ? { pod: pt.podFull, alert_uid: pt.uid } : {},
+                        undefined,
+                        pt.uid ? [pt.uid] : undefined,
+                        pt.factId,
+                      )}
+                    >
+                      <title>
+                        {`${formatEventTimeDetail(pt.epochSec, pt.relSec)} ${pt.pod}: ${pt.what} `
+                          + `(link: ${formatCausalLinkLabel(pt.link)})`}
+                      </title>
+                    </circle>
+                  );
+                })}
+              </g>
+            );
+          })}
+          {[0, 0.5, 1].map((frac) => {
+            const tickRel = axisMinRel + frac * axisSpan;
+            return (
+              <text
+                key={frac}
+                x={xAt(tickRel)}
+                y={20 + Math.max(1, activePhases.length) * 26}
+                fill='#94a3b8'
+                fontSize={10.5}
+                textAnchor={frac === 1 ? 'end' : frac === 0.5 ? 'middle' : 'start'}
+              >
+                {tickRel === 0 ? '+0s' : `+${formatHumanDuration(tickRel)}`}
               </text>
-              <line x1={96} x2={W - 8} y1={rowY} y2={rowY} stroke='#262e3a' />
-              {phaseEvents.map((ev) => {
-                const isRedDot = ev.reported || redOrderSet.has(ev.orderId);
-                const dotColor = isRedDot ? '#ef4444' : (ev.verdict === 'gap' ? '#f97316' : '#eab308');
-                const canLinkCase = Boolean(ev.podFull && ev.uid);
-                return (
-                  <circle
-                    key={ev.id}
-                    cx={xAt(ev.relSec)}
-                    cy={rowY}
-                    r={4.5}
-                    fill={dotColor}
-                    stroke='#161b23'
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => openPopup(
-                      'chk',
-                      ev.orderId || ev.id,
-                      `Checks: ${ev.what}`,
-                      canLinkCase ? 'dx/kpi_case' : '',
-                      canLinkCase ? { pod: ev.podFull, alert_uid: ev.uid } : {},
-                      undefined,
-                      [ev.uid],
-                    )}
-                  >
-                    <title>
-                      {`${formatMinutesSeconds(ev.relSec)} ${ev.pod}: ${ev.what} `
-                        + `(link: ${formatCausalLinkLabel(ev.link)})`}
-                    </title>
-                  </circle>
-                );
-              })}
-            </g>
-          );
-        })}
-        {[0, 0.5, 1].map((frac) => (
-          <text
-            key={frac}
-            x={xAt(frac * targetInc.durationSec)}
-            y={20 + Math.max(1, activePhases.length) * 26}
-            fill='#94a3b8'
-            fontSize={10.5}
-            textAnchor={frac === 1 ? 'end' : frac === 0.5 ? 'middle' : 'start'}
-          >
-            {formatMinutesSeconds(frac * targetInc.durationSec)}
-          </text>
-        ))}
-      </svg>
+            );
+          })}
+        </svg>
+      </div>
     );
   };
 
@@ -1392,6 +1571,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
         ...selNode.events.flatMap((ev) => ev.ttps),
       ]);
       kvPairs.push(['Pod', selNode.podFull || selNode.label]);
+      kvPairs.push(['Span', formatIncidentSpan(activeIncident.minEpochSec, activeIncident.maxEpochSec)]);
       if (selNode.reported) {
         kvPairs.push(['Status', 'reported']);
       }
@@ -1424,7 +1604,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
 
       kvPairs.push(['Kind', kindLabel]);
       kvPairs.push(['Pod', podFull || podShort]);
-      kvPairs.push(['Time', formatMinutesSeconds(f.relSec)]);
+      kvPairs.push(['Time', formatEventTimeDetail(f.epochSec, f.relSec)]);
       kvPairs.push(['Status', TONE_STATUS_LABELS[f.tone] || 'proven / suspicious']);
       if (factPhases.length > 0) {
         kvPairs.push(['Phases', factPhases.join(', ')]);
@@ -1446,10 +1626,25 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
         kvPairs.push(['Belongs to', f.fromIncident]);
       }
     } else if (isNode && selNode.role === 'unproven') {
+      const provenEvs = selNode.events.filter((ev) => ev.ttps.length > 0 || ev.reported);
+      const hasProven = provenEvs.length > 0;
+      const evTtpLabels = Array.from(new Set(provenEvs.flatMap((ev) => ev.ttps)))
+        .map((c) => ttpCatalog[c]?.label || c);
       kvPairs.push(['Pod', podFull || podShort]);
-      kvPairs.push(['Status', 'alerts without proof']);
+      const unprovenStatus = hasProven
+        ? (selNode.reported ? 'reported' : 'proven / suspicious')
+        : 'alerts without proof';
+      kvPairs.push(['Status', unprovenStatus]);
+      if (evTtpLabels.length > 0) {
+        kvPairs.push(['Suspicions', evTtpLabels.join(', ')]);
+      }
       kvPairs.push(['Alerts', String(selNode.events.length)]);
-      kvPairs.push(['Proven by this', 'none (no named row fact)']);
+      kvPairs.push([
+        'Proven by this',
+        hasProven
+          ? 'case suspicion (click Why? Inspect checks for dx/kpi_case)'
+          : 'none (no named row fact)',
+      ]);
     } else if (isNode && firstEv) {
       const kindLabel = INCIDENT_TOGGLE_KINDS.find((k) => k.kind === selNode.kind)?.label || selNode.kind;
       const nodeUidSet = new Set(selNode.events.map((ev) => ev.uid).filter(Boolean));
@@ -1469,7 +1664,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
 
       kvPairs.push(['Kind', kindLabel]);
       kvPairs.push(['Pod', podFull || podShort]);
-      kvPairs.push(['Time', formatMinutesSeconds(firstEv.relSec)]);
+      kvPairs.push(['Time', formatEventTimeDetail(firstEv.epochSec, firstEv.relSec)]);
       const statusText = TONE_STATUS_LABELS[selNode.tone] || 'alerts without proof';
       kvPairs.push(['Status', statusText]);
       if (alertPhases.length > 0) {
@@ -1595,7 +1790,8 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
           return (
             <div key={ev.id} className={classes.evRow}>
               <div>
-                {formatMinutesSeconds(ev.relSec)} {ev.rule}{'  '}{cutStr(cleanAlertCaption(ev.text, ev.rule), 140)}
+                {formatEventTimeDetail(ev.epochSec, ev.relSec)} {ev.rule}{'  '}
+                {cutStr(cleanAlertCaption(ev.text, ev.rule), 140)}
               </div>
               {ev.orderId && (
                 <button
@@ -1688,20 +1884,31 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
           </button>
         </span>
 
-        <span className={classes.grp}>
-          <label htmlFor='incident-time-slider' style={{ color: '#cbd5e1' }}>Time</label>
+        <span
+          className={classes.grp}
+          title={`Fixed start ${startTime}; drag slider to adjust end time (double-click to reset)`}
+        >
+          <span style={{ color: '#94a3b8' }}>Start {startTime} →</span>
+          <label htmlFor='incident-time-slider' style={{ color: '#cbd5e1' }}>End</label>
           <input
             id='incident-time-slider'
             type='range'
             min={0}
-            max={100}
-            value={timePct}
+            max={1000}
+            value={endPermille}
             className={classes.rangeInput}
-            onChange={(e) => setTimePct(Number(e.target.value))}
+            aria-valuetext={formatEndTimeReadout(cutoffEpochSec, windowBounds)}
+            onChange={(e) => setEndPermille(Number(e.target.value))}
+            onDoubleClick={() => setEndPermille(1000)}
           />
-          <output style={{ color: '#cbd5e1', minWidth: 68 }}>
-            up to {formatMinutesSeconds((timePct / 100) * activeIncident.durationSec)}
+          <output style={{ color: '#cbd5e1', minWidth: 112 }}>
+            {formatEndTimeReadout(cutoffEpochSec, windowBounds)}
           </output>
+          {endPermille < 1000 && (
+            <button type='button' className={classes.chip} onClick={() => setEndPermille(1000)}>
+              Now
+            </button>
+          )}
         </span>
 
         <button type='button' className={classes.chip} onClick={fitGraph}>
@@ -1734,16 +1941,19 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
           </div>
           {incidents.map((inc, idx) => {
             const active = idx === activeIdx;
+            const afterEndTime = endPermille < 1000
+              && inc.minEpochSec > 0
+              && inc.minEpochSec > cutoffEpochSec + 1e-6;
             return (
               <button
                 key={inc.incident}
                 type='button'
                 aria-pressed={active}
                 className={`${classes.incBtn} ${active ? classes.incBtnActive : ''}`}
+                style={afterEndTime ? { opacity: 0.5 } : undefined}
                 onClick={() => {
                   setActiveIncidentKey(inc.incident);
                   setSelection(null);
-                  setTimePct(100);
                   const hasDetail = inc.facts.length > 0 || inc.events.length > 0;
                   const needsFetch = !hasDetail || (!isRecordedExample && incidentsRows.length > 0);
                   if (needsFetch && routeCtx?.clusterName && routeCtx?.scriptId && argIncident !== inc.incident) {
@@ -1761,7 +1971,8 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
                   {inc.factCountSummary > 0 ? `${inc.factCountSummary} proven · ` : ''}
                   {inc.alertCountSummary} alert{inc.alertCountSummary !== 1 ? 's' : ''}
                   {' · '}{inc.podCountSummary} pod{inc.podCountSummary !== 1 ? 's' : ''}
-                  {' · '}{formatMinutesSeconds(inc.durationSec)}
+                  {' · '}{formatIncidentSpan(inc.minEpochSec, inc.maxEpochSec)}
+                  {afterEndTime ? ' · after end time' : ''}
                 </span>
                 {phaseOrder.length > 0 && inc.phases.length > 0 && (
                   <div className={classes.phaseBar} title={`Phases: ${inc.phases.join(' · ')}`}>
@@ -1936,7 +2147,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
                     : f.checkLabel
                       ? `${f.checkId} · ${f.checkLabel}`
                       : `${f.checkId}${f.witnessTable ? ` · ${f.witnessTable}` : ''}`;
-                  subText = `${formatMinutesSeconds(f.relSec)}  ${cutStr(fDesc, 44)}`;
+                  subText = `${formatNodeTimeCompact(f.epochSec, f.relSec)}  ${cutStr(fDesc, 44)}`;
                 } else if (n.role === 'unproven') {
                   const rules = Array.from(new Set(n.events.map((ev) => ev.rule).filter(Boolean))).join(', ');
                   subText = rules ? `rules: ${cutStr(rules, 40)}` : 'pod alerts with no row proof';
@@ -1947,7 +2158,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
                   const nodeCaption = n.off
                     ? `other incident: ${firstEv?.fromIncident || ''}`
                     : distinctCaptions.join(' · ');
-                  subText = `${formatMinutesSeconds(firstEv?.relSec ?? 0)}${
+                  subText = `${formatNodeTimeCompact(firstEv?.epochSec ?? 0, firstEv?.relSec ?? 0)}${
                     n.events.length > 1 ? ` ×${n.events.length}` : ''
                   }  ${cutStr(nodeCaption, 42)}`;
                 }
@@ -2043,6 +2254,42 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
               })}
             </g>
           </svg>
+
+          {graph.nodes.length === 0
+            && endPermille < 1000
+            && (activeIncident.facts.length > 0 || activeIncident.events.length > 0) && (
+            <div
+              style={{
+                position: 'absolute',
+                inset: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+                color: '#cbd5e1',
+                pointerEvents: 'none',
+              }}
+            >
+              <div>
+                No events in <strong>{activeIncident.incident}</strong> before{' '}
+                {formatEndTimeReadout(cutoffEpochSec, windowBounds)}.
+              </div>
+              {activeIncident.minEpochSec > 0 && (
+                <div style={{ color: '#94a3b8', fontSize: 12 }}>
+                  First event at {formatUtcTimestamp(activeIncident.minEpochSec, true, false)}
+                </div>
+              )}
+              <button
+                type='button'
+                className={classes.chip}
+                style={{ pointerEvents: 'auto' }}
+                onClick={() => setEndPermille(1000)}
+              >
+                Reset End to now
+              </button>
+            </div>
+          )}
 
           <div className={classes.legend}>
             <span style={{ color: '#ef4444', fontWeight: 600 }}>● red: reported</span>

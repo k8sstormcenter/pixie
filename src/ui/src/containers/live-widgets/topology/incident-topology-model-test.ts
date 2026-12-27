@@ -21,16 +21,24 @@ import {
   buildIncidentCatalogFromTables,
   buildIncidentGraph,
   buildTtpCatalog,
+  computeTimeWindowBounds,
   extractIncidentEntryCaller,
   formatCausalLinkLabel,
+  formatEndTimeReadout,
+  formatEventTimeDetail,
+  formatHumanDuration,
+  formatIncidentSpan,
+  formatNodeTimeCompact,
   INCIDENT_TOGGLE_KINDS,
   inferArtifactKind,
   isIncidentTopologyRows,
   parseCausalLink,
   parseCheckRow,
+  parseLookbackSeconds,
   partitionChecksForNode,
   relatedFactsForFact,
   sortIncidents,
+  widenLookbackForCase,
 } from './incident-topology-model';
 
 describe('incident-topology-model', () => {
@@ -606,5 +614,213 @@ describe('incident-topology-model', () => {
     expect(inc.facts[0].kind).toBe('file');
     expect(inc.facts[0].caller).toBe('shop/early-caller');
     expect(inc.redPhaseRanks).toEqual([3, 5]);
+  });
+
+  it('parses lookbacks, computes start_time..now window bounds, and formats human durations', () => {
+    expect(parseLookbackSeconds('-5m')).toBe(300);
+    expect(parseLookbackSeconds('-2h')).toBe(7200);
+    expect(parseLookbackSeconds('-5h')).toBe(18000);
+    expect(parseLookbackSeconds('-1.5h')).toBe(5400);
+    expect(parseLookbackSeconds('-7d')).toBe(604800);
+    expect(parseLookbackSeconds('2026-12-27T20:00:00Z')).toBeNull();
+    expect(parseLookbackSeconds('')).toBeNull();
+
+    expect(formatHumanDuration(0)).toBe('0s');
+    expect(formatHumanDuration(0.4)).toBe('<1s');
+    expect(formatHumanDuration(42)).toBe('42s');
+    expect(formatHumanDuration(59.6)).toBe('1m');
+    expect(formatHumanDuration(515)).toBe('8m 35s');
+    expect(formatHumanDuration(30913)).toBe('8h 35m');
+    expect(formatHumanDuration(82973)).toBe('23h 2m');
+
+    expect(widenLookbackForCase('-5h')).toBe('-24h');
+    expect(widenLookbackForCase('-7d')).toBe('-7d');
+
+    expect(formatIncidentSpan(1798408000, 1798408000)).toBe('<1s');
+    expect(formatIncidentSpan(1798400000, 1798430913)).toBe('span 8h 35m');
+    expect(formatIncidentSpan(1798400000, 1798482973)).toBe('span 23h 2m');
+
+    const nowSec = 1798410000;
+    const burstInc = {
+      minEpochSec: nowSec - 600,
+      maxEpochSec: nowSec - 600,
+    } as any;
+    const bounds2h = computeTimeWindowBounds('-2h', [burstInc], nowSec, false);
+    expect(bounds2h.isWallClock).toBe(true);
+    expect(bounds2h.spanSec).toBe(7200);
+    expect(bounds2h.startEpochSec).toBe(nowSec - 7200);
+    expect(bounds2h.endEpochSec).toBe(nowSec);
+
+    const bounds5h = computeTimeWindowBounds('-5h', [burstInc], nowSec, false);
+    expect(bounds5h.spanSec).toBe(18000);
+    expect(bounds5h.startEpochSec).toBe(nowSec - 18000);
+
+    const absBounds = computeTimeWindowBounds('2026-12-27T17:00:00Z', [burstInc], nowSec, false);
+    expect(absBounds.startEpochSec).toBe(Date.parse('2026-12-27T17:00:00Z') / 1000);
+    expect(absBounds.endEpochSec).toBe(nowSec);
+
+    const synthInc = { minEpochSec: 1000, maxEpochSec: 2500 } as any;
+    const synthBounds = computeTimeWindowBounds('-5h', [synthInc], nowSec, false);
+    expect(synthBounds.isWallClock).toBe(false);
+    expect(synthBounds.endEpochSec).toBe(2500);
+
+    expect(formatEndTimeReadout(bounds2h.endEpochSec, bounds2h)).toMatch(/^now \(\d{2}:\d{2} UTC\)$/);
+    expect(formatEndTimeReadout(bounds2h.endEpochSec - 3600, bounds2h)).toMatch(/^\d{2}:\d{2} UTC \(-1h\)$/);
+    expect(formatEventTimeDetail(nowSec, 125)).toMatch(/^\d{2}:\d{2}:\d{2} UTC \(\+2m 5s\)$/);
+    expect(formatNodeTimeCompact(nowSec, 0)).toMatch(/^\d{2}:\d{2}:\d{2}$/);
+    expect(formatNodeTimeCompact(nowSec, 75)).toMatch(/^\d{2}:\d{2}:\d{2} \(\+1m 15s\)$/);
+    expect(formatEventTimeDetail(100, 125)).toBe('+2m 5s');
+    expect(formatNodeTimeCompact(100, 75)).toBe('+1m 15s');
+  });
+
+  it('filters facts, causes, alerts, and partial fact counts by cutoffEpochSec', () => {
+    const base = 1798400000;
+    const topologyRows = [
+      {
+        src_entity: 'ns/early-caller',
+        dst_entity: 'ns/api',
+        protocol: 'HTTP',
+        port: 8080,
+        dst_kind: 'workload',
+        incident: 'ns/api',
+        event_time: base + 100,
+        rule: 'cause',
+        link: 'one',
+        order_id: 'ord-1',
+      },
+      {
+        src_entity: 'ns/late-caller',
+        dst_entity: 'ns/api',
+        protocol: 'HTTP',
+        port: 8080,
+        dst_kind: 'workload',
+        incident: 'ns/api',
+        event_time: base + 3000,
+        rule: 'cause',
+        link: 'one',
+        order_id: 'ord-2',
+      },
+    ];
+    const factsRows = [
+      {
+        src_entity: 'ns/api',
+        dst_entity: '/usr/bin/curl',
+        protocol: 'EXEC',
+        check_id: 'C05',
+        alerts: 2,
+        order_ids: 'ord-1,ord-2',
+        incident: 'ns/api',
+        event_time: base + 120,
+        link: 'one',
+      },
+      {
+        src_entity: 'ns/api',
+        dst_entity: '/etc/shadow',
+        protocol: 'FILE',
+        check_id: 'RE1',
+        alerts: 1,
+        order_ids: 'ord-2',
+        incident: 'ns/api',
+        event_time: base + 3020,
+        reported: 1,
+        link: 'one',
+      },
+    ];
+    const alertsRows = [
+      {
+        src_entity: 'ns/api',
+        dst_entity: '/usr/bin/curl',
+        protocol: 'EXEC',
+        rule: 'R0001',
+        uid: 'u1',
+        order_id: 'ord-1',
+        incident: 'ns/api',
+        event_time: base + 120,
+        text: 'curl early',
+      },
+      {
+        src_entity: 'ns/api',
+        dst_entity: '/usr/bin/curl',
+        protocol: 'EXEC',
+        rule: 'R0001',
+        uid: 'u2',
+        order_id: 'ord-2',
+        incident: 'ns/api',
+        event_time: base + 3020,
+        text: 'curl late',
+      },
+    ];
+
+    const { catalog, phaseOrder } = buildTtpCatalog(undefined, [topologyRows, factsRows, alertsRows]);
+    const [inc] = buildIncidentCatalogFromTables(
+      { topologyRows, factsRows, alertsRows },
+      catalog,
+      phaseOrder,
+    );
+
+    const gMid = buildIncidentGraph(inc, [inc], allKinds, false, 1, 'proven', base + 1000);
+    const factNodes = gMid.nodes.filter((n) => n.role === 'fact');
+    expect(factNodes).toHaveLength(1);
+    expect(factNodes[0].label).toBe('/usr/bin/curl');
+    expect(factNodes[0].badgeCount).toBe(1);
+    expect(factNodes[0].events).toHaveLength(1);
+    expect(gMid.edges.filter((e) => e.cause).map((e) => e.src)).toEqual(['p:ns/early-caller']);
+
+    const gBefore = buildIncidentGraph(inc, [inc], allKinds, false, 1, 'proven', base + 10);
+    expect(gBefore.nodes).toHaveLength(0);
+  });
+
+  it('distinguishes unproven alerts from proven case-evidence alerts when facts rows are absent', () => {
+    const base = 1798400000;
+    const alertsRows = [
+      {
+        src_entity: 'ns/unproven-pod',
+        dst_entity: '/tmp/a',
+        protocol: 'FILE',
+        rule: 'R0002',
+        uid: 'u-plain',
+        order_id: 'ord-plain',
+        suspicions: '',
+        reported: 0,
+        incident: 'ns/unproven-pod',
+        event_time: base,
+        text: 'read /tmp/a',
+      },
+      {
+        src_entity: 'ns/proven-pod',
+        dst_entity: '/var/run/secrets/token',
+        protocol: 'FILE',
+        rule: 'R0006',
+        uid: 'u-prov',
+        order_id: 'ord-prov',
+        suspicions: 'S1',
+        suspicion_text: 'Token read',
+        phase: 'Credential access',
+        phase_rank: '3',
+        reported: 1,
+        incident: 'ns/proven-pod',
+        event_time: base,
+        text: 'read token',
+      },
+    ];
+    const { catalog, phaseOrder } = buildTtpCatalog(undefined, [alertsRows]);
+    const list = buildIncidentCatalogFromTables({ alertsRows }, catalog, phaseOrder);
+    const plainInc = list.find((i) => i.incident === 'ns/unproven-pod');
+    const provInc = list.find((i) => i.incident === 'ns/proven-pod');
+    expect(plainInc).toBeDefined();
+    expect(provInc).toBeDefined();
+    if (!plainInc || !provInc) return;
+
+    const gPlain = buildIncidentGraph(plainInc, list, allKinds, false, 1, 'proven');
+    const plainNode = gPlain.nodes.find((n) => n.role === 'unproven');
+    expect(plainNode?.label).toBe('1 alert without a proof');
+    expect(plainNode?.tone).toBe('grey');
+    expect(plainNode?.reported).toBe(false);
+
+    const gProv = buildIncidentGraph(provInc, list, allKinds, false, 1, 'proven');
+    const provNode = gProv.nodes.find((n) => n.role === 'unproven');
+    expect(provNode?.label).toBe('1 proven alert (case evidence)');
+    expect(provNode?.tone).toBe('red');
+    expect(provNode?.reported).toBe(true);
   });
 });

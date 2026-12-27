@@ -159,6 +159,42 @@ struct Go1_24TLSClientServerWrappedConnContainers {
   static const bool wrap_conn = true;
 };
 
+struct Go1_25TLSClientServerContainers {
+  using GoTLSServerContainer = ::px::stirling::testing::Go1_25_TLSServerContainer;
+  using GoTLSClientContainer = ::px::stirling::testing::Go1_25_TLSClientContainer;
+
+  static constexpr std::string_view server_image_tar = GoTLSServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = false;
+  static const bool wrap_conn = false;
+};
+
+struct Go1_26TLSClientServerContainers {
+  using GoTLSServerContainer = ::px::stirling::testing::Go1_26_TLSServerContainer;
+  using GoTLSClientContainer = ::px::stirling::testing::Go1_26_TLSClientContainer;
+
+  static constexpr std::string_view server_image_tar = GoTLSServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = false;
+  static const bool wrap_conn = false;
+};
+
+struct Go1_26TLSClientServerNoDWARFContainers {
+  using GoTLSServerContainer = ::px::stirling::testing::Go1_26_TLSServerContainer;
+  using GoTLSClientContainer = ::px::stirling::testing::Go1_26_TLSClientContainer;
+
+  static constexpr std::string_view server_image_tar = GoTLSServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = true;
+  static const bool wrap_conn = false;
+};
+
+struct Go1_26TLSClientServerWrappedConnContainers {
+  using GoTLSServerContainer = ::px::stirling::testing::Go1_26_TLSServerContainer;
+  using GoTLSClientContainer = ::px::stirling::testing::Go1_26_TLSClientContainer;
+
+  static constexpr std::string_view server_image_tar = GoTLSServerContainer::kBazelImageTar;
+  static const bool disable_dwarf = false;
+  static const bool wrap_conn = true;
+};
+
 struct GoBoringCryptoTLSClientServerContainers {
   using GoTLSServerContainer = ::px::stirling::testing::GoBoringCryptoTLSServerContainer;
   using GoTLSClientContainer = ::px::stirling::testing::GoBoringCryptoTLSClientContainer;
@@ -168,12 +204,14 @@ struct GoBoringCryptoTLSClientServerContainers {
   static const bool wrap_conn = false;
 };
 
-typedef ::testing::Types<GoBoringCryptoTLSClientServerContainers, Go1_18TLSClientServerContainers,
-                         Go1_19TLSClientServerContainers, Go1_20TLSClientServerContainers,
-                         Go1_21TLSClientServerContainers, Go1_22TLSClientServerContainers,
-                         Go1_23TLSClientServerContainers, Go1_22TLSClientServerNoDWARFContainers,
-                         Go1_24TLSClientServerContainers,
-                         Go1_24TLSClientServerWrappedConnContainers>
+typedef ::testing::Types<
+    GoBoringCryptoTLSClientServerContainers, Go1_18TLSClientServerContainers,
+    Go1_19TLSClientServerContainers, Go1_20TLSClientServerContainers,
+    Go1_21TLSClientServerContainers, Go1_22TLSClientServerContainers,
+    Go1_23TLSClientServerContainers, Go1_22TLSClientServerNoDWARFContainers,
+    Go1_24TLSClientServerContainers, Go1_24TLSClientServerWrappedConnContainers,
+    Go1_25TLSClientServerContainers, Go1_26TLSClientServerContainers,
+    Go1_26TLSClientServerNoDWARFContainers, Go1_26TLSClientServerWrappedConnContainers>
     GoVersions;
 TYPED_TEST_SUITE(GoTLSTraceTest, GoVersions);
 

@@ -32,7 +32,7 @@ namespace testing {
 
 class GoHTTPSServerFixture {
  public:
-  static constexpr std::array<std::string_view, 2> kVersions = {"1_23", "1_24"};
+  static constexpr std::array<std::string_view, 4> kVersions = {"1_23", "1_24", "1_25", "1_26"};
 
   static std::filesystem::path Path(std::string_view version) {
     return ::px::testing::BazelRunfilePath(

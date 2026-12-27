@@ -14,7 +14,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("@io_bazel_rules_go//go:def.bzl", "go_cross_binary", "go_library")
 load("//bazel:pl_build_system.bzl", "pl_go_binary", "pl_go_pie_binary")
 
 package(default_visibility = ["//src/stirling:__subpackages__"])
@@ -68,5 +68,27 @@ genrule(
     srcs = [":cgo_tls_pie"],
     outs = ["cgo_tls_pie_stripped_binary"],
     cmd = "$(OBJCOPY) --strip-all $(location :cgo_tls_pie) $(location cgo_tls_pie_stripped_binary)",
+    toolchains = ["@bazel_tools//tools/cpp:current_cc_toolchain"],
+)
+
+go_cross_binary(
+    name = "cgo_tls_pie_1_25",
+    sdk_version = "1.25",
+    tags = ["manual"],
+    target = ":cgo_tls_pie",
+)
+
+genrule(
+    name = "cgo_tls_pie_1_25_binary_target",
+    srcs = [":cgo_tls_pie_1_25"],
+    outs = ["cgo_tls_pie_1_25_binary"],
+    cmd = "cp $(location :cgo_tls_pie_1_25) $(location cgo_tls_pie_1_25_binary)",
+)
+
+genrule(
+    name = "cgo_tls_pie_1_25_stripped_binary_target",
+    srcs = [":cgo_tls_pie_1_25"],
+    outs = ["cgo_tls_pie_1_25_stripped_binary"],
+    cmd = "$(OBJCOPY) --strip-all $(location :cgo_tls_pie_1_25) $(location cgo_tls_pie_1_25_stripped_binary)",
     toolchains = ["@bazel_tools//tools/cpp:current_cc_toolchain"],
 )

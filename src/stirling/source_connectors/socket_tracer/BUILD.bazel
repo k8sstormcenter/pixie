@@ -726,6 +726,7 @@ pl_cc_bpf_test(
         "//src/stirling:offsetgen_offsets",
     ],
     flaky = True,
+    shard_count = 6,
     tags = [
         "cpu:16",
         "no_asan",

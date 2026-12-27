@@ -25,7 +25,10 @@
 namespace px {
 namespace zlib {
 
-StatusOr<std::string> Inflate(std::string_view in, size_t output_block_size) {
+namespace {
+
+StatusOr<std::string> InflateImpl(std::string_view in, size_t output_block_size,
+                                  bool accept_truncated_input) {
   z_stream zs = {};
 
   if (inflateInit2(&zs, MAX_WBITS + 16) != Z_OK) {
@@ -52,12 +55,27 @@ StatusOr<std::string> Inflate(std::string_view in, size_t output_block_size) {
 
   inflateEnd(&zs);
 
+  // Z_BUF_ERROR means that the input ended before the stream did, and was valid up to there.
+  if (accept_truncated_input && ret == Z_BUF_ERROR && !out.empty()) {
+    return out;
+  }
+
   if (ret != Z_STREAM_END) {
     // An error occurred that was not EOF.
     return error::Internal("Exception during zlib decompression: $0", zs.msg);
   }
 
   return out;
+}
+
+}  // namespace
+
+StatusOr<std::string> Inflate(std::string_view in, size_t output_block_size) {
+  return InflateImpl(in, output_block_size, /*accept_truncated_input*/ false);
+}
+
+StatusOr<std::string> InflateTruncated(std::string_view in, size_t output_block_size) {
+  return InflateImpl(in, output_block_size, /*accept_truncated_input*/ true);
 }
 
 }  // namespace zlib

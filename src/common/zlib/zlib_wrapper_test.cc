@@ -46,4 +46,24 @@ TEST_F(ZlibTest, inflate_test) {
   EXPECT_OK_AND_EQ(result, GetExpectedResult());
 }
 
+TEST_F(ZlibTest, truncated_input) {
+  // Without the 8 bytes of the gzip trailer.
+  std::string truncated = GetCompressedString();
+  truncated.resize(truncated.size() - 8);
+  EXPECT_NOT_OK(px::zlib::Inflate(truncated));
+  EXPECT_OK_AND_EQ(px::zlib::InflateTruncated(truncated), GetExpectedResult());
+
+  // Only a part of the gzip header.
+  truncated.resize(6);
+  EXPECT_NOT_OK(px::zlib::InflateTruncated(truncated));
+}
+
+TEST_F(ZlibTest, inflate_truncated_accepts_only_valid_data) {
+  EXPECT_OK_AND_EQ(px::zlib::InflateTruncated(GetCompressedString()), GetExpectedResult());
+
+  std::string corrupt = GetCompressedString();
+  corrupt[corrupt.size() - 8] ^= 0x01;
+  EXPECT_NOT_OK(px::zlib::InflateTruncated(corrupt));
+}
+
 }  // namespace px

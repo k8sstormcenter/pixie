@@ -103,7 +103,9 @@ Status GRPCPBWireToText(std::string_view message, bool is_gzipped, std::string* 
 
     std::string gunzipped_data;
     if (is_compressed && is_gzipped) {
-      auto data_or = px::zlib::Inflate(data);
+      // The body limit may have cut off the end of the message.
+      const bool truncated = data.size() < len;
+      auto data_or = truncated ? px::zlib::InflateTruncated(data) : px::zlib::Inflate(data);
       if (data_or.ok()) {
         gunzipped_data = data_or.ConsumeValueOrDie();
       } else {

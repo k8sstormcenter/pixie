@@ -18,6 +18,10 @@
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/grpc.h"
 
+#include <zlib.h>
+
+#include <random>
+#include <string>
 #include <utility>
 
 #include "src/common/base/base.h"
@@ -135,6 +139,67 @@ TEST(ParsePbTest, ParsingInvalidGZippedData) {
   FLAGS_socket_tracer_enable_http2_gzip = true;
   EXPECT_THAT(ParsePB(data, /*is_gzipped*/ true), StrEq("<Failed to gunzip data>"));
   FLAGS_socket_tracer_enable_http2_gzip = false;
+}
+
+std::string GZip(const std::string& in) {
+  z_stream zs = {};
+  CHECK_EQ(deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, MAX_WBITS + 16, /*memLevel*/ 8,
+                        Z_DEFAULT_STRATEGY),
+           Z_OK);
+  std::string out(deflateBound(&zs, in.size()), '\0');
+  zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data()));
+  zs.avail_in = in.size();
+  zs.next_out = reinterpret_cast<Bytef*>(out.data());
+  zs.avail_out = out.size();
+  CHECK_EQ(deflate(&zs, Z_FINISH), Z_STREAM_END);
+  out.resize(zs.total_out);
+  deflateEnd(&zs);
+  return out;
+}
+
+class GZippedReplyTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    FLAGS_socket_tracer_enable_http2_gzip = true;
+    std::minstd_rand rng(1);
+    message_ = "Hello ";
+    for (int i = 0; i < 3000; ++i) {
+      message_.push_back('a' + rng() % 26);
+    }
+    HelloReply reply;
+    reply.set_message(message_);
+    grpc_msg_ = PackGRPCMsg(GZip(reply.SerializeAsString()));
+    grpc_msg_[0] = '\x01';
+    ASSERT_GT(grpc_msg_.size(), 1024U);
+  }
+
+  void TearDown() override { FLAGS_socket_tracer_enable_http2_gzip = false; }
+
+  std::string message_;
+  std::string grpc_msg_;
+};
+
+TEST_F(GZippedReplyTest, CompleteMessage) {
+  EXPECT_THAT(ParsePB(grpc_msg_, /*is_gzipped*/ true),
+              StrEq(absl::StrCat("1: \"", message_, "\"")));
+}
+
+// The body limit cuts long messages. What was kept has to be decoded, as for uncompressed ones.
+TEST_F(GZippedReplyTest, StartOfTruncatedMessage) {
+  const std::string text = ParsePB(std::string_view(grpc_msg_).substr(0, 512), /*is_gzipped*/ true,
+                                   /*str_field_truncation_len*/ 64);
+  EXPECT_THAT(text, HasSubstr(absl::StrCat("1: \"", message_.substr(0, 64))));
+}
+
+TEST_F(GZippedReplyTest, TruncatedInGZipHeader) {
+  EXPECT_THAT(ParsePB(std::string_view(grpc_msg_).substr(0, 5 + 6), /*is_gzipped*/ true),
+              StrEq("<Failed to gunzip data>"));
+}
+
+// All announced bytes are present, but the gzip stream is not intact.
+TEST_F(GZippedReplyTest, CorruptMessage) {
+  grpc_msg_.back() ^= 0x01;
+  EXPECT_THAT(ParsePB(grpc_msg_, /*is_gzipped*/ true), StrEq("<Failed to gunzip data>"));
 }
 
 // Tests that request & response bodies are unchanged if the grpc-encoding has a value that is not

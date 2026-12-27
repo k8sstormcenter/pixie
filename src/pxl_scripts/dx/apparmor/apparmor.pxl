@@ -33,6 +33,7 @@ def profiles(start_time: str, clickhouse_dsn: str, namespace: str, workload: str
             'not_expressed_count', 'subtract_unexpressed_count',
             'subtract_overlapping_allow_count', 'enforce_overlap_warnings',
             'enforce_differences_summary', 'last_mode_change_by', 'last_mode_change_at',
+            'image_digest', 'spec_checksum', 'attachment_phase', 'attachment_message',
         ],
     )
     df = df[(namespace == '') or px.contains(df.namespace, namespace)]

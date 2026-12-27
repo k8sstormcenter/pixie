@@ -84,6 +84,9 @@ export interface AppArmorContainerRecord {
   attachedMode: AppArmorAttachedMode;
   attachedSpecChecksum: string;
   latestSpecChecksum: string;
+  imageDigest: string;
+  attachmentPhase: string;
+  attachmentMessage: string;
   newerProfileAvailable: boolean;
   spoVersion: string;
   spoStatus: string;
@@ -132,6 +135,25 @@ export interface AppArmorSwitchPlan {
 function asStr(v: unknown): string {
   if (v === null || v === undefined) return '';
   return String(v).trim();
+}
+
+export function canonicalImageDigest(raw: string): string {
+  const s = asStr(raw);
+  if (!s) return '';
+  const m = s.match(/sha256:([0-9a-f]{64})/i);
+  return m ? `sha256:${m[1].toLowerCase()}` : '';
+}
+
+export function sanitizeAttachmentMessage(raw: string): string {
+  const s = asStr(raw);
+  if (!s) return '';
+  return s
+    .replace(/\bSPO\b/g, 'LSM')
+    .replace(/\btelemetry\b/gi, 'kernel logs')
+    .replace(/\blooking safe\b/gi, 'verified')
+    .replace(/\bsafe\b/gi, 'verified')
+    .replace(/\bready=/gi, 'available=')
+    .replace(/\bready\b/gi, 'available');
 }
 
 function asInt(v: unknown): number {
@@ -541,6 +563,9 @@ export function buildAppArmorCatalog(
       attachedMode,
       attachedSpecChecksum: attachedSum,
       latestSpecChecksum: latestSum,
+      imageDigest: canonicalImageDigest(asStr(r.image_digest)),
+      attachmentPhase: asStr(r.attachment_phase),
+      attachmentMessage: sanitizeAttachmentMessage(asStr(r.attachment_message)),
       newerProfileAvailable: Boolean(
         attachedSum && latestSum && attachedSum !== latestSum,
       ),
@@ -870,30 +895,29 @@ export function buildAppArmorSwitchPlan(
   }
 
   const kindLower = rec.workloadKind.toLowerCase();
+  const containerSecurityContext = engine === 'selinux'
+    ? (targetMode === 'Off'
+      ? { seLinuxOptions: null }
+      : { seLinuxOptions: { type: targetProfile } })
+    : (targetMode === 'Off'
+      ? { appArmorProfile: null }
+      : {
+        appArmorProfile: {
+          type: 'Localhost',
+          localhostProfile: targetProfile,
+        },
+      });
   const patchJson = JSON.stringify({
     spec: {
       template: {
-        spec: engine === 'selinux'
-          ? {
-            securityContext: targetMode === 'Off'
-              ? { seLinuxOptions: null }
-              : { seLinuxOptions: { type: targetProfile } },
-          }
-          : {
-            containers: [
-              {
-                name: rec.container,
-                securityContext: targetMode === 'Off'
-                  ? { appArmorProfile: null }
-                  : {
-                    appArmorProfile: {
-                      type: 'Localhost',
-                      localhostProfile: targetProfile,
-                    },
-                  },
-              },
-            ],
-          },
+        spec: {
+          containers: [
+            {
+              name: rec.container,
+              securityContext: containerSecurityContext,
+            },
+          ],
+        },
       },
     },
   });
@@ -902,25 +926,29 @@ export function buildAppArmorSwitchPlan(
     + `-n ${rec.namespace} --type=strategic -p '${patchJson}'`;
 
   const attName = `${rec.workloadName}-${rec.container}`;
-  const operatorManifestYaml = engine === 'selinux'
-    ? gitopsPatchCommand
-    : targetMode === 'Off'
-      ? `kubectl delete apparmorattachment -n ${rec.namespace} ${attName} --ignore-not-found`
-      : [
-        'apiVersion: sbob.k8sstormcenter.io/v1alpha1',
-        'kind: AppArmorAttachment',
-        'metadata:',
-        `  name: ${attName}`,
-        `  namespace: ${rec.namespace}`,
-        'spec:',
-        '  workloadRef:',
-        `    kind: ${rec.workloadKind}`,
-        `    name: ${rec.workloadName}`,
-        `  container: ${rec.container}`,
-        `  mode: ${targetMode}`,
-        `  localhostProfile: ${targetProfile}`,
-        `  expectedSpecChecksum: ${rec.latestSpecChecksum}`,
-      ].join('\n');
+  const manifestLines = [
+    'apiVersion: sbob.k8sstormcenter.io/v1alpha1',
+    'kind: AppArmorAttachment',
+    'metadata:',
+    `  name: ${attName}`,
+    `  namespace: ${rec.namespace}`,
+    'spec:',
+    '  workloadRef:',
+    `    kind: ${rec.workloadKind}`,
+    `    name: ${rec.workloadName}`,
+    `  container: ${rec.container}`,
+    `  mode: ${targetMode}`,
+    `  localhostProfile: ${targetProfile}`,
+  ];
+  if (rec.latestSpecChecksum) {
+    manifestLines.push(`  expectedSpecChecksum: ${rec.latestSpecChecksum}`);
+  }
+  if (rec.imageDigest) {
+    manifestLines.push(`  expectedImageDigest: ${rec.imageDigest}`);
+  }
+  const operatorManifestYaml = targetMode === 'Off'
+    ? `kubectl delete apparmorattachment -n ${rec.namespace} ${attName} --ignore-not-found`
+    : manifestLines.join('\n');
 
   return {
     targetMode,

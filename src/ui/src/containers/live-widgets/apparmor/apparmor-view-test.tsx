@@ -119,4 +119,20 @@ describe('AppArmorView split divider', () => {
     expect(sep.getAttribute('aria-valuenow')).toBe('38');
     expect(window.localStorage.getItem('px-lsm-split-pct')).toBe('38');
   });
+
+  it('surfaces Blocked attachment status and sanitized message without forbidden terms', () => {
+    const blockedProfiles = [
+      {
+        ...sampleProfiles[0],
+        image_digest: `docker.io/library/redis@sha256:${'c'.repeat(64)}`,
+        attachment_phase: 'Blocked',
+        attachment_message: 'SPO profile not ready=false: expectedImageDigest mismatch',
+      },
+    ];
+    const { container } = render(<AppArmorView data={blockedProfiles} />);
+    const alertEl = screen.getByRole('alert');
+    expect(alertEl.textContent).toContain('Attachment Blocked:');
+    expect(alertEl.textContent).toContain('expectedImageDigest mismatch');
+    expect(container.textContent).not.toMatch(/\b(SPO|Telemetry|looking safe|safe|ready)\b/i);
+  });
 });

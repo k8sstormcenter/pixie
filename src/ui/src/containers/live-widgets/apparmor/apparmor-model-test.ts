@@ -20,7 +20,9 @@ import {
   buildAppArmorCatalog,
   buildAppArmorSwitchPlan,
   buildSBoBOverlayPatchYaml,
+  canonicalImageDigest,
   isAppArmorProfileColumns,
+  sanitizeAttachmentMessage,
   splitAppArmorNullHat,
 } from './apparmor-model';
 
@@ -55,6 +57,8 @@ describe('apparmor-model', () => {
         attached_mode: 'Complain',
         attached_spec_checksum: '11111111aaaa',
         latest_spec_checksum: '22222222bbbb',
+        image_digest: 'docker.io/library/redis@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        attachment_phase: 'Applied',
         spo_version: 'v1.1.3',
         spo_status: 'Installed',
         complain_installed_nodes: 1,
@@ -207,6 +211,10 @@ describe('apparmor-model', () => {
     expect(blockPlan.canExecuteOperatorSwitch).toBe(true);
     expect(blockPlan.targetProfile).toBe('redis-sbob-enforce');
     expect(blockPlan.operatorManifestYaml).toContain('kind: AppArmorAttachment');
+    expect(blockPlan.operatorManifestYaml).toContain('expectedSpecChecksum: 22222222bbbb');
+    expect(blockPlan.operatorManifestYaml).toContain(
+      'expectedImageDigest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    );
 
     const offPlan = buildAppArmorSwitchPlan(redis, 'Off');
     expect(offPlan.canExecuteOperatorSwitch).toBe(true);
@@ -217,13 +225,16 @@ describe('apparmor-model', () => {
     expect(unboundPlan.blockReason).toContain('managed-by=user');
   });
 
-  it('maps SELinux port AVC events to convertible SELinux CIL lines', () => {
+  it('maps SELinux port AVC events to convertible SELinux CIL lines and emits AppArmorAttachment', () => {
+    expect(canonicalImageDigest('containerd://repo@SHA256:' + 'a'.repeat(64))).toBe(`sha256:${'a'.repeat(64)}`);
+    expect(sanitizeAttachmentMessage('SPO profile not ready=false')).toBe('LSM profile not available=false');
+
     const catalog = buildAppArmorCatalog(
       [
         {
-          hostname: 'lsm-rocky9-selinux',
+          hostname: 'rocky9-selinux-worker',
           namespace: 'lsm-showcase',
-          workload_kind: 'Pod',
+          workload_kind: 'Deployment',
           workload_name: 'demo-rocky9-selinux-enforcing',
           container: 'demo',
           sbob_name: 'lsm-showcase/sbob-redis-selinux',
@@ -231,6 +242,10 @@ describe('apparmor-model', () => {
           enforce_profile: 'sbob_redis_demo.process',
           active_profile: 'sbob_redis_demo.process',
           active_mode: 'Enforce',
+          spec_checksum: 'fedcba9876543210',
+          image_digest: `docker.io/library/python@sha256:${'b'.repeat(64)}`,
+          attachment_phase: 'Blocked',
+          attachment_message: 'expectedImageDigest mismatch after rollout',
           spo_status: 'Installed',
           nodes_installed: 1,
           nodes_total: 1,
@@ -239,7 +254,7 @@ describe('apparmor-model', () => {
       [],
       [
         {
-          hostname: 'lsm-rocky9-selinux',
+          hostname: 'rocky9-selinux-worker',
           namespace: 'lsm-showcase',
           workload_name: 'demo-rocky9-selinux-enforcing',
           container: 'demo',
@@ -257,6 +272,8 @@ describe('apparmor-model', () => {
 
     expect(catalog[0].defaultEngine).toBe('selinux');
     expect(catalog[0].attachedMode).toBe('Enforce');
+    expect(catalog[0].attachmentPhase).toBe('Blocked');
+    expect(catalog[0].attachmentMessage).toBe('expectedImageDigest mismatch after rollout');
     expect(catalog[0].windowBlockedEvents).toBe(2);
     expect(catalog[0].windowTotalAlerts).toBe(2);
     const seLine = catalog[0].lines.find((l) => l.selinuxSyntax.includes('ssh_port_t'));
@@ -267,7 +284,12 @@ describe('apparmor-model', () => {
     expect(seLine?.sbobAlertHits).toBe(2);
 
     const sePlan = buildAppArmorSwitchPlan(catalog[0], 'Enforce', 'selinux');
-    expect(sePlan.operatorManifestYaml).toContain('seLinuxOptions');
-    expect(sePlan.operatorManifestYaml).not.toContain('AppArmorAttachment');
+    expect(sePlan.operatorManifestYaml).toContain('kind: AppArmorAttachment');
+    expect(sePlan.operatorManifestYaml).toContain('localhostProfile: sbob_redis_demo.process');
+    expect(sePlan.operatorManifestYaml).toContain('expectedSpecChecksum: fedcba9876543210');
+    expect(sePlan.operatorManifestYaml).toContain(`expectedImageDigest: sha256:${'b'.repeat(64)}`);
+    expect(sePlan.gitopsPatchCommand).toContain(
+      '"containers":[{"name":"demo","securityContext":{"seLinuxOptions":{"type":"sbob_redis_demo.process"}}}]',
+    );
   });
 });

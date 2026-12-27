@@ -28,15 +28,13 @@
 #include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/socket_trace.h"
 
 static __inline enum message_type_t infer_http_message(const char* buf, size_t count) {
-  // Smallest HTTP response is 17 characters:
-  // HTTP/1.1 200 OK\r\n
-  // Smallest HTTP response is 16 characters:
-  // GET x HTTP/1.1\r\n
-  if (count < 16) {
+  if (count < 14) {
     return kUnknown;
   }
 
-  if (buf[0] == 'H' && buf[1] == 'T' && buf[2] == 'T' && buf[3] == 'P') {
+  // Smallest HTTP response is 17 characters:
+  // HTTP/1.1 200 OK\r\n
+  if (count >= 16 && buf[0] == 'H' && buf[1] == 'T' && buf[2] == 'T' && buf[3] == 'P') {
     return kResponse;
   }
   if (buf[0] == 'G' && buf[1] == 'E' && buf[2] == 'T') {

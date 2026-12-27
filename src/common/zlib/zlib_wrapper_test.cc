@@ -19,6 +19,7 @@
 #include "src/common/zlib/zlib_wrapper.h"
 #include <zlib.h>
 #include <string>
+#include <string_view>
 
 #include "src/common/testing/testing.h"
 
@@ -46,24 +47,59 @@ TEST_F(ZlibTest, inflate_test) {
   EXPECT_OK_AND_EQ(result, GetExpectedResult());
 }
 
-TEST_F(ZlibTest, truncated_input) {
+TEST_F(ZlibTest, bounded_truncated_input) {
   // Without the 8 bytes of the gzip trailer.
   std::string truncated = GetCompressedString();
   truncated.resize(truncated.size() - 8);
   EXPECT_NOT_OK(px::zlib::Inflate(truncated));
-  EXPECT_OK_AND_EQ(px::zlib::InflateTruncated(truncated), GetExpectedResult());
+  EXPECT_NOT_OK(px::zlib::InflateBounded(truncated, 1024, /*accept_truncated_input*/ false));
+  EXPECT_OK_AND_EQ(px::zlib::InflateBounded(truncated, 1024, /*accept_truncated_input*/ true),
+                   GetExpectedResult());
 
   // Only a part of the gzip header.
   truncated.resize(6);
-  EXPECT_NOT_OK(px::zlib::InflateTruncated(truncated));
+  EXPECT_NOT_OK(px::zlib::InflateBounded(truncated, 1024, /*accept_truncated_input*/ true));
 }
 
-TEST_F(ZlibTest, inflate_truncated_accepts_only_valid_data) {
-  EXPECT_OK_AND_EQ(px::zlib::InflateTruncated(GetCompressedString()), GetExpectedResult());
+TEST_F(ZlibTest, bounded_rejects_corrupt_input) {
+  EXPECT_OK_AND_EQ(
+      px::zlib::InflateBounded(GetCompressedString(), 1024, /*accept_truncated_input*/ true),
+      GetExpectedResult());
 
   std::string corrupt = GetCompressedString();
   corrupt[corrupt.size() - 8] ^= 0x01;
-  EXPECT_NOT_OK(px::zlib::InflateTruncated(corrupt));
+  EXPECT_NOT_OK(px::zlib::InflateBounded(corrupt, 1024, /*accept_truncated_input*/ true));
+}
+
+TEST_F(ZlibTest, bounded_output) {
+  // 16 MiB of zeros, which gzip shrinks about a thousandfold.
+  const std::string zeros(16 * 1024 * 1024, '\0');
+  z_stream zs = {};
+  ASSERT_EQ(deflateInit2(&zs, Z_BEST_COMPRESSION, Z_DEFLATED, MAX_WBITS + 16, /*memLevel*/ 8,
+                         Z_DEFAULT_STRATEGY),
+            Z_OK);
+  std::string compressed(deflateBound(&zs, zeros.size()), '\0');
+  zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(zeros.data()));
+  zs.avail_in = zeros.size();
+  zs.next_out = reinterpret_cast<Bytef*>(compressed.data());
+  zs.avail_out = compressed.size();
+  ASSERT_EQ(deflate(&zs, Z_FINISH), Z_STREAM_END);
+  compressed.resize(zs.total_out);
+  deflateEnd(&zs);
+  ASSERT_LT(compressed.size(), 32 * 1024U);
+
+  // Limits around the size of an output block, for the complete stream and for a part of it.
+  const std::string_view complete = compressed;
+  for (const std::string_view in : {complete, complete.substr(0, complete.size() / 2)}) {
+    for (const size_t limit : {1, 16383, 16384, 16385, 1024 * 1024}) {
+      for (const bool accept_truncated_input : {false, true}) {
+        auto result = px::zlib::InflateBounded(in, limit, accept_truncated_input);
+        ASSERT_OK(result);
+        EXPECT_EQ(result.ValueOrDie(), std::string(limit, '\0'));
+      }
+    }
+  }
+  EXPECT_OK_AND_EQ(px::zlib::InflateBounded(complete, zeros.size() + 1, false), zeros);
 }
 
 }  // namespace px

@@ -131,9 +131,6 @@ class GoOffsetLocator {
         return error::Internal("Function location for arg=$0 version=$1 is missing", arg_name,
                                version_key);
       }
-      if (var_loc_ptr->loc_type == obj_tools::LocationType::kUnknown && var_loc_ptr->offset == -1) {
-        continue;
-      }
       result.insert({arg_name, obj_tools::ArgInfo{obj_tools::TypeInfo{}, *var_loc_ptr}});
     }
     if (result.empty()) {

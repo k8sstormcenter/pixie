@@ -569,6 +569,10 @@ TEST_P(GoFixtureTest, OffsetTableMatchesDwarf) {
     EXPECT_FALSE(actual.empty());
     for (const auto& [arg, info] : actual) {
       auto it = expected.find(arg);
+      if (it == expected.end() && info.location.loc_type == obj_tools::LocationType::kUnknown &&
+          info.location.offset == -1) {
+        continue;
+      }
       ASSERT_NE(it, expected.end()) << "offsetgen arg not in debug info: " << arg;
       EXPECT_EQ(info.location.loc_type, it->second.location.loc_type) << arg;
       EXPECT_EQ(info.location.offset, it->second.location.offset)

@@ -628,11 +628,22 @@ function processForestArgsForTarget(podFull: string): Record<string, string> {
 }
 
 function podAlertCount(inc: IncidentRecord, pod: string, fallbackEventsLen: number): number {
-  const factAlerts = inc.facts
-    .filter((f) => f.pod === pod)
-    .reduce((sum, f) => sum + f.alertCount, 0);
-  const unprovenAlerts = inc.unprovenByPod[pod]?.length || 0;
-  return Math.max(fallbackEventsLen, factAlerts + unprovenAlerts);
+  const seenIds = new Set<string>();
+  let unexpandedFactAlerts = 0;
+  for (const f of inc.facts) {
+    if (f.pod !== pod) continue;
+    if (f.alerts.length > 0) {
+      for (const a of f.alerts) {
+        seenIds.add(a.uid || a.orderId || a.id);
+      }
+    } else {
+      unexpandedFactAlerts += f.alertCount;
+    }
+  }
+  for (const ev of inc.unprovenByPod[pod] || []) {
+    seenIds.add(ev.uid || ev.orderId || ev.id);
+  }
+  return Math.max(fallbackEventsLen, seenIds.size + unexpandedFactAlerts);
 }
 
 export interface IncidentTopologyViewProps {
@@ -1437,7 +1448,7 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
     } else if (isNode && selNode.role === 'unproven') {
       kvPairs.push(['Pod', podFull || podShort]);
       kvPairs.push(['Status', 'alerts without proof']);
-      kvPairs.push(['Alerts', String(podAlertCount(activeIncident, selNode.pod, selNode.events.length))]);
+      kvPairs.push(['Alerts', String(selNode.events.length)]);
       kvPairs.push(['Proven by this', 'none (no named row fact)']);
     } else if (isNode && firstEv) {
       const kindLabel = INCIDENT_TOGGLE_KINDS.find((k) => k.kind === selNode.kind)?.label || selNode.kind;

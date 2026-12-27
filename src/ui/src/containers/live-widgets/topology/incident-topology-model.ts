@@ -587,45 +587,82 @@ export function buildIncidentCatalogFromTables(
     }
   }
 
-  const summaryByInc = new Map<string, Record<string, any>>();
+  const summaryByIncHost = new Map<string, Map<string, Record<string, any>>>();
   for (const r of incidentsRows) {
     const k = asStr(r?.incident);
     if (!k) continue;
-    const prev = summaryByInc.get(k);
+    const host = asStr(r?.hostname) || '__default__';
+    let hostMap = summaryByIncHost.get(k);
+    if (!hostMap) {
+      hostMap = new Map<string, Record<string, any>>();
+      summaryByIncHost.set(k, hostMap);
+    }
+    const prev = hostMap.get(host);
     if (!prev) {
-      summaryByInc.set(k, { ...r });
+      hostMap.set(host, { ...r });
       continue;
     }
+    const prevLast = toEpochSeconds(prev.last);
+    const curLast = toEpochSeconds(r.last);
     const prevFirst = toEpochSeconds(prev.first);
     const curFirst = toEpochSeconds(r.first);
     const mergedFirst = prevFirst > 0 && curFirst > 0
       ? Math.min(prevFirst, curFirst)
       : (prevFirst || curFirst);
-    const mergedLast = Math.max(toEpochSeconds(prev.last), toEpochSeconds(r.last));
-    const mergedPods = Math.max(Number(prev.pods) || 0, Number(r.pods) || 0);
-    const mergedFacts = (Number(prev.facts) || 0) + (Number(r.facts) || 0);
-    const mergedAlerts = (Number(prev.alerts ?? prev.edges) || 0) + (Number(r.alerts ?? r.edges) || 0);
-    const mergedReported = (parseReportedFlag(prev.reported, false) || parseReportedFlag(r.reported, false)) ? 1 : 0;
-    const mergedSuspicions = Array.from(new Set([
-      ...parseCsvList(prev.suspicions),
-      ...parseCsvList(r.suspicions),
-    ])).join(',');
-    const mergedPhaseRank = Array.from(new Set([
-      ...parseCsvList(prev.phase_rank),
-      ...parseCsvList(r.phase_rank),
-    ])).join(',');
-    summaryByInc.set(k, {
+    hostMap.set(host, {
       ...prev,
       first: mergedFirst,
-      last: mergedLast,
-      pods: mergedPods,
-      facts: mergedFacts,
-      alerts: mergedAlerts,
-      reported: mergedReported,
-      suspicions: mergedSuspicions,
-      phase_rank: mergedPhaseRank,
+      last: Math.max(prevLast, curLast),
+      pods: Math.max(Number(prev.pods) || 0, Number(r.pods) || 0),
+      facts: Math.max(Number(prev.facts) || 0, Number(r.facts) || 0),
+      alerts: Math.max(Number(prev.alerts ?? prev.edges) || 0, Number(r.alerts ?? r.edges) || 0),
+      reported: (parseReportedFlag(prev.reported, false) || parseReportedFlag(r.reported, false)) ? 1 : 0,
+      suspicions: Array.from(new Set([
+        ...parseCsvList(prev.suspicions),
+        ...parseCsvList(r.suspicions),
+      ])).join(','),
+      phase_rank: Array.from(new Set([
+        ...parseCsvList(prev.phase_rank),
+        ...parseCsvList(r.phase_rank),
+      ])).join(','),
     });
   }
+
+  const summaryByInc = new Map<string, Record<string, any>>();
+  summaryByIncHost.forEach((hostMap, k) => {
+    let merged: Record<string, any> | undefined;
+    hostMap.forEach((r) => {
+      if (!merged) {
+        merged = { ...r };
+        return;
+      }
+      const prevFirst = toEpochSeconds(merged.first);
+      const curFirst = toEpochSeconds(r.first);
+      const mergedFirst = prevFirst > 0 && curFirst > 0
+        ? Math.min(prevFirst, curFirst)
+        : (prevFirst || curFirst);
+      merged = {
+        ...merged,
+        first: mergedFirst,
+        last: Math.max(toEpochSeconds(merged.last), toEpochSeconds(r.last)),
+        pods: Math.max(Number(merged.pods) || 0, Number(r.pods) || 0),
+        facts: (Number(merged.facts) || 0) + (Number(r.facts) || 0),
+        alerts: (Number(merged.alerts ?? merged.edges) || 0) + (Number(r.alerts ?? r.edges) || 0),
+        reported: (parseReportedFlag(merged.reported, false) || parseReportedFlag(r.reported, false)) ? 1 : 0,
+        suspicions: Array.from(new Set([
+          ...parseCsvList(merged.suspicions),
+          ...parseCsvList(r.suspicions),
+        ])).join(','),
+        phase_rank: Array.from(new Set([
+          ...parseCsvList(merged.phase_rank),
+          ...parseCsvList(r.phase_rank),
+        ])).join(','),
+      };
+    });
+    if (merged) {
+      summaryByInc.set(k, merged);
+    }
+  });
 
   const records: IncidentRecord[] = [];
 

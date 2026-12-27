@@ -509,7 +509,7 @@ describe('incident-topology-model', () => {
         check_text: 'reported access',
         alerts: 2,
         order_ids: 'ord-f1',
-        suspicions: 'CR1',
+        suspicions: 'S1',
         phase: 'Credential access',
         phase_rank: '3',
         reported: 1,
@@ -523,7 +523,7 @@ describe('incident-topology-model', () => {
         dst_kind: 'external',
         incident: 'shop/api',
         event_time: 1000,
-        suspicions: 'CR1',
+        suspicions: 'S1',
         phase: 'Credential access',
         phase_rank: '3',
         reported: 1,
@@ -539,7 +539,7 @@ describe('incident-topology-model', () => {
         dst_kind: 'external',
         incident: 'shop/api',
         event_time: 1100,
-        suspicions: 'EX2',
+        suspicions: 'S2',
         phase: 'Exfiltration',
         phase_rank: '5',
         reported: 1,
@@ -558,7 +558,20 @@ describe('incident-topology-model', () => {
         pods: 2,
         alerts: 2,
         facts: 1,
-        suspicions: 'CR1',
+        suspicions: 'S1',
+        phase: 'Credential access',
+        phase_rank: '3',
+        reported: 0,
+      },
+      {
+        incident: 'shop/api',
+        hostname: 'worker-1',
+        first: 950,
+        last: 1100,
+        pods: 2,
+        alerts: 2,
+        facts: 1,
+        suspicions: 'S1',
         phase: 'Credential access',
         phase_rank: '3',
         reported: 0,
@@ -571,7 +584,7 @@ describe('incident-topology-model', () => {
         pods: 3,
         alerts: 4,
         facts: 2,
-        suspicions: 'EX2',
+        suspicions: 'S2',
         phase: 'Exfiltration',
         phase_rank: '5',
         reported: 1,
@@ -589,7 +602,7 @@ describe('incident-topology-model', () => {
     expect(inc.podCountSummary).toBe(3);
     expect(inc.minEpochSec).toBe(900);
     expect(inc.maxEpochSec).toBe(2500);
-    expect(inc.ttps).toEqual(expect.arrayContaining(['CR1', 'EX2']));
+    expect(inc.ttps).toEqual(expect.arrayContaining(['S1', 'S2']));
     expect(inc.facts[0].kind).toBe('file');
     expect(inc.facts[0].caller).toBe('shop/early-caller');
     expect(inc.redPhaseRanks).toEqual([3, 5]);

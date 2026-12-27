@@ -25,15 +25,15 @@ import (
 
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
-	"github.com/prometheus/prometheus/prompb"
 
 	version "px.dev/pixie/src/shared/goversion"
+	"px.dev/pixie/src/shared/prompb"
 )
 
 // ParsePrometheusTextToWriteReq parses prometheus metrics in prometheus' text-based exposition format, into a prometheus WriteRequest protobuf.
 func ParsePrometheusTextToWriteReq(text string, clusterID string, podName string) (*prompb.WriteRequest, error) {
 	dec := &expfmt.SampleDecoder{
-		Dec: expfmt.NewDecoder(strings.NewReader(text), expfmt.FmtText),
+		Dec: expfmt.NewDecoder(strings.NewReader(text), expfmt.NewFormat(expfmt.TypeTextPlain)),
 		Opts: &expfmt.DecodeOptions{
 			// Default timestamp for metrics that come in without a timestamp.
 			Timestamp: model.Now(),

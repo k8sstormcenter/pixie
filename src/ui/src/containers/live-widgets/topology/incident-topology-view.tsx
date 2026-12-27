@@ -1096,7 +1096,11 @@ export const IncidentTopologyView: React.FC<IncidentTopologyViewProps> = React.m
     if (p.kind === 'chk') {
       const rows = checksByOrder.get(p.arg);
       if (!rows || rows.length === 0) {
-        const orderFacts = (activeIncident?.facts || []).filter((f) => f.orderIds.includes(p.arg));
+        const orderFacts = (activeIncident?.facts || []).filter((f) => (
+          f.orderIds.includes(p.arg)
+          || Boolean(p.nodeFactId && f.id === p.nodeFactId)
+          || f.id === p.arg
+        ));
         if (orderFacts.length === 0) {
           const matchingEvents = (activeIncident?.events || []).filter((ev) => (
             ev.orderId === p.arg

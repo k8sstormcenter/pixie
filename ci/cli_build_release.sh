@@ -16,13 +16,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-set -ex
+set -e
 
 repo_path=$(bazel info workspace)
 # shellcheck source=ci/artifact_utils.sh
 . "${repo_path}/ci/artifact_utils.sh"
-
-printenv
 
 versions_file="$(realpath "${VERSIONS_FILE:?}")"
 release_tag=${TAG_NAME##*/v}
@@ -37,6 +35,7 @@ darwin_arm64_binary=$(bazel cquery -c opt //src/pixie_cli:px_darwin_arm64 --outp
 bazel run -c opt //src/utils/artifacts/versions_gen:versions_gen -- \
   --repo_path "${repo_path}" --artifact_name cli --versions_file "${versions_file}"
 
+echo "==> Building CLI binaries"
 bazel build -c opt --config=stamp --config=x86_64_sysroot //src/pixie_cli:px_darwin_amd64 //src/pixie_cli:px_darwin_arm64 //src/pixie_cli:px
 
 # Avoid dealing with bazel's symlinks by copying binaries into a temp dir.
@@ -49,6 +48,7 @@ cp "${darwin_arm64_binary}" "${binary_dir}"
 darwin_arm64_binary="${binary_dir}/$(basename "${darwin_arm64_binary}")"
 
 # Create and push docker image.
+echo "==> Creating and pushing CLI container image"
 bazel run -c opt --config=stamp --config=x86_64_sysroot //src/pixie_cli:push_px_image
 
 if [[ ! "$release_tag" == *"-"* ]]; then
@@ -90,6 +90,7 @@ upload_artifacts() {
   fi
 }
 
+echo "==> Uploading CLI artifacts for ${release_tag}"
 upload_artifacts "${release_tag}"
 # Check to see if it's production build. If so we should also write it to the latest directory.
 if [[ ! $release_tag == *"-"* ]]; then

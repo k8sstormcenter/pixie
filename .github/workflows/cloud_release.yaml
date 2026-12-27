@@ -111,21 +111,47 @@ jobs:
       run: |
         set -euo pipefail
         mkdir -p sboms
-        sort -u published_images.txt | while IFS= read -r image_ref; do
+        max_jobs=4
+        pids=()
+
+        wait_batch() {
+          local rc=0
+          local pid
+          for pid in "${pids[@]}"; do
+            if ! wait "${pid}"; then
+              rc=1
+            fi
+          done
+          pids=()
+          return "${rc}"
+        }
+
+        echo "==> Keyless signing and attesting SPDX 2.3 SBOMs (up to ${max_jobs} concurrent jobs)"
+        while IFS= read -r image_ref; do
           [ -n "${image_ref}" ] || continue
           name_part="${image_ref%@*}"
           safe_name="$(echo "${name_part##*/}" | tr ':/' '__')"
           sbom_file="sboms/${safe_name}.spdx.json"
-          echo "Signing ${image_ref}"
-          cosign sign --yes "${image_ref}"
-          echo "Generating SPDX 2.3 SBOM for ${image_ref}"
-          syft "${image_ref}" -o "spdx-json=${sbom_file}"
-          echo "Attesting SPDX 2.3 SBOM on ${image_ref}"
-          cosign attest --yes \
-            --predicate "${sbom_file}" \
-            --type spdxjson \
-            "${image_ref}"
-        done
+          (
+            echo "==> Signing ${image_ref}"
+            cosign sign --yes "${image_ref}"
+            echo "==> Generating SPDX 2.3 SBOM for ${image_ref}"
+            syft "${image_ref}" -o "spdx-json=${sbom_file}"
+            echo "==> Attesting SPDX 2.3 SBOM on ${image_ref}"
+            cosign attest --yes \
+              --predicate "${sbom_file}" \
+              --type spdxjson \
+              "${image_ref}"
+          ) &
+          pids+=("$!")
+          if (( ${#pids[@]} >= max_jobs )); then
+            wait_batch || exit 1
+          fi
+        done < <(sort -u published_images.txt)
+
+        if (( ${#pids[@]} > 0 )); then
+          wait_batch || exit 1
+        fi
     - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
       with:
         name: cloud-sboms

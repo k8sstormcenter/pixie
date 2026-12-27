@@ -16,8 +16,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-set -ex
-printenv
+set -e
 
 repo_path=$(git rev-parse --show-toplevel)
 
@@ -38,6 +37,7 @@ fi
 echo "The image tag is: ${release_tag}"
 image_repo="${IMAGE_REPO:-ghcr.io/pixie-io}"
 
+echo "==> Building and pushing cloud images"
 bazel run -c opt \
   --config=stamp \
   --config=x86_64_sysroot \
@@ -45,17 +45,61 @@ bazel run -c opt \
   --//k8s:image_version="${release_tag}" \
   //k8s/cloud:cloud_images_push
 
-while read -r image;
-do
-  image_digest=$(crane digest "${image}")
-  sign_image "${image}" "${image_digest}"
-  if [[ -n "${PUBLISHED_IMAGES_FILE:-}" ]]; then
-    echo "${image}@${image_digest}" >> "${PUBLISHED_IMAGES_FILE}"
+echo "==> Signing cloud images (up to 4 concurrent jobs)"
+sign_tmp_dir="$(mktemp -d)"
+max_jobs=4
+pids=()
+idx=0
+
+wait_for_sign_batch() {
+  local rc=0
+  local pid
+  for pid in "${pids[@]}"; do
+    if ! wait "${pid}"; then
+      rc=1
+    fi
+  done
+  pids=()
+  return "${rc}"
+}
+
+while read -r image; do
+  [[ -n "${image}" ]] || continue
+  idx=$((idx + 1))
+  out_file="${sign_tmp_dir}/${idx}.ref"
+  (
+    image_digest=$(crane digest "${image}")
+    sign_image "${image}" "${image_digest}"
+    echo "${image}@${image_digest}" > "${out_file}"
+  ) &
+  pids+=("$!")
+  if (( ${#pids[@]} >= max_jobs )); then
+    wait_for_sign_batch || {
+      rm -rf "${sign_tmp_dir}"
+      exit 1
+    }
   fi
 done < <(bazel run -c opt \
   --//k8s:image_repository="${image_repo}" \
   --//k8s:image_version="${release_tag}" \
   //k8s/cloud:list_image_bundle)
+
+if (( ${#pids[@]} > 0 )); then
+  wait_for_sign_batch || {
+    rm -rf "${sign_tmp_dir}"
+    exit 1
+  }
+fi
+
+if [[ -n "${PUBLISHED_IMAGES_FILE:-}" ]]; then
+  for ref_file in "${sign_tmp_dir}"/*.ref; do
+    [[ -f "${ref_file}" ]] || continue
+    cat "${ref_file}" >> "${PUBLISHED_IMAGES_FILE}"
+  done
+fi
+rm -rf "${sign_tmp_dir}"
+
+echo "==> Building and uploading cloud licenses"
 
 all_licenses_opts=("//tools/licenses:all_licenses" "--remote_download_outputs=toplevel")
 all_licenses_path="$(bazel cquery "${all_licenses_opts[@]}"  --output starlark --starlark:expr "target.files.to_list()[0].path" 2> /dev/null)"
@@ -82,15 +126,18 @@ deploy_yamls=(
 
 bazel run @com_github_mikefarah_yq_v4//:v4 -- '..|.image?|select(.|type == "!!str")' -o=json "${deploy_yamls[@]}" | sort | uniq > "${image_list_file}"
 
+echo "==> Packaging cloud deployment YAMLs"
 cd "${repo_path}"
 tar -czvf "${repo_path}/pixie_cloud.tar.gz" "pixie_cloud"
 
+echo "==> Uploading pixie_cloud.tar.gz"
 upload_artifact_to_mirrors "cloud" "${release_tag}" "${repo_path}/pixie_cloud.tar.gz" "pixie_cloud.tar.gz"
 
 if [[ "${release}" == "true" ]]; then
   upload_artifact_to_mirrors "cloud" "latest" "${repo_path}/pixie_cloud.tar.gz" "pixie_cloud.tar.gz"
 fi
 
+artifacts_dir="${ARTIFACTS_DIR:?}"
 sha256sum "${repo_path}/pixie_cloud.tar.gz" | awk '{print $1}' > sha
 cp "${repo_path}/pixie_cloud.tar.gz" "${artifacts_dir}/pixie_cloud.tar.gz"
 cp sha "${artifacts_dir}/pixie_cloud.tar.gz.sha256"

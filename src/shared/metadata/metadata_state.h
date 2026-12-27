@@ -46,6 +46,7 @@ namespace md {
 using K8sMetadataObjectUPtr = std::unique_ptr<K8sMetadataObject>;
 using ContainerInfoUPtr = std::unique_ptr<ContainerInfo>;
 using PIDInfoUPtr = std::unique_ptr<PIDInfo>;
+using PIDInfoPtr = std::shared_ptr<const PIDInfo>;
 using AgentID = sole::uuid;
 
 using UIDAndStart = std::pair<UID, int64_t>;
@@ -389,7 +390,7 @@ class AgentMetadataState : NotCopyable {
 
   std::shared_ptr<AgentMetadataState> CloneToShared() const;
 
-  PIDInfo* GetPIDByUPID(UPID upid) const {
+  const PIDInfo* GetPIDByUPID(UPID upid) const {
     auto it = pids_by_upid_.find(upid);
     if (it != pids_by_upid_.end()) {
       return it->second.get();
@@ -426,16 +427,20 @@ class AgentMetadataState : NotCopyable {
     DCHECK(pid_info != nullptr);
     DCHECK_EQ(pid_info->stop_time_ns(), 0);
 
-    pids_by_upid_[upid] = std::move(pid_info);
+    pids_by_upid_[upid] = PIDInfoPtr(std::move(pid_info));
     upids_.insert(upid);
   }
 
   void MarkUPIDAsStopped(UPID upid, int64_t ts) {
-    auto* pid_info = GetPIDByUPID(upid);
-    if (pid_info != nullptr) {
+    auto it = pids_by_upid_.find(upid);
+    if (it != pids_by_upid_.end()) {
       const int64_t effective_ts = (ts > 0) ? ts : 1;
-      if (pid_info->stop_time_ns() == 0) {
-        pid_info->set_stop_time_ns(effective_ts);
+      if (it->second->stop_time_ns() == 0) {
+        // Always replace with a new immutable PIDInfo so readers holding an earlier
+        // AgentMetadataState snapshot never race with stop_time_ns_ mutation.
+        auto updated = std::make_shared<PIDInfo>(*it->second);
+        updated->set_stop_time_ns(effective_ts);
+        it->second = std::move(updated);
       }
       upids_.erase(upid);
     } else {
@@ -462,7 +467,7 @@ class AgentMetadataState : NotCopyable {
   uint64_t pid_cap_evictions_total() const { return pid_cap_evictions_total_; }
   uint64_t cgroup_cap_evictions_total() const { return cgroup_cap_evictions_total_; }
 
-  const absl::flat_hash_map<UPID, PIDInfoUPtr>& pids_by_upid() const { return pids_by_upid_; }
+  const absl::flat_hash_map<UPID, PIDInfoPtr>& pids_by_upid() const { return pids_by_upid_; }
 
   const absl::flat_hash_set<md::UPID>& upids() const { return upids_; }
 
@@ -505,7 +510,7 @@ class AgentMetadataState : NotCopyable {
   /**
    * Mapping of PIDs by UPID for active pods on the system.
    */
-  absl::flat_hash_map<UPID, PIDInfoUPtr> pids_by_upid_;
+  absl::flat_hash_map<UPID, PIDInfoPtr> pids_by_upid_;
 
   /**
    * All active UPIDs. Unlike pids_by_upid_, this does not contain stopped pids.

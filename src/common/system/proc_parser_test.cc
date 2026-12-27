@@ -22,6 +22,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <fstream>
 #include <istream>
 #include <memory>
 #include <sstream>
@@ -292,6 +293,31 @@ TEST_F(ProcParserTest, read_pid_metadata_null) {
   PX_SET_FOR_SCOPE(FLAGS_proc_path, GetPathToTestDataFile("testdata/proc"));
   EXPECT_THAT("/usr/lib/at-spi2-core/at-spi2-registryd --use-gnome-session",
               parser_->GetPIDCmdline(456));
+}
+
+TEST_F(ProcParserTest, read_pid_cmdline_truncates_large_file) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       ("proc_parser_cmdline_test_" + std::to_string(getpid()));
+  const auto pid_dir = tmp_dir / "999";
+  std::filesystem::create_directories(pid_dir);
+
+  std::string large_cmdline(ProcParser::kMaxCmdlineBytes + 1024, 'a');
+  large_cmdline[5] = '\0';
+  large_cmdline[ProcParser::kMaxCmdlineBytes - 1] = 'z';
+  {
+    std::ofstream ofs(pid_dir / "cmdline", std::ios::binary);
+    ofs.write(large_cmdline.data(), static_cast<std::streamsize>(large_cmdline.size()));
+  }
+
+  {
+    PX_SET_FOR_SCOPE(FLAGS_proc_path, tmp_dir.string());
+    const std::string got = parser_->GetPIDCmdline(999);
+    EXPECT_EQ(got.size(), ProcParser::kMaxCmdlineBytes);
+    EXPECT_EQ(got.substr(0, 7), "aaaaa a");
+    EXPECT_EQ(got.back(), 'z');
+  }
+
+  std::filesystem::remove_all(tmp_dir);
 }
 
 TEST_F(ProcParserTest, read_proc_fd_link) {

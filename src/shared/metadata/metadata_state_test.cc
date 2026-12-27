@@ -840,5 +840,31 @@ TEST(AgentMetadataStatePIDTest, CleanupExpiredPIDsMaxStoppedCap) {
   EXPECT_NE(nullptr, state.GetPIDByUPID(stopped_newer2));
 }
 
+TEST(AgentMetadataStatePIDTest, CloneToSharedSharesPIDInfoAndCopyOnWriteStop) {
+  event::SimulatedTimeSystem time_system(std::chrono::steady_clock::now(),
+                                         std::chrono::system_clock::now());
+  AgentMetadataState state("host0", /*asid*/ 7, /*pid*/ 42, sole::uuid4(), "pod0", sole::uuid4(),
+                           "vizier0", "pl", &time_system);
+
+  const UPID upid1(7, 101, 1000);
+  const UPID upid2(7, 102, 2000);
+  state.AddUPID(upid1, std::make_unique<PIDInfo>(upid1, "/bin/app1", "app1", "cid0"));
+  state.AddUPID(upid2, std::make_unique<PIDInfo>(upid2, "/bin/app2", "app2", "cid0"));
+
+  const auto clone = state.CloneToShared();
+  ASSERT_NE(nullptr, clone);
+
+  // Clone shares immutable PIDInfo allocations rather than deep-copying them.
+  EXPECT_EQ(state.GetPIDByUPID(upid1), clone->GetPIDByUPID(upid1));
+  EXPECT_EQ(state.GetPIDByUPID(upid2), clone->GetPIDByUPID(upid2));
+
+  // Marking a PID stopped on the clone replaces its PIDInfo without mutating the original.
+  clone->MarkUPIDAsStopped(upid1, 5000);
+  EXPECT_NE(state.GetPIDByUPID(upid1), clone->GetPIDByUPID(upid1));
+  EXPECT_EQ(0, state.GetPIDByUPID(upid1)->stop_time_ns());
+  EXPECT_EQ(5000, clone->GetPIDByUPID(upid1)->stop_time_ns());
+  EXPECT_EQ(state.GetPIDByUPID(upid2), clone->GetPIDByUPID(upid2));
+}
+
 }  // namespace md
 }  // namespace px

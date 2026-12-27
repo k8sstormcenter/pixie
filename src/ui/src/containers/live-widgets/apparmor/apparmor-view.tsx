@@ -473,9 +473,13 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
     [modalState, records],
   );
 
+  const modalEngine: LSMEngineKind = modalRec
+    ? (engineByKey[modalRec.key] || modalRec.defaultEngine)
+    : 'apparmor';
+
   const modalPlan = React.useMemo(
-    () => (modalRec && modalState ? buildAppArmorSwitchPlan(modalRec, modalState.targetMode) : null),
-    [modalRec, modalState],
+    () => (modalRec && modalState ? buildAppArmorSwitchPlan(modalRec, modalState.targetMode, modalEngine) : null),
+    [modalRec, modalState, modalEngine],
   );
 
   const boundCount = records.filter((r) => r.isUserAuthoredBound).length;
@@ -969,7 +973,8 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                       : (modalPlan.targetMode === 'Enforce' ? classes.btnDanger : '')
                   }`}
                   onClick={() => {
-                    const cmd = modalPlan.targetMode === 'Off'
+                    const isRawCmd = modalPlan.targetMode === 'Off' || modalEngine === 'selinux';
+                    const cmd = isRawCmd
                       ? modalPlan.operatorManifestYaml
                       : `cat <<'EOF' | kubectl apply -f -\n${modalPlan.operatorManifestYaml}\nEOF`;
                     copyText(cmd, 'operator manifest command');

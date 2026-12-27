@@ -688,8 +688,10 @@ export function buildAppArmorCatalog(
       if (matchLine) {
         matchLine.complainHits += derived.complainHits;
         matchLine.blockedHits += derived.blockedHits;
-        const totalLineHits = matchLine.complainHits + matchLine.blockedHits + derived.sbobAlertHits;
-        matchLine.sbobAlertHits = Math.max(matchLine.sbobAlertHits, totalLineHits);
+        const deltaSbob = ev.status === 'SBOB_ALERT'
+          ? ev.count
+          : (derived.complainHits + derived.blockedHits);
+        matchLine.sbobAlertHits += deltaSbob;
       } else {
         rec.lines.push(derived);
       }
@@ -812,6 +814,7 @@ export function buildSBoBOverlayPatchYaml(
 export function buildAppArmorSwitchPlan(
   rec: AppArmorContainerRecord,
   targetMode: 'Enforce' | 'Complain' | 'Off',
+  engine: LSMEngineKind = rec.defaultEngine,
 ): AppArmorSwitchPlan {
   const targetProfile = targetMode === 'Enforce'
     ? rec.enforceProfile
@@ -866,50 +869,58 @@ export function buildAppArmorSwitchPlan(
       + `${rec.complainInstalledNodes}/${rec.nodesTotal} nodes.`;
   }
 
-  const attName = `${rec.workloadName}-${rec.container}`;
-  const operatorManifestYaml = targetMode === 'Off'
-    ? `kubectl delete apparmorattachment -n ${rec.namespace} ${attName} --ignore-not-found`
-    : [
-      'apiVersion: sbob.k8sstormcenter.io/v1alpha1',
-      'kind: AppArmorAttachment',
-      'metadata:',
-      `  name: ${attName}`,
-      `  namespace: ${rec.namespace}`,
-      'spec:',
-      '  workloadRef:',
-      `    kind: ${rec.workloadKind}`,
-      `    name: ${rec.workloadName}`,
-      `  container: ${rec.container}`,
-      `  mode: ${targetMode}`,
-      `  localhostProfile: ${targetProfile}`,
-      `  expectedSpecChecksum: ${rec.latestSpecChecksum}`,
-    ].join('\n');
-
+  const kindLower = rec.workloadKind.toLowerCase();
   const patchJson = JSON.stringify({
     spec: {
       template: {
-        spec: {
-          containers: [
-            {
-              name: rec.container,
-              securityContext: targetMode === 'Off'
-                ? { appArmorProfile: null }
-                : {
-                  appArmorProfile: {
-                    type: 'Localhost',
-                    localhostProfile: targetProfile,
+        spec: engine === 'selinux'
+          ? {
+            securityContext: targetMode === 'Off'
+              ? { seLinuxOptions: null }
+              : { seLinuxOptions: { type: targetProfile } },
+          }
+          : {
+            containers: [
+              {
+                name: rec.container,
+                securityContext: targetMode === 'Off'
+                  ? { appArmorProfile: null }
+                  : {
+                    appArmorProfile: {
+                      type: 'Localhost',
+                      localhostProfile: targetProfile,
+                    },
                   },
-                },
-            },
-          ],
-        },
+              },
+            ],
+          },
       },
     },
   });
 
-  const kindLower = rec.workloadKind.toLowerCase();
   const gitopsPatchCommand = `kubectl patch ${kindLower}/${rec.workloadName} `
     + `-n ${rec.namespace} --type=strategic -p '${patchJson}'`;
+
+  const attName = `${rec.workloadName}-${rec.container}`;
+  const operatorManifestYaml = engine === 'selinux'
+    ? gitopsPatchCommand
+    : targetMode === 'Off'
+      ? `kubectl delete apparmorattachment -n ${rec.namespace} ${attName} --ignore-not-found`
+      : [
+        'apiVersion: sbob.k8sstormcenter.io/v1alpha1',
+        'kind: AppArmorAttachment',
+        'metadata:',
+        `  name: ${attName}`,
+        `  namespace: ${rec.namespace}`,
+        'spec:',
+        '  workloadRef:',
+        `    kind: ${rec.workloadKind}`,
+        `    name: ${rec.workloadName}`,
+        `  container: ${rec.container}`,
+        `  mode: ${targetMode}`,
+        `  localhostProfile: ${targetProfile}`,
+        `  expectedSpecChecksum: ${rec.latestSpecChecksum}`,
+      ].join('\n');
 
   return {
     targetMode,

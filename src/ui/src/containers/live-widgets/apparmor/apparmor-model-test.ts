@@ -146,6 +146,20 @@ describe('apparmor-model', () => {
         denied_mask: 'r',
         count: 6,
       },
+      {
+        namespace: 'sim-redis',
+        workload_name: 'sim-redis',
+        container: 'redis',
+        profile: 'redis-sbob-complain',
+        status: 'ALLOWED',
+        mode_at_observation: 'Complain',
+        operation: 'open',
+        comm: 'sh',
+        target: '/etc/hostname',
+        requested_mask: 'r',
+        denied_mask: 'r',
+        count: 5,
+      },
     ];
 
     const catalog = buildAppArmorCatalog(profileRows, [], eventRows);
@@ -159,9 +173,15 @@ describe('apparmor-model', () => {
     const redis = catalog.find((c) => c.workloadName === 'sim-redis');
     expect(redis).toBeDefined();
     if (!redis) throw new Error('expected sim-redis');
-    expect(redis.windowComplainEvents).toBe(4);
+    expect(redis.windowComplainEvents).toBe(9);
     expect(redis.windowBlockedEvents).toBe(6);
-    expect(redis.windowTotalAlerts).toBe(10);
+    expect(redis.windowTotalAlerts).toBe(15);
+
+    const hostnameLine = redis.lines.find((l) => l.sbobSyntax === 'file: /etc/hostname [r]');
+    expect(hostnameLine).toBeDefined();
+    expect(hostnameLine?.complainHits).toBe(5);
+    expect(hostnameLine?.blockedHits).toBe(6);
+    expect(hostnameLine?.sbobAlertHits).toBe(11);
 
     const unameLine = redis.lines.find((l) => l.sbobSyntax === 'exec: /usr/bin/uname');
     expect(unameLine).toBeDefined();
@@ -244,5 +264,10 @@ describe('apparmor-model', () => {
     expect(seLine?.selinuxConvertible).toBe(true);
     expect(seLine?.apparmorConvertible).toBe(false);
     expect(seLine?.blockedHits).toBe(2);
+    expect(seLine?.sbobAlertHits).toBe(2);
+
+    const sePlan = buildAppArmorSwitchPlan(catalog[0], 'Enforce', 'selinux');
+    expect(sePlan.operatorManifestYaml).toContain('seLinuxOptions');
+    expect(sePlan.operatorManifestYaml).not.toContain('AppArmorAttachment');
   });
 });

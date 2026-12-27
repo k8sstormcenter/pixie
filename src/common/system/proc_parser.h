@@ -199,8 +199,10 @@ class ProcParser {
 
   StatusOr<int32_t> GetPPID(int32_t pid) const;
 
+  static constexpr size_t kMaxCmdlineBytes = 4096;
+
   /**
-   * Gets the command line for a given pid.
+   * Gets the command line for a given pid, truncated to at most kMaxCmdlineBytes.
    * @param pid is the pid for which we want the command line.
    * @return The command line string. Empty string implies we failed to read the file.
    */

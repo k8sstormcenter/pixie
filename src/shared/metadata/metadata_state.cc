@@ -529,6 +529,9 @@ Status K8sMetadataState::CleanupExpiredMetadata(int64_t now, int64_t retention_t
             }
           }
           pod_set.erase(pod_set.begin(), erase_end);
+          if (pod_set.empty()) {
+            pods_by_ip_and_start_time_.erase(it);
+          }
         }
         break;
       }
@@ -752,10 +755,7 @@ std::shared_ptr<AgentMetadataState> AgentMetadataState::CloneToShared() const {
   state->last_update_ts_ns_ = last_update_ts_ns_;
   state->epoch_id_ = epoch_id_;
   state->k8s_metadata_state_ = k8s_metadata_state_->Clone();
-  state->pids_by_upid_.reserve(pids_by_upid_.size());
-  for (const auto& [k, v] : pids_by_upid_) {
-    state->pids_by_upid_[k] = v->Clone();
-  }
+  state->pids_by_upid_ = pids_by_upid_;
   state->upids_ = upids_;
   state->parent_upids_ = parent_upids_;
   state->parent_upid_order_ = parent_upid_order_;

@@ -64,7 +64,7 @@ class ConnectorContext {
   /**
    * Return detailed information on UPIDs.
    */
-  virtual const absl::flat_hash_map<md::UPID, md::PIDInfoUPtr>& GetPIDInfoMap() const = 0;
+  virtual const absl::flat_hash_map<md::UPID, md::PIDInfoPtr>& GetPIDInfoMap() const = 0;
 
   /**
    * Return K8s information (Pod and container information)
@@ -131,7 +131,7 @@ class AgentContext : public ConnectorContext {
     return agent_metadata_state_->upids();
   }
 
-  const absl::flat_hash_map<md::UPID, md::PIDInfoUPtr>& GetPIDInfoMap() const override {
+  const absl::flat_hash_map<md::UPID, md::PIDInfoPtr>& GetPIDInfoMap() const override {
     return agent_metadata_state_->pids_by_upid();
   }
 
@@ -184,7 +184,7 @@ class StandaloneContext : public ConnectorContext {
 
   const absl::flat_hash_set<md::UPID>& GetUPIDs() const override { return upids_; }
 
-  const absl::flat_hash_map<md::UPID, md::PIDInfoUPtr>& GetPIDInfoMap() const override {
+  const absl::flat_hash_map<md::UPID, md::PIDInfoPtr>& GetPIDInfoMap() const override {
     return upid_pidinfo_map_;
   }
 
@@ -217,7 +217,7 @@ class StandaloneContext : public ConnectorContext {
   absl::flat_hash_set<md::UPID> upids_;
   static constexpr size_t kMaxExitedUPIDs = 1 << 16;
   absl::flat_hash_set<md::UPID> exited_upids_;
-  absl::flat_hash_map<md::UPID, md::PIDInfoUPtr> upid_pidinfo_map_;
+  absl::flat_hash_map<md::UPID, md::PIDInfoPtr> upid_pidinfo_map_;
 
  private:
   std::vector<CIDRBlock> cidrs_;

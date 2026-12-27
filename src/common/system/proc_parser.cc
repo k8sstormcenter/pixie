@@ -645,19 +645,25 @@ Status ProcParser::ParseFromKeyValueFile(
 
 std::string ProcParser::GetPIDCmdline(int32_t pid) const {
   const auto fpath = ProcPidPath(pid, "cmdline");
-  std::ifstream ifs(fpath);
+  std::ifstream ifs(fpath, std::ios::binary);
   if (!ifs) {
     return "";
   }
 
-  std::string line = "";
-  std::string cmdline = "";
-  while (std::getline(ifs, line)) {
-    cmdline += std::move(line);
+  char buf[kMaxCmdlineBytes];
+  ifs.read(buf, static_cast<std::streamsize>(sizeof(buf)));
+  const auto bytes_read = ifs.gcount();
+  if (bytes_read <= 0) {
+    return "";
   }
 
+  std::string cmdline(buf, static_cast<size_t>(bytes_read));
+
+  // Match the prior getline behavior by dropping newline characters.
+  cmdline.erase(std::remove(cmdline.begin(), cmdline.end(), '\n'), cmdline.end());
+
   // Strip out extra null character at the end of the string.
-  if (!cmdline.empty() && cmdline[cmdline.size() - 1] == 0) {
+  if (!cmdline.empty() && cmdline.back() == 0) {
     cmdline.pop_back();
   }
 

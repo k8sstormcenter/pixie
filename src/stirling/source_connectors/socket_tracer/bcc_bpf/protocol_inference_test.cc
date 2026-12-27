@@ -64,6 +64,24 @@ TEST(ProtocolInferenceTest, HTTP) {
   EXPECT_EQ(kResponse, infer_http_message(kResp, sizeof(kResp)));
 }
 
+TEST(ProtocolInferenceTest, HTTPFirstReadOfFourteenBytes) {
+  constexpr char kGet[] = "GET /?r=1 HTTP/1.1\r\nHost: a\r\n\r\n";
+  constexpr char kPost[] = "POST /login HTTP/1.1\r\nHost: a\r\n\r\n";
+  constexpr char kResp[] = "HTTP/1.1 200 OK\r\n\r\n";
+  constexpr char kPreface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+  EXPECT_EQ(kRequest, infer_http_message(kGet, 14));
+  EXPECT_EQ(kRequest, infer_http_message(kPost, 14));
+  EXPECT_EQ(kUnknown, infer_http_message(kGet, 13));
+  EXPECT_EQ(kUnknown, infer_http_message(kResp, 14));
+  EXPECT_EQ(kUnknown, infer_http_message(kPreface, 14));
+
+  constexpr char kNats[] = "PUB a.b 5\r\nhello\r\n";
+  constexpr char kRedis[] = "*1\r\n$4\r\nPING\r\n";
+  EXPECT_EQ(kUnknown, infer_http_message(kNats, 14));
+  EXPECT_EQ(kUnknown, infer_http_message(kRedis, 14));
+}
+
 TEST(ProtocolInferenceTest, Postgres) {
   constexpr char kStartupMessage[] =
       "\x00\x00\x00\x54\x00\x03\x00\x00\x75\x73\x65\x72\x00\x70\x6f\x73"

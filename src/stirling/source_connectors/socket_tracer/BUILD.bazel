@@ -722,11 +722,11 @@ pl_cc_bpf_test(
     name = "go_tls_trace_bpf_test",
     timeout = "long",
     srcs = ["go_tls_trace_bpf_test.cc"],
-    shard_count = 6,
     data = [
         "//src/stirling:offsetgen_offsets",
     ],
     flaky = True,
+    shard_count = 6,
     tags = [
         "cpu:16",
         "no_asan",

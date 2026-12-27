@@ -31,14 +31,13 @@ import (
 	"github.com/gogo/protobuf/types"
 	"github.com/nats-io/nats.go"
 	"github.com/prometheus/common/model"
-	"github.com/prometheus/prometheus/model/timestamp"
-	"github.com/prometheus/prometheus/prompb"
 	log "github.com/sirupsen/logrus"
 
 	"px.dev/pixie/src/cloud/shared/vzshard"
 	"px.dev/pixie/src/shared/bq"
 	"px.dev/pixie/src/shared/cvmsgs"
 	"px.dev/pixie/src/shared/cvmsgspb"
+	"px.dev/pixie/src/shared/prompb"
 )
 
 // The table where these metrics are written.
@@ -187,7 +186,7 @@ func tsToRows(timeseries prompb.TimeSeries, schema bigquery.Schema, bqWriteChan 
 			Metric:    metricName,
 			Labels:    string(labelsJSON),
 			Value:     v,
-			Timestamp: timestamp.Time(s.Timestamp),
+			Timestamp: time.UnixMilli(s.Timestamp).UTC(),
 		}
 
 		bqWriteChan <- r

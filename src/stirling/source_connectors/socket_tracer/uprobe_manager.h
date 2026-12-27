@@ -898,6 +898,9 @@ class UProbeManager {
   // Ensures DeployUProbes threads run sequentially.
   std::mutex deploy_uprobes_mutex_;
   std::atomic<int> num_deploy_uprobes_threads_ = 0;
+  // Set when any binary is inspected with ElfReader during a DeployUProbes pass so freed
+  // temporary allocator pages are returned to the OS even when zero uprobes attach.
+  bool scanned_binary_in_pass_ = false;
 
   std::unique_ptr<system::ProcParser> proc_parser_;
   ProcTracker proc_tracker_;

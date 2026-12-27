@@ -209,7 +209,15 @@ struct GoBinaryInfo {
   std::string go_version;
 };
 
-StatusOr<GoBinaryInfo> AnalyzeGoBinary(const std::string& binary, obj_tools::ElfReader* elf_reader);
+StatusOr<GoBinaryInfo> AnalyzeGoBinary(const std::string& binary, obj_tools::ElfReader* elf_reader,
+                                       bool parse_dwarf = true);
+
+bool HasGoTCPConnItab(obj_tools::ElfReader* elf_reader);
+
+bool HasGoUProbeTargetSymbols(obj_tools::ElfReader* elf_reader, bool tls, bool http2);
+
+std::unique_ptr<obj_tools::DwarfReader> TryCreateGoDwarfReader(const std::string& binary,
+                                                               obj_tools::ElfReader* elf_reader);
 
 StructOffsetMap& GetGoStructOffsets();
 

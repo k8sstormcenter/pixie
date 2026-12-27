@@ -92,7 +92,7 @@ GoUProbeSymAddrs AnalyzeGoUProbeBinary(const std::string& binary, obj_tools::Elf
     return result;
   }
 
-  StatusOr<GoBinaryInfo> go_binary_or = AnalyzeGoBinary(binary, elf_reader);
+  StatusOr<GoBinaryInfo> go_binary_or = AnalyzeGoBinary(binary, elf_reader, /*parse_dwarf*/ false);
   if (!go_binary_or.ok()) {
     result.status = go_binary_or.status();
     if (!error::IsNotFound(result.status)) {
@@ -100,7 +100,19 @@ GoUProbeSymAddrs AnalyzeGoUProbeBinary(const std::string& binary, obj_tools::Elf
     }
     return result;
   }
+  // Skip full DWARF indexing when the binary cannot yield any uprobes (missing TCPConn itab or
+  // no matching Go TLS / HTTP2 probe target symbols).
+  if (!HasGoTCPConnItab(elf_reader)) {
+    result.status = error::NotFound("TCPConn not found");
+    return result;
+  }
+  if (!HasGoUProbeTargetSymbols(elf_reader, tls, http2)) {
+    result.status = error::NotFound("No target Go TLS or HTTP2 symbols found in $0", binary);
+    return result;
+  }
+
   GoBinaryInfo go_binary = go_binary_or.ConsumeValueOrDie();
+  go_binary.dwarf_reader = TryCreateGoDwarfReader(binary, elf_reader);
   GoOffsetLocator offset_locator(go_binary.dwarf_reader.get(), GetGoStructOffsets(),
                                  GetGoFunctionArgOffsets(), go_binary.build_info,
                                  go_binary.go_version);

@@ -483,6 +483,15 @@ TEST_P(GoFixtureTest, AnalyzeWithDwarfParsingDisabled) {
   EXPECT_TRUE(info.dwarf_reader == nullptr);
 }
 
+TEST_P(GoFixtureTest, AnalyzeSkippingDwarfLeavesDwarfReaderNull) {
+  ASSERT_OK_AND_ASSIGN(GoBinaryInfo info, AnalyzeGoBinary(unstripped_path_, unstripped_elf_.get(),
+                                                          /*parse_dwarf*/ false));
+  EXPECT_TRUE(info.dwarf_reader == nullptr);
+  EXPECT_TRUE(HasGoTCPConnItab(unstripped_elf_.get()));
+  EXPECT_TRUE(HasGoUProbeTargetSymbols(unstripped_elf_.get(), /*tls*/ true, /*http2*/ false));
+  EXPECT_FALSE(HasGoUProbeTargetSymbols(unstripped_elf_.get(), /*tls*/ false, /*http2*/ false));
+}
+
 TEST_P(GoFixtureTest, CheckFrameOrderHeaderArgIsNotUsedAsFrame) {
   ASSERT_OK_AND_ASSIGN(GoBinaryInfo info, AnalyzeGoBinary(stripped_path_, stripped_elf_.get()));
   auto& args = function_args_["net/http.(*http2Framer).checkFrameOrder"].second;

@@ -17,13 +17,6 @@
  */
 
 import {
-  buildAppArmorCatalog,
-  buildAppArmorSwitchPlan,
-  buildSBoBOverlayPatchYaml,
-} from '../apparmor/apparmor-model';
-import goldenAppArmorCatalog from '../apparmor/testdata/golden-apparmor-catalog.json';
-
-import {
   buildIncidentCatalogFromTables,
   buildIncidentGraph,
   buildTtpCatalog,
@@ -37,6 +30,12 @@ import {
 import goldenChExport from './testdata/golden-ch-export.json';
 import goldenIncidentTopology from './testdata/golden-incident-topology.json';
 import { buildTopologyModel } from './topology-model';
+import {
+  buildAppArmorCatalog,
+  buildAppArmorSwitchPlan,
+  buildSBoBOverlayPatchYaml,
+} from '../apparmor/apparmor-model';
+import goldenAppArmorCatalog from '../apparmor/testdata/golden-apparmor-catalog.json';
 
 function normalizeIncidentGraph(graph: IncidentGraphLayout) {
   return {

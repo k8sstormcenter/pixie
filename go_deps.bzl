@@ -1362,8 +1362,8 @@ def pl_go_dependencies():
         name = "com_github_go_viper_mapstructure_v2",
         build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
         importpath = "github.com/go-viper/mapstructure/v2",
-        sum = "h1:gHnMa2Y/pIxElCH2GlZZ1lZSsn6XMtufpGyP1XxdC/w=",
-        version = "v2.1.0",
+        sum = "h1:UMNJPL8AWYJALWOsrdHf90VZIHi0WB1ICFrIlbUrtWs=",
+        version = "v2.6.0",
     )
     go_repository(
         name = "com_github_go_zookeeper_zk",

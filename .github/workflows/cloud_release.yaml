@@ -126,6 +126,11 @@ jobs:
           return "${rc}"
         }
 
+        echo "==> Initializing Sigstore TUF root once before parallel signing"
+        cosign initialize
+        orig_home="${HOME}"
+        export DOCKER_CONFIG="${DOCKER_CONFIG:-${orig_home}/.docker}"
+
         echo "==> Keyless signing and attesting SPDX 2.3 SBOMs (up to ${max_jobs} concurrent jobs)"
         while IFS= read -r image_ref; do
           [ -n "${image_ref}" ] || continue
@@ -133,12 +138,15 @@ jobs:
           safe_name="$(echo "${name_part##*/}" | tr ':/' '__')"
           sbom_file="sboms/${safe_name}.spdx.json"
           (
+            worker_home="$(mktemp -d)"
+            trap 'rm -rf "${worker_home}"' EXIT
+            cp -a "${orig_home}/.sigstore" "${worker_home}/.sigstore" 2>/dev/null || true
             echo "==> Signing ${image_ref}"
-            cosign sign --yes "${image_ref}"
+            HOME="${worker_home}" cosign sign --yes "${image_ref}"
             echo "==> Generating SPDX 2.3 SBOM for ${image_ref}"
             syft "${image_ref}" -o "spdx-json=${sbom_file}"
             echo "==> Attesting SPDX 2.3 SBOM on ${image_ref}"
-            cosign attest --yes \
+            HOME="${worker_home}" cosign attest --yes \
               --predicate "${sbom_file}" \
               --type spdxjson \
               "${image_ref}"

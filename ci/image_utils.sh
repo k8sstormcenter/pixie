@@ -22,15 +22,28 @@ sign_image() {
   multiarch_image="$1"
   image_digest="$2"
 
+  local orig_home="${HOME}"
+  export DOCKER_CONFIG="${DOCKER_CONFIG:-${orig_home}/.docker}"
+  local worker_home
+  worker_home="$(mktemp -d)"
+  cp -a "${orig_home}/.sigstore" "${worker_home}/.sigstore" 2>/dev/null || true
+
+  local rc=0
   if cosign signing-config create --help >/dev/null 2>&1; then
     local sc
     sc="$(mktemp)"
-    cosign signing-config create --out "${sc}"
-    cosign sign --signing-config "${sc}" --key env://COSIGN_PRIVATE_KEY --yes -r "${multiarch_image}@${image_digest}"
+    HOME="${worker_home}" cosign signing-config create --out "${sc}" || rc=$?
+    if (( rc == 0 )); then
+      HOME="${worker_home}" cosign sign --signing-config "${sc}" \
+        --key env://COSIGN_PRIVATE_KEY --yes -r "${multiarch_image}@${image_digest}" || rc=$?
+    fi
     rm -f "${sc}"
   else
-    cosign sign --tlog-upload=false --key env://COSIGN_PRIVATE_KEY --yes -r "${multiarch_image}@${image_digest}"
+    HOME="${worker_home}" cosign sign --tlog-upload=false \
+      --key env://COSIGN_PRIVATE_KEY --yes -r "${multiarch_image}@${image_digest}" || rc=$?
   fi
+  rm -rf "${worker_home}"
+  return "${rc}"
 }
 
 push_images_for_arch() {

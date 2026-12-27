@@ -948,6 +948,7 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
     return 0;
   }
 
+  scanned_binary_in_pass_ = true;
   PX_ASSIGN_OR_RETURN(auto elf_reader, ElfReader::Create(host_proc_exe));
 
   // Check WolfSSL first: when WolfSSL is built with OpenSSL compatibility (--enable-opensslextra),
@@ -1073,6 +1074,7 @@ StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const md::UPID& upid,
   ssl_new_spec.binary_path = host_proc_exe.string();
   PX_RETURN_IF_ERROR(openssl_batch.Attach(ssl_new_spec));
   PX_ASSIGN_OR_RETURN(auto uprobe_tmpls, GetNodeOpensslUProbeTmpls(ver));
+  scanned_binary_in_pass_ = true;
   PX_ASSIGN_OR_RETURN(auto elf_reader, ElfReader::Create(host_proc_exe));
   std::vector<bpf_tools::UProbeSpec> node_tmpl_specs;
   PX_ASSIGN_OR_RETURN(
@@ -1731,6 +1733,7 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
         const bool need_http2_probes =
             cached->http2.has_value() && !go_http2_probed_binaries_.contains(binary_key);
         if ((need_tls_probes || need_http2_probes) && fs::Exists(binary)) {
+          scanned_binary_in_pass_ = true;
           StatusOr<std::unique_ptr<ElfReader>> cached_elf_or = ElfReader::Create(binary);
           if (cached_elf_or.ok() &&
               obj_tools::PopulateGoPclntabSymbols(cached_elf_or.ValueOrDie().get()).ok()) {
@@ -1749,6 +1752,7 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
     }
 
     // Read binary's symbols.
+    scanned_binary_in_pass_ = true;
     StatusOr<std::unique_ptr<ElfReader>> elf_reader_status = ElfReader::Create(binary);
     if (!elf_reader_status.ok()) {
       if (fs::Exists(binary)) {
@@ -1997,6 +2001,7 @@ std::set<std::string> UProbeManager::ProbeFuncs() {
 
 void UProbeManager::DeployUProbes(const absl::flat_hash_set<md::UPID>& pids) {
   const std::lock_guard<std::mutex> lock(deploy_uprobes_mutex_);
+  scanned_binary_in_pass_ = false;
 
   proc_tracker_.Update(pids);
   RefreshLiveUPIDMountNamespaces();
@@ -2029,6 +2034,8 @@ void UProbeManager::DeployUProbes(const absl::flat_hash_set<md::UPID>& pids) {
 
   if (uprobe_count > 0) {
     LOG(INFO) << absl::Substitute("Number of uprobes deployed = $0", uprobe_count);
+  }
+  if (uprobe_count > 0 || scanned_binary_in_pass_) {
     px::ReleaseFreeMemory();
   }
 }

@@ -939,7 +939,70 @@ std::optional<std::string> ResolveOffsetVersion(const std::vector<std::string>& 
   return std::nullopt;
 }
 
-StatusOr<GoBinaryInfo> AnalyzeGoBinary(const std::string& binary, ElfReader* elf_reader) {
+bool HasGoTCPConnItab(ElfReader* elf_reader) {
+  return ResolveSymbolWithEachGoPrefix(elf_reader, "itab.*net.TCPConn,net.Conn").has_value();
+}
+
+bool HasGoUProbeTargetSymbols(ElfReader* elf_reader, bool tls, bool http2) {
+  if (tls) {
+    auto write_syms = elf_reader->ListFuncSymbols("crypto/tls.(*Conn).Write",
+                                                  obj_tools::SymbolMatchType::kSuffix);
+    auto read_syms =
+        elf_reader->ListFuncSymbols("crypto/tls.(*Conn).Read", obj_tools::SymbolMatchType::kSuffix);
+    if (write_syms.ok() && !write_syms.ValueOrDie().empty() && read_syms.ok() &&
+        !read_syms.ValueOrDie().empty()) {
+      return true;
+    }
+  }
+  if (http2) {
+    static constexpr std::array<std::string_view, 17> kHTTP2TargetSymbols = {
+        "google.golang.org/grpc/internal/transport.(*http2Client).operateHeaders",
+        "google.golang.org/grpc/internal/transport.(*http2Server).operateHeaders",
+        "google.golang.org/grpc/internal/transport.(*loopyWriter).writeHeader",
+        "google.golang.org/grpc/internal/transport.(*framer).writeData",
+        "google.golang.org/grpc/internal/transport.(*http2Client).handleData",
+        "google.golang.org/grpc/internal/transport.(*http2Server).handleData",
+        "golang.org/x/net/http2.(*Framer).startWriteDataPadded",
+        "golang.org/x/net/http2.(*Framer).WriteDataPadded",
+        "golang.org/x/net/http2.(*Framer).checkFrameOrder",
+        "golang.org/x/net/http2.(*Framer).ReadFrameForHeader",
+        "net/http.(*http2Framer).startWriteDataPadded",
+        "net/http.(*http2Framer).WriteDataPadded",
+        "net/http.(*http2Framer).checkFrameOrder",
+        "net/http.(*http2Framer).ReadFrameForHeader",
+        "net/http.(*http2writeResHeaders).writeFrame",
+        "golang.org/x/net/http2/hpack.(*Encoder).WriteField",
+        "net/http.(*http2serverConn).processHeaders",
+    };
+    for (std::string_view sym : kHTTP2TargetSymbols) {
+      auto syms = elf_reader->ListFuncSymbols(sym, obj_tools::SymbolMatchType::kSuffix);
+      if (syms.ok() && !syms.ValueOrDie().empty()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::unique_ptr<DwarfReader> TryCreateGoDwarfReader(const std::string& binary,
+                                                    ElfReader* elf_reader) {
+  const bool has_debug_info = elf_reader->SectionWithName(".debug_info").ok() ||
+                              elf_reader->SectionWithName(".zdebug_info").ok();
+  if (FLAGS_disable_dwarf_parsing || !has_debug_info) {
+    return nullptr;
+  }
+  auto dwarf_reader_or = DwarfReader::CreateIndexingAll(binary);
+  if (dwarf_reader_or.ok()) {
+    return dwarf_reader_or.ConsumeValueOrDie();
+  }
+  VLOG(1) << absl::Substitute(
+      "No usable debug symbols in binary $0, using offsetgen offsets. Message = $1", binary,
+      dwarf_reader_or.msg());
+  return nullptr;
+}
+
+StatusOr<GoBinaryInfo> AnalyzeGoBinary(const std::string& binary, ElfReader* elf_reader,
+                                       bool parse_dwarf) {
   if (!obj_tools::IsGoExecutable(elf_reader)) {
     return error::NotFound("Binary $0 is not a Go executable", binary);
   }
@@ -956,17 +1019,8 @@ StatusOr<GoBinaryInfo> AnalyzeGoBinary(const std::string& binary, ElfReader* elf
 
   PX_RETURN_IF_ERROR(obj_tools::PopulateGoPclntabSymbols(elf_reader));
 
-  const bool has_debug_info = elf_reader->SectionWithName(".debug_info").ok() ||
-                              elf_reader->SectionWithName(".zdebug_info").ok();
-  if (!FLAGS_disable_dwarf_parsing && has_debug_info) {
-    auto dwarf_reader_or = DwarfReader::CreateIndexingAll(binary);
-    if (dwarf_reader_or.ok()) {
-      info.dwarf_reader = dwarf_reader_or.ConsumeValueOrDie();
-    } else {
-      VLOG(1) << absl::Substitute(
-          "No usable debug symbols in binary $0, using offsetgen offsets. Message = $1", binary,
-          dwarf_reader_or.msg());
-    }
+  if (parse_dwarf) {
+    info.dwarf_reader = TryCreateGoDwarfReader(binary, elf_reader);
   }
   return info;
 }

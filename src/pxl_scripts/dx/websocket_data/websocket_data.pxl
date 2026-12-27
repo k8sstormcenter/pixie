@@ -16,23 +16,49 @@
 
 ''' WebSocket Data Tracer
 
-This script traces WebSocket frames on the cluster, including exec, attach and
-port-forward sessions served by the API server and the kubelet.
+This script traces reconstructed WebSocket sessions, calls, and tunnel streams
+alongside raw WebSocket frames across the cluster.
 '''
 import px
 
 
-def websocket_data(start_time: str, endpoint_filter: str, kind_filter: str, num_head: int):
-    df = px.DataFrame(table='websocket_events', start_time=start_time)
+def _enrich_endpoints(df):
     df.node = px._exec_hostname()
     df.pod = df.ctx['pod']
     df.endpoint = px.select(df.pod != '', df.pod, df.node)
+    return df
+
+
+def _enrich_peers_and_roles(df):
+    df.role = px.select(df.trace_role == 2, 'server', 'client')
+    df.sent_by = px.select(df.direction == 1, 'client', 'server')
+    df.peer_pod = px.pod_id_to_pod_name(px.ip_to_pod_id(df.remote_addr))
+    df.peer = px.select(df.peer_pod != '', df.peer_pod, df.remote_addr)
+    return df
+
+
+def websocket_sessions(start_time: str, endpoint_filter: str, kind_filter: str, num_head: int):
+    df = px.DataFrame(table='websocket_events', start_time=start_time)
+    df = df[df.kind != 'frame']
+    df = _enrich_endpoints(df)
     df = df[px.contains(df.endpoint, endpoint_filter)]
     df = df[px.contains(df.kind, kind_filter)]
     df = df.head(num_head)
+    df = _enrich_peers_and_roles(df)
 
-    df.role = px.select(df.trace_role == 2, 'server', 'client')
-    df.sent_by = px.select(df.direction == 1, 'client', 'server')
+    return df[['time_', 'endpoint', 'local_port', 'role', 'peer', 'conn_id', 'req_path',
+               'encrypted', 'subprotocol', 'kind', 'sent_by', 'fragments', 'compressed',
+               'payload', 'payload_size', 'output', 'output_size']]
+
+
+def websocket_data(start_time: str, endpoint_filter: str, kind_filter: str, num_head: int):
+    df = px.DataFrame(table='websocket_events', start_time=start_time)
+    df = df[df.kind == 'frame']
+    df = _enrich_endpoints(df)
+    df = df[px.contains(df.endpoint, endpoint_filter)]
+    df = df[px.contains(df.kind, kind_filter)]
+    df = df.head(num_head)
+    df = _enrich_peers_and_roles(df)
     df.frame = px.select(df.opcode == 1, 'text',
                          px.select(df.opcode == 2, 'binary',
                                    px.select(df.opcode == 8, 'close',
@@ -40,28 +66,26 @@ def websocket_data(start_time: str, endpoint_filter: str, kind_filter: str, num_
                                                        px.select(df.opcode == 10, 'pong',
                                                                  px.select(df.opcode == 0, 'continuation',
                                                                            px.itoa(df.opcode)))))))
-    df.peer_pod = px.pod_id_to_pod_name(px.ip_to_pod_id(df.remote_addr))
-    df.peer = px.select(df.peer_pod != '', df.peer_pod, df.remote_addr)
 
-    df = df['time_', 'endpoint', 'local_port', 'role', 'peer', 'encrypted', 'subprotocol', 'kind',
-            'sent_by', 'frame', 'payload', 'payload_size', 'output', 'output_size']
-    return df
+    return df[['time_', 'endpoint', 'local_port', 'role', 'peer', 'conn_id', 'req_path',
+               'encrypted', 'subprotocol', 'kind', 'sent_by', 'frame', 'fragments',
+               'compressed', 'payload', 'payload_size']]
 
 
 def websocket_summary(start_time: str, endpoint_filter: str, kind_filter: str):
     df = px.DataFrame(table='websocket_events', start_time=start_time)
-    df = df[['time_', 'upid', 'local_port', 'trace_role', 'subprotocol', 'kind', 'encrypted',
-             'payload_size', 'output_size']]
-    df.node = px._exec_hostname()
-    df.pod = df.ctx['pod']
-    df.endpoint = px.select(df.pod != '', df.pod, df.node)
+    df = df[['time_', 'upid', 'local_port', 'trace_role', 'req_path', 'subprotocol', 'kind',
+             'encrypted', 'compressed', 'fragments', 'payload_size', 'output_size']]
+    df = _enrich_endpoints(df)
     df.role = px.select(df.trace_role == 2, 'server', 'client')
-    df = df[['time_', 'endpoint', 'local_port', 'role', 'subprotocol', 'kind', 'encrypted',
-             'payload_size', 'output_size']]
+    df = df[['time_', 'endpoint', 'local_port', 'role', 'req_path', 'subprotocol', 'kind',
+             'encrypted', 'compressed', 'fragments', 'payload_size', 'output_size']]
     df = df[px.contains(df.endpoint, endpoint_filter)]
     df = df[px.contains(df.kind, kind_filter)]
-    df = df.groupby(['endpoint', 'local_port', 'role', 'subprotocol', 'kind', 'encrypted']).agg(
-        frames=('time_', px.count),
+    df = df.groupby(['endpoint', 'local_port', 'role', 'req_path', 'subprotocol', 'kind',
+                     'encrypted', 'compressed']).agg(
+        records=('time_', px.count),
+        fragments=('fragments', px.sum),
         payload_bytes=('payload_size', px.sum),
         output_bytes=('output_size', px.sum),
         last_seen=('time_', px.max),

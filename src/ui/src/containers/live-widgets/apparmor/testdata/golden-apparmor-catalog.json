@@ -1,0 +1,342 @@
+{
+  "tables": {
+    "g_profiles": [
+      {
+        "event_time": "2026-12-27T14:00:00Z",
+        "namespace": "sim-redis",
+        "workload_kind": "Deployment",
+        "workload_name": "sim-redis",
+        "container": "redis",
+        "workload_strategy": "RollingUpdate",
+        "replicas": 1,
+        "source_profile": "sim-redis/redis-bound",
+        "managed_by": "user",
+        "complain_profile": "redis-sbob-complain",
+        "enforce_profile": "redis-sbob-enforce",
+        "attached_profile": "redis-sbob-complain",
+        "attached_mode": "Complain",
+        "attached_spec_checksum": "11111111aaaa",
+        "latest_spec_checksum": "22222222bbbb",
+        "spo_version": "v1.1.3",
+        "spo_status": "Installed",
+        "complain_installed_nodes": 1,
+        "enforce_installed_nodes": 1,
+        "nodes_total": 1,
+        "pods_attached": 1,
+        "pods_total": 1,
+        "observation_seconds": 8600,
+        "allowed_events": 999,
+        "denied_events": 444,
+        "nodes_log_reporting": 1,
+        "ratelimit_suppressed": 31,
+        "enforce_overlap_warnings": "{\"lines\":[{\"id\":\"r1\",\"dimension\":\"exec\",\"in_sbob\":true,\"sbob_syntax\":\"exec: /usr/local/bin/redis-server\",\"apparmor_syntax\":\"/usr/local/bin/redis-server ixr\",\"selinux_syntax\":\"—\"},{\"id\":\"r2\",\"dimension\":\"port\",\"in_sbob\":true,\"sbob_syntax\":\"port: tcp listen :6379\",\"apparmor_syntax\":\"—\",\"selinux_syntax\":\"(allow process redis_port_t (tcp_socket (name_bind)))\"}]}"
+      },
+      {
+        "event_time": "2026-12-27T14:00:00Z",
+        "namespace": "lsm-showcase",
+        "workload_kind": "Pod",
+        "workload_name": "other-redis",
+        "container": "redis",
+        "source_profile": "lsm-showcase/redis-sbob",
+        "managed_by": "user",
+        "complain_profile": "redis-sbob-complain",
+        "enforce_profile": "redis-sbob-enforce",
+        "attached_profile": "redis-sbob-complain",
+        "attached_mode": "Complain",
+        "spo_status": "Installed",
+        "nodes_total": 1
+      },
+      {
+        "hostname": "lsm-selinux-node",
+        "namespace": "lsm-showcase",
+        "workload_kind": "Pod",
+        "workload_name": "demo-selinux-enforcing",
+        "container": "demo",
+        "sbob_name": "lsm-showcase/sbob-redis-selinux",
+        "complain_profile": "sbob_redis_demo.process",
+        "enforce_profile": "sbob_redis_demo.process",
+        "active_profile": "sbob_redis_demo.process",
+        "active_mode": "Enforce",
+        "spo_status": "Installed",
+        "nodes_installed": 1,
+        "nodes_total": 1
+      }
+    ],
+    "g_events": [
+      {
+        "namespace": "sim-redis",
+        "workload_name": "sim-redis",
+        "container": "redis",
+        "profile": "redis-sbob-complain//null-/usr/bin/uname",
+        "status": "ALLOWED",
+        "mode_at_observation": "Complain",
+        "operation": "exec",
+        "comm": "sh",
+        "target": "/usr/bin/uname",
+        "requested_mask": "x",
+        "denied_mask": "x",
+        "count": 4
+      },
+      {
+        "namespace": "sim-redis",
+        "workload_name": "sim-redis",
+        "container": "redis",
+        "profile": "redis-sbob-enforce",
+        "status": "DENIED",
+        "mode_at_observation": "Enforce",
+        "operation": "open",
+        "comm": "cat",
+        "target": "/etc/hostname",
+        "requested_mask": "r",
+        "denied_mask": "r",
+        "count": 6
+      },
+      {
+        "namespace": "sim-redis",
+        "workload_name": "sim-redis",
+        "container": "redis",
+        "profile": "redis-sbob-complain",
+        "status": "ALLOWED",
+        "mode_at_observation": "Complain",
+        "operation": "open",
+        "comm": "sh",
+        "target": "/etc/hostname",
+        "requested_mask": "r",
+        "denied_mask": "r",
+        "count": 5
+      },
+      {
+        "hostname": "lsm-selinux-node",
+        "namespace": "lsm-showcase",
+        "workload_name": "demo-selinux-enforcing",
+        "container": "demo",
+        "profile": "sbob_redis_demo.process",
+        "action": "DENIED",
+        "operation": "selinux:tcp_socket",
+        "comm": "python3",
+        "name": "tcp:22",
+        "requested_mask": "name_bind",
+        "denied_mask": "name_bind",
+        "count": 2
+      }
+    ]
+  },
+  "expected": {
+    "workloadCount": 3,
+    "workloads": [
+      {
+        "namespace": "lsm-showcase",
+        "workloadName": "demo-selinux-enforcing",
+        "container": "demo",
+        "defaultEngine": "selinux",
+        "attachedMode": "Enforce",
+        "spoStatus": "Installed",
+        "windowComplainEvents": 0,
+        "windowBlockedEvents": 2,
+        "windowTotalAlerts": 2,
+        "eventCount": 1,
+        "lines": [
+          {
+            "id": "base-apparmor-abstractions",
+            "dimension": "base",
+            "inSbob": false,
+            "sbobSyntax": "— (loader base)",
+            "apparmorSyntax": "#include <abstractions/base>",
+            "selinuxSyntax": "—",
+            "apparmorConvertible": false,
+            "selinuxConvertible": false,
+            "sbobAlertHits": 0,
+            "complainHits": 0,
+            "blockedHits": 0
+          },
+          {
+            "id": "base-selinux-domain",
+            "dimension": "base",
+            "inSbob": false,
+            "sbobSyntax": "— (loader base)",
+            "apparmorSyntax": "—",
+            "selinuxSyntax": "(blockinherit container_net_domain)",
+            "apparmorConvertible": false,
+            "selinuxConvertible": false,
+            "sbobAlertHits": 0,
+            "complainHits": 0,
+            "blockedHits": 0
+          },
+          {
+            "id": "ev-port-tcp-22-name_bind",
+            "dimension": "port",
+            "inSbob": false,
+            "sbobSyntax": "port: tcp listen :22",
+            "apparmorSyntax": "—",
+            "selinuxSyntax": "(allow process ssh_port_t (tcp_socket (name_bind)))",
+            "apparmorConvertible": false,
+            "selinuxConvertible": true,
+            "sbobAlertHits": 2,
+            "complainHits": 0,
+            "blockedHits": 2
+          }
+        ]
+      },
+      {
+        "namespace": "lsm-showcase",
+        "workloadName": "other-redis",
+        "container": "redis",
+        "defaultEngine": "apparmor",
+        "attachedMode": "Complain",
+        "spoStatus": "Installed",
+        "windowComplainEvents": 0,
+        "windowBlockedEvents": 0,
+        "windowTotalAlerts": 0,
+        "eventCount": 0,
+        "lines": [
+          {
+            "id": "base-apparmor-abstractions",
+            "dimension": "base",
+            "inSbob": false,
+            "sbobSyntax": "— (loader base)",
+            "apparmorSyntax": "#include <abstractions/base>",
+            "selinuxSyntax": "—",
+            "apparmorConvertible": false,
+            "selinuxConvertible": false,
+            "sbobAlertHits": 0,
+            "complainHits": 0,
+            "blockedHits": 0
+          },
+          {
+            "id": "base-selinux-domain",
+            "dimension": "base",
+            "inSbob": false,
+            "sbobSyntax": "— (loader base)",
+            "apparmorSyntax": "—",
+            "selinuxSyntax": "(blockinherit container_net_domain)",
+            "apparmorConvertible": false,
+            "selinuxConvertible": false,
+            "sbobAlertHits": 0,
+            "complainHits": 0,
+            "blockedHits": 0
+          }
+        ]
+      },
+      {
+        "namespace": "sim-redis",
+        "workloadName": "sim-redis",
+        "container": "redis",
+        "defaultEngine": "apparmor",
+        "attachedMode": "Complain",
+        "spoStatus": "Installed",
+        "windowComplainEvents": 9,
+        "windowBlockedEvents": 6,
+        "windowTotalAlerts": 15,
+        "eventCount": 3,
+        "lines": [
+          {
+            "id": "base-apparmor-abstractions",
+            "dimension": "base",
+            "inSbob": false,
+            "sbobSyntax": "— (loader base)",
+            "apparmorSyntax": "#include <abstractions/base>",
+            "selinuxSyntax": "—",
+            "apparmorConvertible": false,
+            "selinuxConvertible": false,
+            "sbobAlertHits": 0,
+            "complainHits": 0,
+            "blockedHits": 0
+          },
+          {
+            "id": "base-selinux-domain",
+            "dimension": "base",
+            "inSbob": false,
+            "sbobSyntax": "— (loader base)",
+            "apparmorSyntax": "—",
+            "selinuxSyntax": "(blockinherit container_net_domain)",
+            "apparmorConvertible": false,
+            "selinuxConvertible": false,
+            "sbobAlertHits": 0,
+            "complainHits": 0,
+            "blockedHits": 0
+          },
+          {
+            "id": "ev-exec-/usr/bin/uname",
+            "dimension": "exec",
+            "inSbob": false,
+            "sbobSyntax": "exec: /usr/bin/uname",
+            "apparmorSyntax": "/usr/bin/uname ixr",
+            "selinuxSyntax": "—",
+            "apparmorConvertible": true,
+            "selinuxConvertible": false,
+            "sbobAlertHits": 4,
+            "complainHits": 4,
+            "blockedHits": 0
+          },
+          {
+            "id": "r1",
+            "dimension": "exec",
+            "inSbob": true,
+            "sbobSyntax": "exec: /usr/local/bin/redis-server",
+            "apparmorSyntax": "/usr/local/bin/redis-server ixr",
+            "selinuxSyntax": "—",
+            "apparmorConvertible": true,
+            "selinuxConvertible": false,
+            "sbobAlertHits": 0,
+            "complainHits": 0,
+            "blockedHits": 0
+          },
+          {
+            "id": "ev-file-/etc/hostname-r",
+            "dimension": "file",
+            "inSbob": false,
+            "sbobSyntax": "file: /etc/hostname [r]",
+            "apparmorSyntax": "/etc/hostname r",
+            "selinuxSyntax": "—",
+            "apparmorConvertible": true,
+            "selinuxConvertible": false,
+            "sbobAlertHits": 11,
+            "complainHits": 5,
+            "blockedHits": 6
+          },
+          {
+            "id": "r2",
+            "dimension": "port",
+            "inSbob": true,
+            "sbobSyntax": "port: tcp listen :6379",
+            "apparmorSyntax": "—",
+            "selinuxSyntax": "(allow process redis_port_t (tcp_socket (name_bind)))",
+            "apparmorConvertible": false,
+            "selinuxConvertible": true,
+            "sbobAlertHits": 0,
+            "complainHits": 0,
+            "blockedHits": 0
+          }
+        ]
+      }
+    ],
+    "switchPlans": {
+      "redisEnforce": {
+        "targetMode": "Enforce",
+        "targetProfile": "redis-sbob-enforce",
+        "canExecuteOperatorSwitch": true,
+        "blockReason": "",
+        "operatorManifestYaml": "apiVersion: sbob.k8sstormcenter.io/v1alpha1\nkind: AppArmorAttachment\nmetadata:\n  name: sim-redis-redis\n  namespace: sim-redis\nspec:\n  workloadRef:\n    kind: Deployment\n    name: sim-redis\n  container: redis\n  mode: Enforce\n  localhostProfile: redis-sbob-enforce\n  expectedSpecChecksum: 22222222bbbb"
+      },
+      "redisOff": {
+        "targetMode": "Off",
+        "targetProfile": "",
+        "canExecuteOperatorSwitch": true,
+        "blockReason": "",
+        "operatorManifestYaml": "kubectl delete apparmorattachment -n sim-redis sim-redis-redis --ignore-not-found"
+      },
+      "selinuxEnforce": {
+        "targetMode": "Enforce",
+        "targetProfile": "sbob_redis_demo.process",
+        "canExecuteOperatorSwitch": true,
+        "blockReason": "",
+        "operatorManifestYaml": "kubectl patch pod/demo-selinux-enforcing -n lsm-showcase --type=strategic -p '{\"spec\":{\"template\":{\"spec\":{\"securityContext\":{\"seLinuxOptions\":{\"type\":\"sbob_redis_demo.process\"}}}}}}'"
+      }
+    },
+    "overlayPatch": {
+      "addedCount": 1,
+      "subtractedCount": 1,
+      "yaml": "apiVersion: profiles.sbob/v1beta1\nkind: RuntimeProfile\nmetadata:\n  name: sim-redis-redis-lsm-overlay\n  namespace: sim-redis\n  annotations:\n    sbob/managed-by: user\nspec:\n  execs:\n    - path: /usr/bin/uname\n  subtract:\n    execs:\n      - path: /usr/local/bin/redis-server"
+    }
+  }
+}

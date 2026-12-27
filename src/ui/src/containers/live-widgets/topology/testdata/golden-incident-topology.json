@@ -1,0 +1,547 @@
+{
+  "tables": {
+    "g_incidents": [
+      {
+        "incident": "catalog-svc from shop-router",
+        "first": 1000000,
+        "last": 2900000,
+        "pods": 2,
+        "alerts": 3,
+        "facts": 2,
+        "suspicions": "D1,C1",
+        "reported": 1
+      },
+      {
+        "incident": "shop/api from kubernetes-admin",
+        "first": 3000000,
+        "last": 3000000,
+        "pods": 1,
+        "alerts": 1,
+        "facts": 1,
+        "suspicions": "EX1",
+        "reported": 0
+      }
+    ],
+    "g_edges": [
+      {
+        "row_kind": "observed",
+        "src_entity": "ns-app/shop-router-1",
+        "dst_entity": "ns-app/catalog-svc-1",
+        "protocol": "HTTP",
+        "port": 8080,
+        "src_kind": "workload",
+        "dst_kind": "workload",
+        "incident": "catalog-svc from shop-router",
+        "event_time": 1000000,
+        "link": "one",
+        "set_off_by": "POST /items",
+        "rule": "cause",
+        "order_id": "ord-1"
+      }
+    ],
+    "g_facts": [
+      {
+        "event_time": 2000000,
+        "src_entity": "ns-app/catalog-svc-1",
+        "dst_entity": "/usr/bin/uname",
+        "protocol": "EXEC",
+        "check_id": "C05",
+        "alerts": 2,
+        "link": "one",
+        "set_off_by": "POST /items",
+        "witness_table": "process_forest",
+        "unique_id": "row-u1",
+        "order_ids": "ord-1,ord-2",
+        "incident": "catalog-svc from shop-router",
+        "suspicions": "D1",
+        "suspicion_text": "Discovery command",
+        "phase": "Discovery",
+        "phase_rank": "1"
+      },
+      {
+        "event_time": 2500000,
+        "src_entity": "ns-app/catalog-svc-1",
+        "dst_entity": "/var/run/secrets/token",
+        "protocol": "FILE",
+        "check_id": "RE1",
+        "check_text": "new behaviour after a request",
+        "alerts": 1,
+        "link": "one",
+        "set_off_by": "POST /items",
+        "witness_table": "kubescape_logs",
+        "unique_id": "row-f1",
+        "order_ids": "ord-2",
+        "incident": "catalog-svc from shop-router",
+        "suspicions": "C1",
+        "suspicion_text": "Credential read",
+        "phase": "Access",
+        "phase_rank": "2",
+        "reported": 1
+      },
+      {
+        "event_time": 3000000,
+        "src_entity": "shop/api",
+        "dst_entity": "/bin/sh",
+        "protocol": "EXEC",
+        "dst_kind": "external",
+        "incident": "shop/api from kubernetes-admin",
+        "check_id": "L01",
+        "check_text": "exec session",
+        "alerts": 1,
+        "witness_table": "process_events",
+        "unique_id": "u-gap-1",
+        "link": "one",
+        "set_off_by": "exec: /bin/sh",
+        "order_ids": "ord-gap",
+        "suspicions": "EX1",
+        "suspicion_text": "Interactive shell",
+        "phase": "Execution",
+        "phase_rank": "0",
+        "verdict": "gap",
+        "reported": 0
+      }
+    ],
+    "g_timeline": [
+      {
+        "event_time": 2100000,
+        "rule": "R0001",
+        "src_entity": "ns-app/catalog-svc-1",
+        "dst_entity": "/usr/bin/uname",
+        "protocol": "EXEC",
+        "suspicions": "D1",
+        "link": "one",
+        "set_off_by": "POST /items",
+        "uid": "al-1",
+        "order_id": "ord-1",
+        "text": "Unexpected process launched: uname",
+        "incident": "catalog-svc from shop-router"
+      },
+      {
+        "event_time": 2600000,
+        "rule": "R0002",
+        "src_entity": "ns-app/catalog-svc-1",
+        "dst_entity": "/etc/hosts",
+        "protocol": "FILE",
+        "suspicions": "D1,C1",
+        "link": "one",
+        "set_off_by": "POST /items",
+        "uid": "al-2",
+        "order_id": "ord-2",
+        "text": "Unexpected file read: /etc/hosts",
+        "incident": "catalog-svc from shop-router"
+      },
+      {
+        "event_time": 2900000,
+        "rule": "R0002",
+        "src_entity": "ns-app/catalog-svc-1",
+        "dst_entity": "/tmp/cache-entry",
+        "protocol": "FILE",
+        "suspicions": "",
+        "link": "none",
+        "set_off_by": "",
+        "uid": "al-3",
+        "order_id": "ord-unproven",
+        "text": "Unexpected file read: /tmp/cache-entry",
+        "incident": "catalog-svc from shop-router"
+      },
+      {
+        "src_entity": "shop/api",
+        "dst_entity": "/bin/sh",
+        "protocol": "EXEC",
+        "port": 0,
+        "dst_kind": "external",
+        "incident": "shop/api from kubernetes-admin",
+        "event_time": 3000000,
+        "suspicions": "EX1",
+        "verdict": "gap",
+        "reported": 0,
+        "rule": "R0001",
+        "uid": "u-gap-1",
+        "set_off_by": "exec: /bin/sh",
+        "link": "one",
+        "order_id": "ord-gap",
+        "text": "exec /bin/sh"
+      }
+    ]
+  },
+  "expected": {
+    "incidentCount": 2,
+    "phaseOrder": [
+      "Execution",
+      "Discovery",
+      "Access"
+    ],
+    "newestOrder": [
+      "shop/api from kubernetes-admin",
+      "catalog-svc from shop-router"
+    ],
+    "phasesOrder": [
+      "catalog-svc from shop-router",
+      "shop/api from kubernetes-admin"
+    ],
+    "incidents": [
+      {
+        "incident": "shop/api from kubernetes-admin",
+        "pods": [
+          "kubernetes-admin",
+          "shop/api"
+        ],
+        "reportedPods": [],
+        "ttps": [
+          "EX1"
+        ],
+        "phases": [
+          "Execution"
+        ],
+        "phaseRanks": [
+          0
+        ],
+        "redPhaseRanks": [],
+        "factCount": 1,
+        "facts": [
+          {
+            "checkId": "L01",
+            "what": "/bin/sh",
+            "tone": "gap",
+            "reported": false,
+            "alertCount": 1,
+            "link": "one",
+            "caller": "kubernetes-admin"
+          }
+        ],
+        "unprovenCounts": {}
+      },
+      {
+        "incident": "catalog-svc from shop-router",
+        "pods": [
+          "ns-app/catalog-svc-1",
+          "ns-app/shop-router-1"
+        ],
+        "reportedPods": [
+          "ns-app/catalog-svc-1"
+        ],
+        "ttps": [
+          "C1",
+          "D1"
+        ],
+        "phases": [
+          "Discovery",
+          "Access"
+        ],
+        "phaseRanks": [
+          1,
+          2
+        ],
+        "redPhaseRanks": [
+          2
+        ],
+        "factCount": 2,
+        "facts": [
+          {
+            "checkId": "C05",
+            "what": "/usr/bin/uname",
+            "tone": "yellow",
+            "reported": false,
+            "alertCount": 2,
+            "link": "one",
+            "caller": "ns-app/shop-router-1"
+          },
+          {
+            "checkId": "RE1",
+            "what": "/var/run/secrets/token",
+            "tone": "red",
+            "reported": true,
+            "alertCount": 1,
+            "link": "one",
+            "caller": "ns-app/shop-router-1"
+          }
+        ],
+        "unprovenCounts": {
+          "ns-app/catalog-svc-1": 1
+        }
+      }
+    ],
+    "provenGraph": {
+      "rootPodId": "p:ns-app/shop-router-1",
+      "nodes": [
+        {
+          "id": "f:ns-app/catalog-svc-1|C05|/usr/bin/uname",
+          "kind": "program",
+          "role": "fact",
+          "tone": "yellow",
+          "reported": false,
+          "label": "/usr/bin/uname",
+          "pod": "ns-app/catalog-svc-1",
+          "badgeCount": 2,
+          "moreCount": 0
+        },
+        {
+          "id": "f:ns-app/catalog-svc-1|RE1|/var/run/secrets/token",
+          "kind": "file",
+          "role": "fact",
+          "tone": "red",
+          "reported": true,
+          "label": "/var/run/secrets/token",
+          "pod": "ns-app/catalog-svc-1",
+          "badgeCount": 1,
+          "moreCount": 0
+        },
+        {
+          "id": "p:ns-app/catalog-svc-1",
+          "kind": "workload",
+          "role": "workload",
+          "tone": "red",
+          "reported": true,
+          "label": "ns-app/catalog-svc-1",
+          "pod": "ns-app/catalog-svc-1",
+          "badgeCount": 0,
+          "moreCount": 0
+        },
+        {
+          "id": "p:ns-app/shop-router-1",
+          "kind": "workload",
+          "role": "workload",
+          "tone": "grey",
+          "reported": false,
+          "label": "ns-app/shop-router-1",
+          "pod": "ns-app/shop-router-1",
+          "badgeCount": 0,
+          "moreCount": 0
+        },
+        {
+          "id": "u:ns-app/catalog-svc-1",
+          "kind": "other",
+          "role": "unproven",
+          "tone": "grey",
+          "reported": false,
+          "label": "1 alert without a proof",
+          "pod": "ns-app/catalog-svc-1",
+          "badgeCount": 1,
+          "moreCount": 0
+        }
+      ],
+      "edges": [
+        {
+          "id": "p:ns-app/catalog-svc-1>f:ns-app/catalog-svc-1|C05|/usr/bin/uname",
+          "src": "p:ns-app/catalog-svc-1",
+          "dst": "f:ns-app/catalog-svc-1|C05|/usr/bin/uname",
+          "cause": false,
+          "tone": "yellow",
+          "link": "one",
+          "requestCount": 0,
+          "requests": []
+        },
+        {
+          "id": "p:ns-app/catalog-svc-1>f:ns-app/catalog-svc-1|RE1|/var/run/secrets/token",
+          "src": "p:ns-app/catalog-svc-1",
+          "dst": "f:ns-app/catalog-svc-1|RE1|/var/run/secrets/token",
+          "cause": false,
+          "tone": "red",
+          "link": "one",
+          "requestCount": 0,
+          "requests": []
+        },
+        {
+          "id": "p:ns-app/catalog-svc-1>u:ns-app/catalog-svc-1",
+          "src": "p:ns-app/catalog-svc-1",
+          "dst": "u:ns-app/catalog-svc-1",
+          "cause": false,
+          "tone": "grey",
+          "link": "none",
+          "requestCount": 0,
+          "requests": []
+        },
+        {
+          "id": "p:ns-app/shop-router-1>p:ns-app/catalog-svc-1",
+          "src": "p:ns-app/shop-router-1",
+          "dst": "p:ns-app/catalog-svc-1",
+          "cause": true,
+          "tone": "grey",
+          "link": "one",
+          "requestCount": 1,
+          "requests": [
+            "POST /items"
+          ]
+        }
+      ]
+    },
+    "alertsGraph": {
+      "rootPodId": "p:ns-app/shop-router-1",
+      "nodes": [
+        {
+          "id": "p:ns-app/catalog-svc-1",
+          "kind": "workload",
+          "role": "workload",
+          "tone": "red",
+          "reported": true,
+          "label": "ns-app/catalog-svc-1",
+          "pod": "ns-app/catalog-svc-1",
+          "badgeCount": 0,
+          "moreCount": 0
+        },
+        {
+          "id": "p:ns-app/shop-router-1",
+          "kind": "workload",
+          "role": "workload",
+          "tone": "grey",
+          "reported": false,
+          "label": "ns-app/shop-router-1",
+          "pod": "ns-app/shop-router-1",
+          "badgeCount": 0,
+          "moreCount": 0
+        },
+        {
+          "id": "t:ns-app/catalog-svc-1|file|/etc/hosts",
+          "kind": "file",
+          "role": "alert",
+          "tone": "red",
+          "reported": true,
+          "label": "/etc/hosts",
+          "pod": "ns-app/catalog-svc-1",
+          "badgeCount": 1,
+          "moreCount": 0
+        },
+        {
+          "id": "t:ns-app/catalog-svc-1|file|/tmp/…",
+          "kind": "file",
+          "role": "alert",
+          "tone": "grey",
+          "reported": false,
+          "label": "/tmp/…",
+          "pod": "ns-app/catalog-svc-1",
+          "badgeCount": 1,
+          "moreCount": 0
+        },
+        {
+          "id": "t:ns-app/catalog-svc-1|program|/usr/bin/uname",
+          "kind": "program",
+          "role": "alert",
+          "tone": "yellow",
+          "reported": false,
+          "label": "/usr/bin/uname",
+          "pod": "ns-app/catalog-svc-1",
+          "badgeCount": 1,
+          "moreCount": 0
+        }
+      ],
+      "edges": [
+        {
+          "id": "p:ns-app/catalog-svc-1>t:ns-app/catalog-svc-1|file|/etc/hosts",
+          "src": "p:ns-app/catalog-svc-1",
+          "dst": "t:ns-app/catalog-svc-1|file|/etc/hosts",
+          "cause": false,
+          "tone": "red",
+          "link": "one",
+          "requestCount": 0,
+          "requests": []
+        },
+        {
+          "id": "p:ns-app/catalog-svc-1>t:ns-app/catalog-svc-1|file|/tmp/…",
+          "src": "p:ns-app/catalog-svc-1",
+          "dst": "t:ns-app/catalog-svc-1|file|/tmp/…",
+          "cause": false,
+          "tone": "grey",
+          "link": "none",
+          "requestCount": 0,
+          "requests": []
+        },
+        {
+          "id": "p:ns-app/catalog-svc-1>t:ns-app/catalog-svc-1|program|/usr/bin/uname",
+          "src": "p:ns-app/catalog-svc-1",
+          "dst": "t:ns-app/catalog-svc-1|program|/usr/bin/uname",
+          "cause": false,
+          "tone": "yellow",
+          "link": "one",
+          "requestCount": 0,
+          "requests": []
+        },
+        {
+          "id": "p:ns-app/shop-router-1>p:ns-app/catalog-svc-1",
+          "src": "p:ns-app/shop-router-1",
+          "dst": "p:ns-app/catalog-svc-1",
+          "cause": true,
+          "tone": "grey",
+          "link": "one",
+          "requestCount": 1,
+          "requests": [
+            "POST /items"
+          ]
+        }
+      ]
+    },
+    "gapProvenGraph": {
+      "rootPodId": "p:kubernetes-admin",
+      "nodes": [
+        {
+          "id": "f:shop/api|L01|/bin/sh",
+          "kind": "program",
+          "role": "fact",
+          "tone": "gap",
+          "reported": false,
+          "label": "/bin/sh",
+          "pod": "shop/api",
+          "badgeCount": 1,
+          "moreCount": 0
+        },
+        {
+          "id": "p:kubernetes-admin",
+          "kind": "workload",
+          "role": "workload",
+          "tone": "grey",
+          "reported": false,
+          "label": "kubernetes-admin",
+          "pod": "kubernetes-admin",
+          "badgeCount": 0,
+          "moreCount": 0
+        },
+        {
+          "id": "p:shop/api",
+          "kind": "workload",
+          "role": "workload",
+          "tone": "grey",
+          "reported": false,
+          "label": "shop/api",
+          "pod": "shop/api",
+          "badgeCount": 0,
+          "moreCount": 0
+        }
+      ],
+      "edges": [
+        {
+          "id": "p:kubernetes-admin>p:shop/api",
+          "src": "p:kubernetes-admin",
+          "dst": "p:shop/api",
+          "cause": true,
+          "tone": "grey",
+          "link": "one",
+          "requestCount": 1,
+          "requests": [
+            "exec: /bin/sh"
+          ]
+        },
+        {
+          "id": "p:shop/api>f:shop/api|L01|/bin/sh",
+          "src": "p:shop/api",
+          "dst": "f:shop/api|L01|/bin/sh",
+          "cause": false,
+          "tone": "gap",
+          "link": "one",
+          "requestCount": 0,
+          "requests": []
+        }
+      ]
+    },
+    "causalDrilldown": {
+      "relatedToC05": [
+        "RE1"
+      ],
+      "linkLabels": {
+        "one": "one",
+        "before": "before",
+        "none": "no request found",
+        "missing": "not recorded"
+      },
+      "entryCallerRecovered": "kubernetes-admin"
+    }
+  }
+}

@@ -31,6 +31,7 @@ export interface LSMProfileLine {
   dimension: ProfileRuleDimension;
   inSbob: boolean;
   origInSbob: boolean;
+  declaredSubtract?: boolean;
   sbobSyntax: string;
   apparmorSyntax: string;
   selinuxSyntax: string;
@@ -249,16 +250,31 @@ interface ParsedOverlapPayload {
   structuredLines: LSMProfileLine[];
 }
 
+function isSubtractedMapNote(note: string): boolean {
+  return note.toLowerCase().includes('subtract');
+}
+
 function hydrateStructuredLine(raw: any, idx: number): LSMProfileLine | null {
   if (!raw || typeof raw !== 'object') return null;
   const dimRaw = asStr(raw.dimension || raw.kind || 'file').toLowerCase();
   const dimension: ProfileRuleDimension = (
     dimRaw === 'exec' || dimRaw === 'file' || dimRaw === 'cap' || dimRaw === 'port' || dimRaw === 'base'
   ) ? dimRaw : 'other';
+  const id = asStr(raw.id);
   const sbobSyntax = asStr(raw.sbob_syntax || raw.sbobSyntax || '—');
   const apparmorSyntax = asStr(raw.apparmor_syntax || raw.apparmorSyntax || '—');
   const selinuxSyntax = asStr(raw.selinux_syntax || raw.selinuxSyntax || '—');
+  const apparmorMapNote = asStr(raw.apparmor_map_note || raw.apparmorMapNote || '= Match');
+  const selinuxMapNote = asStr(raw.selinux_map_note || raw.selinuxMapNote || '= Match');
   const inSbob = Boolean(raw.in_sbob ?? raw.inSbob);
+  const isDeclaredSubtract = !inSbob && (
+    id.startsWith('sub-')
+    || isSubtractedMapNote(apparmorMapNote)
+    || isSubtractedMapNote(selinuxMapNote)
+  );
+  const origInSbob = raw.orig_in_sbob !== undefined
+    ? Boolean(raw.orig_in_sbob)
+    : (raw.origInSbob !== undefined ? Boolean(raw.origInSbob) : inSbob);
   const defaultAaConv = dimension === 'exec' || dimension === 'file' || dimension === 'cap';
   const aaConv = raw.apparmor_convertible !== undefined
     ? Boolean(raw.apparmor_convertible)
@@ -268,17 +284,18 @@ function hydrateStructuredLine(raw: any, idx: number): LSMProfileLine | null {
     ? Boolean(raw.selinux_convertible)
     : (raw.selinuxConvertible !== undefined ? Boolean(raw.selinuxConvertible) : defaultSeConv);
   return {
-    id: asStr(raw.id) || `line-${idx}-${sbobSyntax}-${apparmorSyntax}`,
+    id: id || `line-${idx}-${sbobSyntax}-${apparmorSyntax}`,
     dimension,
     inSbob,
-    origInSbob: inSbob,
+    origInSbob,
+    declaredSubtract: isDeclaredSubtract,
     sbobSyntax,
     apparmorSyntax,
     selinuxSyntax,
     apparmorConvertible: aaConv,
     selinuxConvertible: seConv,
-    apparmorMapNote: asStr(raw.apparmor_map_note || raw.apparmorMapNote || '= Match'),
-    selinuxMapNote: asStr(raw.selinux_map_note || raw.selinuxMapNote || '= Match'),
+    apparmorMapNote,
+    selinuxMapNote,
     sbobAlertHits: asInt(raw.sbob_alert_hits ?? raw.sbobAlertHits),
     complainHits: asInt(raw.complain_hits ?? raw.complainHits),
     blockedHits: asInt(raw.blocked_hits ?? raw.blockedHits),

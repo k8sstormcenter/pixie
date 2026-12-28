@@ -477,6 +477,7 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
   const [engineByKey, setEngineByKey] = React.useState<Record<string, LSMEngineKind>>({});
   const [lineOverrides, setLineOverrides] = React.useState<Record<string, Record<string, boolean>>>({});
   const [showReadonly, setShowReadonly] = React.useState<boolean>(false);
+  const [showSubtracted, setShowSubtracted] = React.useState<boolean>(false);
   const [statusMessage, setStatusMessage] = React.useState<string>('');
   const [overlayModalOpen, setOverlayModalOpen] = React.useState<boolean>(false);
   const [splitPct, setSplitPct] = React.useState<number>(readStoredSplitPct);
@@ -589,8 +590,9 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
     ));
   }, [activeRec, lineOverrides]);
 
-  const { editableLines, readonlyLines } = React.useMemo(() => {
+  const { editableLines, subtractedLines, readonlyLines } = React.useMemo(() => {
     const editable: LSMProfileLine[] = [];
+    const subtracted: LSMProfileLine[] = [];
     const readonly: LSMProfileLine[] = [];
     for (const l of effectiveLines) {
       const conv = activeEngine === 'apparmor' ? l.apparmorConvertible : l.selinuxConvertible;
@@ -599,13 +601,22 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
       if (!conv && lsmSyn === '—' && sbobSyn.includes('loader base')) {
         continue;
       }
-      if (conv) {
-        editable.push(l);
-      } else {
+      if (!conv) {
         readonly.push(l);
+      } else if (
+        !l.inSbob
+        && Boolean(l.declaredSubtract)
+        && !l.id.startsWith('ev-')
+        && l.sbobAlertHits === 0
+        && l.complainHits === 0
+        && l.blockedHits === 0
+      ) {
+        subtracted.push(l);
+      } else {
+        editable.push(l);
       }
     }
-    return { editableLines: editable, readonlyLines: readonly };
+    return { editableLines: editable, subtractedLines: subtracted, readonlyLines: readonly };
   }, [effectiveLines, activeEngine]);
 
   const overlayPatch = React.useMemo(() => {
@@ -945,9 +956,21 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                       {editableLines.map((line) => {
                         const rawLsm = activeEngine === 'apparmor' ? line.apparmorSyntax : line.selinuxSyntax;
                         const rawNote = activeEngine === 'apparmor' ? line.apparmorMapNote : line.selinuxMapNote;
+                        const isSubtractedOrigin = Boolean(line.origInSbob || line.declaredSubtract);
+                        const isSubtractNote = rawNote.toLowerCase().includes('subtract');
                         const mapText = line.inSbob
-                          ? (rawNote.startsWith('≠') && !rawNote.includes('Not in SBoB') ? rawNote : '= Match')
-                          : (line.origInSbob ? '≠ Subtracted' : '≠ Not in SBoB');
+                          ? (
+                            rawNote.startsWith('≠')
+                            && !rawNote.includes('Not in SBoB')
+                            && !isSubtractNote
+                              ? rawNote
+                              : '= Match'
+                          )
+                          : (isSubtractedOrigin
+                            ? (Boolean(line.declaredSubtract) || isSubtractNote
+                              ? '≠ Subtracted (omitted in profile spec)'
+                              : '≠ Subtracted')
+                            : (rawNote && !rawNote.startsWith('=') ? rawNote : '≠ Not in SBoB'));
                         const isMatch = mapText === '= Match';
 
                         const sbobAlertCell = (!line.inSbob && line.sbobAlertHits > 0) ? (
@@ -1015,6 +1038,50 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                           </tr>
                         );
                       })}
+
+                      {subtractedLines.length > 0 && (
+                        <tr>
+                          <td colSpan={7} className={classes.td}>
+                            <button
+                              type='button'
+                              className={classes.disclosureBtn}
+                              onClick={() => setShowSubtracted((s) => !s)}
+                            >
+                              <span>{showSubtracted ? '▾' : '▸'}</span>
+                              <span>
+                                ⊖ {subtractedLines.length} subtracted rule(s)
+                                {' (default-deny; omitted in profile spec)'}
+                              </span>
+                            </button>
+                          </td>
+                        </tr>
+                      )}
+
+                      {showSubtracted && subtractedLines.map((line) => (
+                        <tr key={line.id} className={classes.tr} style={{ opacity: 0.82 }}>
+                          <td className={classes.td}>
+                            <input
+                              type='checkbox'
+                              checked={line.inSbob}
+                              onChange={() => handleToggleLine(activeRec.key, line)}
+                              style={{ cursor: 'pointer' }}
+                              aria-label={`Allow ${line.sbobSyntax}`}
+                            />
+                          </td>
+                          <td className={`${classes.td} ${classes.mono} ${classes.muted}`}>
+                            omitted (default-deny)
+                          </td>
+                          <td className={`${classes.td} ${classes.mono} ${classes.muted}`}>
+                            {line.sbobSyntax}
+                          </td>
+                          <td className={`${classes.td} ${classes.mono}`} style={{ color: COLOR_SKY }}>
+                            ≠ Subtracted (omitted in profile spec)
+                          </td>
+                          <td className={classes.td} style={{ textAlign: 'center' }}>{dash}</td>
+                          <td className={classes.td} style={{ textAlign: 'center' }}>{dash}</td>
+                          <td className={classes.td} style={{ textAlign: 'center' }}>{dash}</td>
+                        </tr>
+                      ))}
 
                       {readonlyLines.length > 0 && (
                         <tr>

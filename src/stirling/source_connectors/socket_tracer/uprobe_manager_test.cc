@@ -1045,29 +1045,33 @@ TEST_F(UProbeManagerTest, ShortLivedContainerProcessWithVanishedMntNsReclaimsUPr
 
   WriteMinimalELF64(bin_dir / "ephemeral_cli", ELFIO::SHT_DYNSYM, "SSL_write", /*sym_addr*/ 0,
                     /*sym_size*/ 0, /*defined_in_text*/ false);
+  WriteMinimalELF64(bin_dir / "ephemeral_static_cli", ELFIO::SHT_SYMTAB, "SSL_write",
+                    /*sym_addr*/ 0x401000, /*sym_size*/ 64, /*defined_in_text*/ true);
   WriteMinimalELF64(lib_dir / "libssl.so.3", ELFIO::SHT_DYNSYM, "SSL_write", /*sym_addr*/ 0x401000,
                     /*sym_size*/ 32, /*defined_in_text*/ true);
   WriteMinimalELF64(lib_dir / "libcrypto.so.3", ELFIO::SHT_DYNSYM, "OPENSSL_init_crypto",
                     /*sym_addr*/ 0x401000, /*sym_size*/ 32, /*defined_in_text*/ true);
 
-  // Deliberately omit SetFakeMntNs(8101, ...) while host_mnt_ns_inum_ != 0 to simulate a
-  // short-lived CI process whose /proc/<pid>/ns/mnt vanished mid-scan (mnt_ns == 0).
+  // Deliberately omit SetFakeMntNs(8101/8102, ...) while host_mnt_ns_inum_ != 0 to simulate
+  // short-lived container processes whose /proc/<pid>/ns/mnt vanished mid-scan (mnt_ns == 0).
   const std::vector<std::string> libs = {"/usr/lib/libssl.so.3", "/usr/lib/libcrypto.so.3"};
-  const md::UPID upid_ephemeral = CreateFakeProcess(8101, 100, "/usr/bin/ephemeral_cli", libs);
-  DeployUProbes({upid_ephemeral});
+  const md::UPID upid_dyn = CreateFakeProcess(8101, 100, "/usr/bin/ephemeral_cli", libs);
+  const md::UPID upid_static = CreateFakeProcess(8102, 110, "/usr/bin/ephemeral_static_cli");
+  DeployUProbes({upid_dyn, upid_static});
 
-  EXPECT_THAT(bcc_.attached_probes(), SizeIs(ExpectedOpenSSLUProbeCount()));
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(2 * ExpectedOpenSSLUProbeCount()));
   EXPECT_EQ(OpenSSLProbedBinariesSize(), 1U);
   EXPECT_EQ(StaticTLSBinariesSize(), 1U);
-  EXPECT_EQ(BinaryUProbesSize(), 1U);
+  EXPECT_EQ(BinaryUProbesSize(), 2U);
 
-  // When the short-lived process exits on the next sweep, mnt_ns == 0 must not pin the binary
+  // When the short-lived processes exit on the next sweep, mnt_ns == 0 must not pin either binary
   // forever: uprobes detach and both OpenSSL + static TLS caches drop back to zero.
   PX_UNUSED(fs::RemoveAll(proc_dir_ / "8101"));
+  PX_UNUSED(fs::RemoveAll(proc_dir_ / "8102"));
   DeployUProbes({});
 
   EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
-  EXPECT_THAT(bcc_.detached_probes(), SizeIs(ExpectedOpenSSLUProbeCount()));
+  EXPECT_THAT(bcc_.detached_probes(), SizeIs(2 * ExpectedOpenSSLUProbeCount()));
   EXPECT_EQ(OpenSSLProbedBinariesSize(), 0U);
   EXPECT_EQ(StaticTLSBinariesSize(), 0U);
   EXPECT_EQ(BinaryUProbesSize(), 0U);

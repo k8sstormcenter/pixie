@@ -238,7 +238,7 @@ void CompactCgroupMapIfSparse(MapType* map) {
     return;
   }
   if (map->bucket_count() > 64 && map->size() * 4 < map->bucket_count()) {
-    map->rehash(map->size());
+    map->rehash(0);
   }
 }
 

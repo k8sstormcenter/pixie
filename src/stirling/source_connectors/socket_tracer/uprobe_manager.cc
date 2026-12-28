@@ -384,7 +384,7 @@ void CompactFlatHashContainer(Container* c) {
     return;
   }
   if (c->bucket_count() > 64 && c->size() * 4 < c->bucket_count()) {
-    c->rehash(c->size());
+    c->rehash(0);
   }
 }
 

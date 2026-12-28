@@ -111,7 +111,7 @@ void BCCSymbolizer::ReleasePIDSymCache(uint32_t pid) {
       decltype(bcc_symbol_caches_by_pid_)().swap(bcc_symbol_caches_by_pid_);
     } else if (bcc_symbol_caches_by_pid_.bucket_count() > 64 &&
                bcc_symbol_caches_by_pid_.size() * 4 < bcc_symbol_caches_by_pid_.bucket_count()) {
-      bcc_symbol_caches_by_pid_.rehash(bcc_symbol_caches_by_pid_.size());
+      bcc_symbol_caches_by_pid_.rehash(0);
     }
     bcc_symbol_struct_ = {};
   }

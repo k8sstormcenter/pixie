@@ -70,59 +70,10 @@
   "globalFuncs": [],
   "widgets": [
     {
-      "name": "Alerts",
-      "position": {
-        "x": 0,
-        "y": 0,
-        "w": 12,
-        "h": 8
-      },
-      "func": {
-        "name": "alerts",
-        "args": [
-          {
-            "name": "start_time",
-            "variable": "start_time"
-          },
-          {
-            "name": "end_time",
-            "variable": "end_time"
-          },
-          {
-            "name": "clickhouse_dsn",
-            "variable": "clickhouse_dsn"
-          },
-          {
-            "name": "slim_logs_table",
-            "variable": "slim_logs_table"
-          },
-          {
-            "name": "case_table",
-            "variable": "case_table"
-          },
-          {
-            "name": "orders_table",
-            "variable": "orders_table"
-          },
-          {
-            "name": "pod",
-            "variable": "pod"
-          },
-          {
-            "name": "alert_uid",
-            "variable": "alert_uid"
-          }
-        ]
-      },
-      "displaySpec": {
-        "@type": "types.px.dev/px.vispb.Table"
-      }
-    },
-    {
       "name": "Cases",
       "position": {
         "x": 0,
-        "y": 8,
+        "y": 0,
         "w": 12,
         "h": 8
       },
@@ -175,7 +126,7 @@
       "name": "Proven Checks (check rows answered yes; otherwise see Cases.evidence)",
       "position": {
         "x": 0,
-        "y": 16,
+        "y": 8,
         "w": 12,
         "h": 6
       },
@@ -211,6 +162,10 @@
             "variable": "pod"
           },
           {
+            "name": "kpi_version",
+            "variable": "kpi_version"
+          },
+          {
             "name": "alert_uid",
             "variable": "alert_uid"
           }
@@ -224,7 +179,7 @@
       "name": "Alert Detail",
       "position": {
         "x": 0,
-        "y": 22,
+        "y": 14,
         "w": 12,
         "h": 6
       },
@@ -246,6 +201,59 @@
           {
             "name": "logs_table",
             "variable": "logs_table"
+          },
+          {
+            "name": "alert_uid",
+            "variable": "alert_uid"
+          }
+        ]
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      }
+    },
+    {
+      "name": "Alerts",
+      "position": {
+        "x": 0,
+        "y": 20,
+        "w": 12,
+        "h": 8
+      },
+      "func": {
+        "name": "alerts",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "end_time",
+            "variable": "end_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "slim_logs_table",
+            "variable": "slim_logs_table"
+          },
+          {
+            "name": "case_table",
+            "variable": "case_table"
+          },
+          {
+            "name": "orders_table",
+            "variable": "orders_table"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
+          },
+          {
+            "name": "kpi_version",
+            "variable": "kpi_version"
           },
           {
             "name": "alert_uid",
@@ -283,6 +291,14 @@
           {
             "name": "case_table",
             "variable": "case_table"
+          },
+          {
+            "name": "pod",
+            "variable": "pod"
+          },
+          {
+            "name": "kpi_version",
+            "variable": "kpi_version"
           },
           {
             "name": "alert_uid",

@@ -314,6 +314,7 @@ void ConnTracker::AddHTTP2Header(std::unique_ptr<HTTP2HeaderEvent> hdr) {
     }
 
     half_stream_ptr->AddEndStream();
+    half_stream_ptr->UpdateTimestamp(hdr->attr.timestamp_ns);
     return;
   }
 
@@ -404,6 +405,9 @@ ConnTracker::ProcessToRecords<protocols::http2::ProtocolTraits>() {
 void ConnTracker::Reset() {
   send_data_.Reset();
   recv_data_.Reset();
+
+  http2_client_streams_.Clear();
+  http2_server_streams_.Clear();
 
   protocol_state_.reset();
 }

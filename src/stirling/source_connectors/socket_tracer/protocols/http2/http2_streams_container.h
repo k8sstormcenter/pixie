@@ -63,7 +63,7 @@ class HTTP2StreamsContainer : NotCopyMoveable {
   /**
    * Erase all streams from the container.
    */
-  void Clear() { streams_.clear(); }
+  void Clear() { streams_ = {}; }
 
   /**
    * Erase n stream IDs from the head of the streams container.

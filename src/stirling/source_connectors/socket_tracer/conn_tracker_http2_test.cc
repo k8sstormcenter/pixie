@@ -305,36 +305,46 @@ TEST_F(ConnTrackerHTTP2Test, HTTP2StreamsEvictsAllExpiredWhenFreshStreamPresent)
     tracker_.AddHTTP2Header(std::move(server_event));
   }
 
+  // Add expired end_stream-only entries (timestamp <= expiry, ByteSize() == 0).
+  auto expired_end_client_event = frame_generator.GenEndStreamHeader<kHeaderEventWrite>();
+  expired_end_client_event->attr.stream_id = 2 * kNumExpiredPerSide + 1;
+  tracker_.AddHTTP2Header(std::move(expired_end_client_event));
+
+  auto expired_end_server_event = frame_generator.GenEndStreamHeader<kHeaderEventWrite>();
+  expired_end_server_event->attr.stream_id = 2 * kNumExpiredPerSide + 2;
+  tracker_.AddHTTP2Header(std::move(expired_end_server_event));
+
   auto frame_expiry_timestamp = now();
   mock_clock_.advance(1000);
 
   auto fresh_client_event = frame_generator.GenHeader<kHeaderEventWrite>(":method", "get");
-  fresh_client_event->attr.stream_id = 2 * kNumExpiredPerSide + 1;
+  fresh_client_event->attr.stream_id = 2 * kNumExpiredPerSide + 3;
   tracker_.AddHTTP2Header(std::move(fresh_client_event));
 
   auto fresh_server_event = frame_generator.GenHeader<kHeaderEventWrite>(":scheme", "http");
-  fresh_server_event->attr.stream_id = 2 * kNumExpiredPerSide + 2;
+  fresh_server_event->attr.stream_id = 2 * kNumExpiredPerSide + 4;
   tracker_.AddHTTP2Header(std::move(fresh_server_event));
 
-  // Add end_stream-only entries (timestamp_ns == 0, ByteSize() == 0).
-  auto end_only_client_event = frame_generator.GenEndStreamHeader<kHeaderEventWrite>();
-  end_only_client_event->attr.stream_id = 2 * kNumExpiredPerSide + 3;
-  tracker_.AddHTTP2Header(std::move(end_only_client_event));
+  // Add fresh end_stream-only entries (timestamp > expiry, ByteSize() == 0) that should be
+  // preserved within the expiry window for out-of-order stitching.
+  auto fresh_end_client_event = frame_generator.GenEndStreamHeader<kHeaderEventWrite>();
+  fresh_end_client_event->attr.stream_id = 2 * kNumExpiredPerSide + 5;
+  tracker_.AddHTTP2Header(std::move(fresh_end_client_event));
 
-  auto end_only_server_event = frame_generator.GenEndStreamHeader<kHeaderEventWrite>();
-  end_only_server_event->attr.stream_id = 2 * kNumExpiredPerSide + 4;
-  tracker_.AddHTTP2Header(std::move(end_only_server_event));
+  auto fresh_end_server_event = frame_generator.GenEndStreamHeader<kHeaderEventWrite>();
+  fresh_end_server_event->attr.stream_id = 2 * kNumExpiredPerSide + 6;
+  tracker_.AddHTTP2Header(std::move(fresh_end_server_event));
 
-  EXPECT_EQ(tracker_.http2_client_streams_size(), kNumExpiredPerSide + 2);
-  EXPECT_EQ(tracker_.http2_server_streams_size(), kNumExpiredPerSide + 2);
+  EXPECT_EQ(tracker_.http2_client_streams_size(), kNumExpiredPerSide + 3);
+  EXPECT_EQ(tracker_.http2_server_streams_size(), kNumExpiredPerSide + 3);
 
   const size_t kFrameSizeLimitBytes = 1000000;
   const size_t kBufferSizeLimitBytes = 1000000;
   tracker_.Cleanup<http2::ProtocolTraits>(kFrameSizeLimitBytes, kBufferSizeLimitBytes,
                                           frame_expiry_timestamp, frame_expiry_timestamp);
 
-  EXPECT_EQ(tracker_.http2_client_streams_size(), 1);
-  EXPECT_EQ(tracker_.http2_server_streams_size(), 1);
+  EXPECT_EQ(tracker_.http2_client_streams_size(), 2);
+  EXPECT_EQ(tracker_.http2_server_streams_size(), 2);
 }
 
 TEST_F(ConnTrackerHTTP2Test, HTTP2StreamsClearedOnDisable) {

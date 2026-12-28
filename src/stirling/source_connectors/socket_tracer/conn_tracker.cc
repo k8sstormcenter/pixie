@@ -314,6 +314,7 @@ void ConnTracker::AddHTTP2Header(std::unique_ptr<HTTP2HeaderEvent> hdr) {
     }
 
     half_stream_ptr->AddEndStream();
+    half_stream_ptr->UpdateTimestamp(hdr->attr.timestamp_ns);
     return;
   }
 

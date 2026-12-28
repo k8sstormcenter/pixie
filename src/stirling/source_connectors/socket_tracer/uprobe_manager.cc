@@ -369,6 +369,25 @@ uint64_t ResolvePIDMntNsInum(pid_t pid) {
   return static_cast<uint64_t>(st_or.ValueOrDie().st_ino);
 }
 
+// Returns true when ResolveBackingBinaryKey fell back to the raw /proc/<pid>/... path string
+// because the short-lived process exited before stat() completed.
+bool IsUnresolvedProcPathKey(std::string_view binary_key) {
+  return !FLAGS_proc_path.empty() && absl::StartsWith(binary_key, FLAGS_proc_path);
+}
+
+template <typename Container>
+void CompactFlatHashContainer(Container* c) {
+  if (c->empty()) {
+    if (c->bucket_count() > 0) {
+      c->rehash(0);
+    }
+    return;
+  }
+  if (c->bucket_count() > 64 && c->size() * 4 < c->bucket_count()) {
+    c->rehash(c->size());
+  }
+}
+
 }  // namespace
 
 std::string ResolveBackingBinaryKey(const std::filesystem::path& binary,
@@ -831,6 +850,9 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(
     // Only try probing .so files whose backing inode we haven't already set probes on.
     const std::string binary_key =
         ResolveBackingBinaryKey(container_libssl, &resolved_libs[0].map_entry);
+    if (IsUnresolvedProcPathKey(binary_key)) {
+      continue;
+    }
     if (openssl_probed_binaries_.contains(binary_key)) {
       RecordBinaryForUPID(binary_key, upid);
       continue;
@@ -883,6 +905,9 @@ StatusOr<int> UProbeManager::AttachWolfSSLUProbesOnDynamicLib(
 
   const std::string binary_key =
       ResolveBackingBinaryKey(container_libwolfssl, &resolved_libs[0].map_entry);
+  if (IsUnresolvedProcPathKey(binary_key)) {
+    return 0;
+  }
   if (wolfssl_probed_binaries_.contains(binary_key)) {
     RecordBinaryForUPID(binary_key, upid);
     return 0;
@@ -939,6 +964,9 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
   }
 
   const std::string binary_key = ProbedBinaryKey(host_proc_exe);
+  if (IsUnresolvedProcPathKey(binary_key)) {
+    return 0;
+  }
   auto cached_it = static_tls_binaries_.find(binary_key);
   if (cached_it != static_tls_binaries_.end()) {
     if (cached_it->second) {
@@ -1042,6 +1070,9 @@ StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const md::UPID& upid,
   }
 
   const std::string binary_key = ProbedBinaryKey(host_proc_exe);
+  if (IsUnresolvedProcPathKey(binary_key)) {
+    return 0;
+  }
   auto cached_it = nodejs_binaries_.find(binary_key);
   if (cached_it != nodejs_binaries_.end()) {
     PX_RETURN_IF_ERROR(node_tlswrap_symaddrs_map_->SetValue(pid, cached_it->second));
@@ -1257,6 +1288,23 @@ void UProbeManager::RefreshLiveUPIDMountNamespaces() {
       ReclaimBinaryUProbes(bin_key);
     }
   }
+
+  CompactFlatHashContainer(&backoff_map_);
+  CompactFlatHashContainer(&upid_binaries_);
+  CompactFlatHashContainer(&upid_mnt_ns_);
+  CompactFlatHashContainer(&mnt_ns_live_upids_);
+  CompactFlatHashContainer(&mnt_ns_binaries_);
+  CompactFlatHashContainer(&binary_uprobes_);
+  CompactFlatHashContainer(&binary_upids_);
+  CompactFlatHashContainer(&binary_mnt_namespaces_);
+  CompactFlatHashContainer(&openssl_probed_binaries_);
+  CompactFlatHashContainer(&wolfssl_probed_binaries_);
+  CompactFlatHashContainer(&static_tls_binaries_);
+  CompactFlatHashContainer(&go_probed_binaries_);
+  CompactFlatHashContainer(&go_http2_probed_binaries_);
+  CompactFlatHashContainer(&go_tls_probed_binaries_);
+  CompactFlatHashContainer(&nodejs_binaries_);
+  CompactFlatHashContainer(&grpc_c_probed_binaries_);
 }
 
 void UProbeManager::ReleaseExecedUPIDBinaries(const absl::flat_hash_set<md::UPID>& new_upids) {
@@ -1281,6 +1329,23 @@ void UProbeManager::ReleaseExecedUPIDBinaries(const absl::flat_hash_set<md::UPID
       ReclaimBinaryUProbes(bin_key);
     }
   }
+
+  CompactFlatHashContainer(&backoff_map_);
+  CompactFlatHashContainer(&upid_binaries_);
+  CompactFlatHashContainer(&upid_mnt_ns_);
+  CompactFlatHashContainer(&mnt_ns_live_upids_);
+  CompactFlatHashContainer(&mnt_ns_binaries_);
+  CompactFlatHashContainer(&binary_uprobes_);
+  CompactFlatHashContainer(&binary_upids_);
+  CompactFlatHashContainer(&binary_mnt_namespaces_);
+  CompactFlatHashContainer(&openssl_probed_binaries_);
+  CompactFlatHashContainer(&wolfssl_probed_binaries_);
+  CompactFlatHashContainer(&static_tls_binaries_);
+  CompactFlatHashContainer(&go_probed_binaries_);
+  CompactFlatHashContainer(&go_http2_probed_binaries_);
+  CompactFlatHashContainer(&go_tls_probed_binaries_);
+  CompactFlatHashContainer(&nodejs_binaries_);
+  CompactFlatHashContainer(&grpc_c_probed_binaries_);
 }
 
 uint64_t UProbeManager::LookupOrResolveUPIDMntNs(const md::UPID& upid) {
@@ -1300,7 +1365,12 @@ void UProbeManager::RecordBinaryForUPID(const std::string& binary_key, const md:
   binary_upids_[binary_key].insert(upid);
   upid_binaries_[upid].insert(binary_key);
   const uint64_t mnt_ns = LookupOrResolveUPIDMntNs(upid);
-  binary_mnt_namespaces_[binary_key].insert(mnt_ns);
+  // When host_mnt_ns_inum_ != 0, mnt_ns == 0 means /proc/<pid>/ns/mnt already disappeared for an
+  // exiting process rather than representing the host mount namespace; omit 0 so the binary can be
+  // reclaimed once binary_upids_[binary_key] drains.
+  if (mnt_ns != 0 || host_mnt_ns_inum_ == 0) {
+    binary_mnt_namespaces_[binary_key].insert(mnt_ns);
+  }
   if (mnt_ns != 0 && (host_mnt_ns_inum_ == 0 || mnt_ns != host_mnt_ns_inum_)) {
     mnt_ns_binaries_[mnt_ns].insert(binary_key);
   }
@@ -1315,7 +1385,15 @@ bool UProbeManager::CanReclaimBinary(const std::string& binary_key) {
   if (ns_it != binary_mnt_namespaces_.end()) {
     std::vector<uint64_t> dead_namespaces;
     for (const uint64_t mnt_ns : ns_it->second) {
-      if (mnt_ns == 0 || (host_mnt_ns_inum_ != 0 && mnt_ns == host_mnt_ns_inum_)) {
+      if (host_mnt_ns_inum_ != 0) {
+        if (mnt_ns == host_mnt_ns_inum_) {
+          continue;
+        }
+        if (mnt_ns == 0) {
+          dead_namespaces.push_back(mnt_ns);
+          continue;
+        }
+      } else if (mnt_ns == 0) {
         continue;
       }
       auto live_it = mnt_ns_live_upids_.find(mnt_ns);
@@ -1438,6 +1516,23 @@ void UProbeManager::CleanupPIDMaps(const absl::flat_hash_set<md::UPID>& deleted_
       ReclaimBinaryUProbes(bin_key);
     }
   }
+
+  CompactFlatHashContainer(&backoff_map_);
+  CompactFlatHashContainer(&upid_binaries_);
+  CompactFlatHashContainer(&upid_mnt_ns_);
+  CompactFlatHashContainer(&mnt_ns_live_upids_);
+  CompactFlatHashContainer(&mnt_ns_binaries_);
+  CompactFlatHashContainer(&binary_uprobes_);
+  CompactFlatHashContainer(&binary_upids_);
+  CompactFlatHashContainer(&binary_mnt_namespaces_);
+  CompactFlatHashContainer(&openssl_probed_binaries_);
+  CompactFlatHashContainer(&wolfssl_probed_binaries_);
+  CompactFlatHashContainer(&static_tls_binaries_);
+  CompactFlatHashContainer(&go_probed_binaries_);
+  CompactFlatHashContainer(&go_http2_probed_binaries_);
+  CompactFlatHashContainer(&go_tls_probed_binaries_);
+  CompactFlatHashContainer(&nodejs_binaries_);
+  CompactFlatHashContainer(&grpc_c_probed_binaries_);
 }
 
 int UProbeManager::DeployOpenSSLUProbes(const absl::flat_hash_set<md::UPID>& pids) {
@@ -1609,6 +1704,9 @@ StatusOr<int> UProbeManager::AttachGrpcCUProbesOnDynamicPythonLib(const md::UPID
   // Only try probing .so files whose backing inode we haven't already set probes on.
   const std::string binary_key =
       ResolveBackingBinaryKey(container_libgrpcc, &resolved_libs[0].map_entry);
+  if (IsUnresolvedProcPathKey(binary_key)) {
+    return 0;
+  }
   auto cached_it = grpc_c_probed_binaries_.find(binary_key);
   if (cached_it != grpc_c_probed_binaries_.end()) {
     PX_RETURN_IF_ERROR(grpc_c_versions_map_->SetValue(pid, cached_it->second));
@@ -1724,6 +1822,9 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
 
     PX_ASSIGN_OR(const FileVersion version, GetFileVersion(binary), continue);
     const std::string binary_key = ProbedBinaryKey(binary);
+    if (IsUnresolvedProcPathKey(binary_key)) {
+      continue;
+    }
     const GoUProbeSymAddrs* cached = go_binary_cache_.Find(version);
     if (cached != nullptr) {
       if (cached->status.ok()) {

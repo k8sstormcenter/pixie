@@ -34,11 +34,11 @@ void EraseExpiredStreams(std::chrono::time_point<std::chrono::steady_clock> expi
     auto last_activity =
         std::chrono::time_point<std::chrono::steady_clock>(std::chrono::nanoseconds(timestamp_ns));
 
-    if (expiry_timestamp < last_activity) {
+    if (last_activity <= expiry_timestamp) {
+      streams->erase(iter++);
+    } else {
       ++iter;
-      continue;
     }
-    streams->erase(iter++);
   }
 }
 }  // namespace
@@ -57,7 +57,7 @@ void HTTP2StreamsContainer::Cleanup(
   if (size > size_limit_bytes) {
     VLOG(1) << absl::Substitute("HTTP2 streams cleared due to size limit ($0 > $1).", size,
                                 size_limit_bytes);
-    streams_.clear();
+    streams_ = {};
   }
 
   EraseExpiredStreams(expiry_timestamp, &streams_);

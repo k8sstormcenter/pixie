@@ -292,7 +292,8 @@ class DataStream : NotCopyMoveable {
   static void EraseExpiredFrames(
       std::chrono::time_point<std::chrono::steady_clock> expiry_timestamp,
       absl::flat_hash_map<TKey, std::deque<TFrameType>>* frames) {
-    for (auto& [key, deque] : *frames) {
+    for (auto map_iter = frames->begin(); map_iter != frames->end();) {
+      auto& deque = map_iter->second;
       auto iter = deque.begin();
       for (; iter != deque.end(); ++iter) {
         auto frame_timestamp = std::chrono::time_point<std::chrono::steady_clock>(
@@ -305,6 +306,11 @@ class DataStream : NotCopyMoveable {
         }
       }
       deque.erase(deque.begin(), iter);
+      if (deque.empty()) {
+        frames->erase(map_iter++);
+      } else {
+        ++map_iter;
+      }
     }
   }
 

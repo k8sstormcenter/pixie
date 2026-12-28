@@ -629,6 +629,44 @@ TEST(K8sMetadataStateTest, ReusedIPs) {
   ASSERT_EQ("pod2_uid", state.PodIDByIPAtTime("1.2.3.5", 107));  // still running
 }
 
+TEST(K8sMetadataStateTest, ExpiredServiceErasesClusterIPWithoutClobberingReusedIP) {
+  K8sMetadataState state;
+
+  K8sMetadataState::ServiceUpdate svc1;
+  svc1.set_uid("svc1_uid");
+  svc1.set_name("svc1");
+  svc1.set_namespace_("ns0");
+  svc1.set_cluster_ip("10.96.0.10");
+  svc1.set_start_timestamp_ns(100);
+  svc1.set_stop_timestamp_ns(120);
+  ASSERT_OK(state.HandleServiceUpdate(svc1));
+
+  K8sMetadataState::ServiceUpdate svc2_old;
+  svc2_old.set_uid("svc2_old_uid");
+  svc2_old.set_name("svc2_old");
+  svc2_old.set_namespace_("ns0");
+  svc2_old.set_cluster_ip("10.96.0.20");
+  svc2_old.set_start_timestamp_ns(100);
+  svc2_old.set_stop_timestamp_ns(110);
+  ASSERT_OK(state.HandleServiceUpdate(svc2_old));
+
+  K8sMetadataState::ServiceUpdate svc2_new;
+  svc2_new.set_uid("svc2_new_uid");
+  svc2_new.set_name("svc2_new");
+  svc2_new.set_namespace_("ns0");
+  svc2_new.set_cluster_ip("10.96.0.20");
+  svc2_new.set_start_timestamp_ns(115);
+  ASSERT_OK(state.HandleServiceUpdate(svc2_new));
+
+  EXPECT_EQ("svc1_uid", state.ServiceIDByClusterIP("10.96.0.10"));
+  EXPECT_EQ("svc2_new_uid", state.ServiceIDByClusterIP("10.96.0.20"));
+
+  ASSERT_OK(state.CleanupExpiredMetadata(/*now*/ 200, /*retention_time_ns*/ 10));
+
+  EXPECT_EQ("", state.ServiceIDByClusterIP("10.96.0.10"));
+  EXPECT_EQ("svc2_new_uid", state.ServiceIDByClusterIP("10.96.0.20"));
+}
+
 TEST(K8sMetadataStateTest, CleanupExpiredMetadata) {
   K8sMetadataState state;
 

@@ -832,6 +832,14 @@ TEST_F(AgentMetadataStateTest, cgroup_not_found_emits_pid_terminated_events) {
 
 TEST_F(AgentMetadataStateTest, dead_pid_retention_flags_and_cap) {
   {
+    PX_SET_FOR_SCOPE(FLAGS_mds_dead_object_retention_time_s, 1800);
+    EXPECT_EQ(1800LL * 1'000'000'000LL, DeadObjectRetentionTimeNS());
+  }
+  {
+    PX_SET_FOR_SCOPE(FLAGS_mds_dead_object_retention_time_s, 0);
+    EXPECT_EQ(0, DeadObjectRetentionTimeNS());
+  }
+  {
     PX_SET_FOR_SCOPE(FLAGS_mds_dead_pid_retention_time_s, 3600);
     EXPECT_EQ(3600LL * 1'000'000'000LL, DeadPIDRetentionTimeNS(kMinObjectRetentionAfterDeathNS));
     EXPECT_EQ(500LL, DeadPIDRetentionTimeNS(500LL));

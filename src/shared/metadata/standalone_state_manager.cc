@@ -106,7 +106,7 @@ Status StandaloneAgentMetadataStateManager::PerformMetadataStateUpdate() {
 
   if (epoch_id % kEpochsBetweenObjectDeletion == 0 ||
       (FLAGS_mds_max_dead_pids > 0 && shadow_state->NumStoppedPIDs() > FLAGS_mds_max_dead_pids)) {
-    shadow_state->CleanupExpiredPIDs(ts, DeadPIDRetentionTimeNS(kMinObjectRetentionAfterDeathNS),
+    shadow_state->CleanupExpiredPIDs(ts, DeadPIDRetentionTimeNS(DeadObjectRetentionTimeNS()),
                                      static_cast<size_t>(FLAGS_mds_max_dead_pids));
   }
   VLOG(1) << absl::Substitute("Starting update of current MDS, epoch_id=$0", epoch_id);

@@ -87,6 +87,9 @@ class ProcExitConnector : public BCCSourceConnector {
     cgroup_root_path_ = std::move(root);
   }
   void SetMaxTrackedCgroupsForTesting(size_t cap) { max_tracked_cgroups_ = cap; }
+  void SetMaxTrackedStormCgroupsForTesting(size_t cap) { max_tracked_storm_cgroups_ = cap; }
+  size_t NumTrackedStormCgroups() const { return cgroup_storm_tracking_.size(); }
+  size_t TrackedStormCgroupsBucketCount() const { return cgroup_storm_tracking_.bucket_count(); }
 
   void SyncCgroupStormMetrics();
   void UpdateCgroupStormMetrics(
@@ -109,6 +112,8 @@ class ProcExitConnector : public BCCSourceConnector {
     uint64_t total_throttled_exits = 0;
     uint64_t total_throttled_forks = 0;
     std::string label;
+    prometheus::Counter* exit_counter = nullptr;
+    prometheus::Counter* fork_counter = nullptr;
   };
 
   enum class CgroupDirState {
@@ -133,6 +138,7 @@ class ProcExitConnector : public BCCSourceConnector {
   uint64_t next_cgroup_seq_ = 0;
   uint64_t transfer_ticks_ = 0;
   size_t max_tracked_cgroups_ = kMaxTrackedCgroups;
+  size_t max_tracked_storm_cgroups_ = kMaxTrackedStormCgroups;
   std::filesystem::path cgroup_root_path_;
   std::vector<uint64_t> removed_cgroups_;
   std::unique_ptr<bpf_tools::WrappedBCCMap<uint64_t, struct cgroup_storm_state_t>>

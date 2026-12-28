@@ -49,6 +49,7 @@ PX_SUPPRESS_WARNINGS_START()
 #include "blockingconcurrentqueue.h"  // NOLINT(build/include_subdir)
 PX_SUPPRESS_WARNINGS_END()
 
+DECLARE_int64(mds_dead_object_retention_time_s);
 DECLARE_int64(mds_dead_pid_retention_time_s);
 DECLARE_uint64(mds_max_dead_pids);
 
@@ -59,7 +60,7 @@ namespace md {
  * kEpochsBetweenObjectDeletion is the interval between when we check if old objects should be
  * removed and are no longer queryable by the metadata.
  */
-constexpr uint64_t kEpochsBetweenObjectDeletion = 100;
+constexpr uint64_t kEpochsBetweenObjectDeletion = 20;
 constexpr uint64_t kEpochsBetweenPIDLivenessSweep = 6;
 
 /**
@@ -67,6 +68,11 @@ constexpr uint64_t kEpochsBetweenPIDLivenessSweep = 6;
  * being deleted.
  */
 constexpr uint64_t kMinObjectRetentionAfterDeathNS = 24ULL * 3600ULL * 1'000'000'000ULL;
+
+/**
+ * Computes the effective retention window in nanoseconds for terminated K8s object metadata.
+ */
+int64_t DeadObjectRetentionTimeNS();
 
 /**
  * Computes the effective retention window in nanoseconds for terminated PID metadata.

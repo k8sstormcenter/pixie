@@ -24,6 +24,7 @@
 #include <fstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <absl/container/flat_hash_set.h>
 #include <absl/strings/numbers.h>
@@ -226,90 +227,6 @@ Status ProcExitConnector::InitImpl() {
   return Status::OK();
 }
 
-void ProcExitConnector::SyncCgroupStormMetrics() {
-  if (cgroup_storm_map_ == nullptr) {
-    return;
-  }
-  UpdateCgroupStormMetrics(cgroup_storm_map_->GetTableOffline(/*clear_table=*/false));
-}
-
-void ProcExitConnector::UpdateCgroupStormMetrics(
-    const std::vector<std::pair<uint64_t, struct cgroup_storm_state_t>>& entries) {
-  for (const auto& [cgroup_id, state] : entries) {
-    if (state.throttled_exits == 0 && state.throttled_forks == 0 &&
-        !cgroup_storm_tracking_.contains(cgroup_id)) {
-      continue;
-    }
-
-    auto& track = cgroup_storm_tracking_[cgroup_id];
-    if (track.label.empty()) {
-      auto path_it = cgroup_paths_.find(cgroup_id);
-      if (path_it != cgroup_paths_.end() && !path_it->second.path.empty()) {
-        track.label = path_it->second.path;
-      } else {
-        track.label = absl::StrCat(cgroup_id);
-      }
-    }
-
-    const uint64_t exit_delta = (state.throttled_exits >= track.last_bpf_throttled_exits)
-                                    ? (state.throttled_exits - track.last_bpf_throttled_exits)
-                                    : state.throttled_exits;
-    const uint64_t fork_delta = (state.throttled_forks >= track.last_bpf_throttled_forks)
-                                    ? (state.throttled_forks - track.last_bpf_throttled_forks)
-                                    : state.throttled_forks;
-    track.last_bpf_throttled_exits = state.throttled_exits;
-    track.last_bpf_throttled_forks = state.throttled_forks;
-
-    if (exit_delta > 0) {
-      track.total_throttled_exits += exit_delta;
-      proc_exit_cgroup_throttled_family_.Add({{"cgroup", track.label}})
-          .Increment(static_cast<double>(exit_delta));
-    }
-    if (fork_delta > 0) {
-      track.total_throttled_forks += fork_delta;
-      proc_fork_cgroup_throttled_family_.Add({{"cgroup", track.label}})
-          .Increment(static_cast<double>(fork_delta));
-    }
-  }
-
-  if (cgroup_storm_tracking_.size() > kMaxTrackedStormCgroups) {
-    absl::flat_hash_set<uint64_t> active_cgroups;
-    active_cgroups.reserve(entries.size());
-    for (const auto& [cgroup_id, _] : entries) {
-      active_cgroups.insert(cgroup_id);
-    }
-    for (auto it = cgroup_storm_tracking_.begin(); it != cgroup_storm_tracking_.end();) {
-      if (!active_cgroups.contains(it->first)) {
-        cgroup_storm_tracking_.erase(it++);
-      } else {
-        ++it;
-      }
-    }
-  }
-}
-
-uint64_t ProcExitConnector::ThrottledExitCountForCgroup(uint64_t cgroup_id) const {
-  auto it = cgroup_storm_tracking_.find(cgroup_id);
-  return it == cgroup_storm_tracking_.end() ? 0 : it->second.total_throttled_exits;
-}
-
-uint64_t ProcExitConnector::ThrottledForkCountForCgroup(uint64_t cgroup_id) const {
-  auto it = cgroup_storm_tracking_.find(cgroup_id);
-  return it == cgroup_storm_tracking_.end() ? 0 : it->second.total_throttled_forks;
-}
-
-std::string ProcExitConnector::CgroupLabel(uint64_t cgroup_id) const {
-  auto track_it = cgroup_storm_tracking_.find(cgroup_id);
-  if (track_it != cgroup_storm_tracking_.end() && !track_it->second.label.empty()) {
-    return track_it->second.label;
-  }
-  auto path_it = cgroup_paths_.find(cgroup_id);
-  if (path_it != cgroup_paths_.end() && !path_it->second.path.empty()) {
-    return path_it->second.path;
-  }
-  return absl::StrCat(cgroup_id);
-}
-
 namespace {
 
 uint8_t GetExitSignal(uint32_t exit_code) { return exit_code & 0x7F; }
@@ -354,6 +271,124 @@ bool HasAnyPositivePID(const std::filesystem::path& procs_file) {
 }
 
 }  // namespace
+
+void ProcExitConnector::SyncCgroupStormMetrics() {
+  if (cgroup_storm_map_ == nullptr) {
+    return;
+  }
+  UpdateCgroupStormMetrics(cgroup_storm_map_->GetTableOffline(/*clear_table=*/false));
+}
+
+void ProcExitConnector::UpdateCgroupStormMetrics(
+    const std::vector<std::pair<uint64_t, struct cgroup_storm_state_t>>& entries) {
+  for (const auto& [cgroup_id, state] : entries) {
+    if (state.throttled_exits == 0 && state.throttled_forks == 0 &&
+        !cgroup_storm_tracking_.contains(cgroup_id)) {
+      continue;
+    }
+
+    auto& track = cgroup_storm_tracking_[cgroup_id];
+    if (track.label.empty()) {
+      auto path_it = cgroup_paths_.find(cgroup_id);
+      if (path_it != cgroup_paths_.end() && !path_it->second.path.empty()) {
+        track.label = path_it->second.path;
+      } else {
+        track.label = absl::StrCat(cgroup_id);
+      }
+    }
+
+    const uint64_t exit_delta = (state.throttled_exits >= track.last_bpf_throttled_exits)
+                                    ? (state.throttled_exits - track.last_bpf_throttled_exits)
+                                    : state.throttled_exits;
+    const uint64_t fork_delta = (state.throttled_forks >= track.last_bpf_throttled_forks)
+                                    ? (state.throttled_forks - track.last_bpf_throttled_forks)
+                                    : state.throttled_forks;
+    track.last_bpf_throttled_exits = state.throttled_exits;
+    track.last_bpf_throttled_forks = state.throttled_forks;
+
+    if (exit_delta > 0) {
+      track.total_throttled_exits += exit_delta;
+      auto& counter = proc_exit_cgroup_throttled_family_.Add({{"cgroup", track.label}});
+      track.exit_counter = &counter;
+      counter.Increment(static_cast<double>(exit_delta));
+    }
+    if (fork_delta > 0) {
+      track.total_throttled_forks += fork_delta;
+      auto& counter = proc_fork_cgroup_throttled_family_.Add({{"cgroup", track.label}});
+      track.fork_counter = &counter;
+      counter.Increment(static_cast<double>(fork_delta));
+    }
+  }
+
+  if (max_tracked_storm_cgroups_ > 0 &&
+      cgroup_storm_tracking_.size() > max_tracked_storm_cgroups_) {
+    absl::flat_hash_set<uint64_t> active_cgroups;
+    active_cgroups.reserve(entries.size());
+    for (const auto& [cgroup_id, _] : entries) {
+      active_cgroups.insert(cgroup_id);
+    }
+    std::vector<prometheus::Counter*> evicted_exit_counters;
+    std::vector<prometheus::Counter*> evicted_fork_counters;
+    for (auto it = cgroup_storm_tracking_.begin(); it != cgroup_storm_tracking_.end();) {
+      if (!active_cgroups.contains(it->first)) {
+        if (it->second.exit_counter != nullptr) {
+          evicted_exit_counters.push_back(it->second.exit_counter);
+        }
+        if (it->second.fork_counter != nullptr) {
+          evicted_fork_counters.push_back(it->second.fork_counter);
+        }
+        cgroup_storm_tracking_.erase(it++);
+      } else {
+        ++it;
+      }
+    }
+    if (!evicted_exit_counters.empty() || !evicted_fork_counters.empty()) {
+      absl::flat_hash_set<prometheus::Counter*> seen_exit_counters;
+      absl::flat_hash_set<prometheus::Counter*> seen_fork_counters;
+      for (const auto& [_, track] : cgroup_storm_tracking_) {
+        if (track.exit_counter != nullptr) {
+          seen_exit_counters.insert(track.exit_counter);
+        }
+        if (track.fork_counter != nullptr) {
+          seen_fork_counters.insert(track.fork_counter);
+        }
+      }
+      for (prometheus::Counter* counter : evicted_exit_counters) {
+        if (seen_exit_counters.insert(counter).second) {
+          proc_exit_cgroup_throttled_family_.Remove(counter);
+        }
+      }
+      for (prometheus::Counter* counter : evicted_fork_counters) {
+        if (seen_fork_counters.insert(counter).second) {
+          proc_fork_cgroup_throttled_family_.Remove(counter);
+        }
+      }
+    }
+    CompactCgroupMapIfSparse(&cgroup_storm_tracking_);
+  }
+}
+
+uint64_t ProcExitConnector::ThrottledExitCountForCgroup(uint64_t cgroup_id) const {
+  auto it = cgroup_storm_tracking_.find(cgroup_id);
+  return it == cgroup_storm_tracking_.end() ? 0 : it->second.total_throttled_exits;
+}
+
+uint64_t ProcExitConnector::ThrottledForkCountForCgroup(uint64_t cgroup_id) const {
+  auto it = cgroup_storm_tracking_.find(cgroup_id);
+  return it == cgroup_storm_tracking_.end() ? 0 : it->second.total_throttled_forks;
+}
+
+std::string ProcExitConnector::CgroupLabel(uint64_t cgroup_id) const {
+  auto track_it = cgroup_storm_tracking_.find(cgroup_id);
+  if (track_it != cgroup_storm_tracking_.end() && !track_it->second.label.empty()) {
+    return track_it->second.label;
+  }
+  auto path_it = cgroup_paths_.find(cgroup_id);
+  if (path_it != cgroup_paths_.end() && !path_it->second.path.empty()) {
+    return path_it->second.path;
+  }
+  return absl::StrCat(cgroup_id);
+}
 
 ProcExitConnector::CgroupDirState ProcExitConnector::CheckCgroupPathState(
     std::string_view rel_path) const {

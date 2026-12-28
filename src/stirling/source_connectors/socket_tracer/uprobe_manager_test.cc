@@ -1034,6 +1034,45 @@ TEST_F(UProbeManagerTest, HostMountNamespaceUProbesRemainAttachedAcrossHostPIDEx
   EXPECT_EQ(openssl_sources_.at(8002), kStaticallyLinkedSource);
 }
 
+TEST_F(UProbeManagerTest, ShortLivedContainerProcessWithVanishedMntNsReclaimsUProbesOnExit) {
+  SetFakeMntNs(1, "host_mnt");
+  InitManager(/*disable_go_tls_tracing*/ true, /*enable_http2_tracing*/ false);
+
+  const std::filesystem::path bin_dir = rootfs_dir_ / "usr" / "bin";
+  const std::filesystem::path lib_dir = rootfs_dir_ / "usr" / "lib";
+  ASSERT_OK(fs::CreateDirectories(bin_dir));
+  ASSERT_OK(fs::CreateDirectories(lib_dir));
+
+  WriteMinimalELF64(bin_dir / "ephemeral_cli", ELFIO::SHT_DYNSYM, "SSL_write", /*sym_addr*/ 0,
+                    /*sym_size*/ 0, /*defined_in_text*/ false);
+  WriteMinimalELF64(lib_dir / "libssl.so.3", ELFIO::SHT_DYNSYM, "SSL_write", /*sym_addr*/ 0x401000,
+                    /*sym_size*/ 32, /*defined_in_text*/ true);
+  WriteMinimalELF64(lib_dir / "libcrypto.so.3", ELFIO::SHT_DYNSYM, "OPENSSL_init_crypto",
+                    /*sym_addr*/ 0x401000, /*sym_size*/ 32, /*defined_in_text*/ true);
+
+  // Deliberately omit SetFakeMntNs(8101, ...) while host_mnt_ns_inum_ != 0 to simulate a
+  // short-lived CI process whose /proc/<pid>/ns/mnt vanished mid-scan (mnt_ns == 0).
+  const std::vector<std::string> libs = {"/usr/lib/libssl.so.3", "/usr/lib/libcrypto.so.3"};
+  const md::UPID upid_ephemeral = CreateFakeProcess(8101, 100, "/usr/bin/ephemeral_cli", libs);
+  DeployUProbes({upid_ephemeral});
+
+  EXPECT_THAT(bcc_.attached_probes(), SizeIs(ExpectedOpenSSLUProbeCount()));
+  EXPECT_EQ(OpenSSLProbedBinariesSize(), 1U);
+  EXPECT_EQ(StaticTLSBinariesSize(), 1U);
+  EXPECT_EQ(BinaryUProbesSize(), 1U);
+
+  // When the short-lived process exits on the next sweep, mnt_ns == 0 must not pin the binary
+  // forever: uprobes detach and both OpenSSL + static TLS caches drop back to zero.
+  PX_UNUSED(fs::RemoveAll(proc_dir_ / "8101"));
+  DeployUProbes({});
+
+  EXPECT_THAT(bcc_.attached_probes(), IsEmpty());
+  EXPECT_THAT(bcc_.detached_probes(), SizeIs(ExpectedOpenSSLUProbeCount()));
+  EXPECT_EQ(OpenSSLProbedBinariesSize(), 0U);
+  EXPECT_EQ(StaticTLSBinariesSize(), 0U);
+  EXPECT_EQ(BinaryUProbesSize(), 0U);
+}
+
 // Runs a script in place of px_jattach, which loads the Java TLS agent into a JVM.
 class JavaTLSUProbesTest : public UProbeManagerTest {
  protected:

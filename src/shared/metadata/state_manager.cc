@@ -26,6 +26,9 @@
 #include "src/common/system/proc_pid_path.h"
 #include "src/shared/metadata/state_manager.h"
 
+DEFINE_int64(mds_dead_object_retention_time_s,
+             gflags::Int64FromEnv("PL_MDS_DEAD_OBJECT_RETENTION_TIME_S", 1800),
+             "Retention time in seconds for terminated K8s pod, container, and service metadata.");
 DEFINE_int64(mds_dead_pid_retention_time_s,
              gflags::Int64FromEnv("PL_MDS_DEAD_PID_RETENTION_TIME_S", 3600),
              "Retention time in seconds for terminated PID metadata.");
@@ -34,6 +37,18 @@ DEFINE_uint64(mds_max_dead_pids, gflags::Uint64FromEnv("PL_MDS_MAX_DEAD_PIDS", 6
 
 namespace px {
 namespace md {
+
+int64_t DeadObjectRetentionTimeNS() {
+  if (FLAGS_mds_dead_object_retention_time_s <= 0) {
+    return 0;
+  }
+  constexpr int64_t kNanosPerSecond = 1'000'000'000LL;
+  if (FLAGS_mds_dead_object_retention_time_s >
+      std::numeric_limits<int64_t>::max() / kNanosPerSecond) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return FLAGS_mds_dead_object_retention_time_s * kNanosPerSecond;
+}
 
 int64_t DeadPIDRetentionTimeNS(int64_t object_retention_ns) {
   if (FLAGS_mds_dead_pid_retention_time_s <= 0) {
@@ -150,12 +165,12 @@ Status AgentMetadataStateManagerImpl::PerformMetadataStateUpdate() {
     });
   }
 
+  const int64_t object_retention_ns = DeadObjectRetentionTimeNS();
   if (epoch_id % kEpochsBetweenObjectDeletion == 0) {
-    PX_RETURN_IF_ERROR(
-        DeleteMetadataForDeadObjects(shadow_state.get(), kMinObjectRetentionAfterDeathNS));
+    PX_RETURN_IF_ERROR(DeleteMetadataForDeadObjects(shadow_state.get(), object_retention_ns));
   } else if (FLAGS_mds_max_dead_pids > 0 &&
              shadow_state->NumStoppedPIDs() > static_cast<size_t>(FLAGS_mds_max_dead_pids)) {
-    shadow_state->CleanupExpiredPIDs(ts, DeadPIDRetentionTimeNS(kMinObjectRetentionAfterDeathNS),
+    shadow_state->CleanupExpiredPIDs(ts, DeadPIDRetentionTimeNS(object_retention_ns),
                                      static_cast<size_t>(FLAGS_mds_max_dead_pids));
   }
 

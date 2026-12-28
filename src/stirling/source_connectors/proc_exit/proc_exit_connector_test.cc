@@ -397,6 +397,81 @@ TEST(ProcExitConnectorUnitTest, RulingC_LiveNonEmptyCgroupNeverPrunedPastTTLOrCa
   }
 }
 
+TEST(ProcExitConnectorUnitTest,
+     StormMetricsEvictionRemovesPrometheusSeriesAndPreservesSharedLabel) {
+  TestOnlyResetMetricsRegistry();
+
+  auto connector = ProcExitConnector::Create("test_proc_exit_storm_eviction");
+  ASSERT_NE(nullptr, connector);
+  auto* proc_connector = static_cast<ProcExitConnector*>(connector.get());
+  proc_connector->SetMaxTrackedStormCgroupsForTesting(2);
+
+  StandaloneContext context({md::UPID{0, 1, 1}});
+  DataTables data_tables{ProcExitConnector::kTables};
+  connector->set_data_tables(data_tables.tables());
+
+  // Register cgroups 1..100 with distinct labels, plus cgroup 201 and 202 sharing a reused path.
+  for (uint64_t id = 1; id <= 100; ++id) {
+    const std::string rel = absl::StrCat("/kubepods/ci/job-", id);
+    cgroup_event_t ev{};
+    ev.cgroup_id = id;
+    ev.removed = false;
+    std::strncpy(ev.path, rel.c_str(), sizeof(ev.path) - 1);
+    proc_connector->AcceptCgroupEvent(ev);
+  }
+  for (uint64_t id : {201ULL, 202ULL}) {
+    cgroup_event_t ev{};
+    ev.cgroup_id = id;
+    ev.removed = false;
+    std::snprintf(ev.path, sizeof(ev.path), "/kubepods/ci/reused-path");
+    proc_connector->AcceptCgroupEvent(ev);
+  }
+  connector->TransferData(&context);
+
+  std::vector<std::pair<uint64_t, struct cgroup_storm_state_t>> initial_batch;
+  for (uint64_t id = 1; id <= 100; ++id) {
+    cgroup_storm_state_t st{};
+    st.throttled_exits = id;
+    st.throttled_forks = id * 2;
+    initial_batch.emplace_back(id, st);
+  }
+  cgroup_storm_state_t shared_old{};
+  shared_old.throttled_exits = 10;
+  shared_old.throttled_forks = 5;
+  initial_batch.emplace_back(201, shared_old);
+
+  cgroup_storm_state_t shared_live{};
+  shared_live.throttled_exits = 20;
+  shared_live.throttled_forks = 15;
+  initial_batch.emplace_back(202, shared_live);
+
+  proc_connector->UpdateCgroupStormMetrics(initial_batch);
+  ASSERT_EQ(102U, proc_connector->NumTrackedStormCgroups());
+  ASSERT_GT(proc_connector->TrackedStormCgroupsBucketCount(), 64U);
+
+  // Next poll: only cgroup 100 and cgroup 202 remain active in BPF LRU map; 1..99 and 201 are
+  // evicted.
+  cgroup_storm_state_t st100{};
+  st100.throttled_exits = 105;
+  st100.throttled_forks = 210;
+  shared_live.throttled_exits = 25;
+  shared_live.throttled_forks = 18;
+  proc_connector->UpdateCgroupStormMetrics({{100, st100}, {202, shared_live}});
+
+  EXPECT_EQ(2U, proc_connector->NumTrackedStormCgroups());
+  EXPECT_LE(proc_connector->TrackedStormCgroupsBucketCount(), 16U);
+
+  const auto exit_metrics = CollectLabeledCounterValues("proc_exit_cgroup_throttled", "cgroup");
+  EXPECT_EQ(2U, exit_metrics.size());
+  EXPECT_DOUBLE_EQ(105.0, exit_metrics.at("/kubepods/ci/job-100"));
+  EXPECT_DOUBLE_EQ(35.0, exit_metrics.at("/kubepods/ci/reused-path"));
+
+  const auto fork_metrics = CollectLabeledCounterValues("proc_fork_cgroup_throttled", "cgroup");
+  EXPECT_EQ(2U, fork_metrics.size());
+  EXPECT_DOUBLE_EQ(210.0, fork_metrics.at("/kubepods/ci/job-100"));
+  EXPECT_DOUBLE_EQ(23.0, fork_metrics.at("/kubepods/ci/reused-path"));
+}
+
 }  // namespace proc_exit_tracer
 }  // namespace stirling
 }  // namespace px

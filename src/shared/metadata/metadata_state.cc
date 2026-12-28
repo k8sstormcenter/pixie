@@ -489,7 +489,25 @@ bool IsExpired(const T& obj, int64_t retention_time, int64_t now) {
   return now > expiry_time;
 }
 
+namespace {
+
+template <typename MapType>
+void CompactMapIfSparse(MapType* map) {
+  if (map->empty()) {
+    if (map->bucket_count() > 0) {
+      map->rehash(0);
+    }
+    return;
+  }
+  if (map->bucket_count() > 64 && map->size() * 4 < map->bucket_count()) {
+    map->rehash(map->size());
+  }
+}
+
+}  // namespace
+
 Status K8sMetadataState::CleanupExpiredMetadata(int64_t now, int64_t retention_time_ns) {
+  bool erased_objects = false;
   for (auto iter = k8s_objects_by_id_.begin(); iter != k8s_objects_by_id_.end();) {
     const auto& k8s_object = iter->second;
 
@@ -541,12 +559,17 @@ Status K8sMetadataState::CleanupExpiredMetadata(int64_t now, int64_t retention_t
           namespaces_by_name_.erase({k8s_object->ns(), k8s_object->name()});
         }
         break;
-      case K8sObjectType::kService:
+      case K8sObjectType::kService: {
         if (ServiceIDByName(std::make_pair(k8s_object->ns(), k8s_object->name())) ==
             k8s_object->uid()) {
           services_by_name_.erase({k8s_object->ns(), k8s_object->name()});
         }
+        const auto& cluster_ip = static_cast<ServiceInfo*>(k8s_object.get())->cluster_ip();
+        if (!cluster_ip.empty() && ServiceIDByClusterIP(cluster_ip) == k8s_object->uid()) {
+          services_by_cluster_ip_.erase(cluster_ip);
+        }
         break;
+      }
       case K8sObjectType::kReplicaSet:
         if (ReplicaSetIDByName(std::make_pair(k8s_object->ns(), k8s_object->name())) ==
             k8s_object->uid()) {
@@ -565,8 +588,10 @@ Status K8sMetadataState::CleanupExpiredMetadata(int64_t now, int64_t retention_t
     }
 
     k8s_objects_by_id_.erase(iter++);
+    erased_objects = true;
   }
 
+  bool erased_containers = false;
   for (auto iter = containers_by_id_.begin(); iter != containers_by_id_.end();) {
     const auto& cinfo = iter->second;
 
@@ -575,29 +600,31 @@ Status K8sMetadataState::CleanupExpiredMetadata(int64_t now, int64_t retention_t
       continue;
     }
 
-    containers_by_name_.erase(cinfo->name());
+    if (ContainerIDByName(cinfo->name()) == cinfo->cid()) {
+      containers_by_name_.erase(cinfo->name());
+    }
     containers_by_id_.erase(iter++);
+    erased_containers = true;
+  }
+
+  if (erased_objects) {
+    CompactMapIfSparse(&k8s_objects_by_id_);
+    CompactMapIfSparse(&pods_by_name_);
+    CompactMapIfSparse(&services_by_name_);
+    CompactMapIfSparse(&services_by_cluster_ip_);
+    CompactMapIfSparse(&namespaces_by_name_);
+    CompactMapIfSparse(&replica_sets_by_name_);
+    CompactMapIfSparse(&deployments_by_name_);
+    CompactMapIfSparse(&pods_by_ip_);
+    CompactMapIfSparse(&pods_by_ip_and_start_time_);
+  }
+  if (erased_containers) {
+    CompactMapIfSparse(&containers_by_id_);
+    CompactMapIfSparse(&containers_by_name_);
   }
 
   return Status::OK();
 }
-
-namespace {
-
-template <typename MapType>
-void CompactMapIfSparse(MapType* map) {
-  if (map->empty()) {
-    if (map->bucket_count() > 0) {
-      map->rehash(0);
-    }
-    return;
-  }
-  if (map->bucket_count() > 64 && map->size() * 4 < map->bucket_count()) {
-    map->rehash(map->size());
-  }
-}
-
-}  // namespace
 
 void AgentMetadataState::CleanupExpiredPIDs(int64_t now, int64_t retention_time_ns,
                                             size_t max_stopped_pids) {

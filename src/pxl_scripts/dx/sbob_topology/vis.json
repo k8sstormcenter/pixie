@@ -4,7 +4,7 @@
       "name": "start_time",
       "type": "PX_STRING",
       "description": "Relative start time for observed multi-protocol flows.",
-      "defaultValue": "-1h"
+      "defaultValue": "-15m"
     },
     {
       "name": "clickhouse_dsn",
@@ -156,7 +156,7 @@
       }
     },
     {
-      "name": "Bound SBoB Admission Declarations",
+      "name": "Authored SBoB Admission Declarations (type / class / bundle)",
       "position": { "x": 0, "y": 12, "w": 12, "h": 3 },
       "globalFuncOutputName": "bound_sbobs",
       "displaySpec": {

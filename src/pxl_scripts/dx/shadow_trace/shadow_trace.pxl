@@ -25,10 +25,18 @@ def _latest(df):
 
 
 def traces(start_time: str, clickhouse_dsn: str, container: str):
-    df = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = px.DataFrame(
+        'dx_shadow__trace',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=[
+            'shadow_id', 'updated_at', 'pod', 'container', 'rogue_state',
+            'closed_at', 'close_reason', 'profile_name', 'workload_kind',
+            'hostname', 't0', 'last_epoch',
+        ],
+    )
     df = _latest(df)
     df = df[px.contains(df.container, container)]
-    df = df.drop(['event_time'])
     df.opened = px.int64_to_time(df.t0)
     df.last_epoch_at = px.int64_to_time(df.last_epoch)
     df.state = px.select(df.closed_at > 0, df.close_reason, df.rogue_state)
@@ -43,22 +51,19 @@ def traces(start_time: str, clickhouse_dsn: str, container: str):
                'profile_name', 'workload_kind', 'hostname', 'shadow_id']]
 
 
-def _activity(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    df = px.DataFrame('dx_shadow__activity', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+def _activity_join(df, t, shadow_id: str, container: str, trace_keep):
     df = df[px.contains(df.shadow_id, shadow_id)]
-    t = _latest(px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn,
-                             start_time=start_time))
+    df = df.head(50000)
+    t = _latest(t)
     t = t[px.contains(t.container, container)]
-    t = t[['shadow_id', 'pod', 'container']]
+    t = t[trace_keep]
     return df.merge(t, how='inner', left_on=['shadow_id'], right_on=['shadow_id'],
                     suffixes=['', '_t'])
 
 
-def _behaviour(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str,
-               leave_out: str):
+def _behaviour_filter(a, leave_out: str):
     # Profiler frames and other surfaces named in leave_out are not behaviour a reader can act on,
     # and they outnumber everything else: 337 of 400 keys of one Kafka trace were stack frames.
-    a = _activity(start_time, clickhouse_dsn, shadow_id, container)
     return a[not px.contains(leave_out, a.surface)]
 
 
@@ -86,7 +91,22 @@ def _busiest(keys, shadow_id: str):
 
 
 def graph(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str, leave_out: str):
-    a = _behaviour(start_time, clickhouse_dsn, shadow_id, container, leave_out)
+    df_a = px.DataFrame(
+        'dx_shadow__activity',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=['shadow_id', 'surface', 'key', 'n', 'first_ts', 'last_ts'],
+    )
+    df_t = px.DataFrame(
+        'dx_shadow__trace',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=['shadow_id', 'updated_at', 'pod', 'container'],
+    )
+    a = _behaviour_filter(
+        _activity_join(df_a, df_t, shadow_id, container, ['shadow_id', 'pod', 'container']),
+        leave_out,
+    )
     keys = a.groupby(['pod', 'surface', 'key']).agg(
         n=('n', px.sum), first_ts=('first_ts', px.min), last_ts=('last_ts', px.max))
     keys = _busiest(keys, shadow_id)
@@ -109,14 +129,41 @@ def graph(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str, 
 
 
 def timeline(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    a = _activity(start_time, clickhouse_dsn, shadow_id, container)
+    df_a = px.DataFrame(
+        'dx_shadow__activity',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=['shadow_id', 'epoch_start', 'surface', 'n', 'key_hash'],
+    )
+    df_t = px.DataFrame(
+        'dx_shadow__trace',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=['shadow_id', 'updated_at', 'container'],
+    )
+    a = _activity_join(df_a, df_t, shadow_id, container, ['shadow_id', 'container'])
     df = a.groupby(['epoch_start', 'surface']).agg(n=('n', px.sum), keys=('key_hash', px.count))
     df.time_ = px.int64_to_time(df.epoch_start)
     return df[['time_', 'surface', 'n', 'keys']]
 
 
 def keys(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str, leave_out: str):
-    a = _behaviour(start_time, clickhouse_dsn, shadow_id, container, leave_out)
+    df_a = px.DataFrame(
+        'dx_shadow__activity',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=['shadow_id', 'surface', 'key', 'n', 'bytes', 'first_ts', 'last_ts'],
+    )
+    df_t = px.DataFrame(
+        'dx_shadow__trace',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=['shadow_id', 'updated_at', 'pod', 'container', 'namespace'],
+    )
+    a = _behaviour_filter(
+        _activity_join(df_a, df_t, shadow_id, container, ['shadow_id', 'pod', 'container']),
+        leave_out,
+    )
     df = a.groupby(['surface', 'key']).agg(n=('n', px.sum), bytes=('bytes', px.sum),
                                            first_ts=('first_ts', px.min), last_ts=('last_ts', px.max))
     df = _busiest(df, shadow_id)
@@ -126,7 +173,12 @@ def keys(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str, l
 
 
 def reconciliation(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    df = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = px.DataFrame(
+        'dx_shadow__trace',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=['shadow_id', 'updated_at', 'container', 'surfaces'],
+    )
     df = _latest(df)
     df = df[px.contains(df.shadow_id, shadow_id)]
     df = df[px.contains(df.container, container)]
@@ -153,7 +205,12 @@ def reconciliation(start_time: str, clickhouse_dsn: str, shadow_id: str, contain
 
 
 def processes(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    df = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = px.DataFrame(
+        'dx_shadow__trace',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=['shadow_id', 'updated_at', 'container', 'surfaces', 'pod'],
+    )
     df = _latest(df)
     df = df[px.contains(df.shadow_id, shadow_id)]
     df = df[px.contains(df.container, container)]
@@ -163,8 +220,12 @@ def processes(start_time: str, clickhouse_dsn: str, shadow_id: str, container: s
 
 
 def forest(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    t = _latest(px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn,
-                             start_time=start_time))
+    t = _latest(px.DataFrame(
+        'dx_shadow__trace',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=['shadow_id', 'updated_at', 'pod', 'container', 'hostname'],
+    ))
     t = t[px.contains(t.shadow_id, shadow_id)]
     t = t[px.contains(t.container, container)]
     t = t[['shadow_id', 'pod', 'hostname']]
@@ -172,13 +233,14 @@ def forest(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str)
     f = f[px.contains(f.container, container)]
     f = f.merge(t, how='inner', left_on=['pod', 'hostname'], right_on=['pod', 'hostname'], suffixes=['', '_t'])
     f.exited = px.select(f.exit_ns > 0, px.int64_to_time(f.exit_ns), px.int64_to_time(f.exit_ns * 0))
+    f = f.head(2000)
     return f[['started_at', 'exited', 'pid', 'ppid', 'comm', 'pcomm', 'file', 'execs', 'attribution', 'depth',
               'boundary', 'exit_code', 'upid', 'pupid', 'container']]
 
 
 def _rows(start_time: str, clickhouse_dsn: str, view: str, shadow_id: str):
     df = px.DataFrame(view, clickhouse_dsn=clickhouse_dsn, start_time=start_time)
-    df = df[df.shadow_id == shadow_id]
+    df = df[(shadow_id != '') and (df.shadow_id == shadow_id)]
     # A busy trace holds thousands of rows of one surface in half an hour; the table shows the
     # first thousand of the window. Narrow the window to see the rest.
     df = df.head(1000)
@@ -258,7 +320,12 @@ def freshness(start_time: str, clickhouse_dsn: str):
     # whenever the window held nothing, which is the exact reading it exists to
     # rule out. The lookback is the retention period, so an empty result here
     # means the store holds nothing at all rather than nothing recently.
-    df = px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn, start_time='-720h')
+    df = px.DataFrame(
+        'dx_shadow__trace',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time='-720h',
+        select=['shadow_id', 'updated_at'],
+    )
     df.one = 1
     agg = df.groupby(['one']).agg(newest=('updated_at', px.max), traces=('shadow_id', px.count))
     agg.age_seconds = (px.now() - agg.newest) / 1000000000
@@ -266,11 +333,10 @@ def freshness(start_time: str, clickhouse_dsn: str):
     return agg[['source', 'traces', 'age_seconds']]
 
 
-def _nsswitch(start_time: str, clickhouse_dsn: str):
+def _format_nsswitch(df):
     # PxL has no bitwise AND ("Operator '&' not handled") and modulo has no FLOAT64
     # overload, so each bit of `changed` is px.floor(changed / N) % 2. N doubles per
     # namespace: mnt 1, net 2, pid 4, uts 8, ipc 16, cgroupns 32, time 64.
-    df = px.DataFrame('dx_shadow__nsswitch', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
     df.changed_ns = (
         px.select(px.floor(df.changed / 1) % 2 == 1, 'mnt ', '')
         + px.select(px.floor(df.changed / 2) % 2 == 1, 'net ', '')
@@ -292,9 +358,10 @@ def _nsswitch(start_time: str, clickhouse_dsn: str):
 
 
 def nsswitch(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    df = _nsswitch(start_time, clickhouse_dsn)
-    df = df[df.shadow_id == shadow_id]
+    df = px.DataFrame('dx_shadow__nsswitch', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
+    df = df[(shadow_id != '') and (df.shadow_id == shadow_id)]
     df = df[px.contains(df.container, container)]
+    df = _format_nsswitch(df)
     return df[['when', 'changed_ns', 'comm', 'pid', 'cgroup',
                'mnt_new', 'net_new', 'pid_new', 'uts_new', 'ipc_new', 'cgroupns_new',
                'time_new', 'attributed_by', 'pod', 'container', 'hostname']]
@@ -308,8 +375,10 @@ def ns_switches(start_time: str, clickhouse_dsn: str, container: str):
     # Every transition is listed, not only the interesting ones: a container start moves
     # uts/ipc/cgroupns and looks identical in shape to an escape, so filtering here would
     # make "nothing escaped" and "probe not attaching" render the same.
-    df = _nsswitch(start_time, clickhouse_dsn)
+    df = px.DataFrame('dx_shadow__nsswitch', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
     df = df[px.contains(df.container, container)]
+    df = df.head(1000)
+    df = _format_nsswitch(df)
     df.trace = px.script_reference(df.shadow_id, 'dx/shadow_trace', {
         'start_time': start_time,
         'clickhouse_dsn': clickhouse_dsn,
@@ -323,14 +392,17 @@ def ns_switches(start_time: str, clickhouse_dsn: str, container: str):
 
 
 def _trace_pod(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str):
-    t = _latest(px.DataFrame('dx_shadow__trace', clickhouse_dsn=clickhouse_dsn,
-                             start_time=start_time))
+    t = _latest(px.DataFrame(
+        'dx_shadow__trace',
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=start_time,
+        select=['shadow_id', 'updated_at', 'pod', 'container', 'workload_kind'],
+    ))
     t = t[px.contains(t.shadow_id, shadow_id)]
     t = t[px.contains(t.container, container)]
     t = t.groupby(['pod']).agg(n=('pod', px.count))
     t.pod_name = px.pluck_array(px.split(t.pod, '/'), 1)
-    t.one = 1
-    return t[['pod', 'pod_name', 'one']]
+    return t[['pod', 'pod_name']]
 
 
 def api_on_pod(start_time: str, clickhouse_dsn: str, shadow_id: str, container: str,
@@ -340,12 +412,40 @@ def api_on_pod(start_time: str, clickhouse_dsn: str, shadow_id: str, container: 
     t = _trace_pod(start_time, clickhouse_dsn, shadow_id, container)
     df = px.DataFrame(table='http_events', start_time=live_window)
     df = df[df.trace_role == 2 and (df.local_port == 6443 or df.local_port == 10250)]
-    df.served_by = px._exec_hostname()
-    df.one = 1
-    df = df.merge(t, how='inner', left_on=['one'], right_on=['one'], suffixes=['', '_t'])
-    df = df[px.contains(df.req_path, df.pod_name)]
+    df = df[
+        (df.local_port == 6443 and px.contains(df.req_path, '/pods/'))
+        or (
+            (df.local_port == 10250 and px.contains(df.req_path, '/'))
+            and not (
+                (((df.req_path == '/healthz') or (df.req_path == '/livez'))
+                 or (df.req_path == '/readyz'))
+                or (px.contains(df.req_path, '/metrics')
+                    or px.contains(df.req_path, '/stats/'))
+            )
+        )
+    ]
     df.ua_h1 = px.pluck(df.req_headers, 'User-Agent')
     df.user_agent = px.select(df.ua_h1 != '', df.ua_h1, px.pluck(df.req_headers, 'user-agent'))
+    df.served_by = px._exec_hostname()
+    df = df[['time_', 'local_port', 'served_by', 'remote_addr', 'user_agent', 'req_method',
+             'req_path', 'resp_status', 'latency']]
+    # Extract candidate pod_name from the URL path so the join is an O(N + M) hash equijoin
+    # instead of a Cartesian cross-join over full http_events rows.
+    after_pods = px.pluck_array(px.split(df.req_path, '/pods/'), 1)
+    p6443 = px.pluck_array(px.split(px.pluck_array(px.split(after_pods, '/'), 0), '?'), 0)
+    seg3 = px.pluck_array(px.split(px.pluck_array(px.split(df.req_path, '/'), 3), '?'), 0)
+    df.pod_name = px.select(df.local_port == 6443, p6443, seg3)
+    df = df[df.pod_name != '']
+    df.req_ns = px.pluck_array(
+        px.split(px.pluck_array(px.split(df.req_path, '/namespaces/'), 1), '/'), 0)
+    df.seg2 = px.pluck_array(px.split(df.req_path, '/'), 2)
+    df = df.merge(t, how='inner', left_on=['pod_name'], right_on=['pod_name'], suffixes=['', '_t'])
+    df = df[((df.local_port != 6443) or (df.req_ns == ''))
+            or (df.pod == df.req_ns + '/' + df.pod_name)]
+    df = df[((df.local_port != 10250) or (df.seg2 == ''))
+            or (df.pod == df.seg2 + '/' + df.pod_name)]
+    df = df[px.contains(df.req_path, df.pod_name)]
+    df = df.head(2000)
     df.component = px.select(df.local_port == 6443, 'apiserver', 'kubelet')
     return df[['time_', 'pod', 'component', 'served_by', 'remote_addr', 'user_agent', 'req_method',
                'req_path', 'resp_status', 'latency']]

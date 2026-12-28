@@ -4,7 +4,7 @@
       "name": "start_time",
       "type": "PX_STRING",
       "description": "Time window for alert events, rogue lifecycle, and shadow sessions.",
-      "defaultValue": "-1h"
+      "defaultValue": "-15m"
     },
     {
       "name": "clickhouse_dsn",
@@ -28,6 +28,18 @@
       "name": "container",
       "type": "PX_STRING",
       "description": "Substring match on container name. Empty shows all.",
+      "defaultValue": ""
+    },
+    {
+      "name": "detail_namespace",
+      "type": "PX_STRING",
+      "description": "Exact namespace for the single-profile diff detail panel. Empty returns no rows.",
+      "defaultValue": ""
+    },
+    {
+      "name": "detail_name",
+      "type": "PX_STRING",
+      "description": "Exact profile name for the single-profile diff detail panel. Empty returns no rows.",
       "defaultValue": ""
     }
   ],
@@ -367,6 +379,30 @@
           }
         ]
       }
+    },
+    {
+      "outputName": "profile_diff_detail",
+      "func": {
+        "name": "profile_diff_detail",
+        "args": [
+          {
+            "name": "start_time",
+            "variable": "start_time"
+          },
+          {
+            "name": "clickhouse_dsn",
+            "variable": "clickhouse_dsn"
+          },
+          {
+            "name": "namespace",
+            "variable": "detail_namespace"
+          },
+          {
+            "name": "name",
+            "variable": "detail_name"
+          }
+        ]
+      }
     }
   ],
   "widgets": [
@@ -542,7 +578,7 @@
       "globalFuncOutputName": "containers"
     },
     {
-      "name": "Residual Detail (Shadow Only)",
+      "name": "Residual Detail — counts (click a container for full diff text)",
       "position": {
         "x": 0,
         "y": 11,
@@ -579,6 +615,19 @@
         "@type": "types.px.dev/px.vispb.Table"
       },
       "globalFuncOutputName": "trust_anchors"
+    },
+    {
+      "name": "Selected profile diff text (click a container in Residual Detail)",
+      "position": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 4
+      },
+      "displaySpec": {
+        "@type": "types.px.dev/px.vispb.Table"
+      },
+      "globalFuncOutputName": "profile_diff_detail"
     }
   ]
 }

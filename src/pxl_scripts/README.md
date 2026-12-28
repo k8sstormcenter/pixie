@@ -15,13 +15,16 @@ To update this README, run `make update_readme` in this directory.
 - bpftrace/[sync_snoop](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/sync_snoop): Tracing file system sync events.
 - bpftrace/[tcp_drops](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/tcp_drops): Shows TCP drop counts in the cluster.
 - bpftrace/[tcp_retransmits](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/bpftrace/tcp_retransmits): Shows TCP retransmission counts in the cluster.
+- dx/[apparmor](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/apparmor): AppArmor
 - dx/[dns_resolve](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/dns_resolve): SOC DNS Resolution
 - dx/[external_contacts](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/external_contacts): External contacts
 - dx/[fragment_detail](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/fragment_detail): Full content of a selected host or container fragment split into bound and residual
 - dx/[fullchain](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/fullchain): SOC Full-Chain
+- dx/[incident_topology](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/incident_topology): One incident as a graph of what was proven, with the requests that set it off.
 - dx/[kpi_case](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kpi_case): SOC KPI Cases
 - dx/[kpi_proof](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kpi_proof): SOC KPI Proof
 - dx/[kube_api](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/kube_api): Shows the requests served by the Kubernetes API server and the kubelets.
+- dx/[otlp_gateway](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/otlp_gateway): Shows whether OpenTelemetry data leaves the cluster through the scrubbing gateway, and how much the gateway replaced and refused.
 - dx/[p2_privacy](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/p2_privacy): P2 Data Privacy findings breakdown by data class, workload, and target connection part
 - dx/[process_forest](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/process_forest): SOC Process Forest
 - dx/[profile_compare](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/profile_compare): Authored profiles beside learned ones, and the difference between them
@@ -36,7 +39,7 @@ To update this README, run `make update_readme` in this directory.
 - dx/[shadow_trace](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/shadow_trace): SOC Shadow Trace
 - dx/[signatures](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/signatures): Signatures
 - dx/[tls_handshakes](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/tls_handshakes): Shows the TLS version, cipher suite and key-exchange group negotiated on each connection.
-- dx/[websocket_data](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/websocket_data): Shows most recent WebSocket frames in the cluster, including exec, attach and port-forward sessions.
+- dx/[websocket_data](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/dx/websocket_data): Shows reconstructed WebSocket sessions, calls, and streams alongside raw WebSocket frames in the cluster.
 - px/[agent_status](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/agent_status): This script gets the status of all the pixie agents (PEMs/Collectors) running.
 - px/[agent_status_diagnostics](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/agent_status_diagnostics): This script performs diagnostics on the agents' (PEMs/Collectors) status
 - px/[amqp_data](https://github.com/pixie-io/pixie/tree/main/src/pxl_scripts/px/amqp_data): Shows a sample of amqp messages in the cluster.

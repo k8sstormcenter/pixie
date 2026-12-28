@@ -16,9 +16,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-set -ex
-
-printenv
+set -e
 
 versions_file="$(realpath "${VERSIONS_FILE:?}")"
 manifest_updates="${MANIFEST_UPDATES:?}"
@@ -37,7 +35,10 @@ bazel run -c opt //src/utils/artifacts/versions_gen:versions_gen -- \
 
 image_repo="${IMAGE_REPO:-ghcr.io/pixie-io}"
 
+echo "==> Building and pushing vizier images"
 push_all_multiarch_images "//k8s/vizier:vizier_images_push" "//k8s/vizier:list_image_bundle" "${release_tag}" "${image_repo}"
+
+echo "==> Building and uploading vizier YAMLs"
 
 bazel build -c opt \
   --config=clang \

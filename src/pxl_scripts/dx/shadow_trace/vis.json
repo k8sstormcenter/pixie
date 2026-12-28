@@ -34,7 +34,7 @@
       "name": "live_window",
       "type": "PX_STRING",
       "description": "Window for the two widgets that read the sensor's live tables (Kubernetes API, WebSocket).",
-      "defaultValue": "-30m"
+      "defaultValue": "-10m"
     },
     {
       "name": "graph_leave_out",

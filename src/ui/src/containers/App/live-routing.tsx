@@ -198,10 +198,10 @@ const VanityRouter: React.FC<WithChildren<{ outerPath: string }>> = React.memo((
 
   if (availableScriptsError) return <ScriptBundleErrorView reason={availableScriptsError} />;
 
-  // Special handling only if a default cluster is available and path is /live w/o args.
-  // Otherwise we want to render the LiveRoute which eventually renders something helpful for new users.
+  // Special handling only if a default cluster is available and path is /live w/o cluster segment.
+  // Preserve location.search so links like /live?script=dx%2Fp2_privacy retain their query params.
   if (defaultCluster && ['', '/clusters', '/clusters/'].includes(nestedPath)) {
-    return (<Redirect to={`${outerPath}/clusters/${encodeURIComponent(defaultCluster)}`} />);
+    return (<Redirect to={`${outerPath}/clusters/${encodeURIComponent(defaultCluster)}${location.search}`} />);
   }
 
   return (

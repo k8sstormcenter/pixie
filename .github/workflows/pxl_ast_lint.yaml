@@ -1,0 +1,41 @@
+---
+name: pxl-ast-lint
+on:
+  pull_request:
+    paths:
+    - 'src/pxl_scripts/dx/**'
+    - 'tools/private/pxl_ast_check*.py'
+    - 'tools/contracts/ae-schema.tsv'
+    - 'src/ui/src/containers/live/convert-to-vega-spec/bar.ts'
+    - 'src/ui/src/containers/live-widgets/topology/**'
+    - '.github/workflows/pxl_ast_lint.yaml'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+jobs:
+  pxl-ast-check:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+    - name: Run PxL AST and contract lint
+      run: |
+        python3 tools/private/pxl_ast_check.py
+        python3 -m unittest tools/private/pxl_ast_check_test.py
+    - name: Setup Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+      with:
+        node-version: '18'
+    - name: Yarn cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ./src/ui/.yarn/cache
+        key: yarn-cache-${{ hashFiles('src/ui/yarn.lock', 'src/ui/.yarnrc.yml') }}
+        restore-keys: |
+          yarn-cache-
+    - name: Run topology contract Jest test
+      run: |
+        cd src/ui
+        YARN_ENABLE_SCRIPTS=false yarn install --immutable
+        yarn jest --config='{"testEnvironment":"node","testRegex":"topology-model-test\\.ts$"}'

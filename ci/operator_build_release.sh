@@ -16,7 +16,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-set -ex
+set -e
 
 versions_file="$(realpath "${VERSIONS_FILE:?}")"
 manifest_updates="${MANIFEST_UPDATES:?}"
@@ -60,6 +60,7 @@ if [[ $release_tag == *"-"* ]]; then
   prev_tag=$(echo "$tags" | sed -n '1 p')
 fi
 
+echo "==> Building and pushing operator images"
 push_all_multiarch_images "//k8s/operator:operator_images_push" "//k8s/operator:list_image_bundle" "${release_tag}" "${image_repo}"
 
 # Build operator bundle for OLM.
@@ -120,10 +121,17 @@ bundle_image="${image_repo}/operator/bundle:${release_tag}"
 docker buildx inspect builder > /dev/null 2>&1 || docker buildx create --name builder --driver docker-container --bootstrap
 docker buildx use builder
 
+echo "==> Building and pushing operator bundle and index images"
 opm alpha bundle generate --package pixie-operator --channels "${channels}" --default "${channel}" --directory manifests
 docker buildx build --platform linux/amd64,linux/arm64 -t "${bundle_image}" --push -f bundle.Dockerfile .
+if [[ -n "${PUBLISHED_IMAGES_FILE:-}" ]]; then
+  echo "${bundle_image}@$(crane digest "${bundle_image}")" >> "${PUBLISHED_IMAGES_FILE}"
+fi
 opm index add --bundles "${bundle_image}" "${from_index_args[@]}" --tag "${index_image}"  --generate --out-dockerfile="${tmp_dir}/index.Dockerfile" -u docker
 docker buildx build --platform linux/amd64,linux/arm64 -t "${index_image}" --push -f "${tmp_dir}/index.Dockerfile" .
+if [[ -n "${PUBLISHED_IMAGES_FILE:-}" ]]; then
+  echo "${index_image}@$(crane digest "${index_image}")" >> "${PUBLISHED_IMAGES_FILE}"
+fi
 
 cd "${repo_path}"
 

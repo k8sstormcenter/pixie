@@ -536,5 +536,27 @@ TEST_F(DataStreamTest, ResyncCausesDuplicateEventBug) {
   EXPECT_EQ(requests[2].req_path, "/bar.html");
 }
 
+TEST_F(DataStreamTest, CleanupFramesErasesEmptyKeys) {
+  DataStream stream;
+  stream.set_protocol(kProtocolHTTP);
+  stream.InitFrames<http::stream_id_t, http::Message>();
+  auto& frames = stream.Frames<http::stream_id_t, http::Message>();
+
+  http::Message expired_msg;
+  expired_msg.timestamp_ns = 100;
+  frames[1].push_back(expired_msg);
+
+  http::Message fresh_msg;
+  fresh_msg.timestamp_ns = 1000;
+  frames[2].push_back(fresh_msg);
+
+  auto expiry_timestamp = testing::NanosToTimePoint(500);
+  stream.CleanupFrames<http::stream_id_t, http::Message>(100000, expiry_timestamp);
+
+  EXPECT_FALSE(frames.contains(1));
+  ASSERT_TRUE(frames.contains(2));
+  EXPECT_THAT(frames.at(2), SizeIs(1));
+}
+
 }  // namespace stirling
 }  // namespace px

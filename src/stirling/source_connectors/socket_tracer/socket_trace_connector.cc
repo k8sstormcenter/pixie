@@ -1134,12 +1134,14 @@ void SocketTraceConnector::AcceptConnStatsEvent(conn_stats_event_t event) {
 }
 
 void SocketTraceConnector::AcceptHTTP2Header(std::unique_ptr<HTTP2HeaderEvent> event) {
+  auto header_size = event->name.size() + event->value.size();
+  total_conn_tracker_mem_usage_ += header_size;
   if (FLAGS_total_conn_tracker_mem_usage != 0 &&
       total_conn_tracker_mem_usage_ > FLAGS_total_conn_tracker_mem_usage) {
     VLOG_EVERY_N(1, 1000) << absl::Substitute(
         "Total buffer size of all active ConnTrackers $0 exceeds the limit $1. "
-        "Dropping header event",
-        total_conn_tracker_mem_usage_, FLAGS_total_conn_tracker_mem_usage);
+        "Dropping header event of size $2",
+        total_conn_tracker_mem_usage_, FLAGS_total_conn_tracker_mem_usage, header_size);
     stats_.Increment(StatKey::kDroppedSocketDataEvent);
     return;
   }

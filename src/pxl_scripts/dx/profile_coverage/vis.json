@@ -49,7 +49,7 @@
   ],
   "widgets": [
     {
-      "name": "Governed",
+      "name": "Governed by Namespace, Fragment Type, and Class",
       "position": {
         "x": 0,
         "y": 0,

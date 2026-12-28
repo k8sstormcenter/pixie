@@ -34,6 +34,7 @@ import { pxTypeToEntityType, entityStatusGroup } from 'app/containers/live/autoc
 import { ScriptContext } from 'app/context/script-context';
 import { GQLAutocompleteEntityKind, GQLAutocompleteFieldResult } from 'app/types/schema';
 import { argVariableMap, argTypesForVis } from 'app/utils/args-utils';
+import { namespaceRank } from 'app/utils/script-order';
 import { highlightNamespacedScoredMatch, highlightScoredMatch } from 'app/utils/string-search';
 import { BreadcrumbExtras } from 'configurable/breadcrumb-extras';
 import { TimeArgDetail } from 'configurable/time-arg-detail';
@@ -208,10 +209,10 @@ export const LiveViewBreadcrumbs: React.FC = React.memo(() => {
 
         const ids = scriptIds.filter(s => !input || s === SCRATCH_SCRIPT.id || matches.get(s)?.isMatch);
 
-        // The `px` namespace should appear before all others
-        ids.sort((a, b) => Number(b.startsWith('px/')) - Number(a.startsWith('px/')));
+        // The `dx` namespace appears first, then `px`, then all others
+        ids.sort((a, b) => namespaceRank(a) - namespaceRank(b));
 
-        // Higher quality matches appear before lower ones (with the `px/` namespace winning on a tie)
+        // Higher quality matches appear before lower ones (with the order of the namespaces deciding a tie)
         ids.sort((a, b) => (matches.get(a)?.distance ?? Infinity) - (matches.get(b)?.distance ?? Infinity));
 
         // The scratch script should always appear at the top of the list for visibility. It doesn't get auto-selected
@@ -367,7 +368,9 @@ export const LiveViewBreadcrumbs: React.FC = React.memo(() => {
             items: presets
               .map((p) => ({
                 ...p,
-                match: input === '' ? { isMatch: true, distance: 0, highlights: [] } : highlightScoredMatch(input, p.value),
+                match: input === ''
+                  ? { isMatch: true, distance: 0, highlights: [] }
+                  : highlightScoredMatch(input, p.value),
               }))
               .filter(({ match }) => match.isMatch)
               .sort((a, b) => a.match.distance - b.match.distance)

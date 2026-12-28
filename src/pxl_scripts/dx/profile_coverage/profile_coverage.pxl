@@ -16,25 +16,89 @@
 
 import px
 
+_PROFILE_WINDOW = '-720h'
+
 
 def governed(start_time: str, clickhouse_dsn: str):
     # Governed means an authored profile governs the container. It does NOT mean
     # signed: signature verification is off on these clusters, so an unsigned
     # authored profile is adopted and governs exactly as a signed one would.
-    # This counted signed == 1 and so reported zero for containers that are
-    # governed today. signed stays a column beside kind, never the definition.
-    df = px.DataFrame('dx_profiles__latest', clickhouse_dsn=clickhouse_dsn, start_time=start_time)
-    # Authored profiles are governed at adoption. Never key this on
-    # completion: completion is set when the container starts, and a learned
-    # profile is only projected once status is terminal. completion means
-    # nothing about whether anything governs.
-    df = df[df.kind == 'user']
+    # Reads authored profiles directly from the Kelvin Arrow workload_profiles
+    # table rather than ClickHouse dx_profiles__latest.
+    df = px.DataFrame(table='workload_profiles', start_time=_PROFILE_WINDOW)
+    last = df.groupby(['profile_ns', 'profile_name']).agg(time_=('time_', px.max))
+    df = df.merge(
+        last,
+        how='inner',
+        left_on=['profile_ns', 'profile_name', 'time_'],
+        right_on=['profile_ns', 'profile_name', 'time_'],
+        suffixes=['', '_l'],
+    )
+    df = df.groupby(['profile_ns', 'profile_name']).agg(
+        time_=('time_', px.max),
+        container_name=('container_name', px.any),
+        subject=('subject', px.any),
+        fragment_type=('fragment_type', px.any),
+        fragment_class=('fragment_class', px.any),
+        bundle=('bundle', px.any),
+    )
+    ch = px.DataFrame(
+        'dx_profiles__latest',
+        select=['kind', 'namespace', 'name', 'workload_container',
+                'fragment_type', 'fragment_class', 'bundle', 'signed'],
+        clickhouse_dsn=clickhouse_dsn,
+        start_time=_PROFILE_WINDOW,
+    )
+    ch = ch[ch.kind == 'user']
+    ch.ch_ns = ch.namespace
+    ch.ch_name = ch.name
+    ch.ch_container = ch.workload_container
+    ch.ch_ft = ch.fragment_type
+    ch.ch_fc = ch.fragment_class
+    ch.ch_bundle = ch.bundle
+    ch = ch[['ch_ns', 'ch_name', 'ch_container', 'ch_ft', 'ch_fc', 'ch_bundle', 'signed']]
+    df = df.merge(
+        ch,
+        how='left',
+        left_on=['profile_ns', 'profile_name'],
+        right_on=['ch_ns', 'ch_name'],
+        suffixes=['', '_ch'],
+    )
+    df.namespace = df.profile_ns
+    df.name = df.profile_name
+    df.eff_container = px.select(df.container_name != '', df.container_name, df.subject)
+    df.fragment_type = px.select(df.fragment_type != '', df.fragment_type, df.ch_ft)
+    df.fragment_class = px.select(df.fragment_class != '', df.fragment_class, df.ch_fc)
+    df.bundle = px.select(df.bundle != '', df.bundle, df.ch_bundle)
     df.verified = px.select(df.signed == 1, 1, 0)
     df.unsigned = px.select(df.signed == 1, 0, 1)
-    agg = df.groupby(['namespace']).agg(governed=('name', px.count),
-                                        verified=('verified', px.sum),
-                                        unsigned=('unsigned', px.sum))
-    return agg[['namespace', 'governed', 'verified', 'unsigned']]
+
+    k_keys = df.groupby(['profile_ns', 'profile_name']).agg(k_present=('profile_name', px.count))
+    ch_only = ch.merge(
+        k_keys,
+        how='left',
+        left_on=['ch_ns', 'ch_name'],
+        right_on=['profile_ns', 'profile_name'],
+        suffixes=['', '_k'],
+    )
+    ch_only.in_k = px.select(ch_only.k_present > 0, 1, 0)
+    ch_only = ch_only[ch_only.in_k == 0]
+    ch_only.namespace = ch_only.ch_ns
+    ch_only.name = ch_only.ch_name
+    ch_only.fragment_type = ch_only.ch_ft
+    ch_only.fragment_class = ch_only.ch_fc
+    ch_only.bundle = ch_only.ch_bundle
+    ch_only.verified = px.select(ch_only.signed == 1, 1, 0)
+    ch_only.unsigned = px.select(ch_only.signed == 1, 0, 1)
+
+    cols = ['namespace', 'fragment_type', 'fragment_class', 'bundle', 'name', 'verified', 'unsigned']
+    out = df[cols].append(ch_only[cols])
+    agg = out.groupby(['namespace', 'fragment_type', 'fragment_class']).agg(
+        governed=('name', px.count),
+        verified=('verified', px.sum),
+        unsigned=('unsigned', px.sum),
+    )
+    return agg[['namespace', 'fragment_type', 'fragment_class', 'governed', 'verified', 'unsigned']]
 
 
 def ungoverned(start_time: str, clickhouse_dsn: str):

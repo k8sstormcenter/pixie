@@ -29,6 +29,7 @@ import { SCRATCH_SCRIPT } from 'app/containers/App/scripts-context';
 import { pxTypeToEntityType } from 'app/containers/live/autocomplete-utils';
 import { GQLAutocompleteEntityKind, GQLAutocompleteFieldResult, GQLAutocompleteSuggestion } from 'app/types/schema';
 import { Script } from 'app/utils/script-bundle';
+import { namespaceRank } from 'app/utils/script-order';
 import { highlightScoredMatch, highlightNamespacedScoredMatch } from 'app/utils/string-search';
 
 import {
@@ -59,7 +60,7 @@ export function getScriptIdSuggestions(partial: string, scripts: Map<string, Scr
   /*
    * Sort by the following proirities (first non-tie decides the order of two suggestions):
    * - Scratch script always goes first
-   * - px/* scripts go before other namespaces
+   * - dx/* scripts go first, then px/*, then other namespaces
    * - Otherwise, the quality of the match is used (perfect match is better than substring is better than typo is...)
    *
    * Example: if partial is `service_e`, matches would be sorted like this:
@@ -67,7 +68,7 @@ export function getScriptIdSuggestions(partial: string, scripts: Map<string, Scr
    */
   suggestions.sort((a, b) => {
     const isScratchDistance = Number(b.name === SCRATCH_SCRIPT.id) - Number(a.name === SCRATCH_SCRIPT.id);
-    const namespaceDistance = Number(b.name.startsWith('px/')) - Number(a.name.startsWith('px/'));
+    const namespaceDistance = namespaceRank(a.name) - namespaceRank(b.name);
     const relevanceDistance = a.score - b.score; // Lower scores are closer matches
 
     // Combine the scores by priority to sort

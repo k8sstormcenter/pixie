@@ -16,7 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Spec } from 'vega';
+import { Spec } from 'vega-typings';
 
 import { DARK_THEME } from 'app/components';
 import { Relation, SemanticType } from 'app/types/generated/vizierapi_pb';
@@ -651,6 +651,15 @@ describe('simple bar', () => {
         }),
       }),
       style: 'bar',
+    })]));
+  });
+  it('orders horizontal bars with largest value at top of y scale', () => {
+    expect(spec.scales).toEqual(expect.arrayContaining([expect.objectContaining({
+      name: 'y',
+      domain: expect.objectContaining({
+        field: labelFieldName,
+        sort: { op: 'sum', field: valueFieldName, order: 'ascending' },
+      }),
     })]));
   });
 });

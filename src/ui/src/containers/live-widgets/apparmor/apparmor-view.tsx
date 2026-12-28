@@ -458,6 +458,7 @@ export interface AppArmorViewProps {
 
 export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
   data,
+  propagatedArgs,
   noteRowsOverride,
   eventRowsOverride,
   devPreviewLabel,
@@ -471,6 +472,10 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
   const apiClient = React.useContext(PixieAPIContext);
   const clusterCtx = React.useContext(ClusterContext);
   const scriptCtx = React.useContext(ScriptContext);
+  const operatorEndpoint = React.useMemo(() => {
+    const raw = propagatedArgs?.operator_endpoint;
+    return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : undefined;
+  }, [propagatedArgs]);
   const clusterConfig = React.useMemo<ClusterConfig | null>(() => {
     if (!clusterCtx || clusterCtx.loading || !clusterCtx.selectedClusterID) return null;
     const passthroughClusterAddress = PASSTHROUGH_PROXY_PORT
@@ -626,6 +631,12 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
           error: (err: any) => {
             cleanup();
             reject(new Error(cleanOperatorErrorMessage(err?.message || 'Operator request failed')));
+          },
+          complete: () => {
+            if (!finished) {
+              cleanup();
+              reject(new Error('Operator request closed before completion'));
+            }
           },
         });
       if (finished) {
@@ -1398,7 +1409,7 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                       if (onOperatorSwitch) {
                         msg = await onOperatorSwitch(modalRec, modalPlan.targetMode);
                       } else {
-                        const pxl = buildSwitchModeOrderScript(modalRec, modalPlan);
+                        const pxl = buildSwitchModeOrderScript(modalRec, modalPlan, operatorEndpoint);
                         await executeOrderPxl(pxl);
                         msg = modalPlan.targetMode === 'Enforce'
                           ? `Switched ${modalRec.workloadName} to Block`
@@ -1482,7 +1493,7 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                       if (onOverlayApply) {
                         msg = await onOverlayApply(activeRec, overlayPatch.yaml);
                       } else {
-                        const pxl = buildApplyOverlayOrderScript(activeRec, overlayPatch.yaml);
+                        const pxl = buildApplyOverlayOrderScript(activeRec, overlayPatch.yaml, operatorEndpoint);
                         await executeOrderPxl(pxl);
                         msg = `Applied SBoB overlay on ${activeRec.workloadName}`;
                       }

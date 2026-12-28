@@ -23,6 +23,12 @@
       "type": "PX_STRING",
       "description": "Optional workload substring filter.",
       "defaultValue": ""
+    },
+    {
+      "name": "operator_endpoint",
+      "type": "PX_STRING",
+      "description": "In-cluster gRPC endpoint for 1-click LSM operator orders.",
+      "defaultValue": "bob-operator.honey.svc:4002"
     }
   ],
   "globalFuncs": [

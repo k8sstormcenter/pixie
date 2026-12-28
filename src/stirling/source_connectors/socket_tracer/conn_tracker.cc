@@ -405,6 +405,9 @@ void ConnTracker::Reset() {
   send_data_.Reset();
   recv_data_.Reset();
 
+  http2_client_streams_.Clear();
+  http2_server_streams_.Clear();
+
   protocol_state_.reset();
 }
 

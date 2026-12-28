@@ -291,6 +291,59 @@ TEST_F(ConnTrackerHTTP2Test, HTTP2StreamsCleanedUpAfterExpiration) {
   EXPECT_EQ(tracker_.http2_server_streams_size(), 0);
 }
 
+TEST_F(ConnTrackerHTTP2Test, HTTP2StreamsEvictsAllExpiredWhenFreshStreamPresent) {
+  auto frame_generator = testing::StreamEventGenerator(&mock_clock_, kConnID, 1);
+  constexpr int kNumExpiredPerSide = 32;
+
+  for (int i = 0; i < kNumExpiredPerSide; ++i) {
+    auto client_event = frame_generator.GenHeader<kHeaderEventWrite>(":method", "post");
+    client_event->attr.stream_id = 2 * i + 1;
+    tracker_.AddHTTP2Header(std::move(client_event));
+
+    auto server_event = frame_generator.GenHeader<kHeaderEventWrite>(":scheme", "https");
+    server_event->attr.stream_id = 2 * i + 2;
+    tracker_.AddHTTP2Header(std::move(server_event));
+  }
+
+  auto frame_expiry_timestamp = now();
+  mock_clock_.advance(1000);
+
+  auto fresh_client_event = frame_generator.GenHeader<kHeaderEventWrite>(":method", "get");
+  fresh_client_event->attr.stream_id = 2 * kNumExpiredPerSide + 1;
+  tracker_.AddHTTP2Header(std::move(fresh_client_event));
+
+  auto fresh_server_event = frame_generator.GenHeader<kHeaderEventWrite>(":scheme", "http");
+  fresh_server_event->attr.stream_id = 2 * kNumExpiredPerSide + 2;
+  tracker_.AddHTTP2Header(std::move(fresh_server_event));
+
+  EXPECT_EQ(tracker_.http2_client_streams_size(), kNumExpiredPerSide + 1);
+  EXPECT_EQ(tracker_.http2_server_streams_size(), kNumExpiredPerSide + 1);
+
+  const size_t kFrameSizeLimitBytes = 1000000;
+  const size_t kBufferSizeLimitBytes = 1000000;
+  tracker_.Cleanup<http2::ProtocolTraits>(kFrameSizeLimitBytes, kBufferSizeLimitBytes,
+                                          frame_expiry_timestamp, frame_expiry_timestamp);
+
+  EXPECT_EQ(tracker_.http2_client_streams_size(), 1);
+  EXPECT_EQ(tracker_.http2_server_streams_size(), 1);
+}
+
+TEST_F(ConnTrackerHTTP2Test, HTTP2StreamsClearedOnDisable) {
+  auto frame_generator = testing::StreamEventGenerator(&mock_clock_, kConnID, 7);
+  auto client_event = frame_generator.GenHeader<kHeaderEventWrite>(":method", "post");
+  auto server_event = frame_generator.GenHeader<kHeaderEventWrite>(":scheme", "https");
+  server_event->attr.stream_id = 8;
+
+  tracker_.AddHTTP2Header(std::move(client_event));
+  tracker_.AddHTTP2Header(std::move(server_event));
+  EXPECT_EQ(tracker_.http2_client_streams_size(), 1);
+  EXPECT_EQ(tracker_.http2_server_streams_size(), 1);
+
+  tracker_.Disable("test");
+  EXPECT_EQ(tracker_.http2_client_streams_size(), 0);
+  EXPECT_EQ(tracker_.http2_server_streams_size(), 0);
+}
+
 TEST_F(ConnTrackerHTTP2Test, StreamIDJumpAhead) {
   // The first stream is ordinary.
   {

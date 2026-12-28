@@ -61,6 +61,11 @@ class HTTP2StreamsContainer : NotCopyMoveable {
                std::chrono::time_point<std::chrono::steady_clock> expiry_timestamp);
 
   /**
+   * Erase all streams from the container.
+   */
+  void Clear() { streams_.clear(); }
+
+  /**
    * Erase n stream IDs from the head of the streams container.
    */
   void EraseHead(size_t n);

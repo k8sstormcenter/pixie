@@ -34,10 +34,11 @@ void EraseExpiredStreams(std::chrono::time_point<std::chrono::steady_clock> expi
     auto last_activity =
         std::chrono::time_point<std::chrono::steady_clock>(std::chrono::nanoseconds(timestamp_ns));
 
-    if (expiry_timestamp < last_activity) {
-      break;
+    if (last_activity <= expiry_timestamp) {
+      streams->erase(iter++);
+    } else {
+      ++iter;
     }
-    streams->erase(iter++);
   }
 }
 }  // namespace

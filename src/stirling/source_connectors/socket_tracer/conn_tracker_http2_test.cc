@@ -316,8 +316,17 @@ TEST_F(ConnTrackerHTTP2Test, HTTP2StreamsEvictsAllExpiredWhenFreshStreamPresent)
   fresh_server_event->attr.stream_id = 2 * kNumExpiredPerSide + 2;
   tracker_.AddHTTP2Header(std::move(fresh_server_event));
 
-  EXPECT_EQ(tracker_.http2_client_streams_size(), kNumExpiredPerSide + 1);
-  EXPECT_EQ(tracker_.http2_server_streams_size(), kNumExpiredPerSide + 1);
+  // Add end_stream-only entries (timestamp_ns == 0, ByteSize() == 0).
+  auto end_only_client_event = frame_generator.GenEndStreamHeader<kHeaderEventWrite>();
+  end_only_client_event->attr.stream_id = 2 * kNumExpiredPerSide + 3;
+  tracker_.AddHTTP2Header(std::move(end_only_client_event));
+
+  auto end_only_server_event = frame_generator.GenEndStreamHeader<kHeaderEventWrite>();
+  end_only_server_event->attr.stream_id = 2 * kNumExpiredPerSide + 4;
+  tracker_.AddHTTP2Header(std::move(end_only_server_event));
+
+  EXPECT_EQ(tracker_.http2_client_streams_size(), kNumExpiredPerSide + 2);
+  EXPECT_EQ(tracker_.http2_server_streams_size(), kNumExpiredPerSide + 2);
 
   const size_t kFrameSizeLimitBytes = 1000000;
   const size_t kBufferSizeLimitBytes = 1000000;

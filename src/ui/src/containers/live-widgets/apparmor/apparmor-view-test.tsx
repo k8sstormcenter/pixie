@@ -18,8 +18,19 @@
 
 import * as React from 'react';
 
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import {
+  act, fireEvent, render, screen, waitFor,
+} from '@testing-library/react';
+import { Observable } from 'rxjs';
 
+import { PixieAPIContext } from 'app/api';
+import { ClusterContext } from 'app/common/cluster-context';
+
+import {
+  buildApplyOverlayOrderScript,
+  buildSwitchModeOrderScript,
+  cleanOperatorErrorMessage,
+} from './apparmor-model';
 import { AppArmorView } from './apparmor-view';
 
 describe('AppArmorView split divider', () => {
@@ -198,5 +209,104 @@ describe('AppArmorView split divider', () => {
     expect(screen.getByText('≠ Subtracted')).toBeTruthy();
     expect(screen.queryByRole('button', { name: /subtracted rule\(s\)/i })).toBeNull();
     expect(screen.getByRole('button', { name: 'SBoB Overlay (2)' })).toBeTruthy();
+  });
+
+  it('dispatches 1-click mode switch and overlay apply via PixieAPIContext executeScript', async () => {
+    const executedScripts: string[] = [];
+    const fakeApi: any = {
+      executeScript: (_cluster: any, script: string) => {
+        executedScripts.push(script);
+        return new Observable((subscriber) => {
+          subscriber.next({ completionReason: 'complete', results: { tables: [] } });
+          subscriber.complete();
+        });
+      },
+    };
+    const fakeCluster: any = {
+      selectedClusterID: 'cluster-1',
+      selectedClusterName: 'test-cluster',
+      selectedClusterPrettyName: 'test-cluster',
+      selectedClusterUID: 'uid-1',
+      selectedClusterStatus: 'CS_HEALTHY',
+      selectedClusterStatusMessage: '',
+      setClusterByName: jest.fn(),
+    };
+
+    const profilesWithDiff = [
+      {
+        ...sampleProfiles[0],
+        enforce_differences_summary: '1 subtracted exec overlaps an allow prefix',
+      },
+    ];
+
+    render(
+      <PixieAPIContext.Provider value={fakeApi}>
+        <ClusterContext.Provider value={fakeCluster}>
+          <AppArmorView data={profilesWithDiff} />
+        </ClusterContext.Provider>
+      </PixieAPIContext.Provider>,
+    );
+
+    fireEvent.click(screen.getAllByRole('button', { name: '⛔ Block' })[1]);
+    expect(screen.getByText(/1 subtracted exec overlaps an allow prefix/i)).toBeTruthy();
+
+    const blockBtn = screen.getByRole('button', { name: 'Block' }) as HTMLButtonElement;
+    expect(blockBtn.disabled).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: /I understand unchecked/i }));
+    expect(blockBtn.disabled).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(blockBtn);
+    });
+
+    await waitFor(() => {
+      expect(executedScripts.length).toBe(1);
+    });
+    expect(executedScripts[0]).toContain("name='sbob.lsm.order'");
+    expect(executedScripts[0]).toContain("'op': 'switch_mode'");
+    expect(executedScripts[0]).toContain("'mode': 'Enforce'");
+    expect(executedScripts[0]).toContain("url='bob-operator.honey.svc:4002'");
+
+    fireEvent.click(screen.getByLabelText('Allow exec: /usr/local/bin/redis-server'));
+    fireEvent.click(screen.getByRole('button', { name: 'SBoB Overlay (1)' }));
+    const applyBtn = screen.getByRole('button', { name: 'Apply Overlay' });
+    await act(async () => {
+      fireEvent.click(applyBtn);
+    });
+
+    await waitFor(() => {
+      expect(executedScripts.length).toBe(2);
+    });
+    expect(executedScripts[1]).toContain("'op': 'apply_overlay'");
+    expect(executedScripts[1]).toContain('sim-redis-redis-lsm-overlay');
+  });
+
+  it('builds escaped PxL scripts and sanitizes Carnot OTel error prefixes', () => {
+    const fakeRec: any = {
+      namespace: 'demo',
+      workloadKind: 'Deployment',
+      workloadName: 'api',
+      container: 'web',
+      latestSpecChecksum: 'abc12345',
+      imageDigest: `sha256:${'a'.repeat(64)}`,
+    };
+    const fakePlan: any = {
+      targetMode: 'Complain',
+      targetProfile: 'sbob-demo-api-web-c',
+    };
+    const switchPxl = buildSwitchModeOrderScript(fakeRec, fakePlan);
+    expect(switchPxl).toContain("'x-sbob-lsm-client': 'pixie-carnot-otel'");
+    expect(switchPxl).toContain("'localhost_profile': 'sbob-demo-api-web-c'");
+
+    const ovPxl = buildApplyOverlayOrderScript(fakeRec, "spec:\n  execs:\n    - path: '/bin/sh'");
+    expect(ovPxl).toContain('\\n');
+    expect(ovPxl).toContain("\\'/bin/sh\\'");
+
+    const cleaned = cleanOperatorErrorMessage(
+      "OTel export (carnot node_id=7) failed with error 'FAILED_PRECONDITION'. "
+      + 'Details: SPO profile not ready=false: expectedImageDigest mismatch',
+    );
+    expect(cleaned).toBe('LSM profile not available=false: expectedImageDigest mismatch');
+    expect(cleaned).not.toMatch(/\b(SPO|Telemetry|looking safe|safe|ready)\b/i);
   });
 });

@@ -20,19 +20,26 @@ import * as React from 'react';
 
 import { createStyles, makeStyles } from '@mui/styles';
 
-import { VizierTable } from 'app/api';
+import { ClusterConfig, PixieAPIContext, VizierTable } from 'app/api';
+import { ClusterContext } from 'app/common/cluster-context';
+import { PASSTHROUGH_PROXY_PORT } from 'app/containers/constants';
 import { ResultsContext } from 'app/context/results-context';
+import { ScriptContext } from 'app/context/script-context';
 import { dataFromProto } from 'app/utils/result-data-utils';
 
 import {
   AppArmorAttachedMode,
   AppArmorContainerRecord,
+  buildApplyOverlayOrderScript,
   buildAppArmorCatalog,
   buildAppArmorSwitchPlan,
   buildSBoBOverlayPatchYaml,
+  buildSwitchModeOrderScript,
+  cleanOperatorErrorMessage,
   formatObservationDuration,
   LSMEngineKind,
   LSMProfileLine,
+  sanitizeAttachmentMessage,
 } from './apparmor-model';
 
 const COLOR_ORANGE = '#f97316';
@@ -443,6 +450,10 @@ export interface AppArmorViewProps {
     rec: AppArmorContainerRecord,
     targetMode: 'Enforce' | 'Complain' | 'Off',
   ) => Promise<string | void> | string | void;
+  onOverlayApply?: (
+    rec: AppArmorContainerRecord,
+    overlayYaml: string,
+  ) => Promise<string | void> | string | void;
 }
 
 export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
@@ -453,9 +464,23 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
   initialModalTargetKey,
   initialModalMode,
   onOperatorSwitch,
+  onOverlayApply,
 }) => {
   const classes = useStyles();
   const resultsCtx = React.useContext(ResultsContext);
+  const apiClient = React.useContext(PixieAPIContext);
+  const clusterCtx = React.useContext(ClusterContext);
+  const scriptCtx = React.useContext(ScriptContext);
+  const clusterConfig = React.useMemo<ClusterConfig | null>(() => {
+    if (!clusterCtx || clusterCtx.loading || !clusterCtx.selectedClusterID) return null;
+    const passthroughClusterAddress = PASSTHROUGH_PROXY_PORT
+      ? `${window.location.protocol}//${window.location.hostname}:${PASSTHROUGH_PROXY_PORT}`
+      : window.location.origin;
+    return {
+      id: clusterCtx.selectedClusterID,
+      passthroughClusterAddress,
+    };
+  }, [clusterCtx]);
 
   const noteRows = React.useMemo(
     () => noteRowsOverride ?? readTableRows(resultsCtx?.tables, 'g_notes') ?? [],
@@ -560,7 +585,58 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
   const [ackChecked, setAckChecked] = React.useState<boolean>(false);
   const [submitting, setSubmitting] = React.useState<boolean>(false);
   const [submitError, setSubmitError] = React.useState<string>('');
-  const hasOperatorChannel = typeof onOperatorSwitch === 'function';
+  const [overlaySubmitting, setOverlaySubmitting] = React.useState<boolean>(false);
+  const [overlayError, setOverlayError] = React.useState<string>('');
+
+  const executeOrderPxl = React.useCallback((pxl: string): Promise<void> => {
+    if (!apiClient || !clusterConfig) {
+      return Promise.reject(new Error('Cluster connection is not initialized.'));
+    }
+    return new Promise<void>((resolve, reject) => {
+      let capturedErr = '';
+      let finished = false;
+      let sub: { unsubscribe: () => void } | null = null;
+      const cleanup = () => {
+        finished = true;
+        sub?.unsubscribe();
+      };
+      sub = apiClient
+        .executeScript(clusterConfig, pxl, { enableE2EEncryption: true }, [], 'dx/lsm_order')
+        .subscribe({
+          next: (upd) => {
+            if (upd.event?.type === 'error' && upd.event.error?.message) {
+              capturedErr = upd.event.error.message;
+            }
+            if (upd.completionReason === 'error') {
+              cleanup();
+              const resErr = (upd.results as { error?: { message?: string } } | undefined)?.error?.message;
+              const msg = capturedErr || resErr || 'Operator request failed';
+              reject(new Error(cleanOperatorErrorMessage(msg)));
+            } else if (upd.completionReason === 'cancelled') {
+              cleanup();
+              reject(new Error('Operator request cancelled'));
+            } else if (upd.completionReason === 'complete') {
+              cleanup();
+              setTimeout(() => {
+                scriptCtx?.execute?.();
+              }, 1200);
+              resolve();
+            }
+          },
+          error: (err: any) => {
+            cleanup();
+            reject(new Error(cleanOperatorErrorMessage(err?.message || 'Operator request failed')));
+          },
+        });
+      if (finished) {
+        sub.unsubscribe();
+      }
+    });
+  }, [apiClient, clusterConfig, scriptCtx]);
+
+  const liveSwitchChannel = Boolean(apiClient && clusterConfig);
+  const hasOperatorChannel = typeof onOperatorSwitch === 'function' || liveSwitchChannel;
+  const hasOverlayChannel = typeof onOverlayApply === 'function' || liveSwitchChannel;
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -1141,7 +1217,10 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                       <button
                         type='button'
                         className={classes.btn}
-                        onClick={() => setOverlayModalOpen(true)}
+                        onClick={() => {
+                          setOverlayError('');
+                          setOverlayModalOpen(true);
+                        }}
                       >
                         SBoB Overlay ({overlayPatch.addedCount + overlayPatch.subtractedCount})
                       </button>
@@ -1193,9 +1272,37 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
               {modalRec.imageDigest ? ` · ${modalRec.imageDigest.slice(0, 19)}…` : ''}
             </div>
 
+            {modalPlan.rolloutNotices.length > 0 && (
+              <ul style={{ margin: '8px 0 0 16px', padding: 0, fontSize: 11, color: COLOR_MUTED }}>
+                {modalPlan.rolloutNotices.map((notice) => (
+                  <li key={notice} style={{ marginBottom: 2 }}>
+                    {sanitizeAttachmentMessage(notice)}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {modalPlan.targetMode === 'Enforce' && modalRec.enforceDifferencesNotes.length > 0 && (
+              <div
+                style={{
+                  marginTop: 8,
+                  padding: '6px 8px',
+                  borderRadius: 4,
+                  backgroundColor: 'rgba(249, 115, 22, 0.12)',
+                  border: '1px solid rgba(249, 115, 22, 0.35)',
+                  color: '#fed7aa',
+                  fontSize: 11,
+                }}
+              >
+                {modalRec.enforceDifferencesNotes.map((note) => (
+                  <div key={note}>{sanitizeAttachmentMessage(note)}</div>
+                ))}
+              </div>
+            )}
+
             {!modalPlan.canExecuteOperatorSwitch && (
               <div style={{ color: COLOR_RED, fontSize: 11.5, marginTop: 8 }}>
-                {modalPlan.blockReason}
+                {sanitizeAttachmentMessage(modalPlan.blockReason)}
               </div>
             )}
 
@@ -1206,7 +1313,7 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
             )}
 
             {submitError && (
-              <div style={{ color: COLOR_RED, fontSize: 11.5, marginTop: 8 }}>
+              <div style={{ color: COLOR_RED, fontSize: 11.5, marginTop: 8 }} role='alert'>
                 {submitError}
               </div>
             )}
@@ -1233,6 +1340,21 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
               >
                 Cancel
               </button>
+              {hasOperatorChannel && modalPlan.canExecuteOperatorSwitch && (
+                <button
+                  type='button'
+                  className={classes.btn}
+                  onClick={() => {
+                    const isRawCmd = modalPlan.targetMode === 'Off';
+                    const cmd = isRawCmd
+                      ? modalPlan.operatorManifestYaml
+                      : `cat <<'EOF' | kubectl apply -f -\n${modalPlan.operatorManifestYaml}\nEOF`;
+                    copyText(cmd, 'operator manifest command');
+                  }}
+                >
+                  Copy YAML
+                </button>
+              )}
               {!hasOperatorChannel ? (
                 <button
                   type='button'
@@ -1269,15 +1391,27 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                       : (modalPlan.targetMode === 'Enforce' ? classes.btnDanger : '')
                   }`}
                   onClick={async () => {
-                    if (!onOperatorSwitch) return;
                     setSubmitting(true);
                     setSubmitError('');
                     try {
-                      const msg = await onOperatorSwitch(modalRec, modalPlan.targetMode);
+                      let msg: string | void;
+                      if (onOperatorSwitch) {
+                        msg = await onOperatorSwitch(modalRec, modalPlan.targetMode);
+                      } else {
+                        const pxl = buildSwitchModeOrderScript(modalRec, modalPlan);
+                        await executeOrderPxl(pxl);
+                        msg = modalPlan.targetMode === 'Enforce'
+                          ? `Switched ${modalRec.workloadName} to Block`
+                          : modalPlan.targetMode === 'Complain'
+                            ? `Switched ${modalRec.workloadName} to Complain`
+                            : `Detached LSM from ${modalRec.workloadName}`;
+                      }
                       setStatusMessage(msg || `Requested ${modalPlan.targetMode}`);
                       setModalState(null);
                     } catch (err: any) {
-                      setSubmitError(err?.message ? String(err.message) : 'Request failed');
+                      setSubmitError(
+                        err?.message ? cleanOperatorErrorMessage(String(err.message)) : 'Request failed',
+                      );
                     } finally {
                       setSubmitting(false);
                     }
@@ -1310,6 +1444,11 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
             <div className={classes.codeBox}>
               {overlayPatch.yaml}
             </div>
+            {overlayError && (
+              <div style={{ color: COLOR_RED, fontSize: 11.5, marginTop: 8 }} role='alert'>
+                {overlayError}
+              </div>
+            )}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
               <button
                 type='button'
@@ -1323,11 +1462,49 @@ export const AppArmorView: React.FC<AppArmorViewProps> = React.memo(({
                 className={classes.btn}
                 onClick={() => {
                   copyText(`cat <<'EOF' | kubectl apply -f -\n${overlayPatch.yaml}\nEOF`, 'SBoB overlay manifest');
-                  setOverlayModalOpen(false);
+                  if (!hasOverlayChannel) {
+                    setOverlayModalOpen(false);
+                  }
                 }}
               >
                 Copy Overlay Command
               </button>
+              {hasOverlayChannel && (
+                <button
+                  type='button'
+                  disabled={overlaySubmitting}
+                  className={`${classes.btn} ${overlaySubmitting ? classes.btnDisabled : ''}`}
+                  onClick={async () => {
+                    setOverlaySubmitting(true);
+                    setOverlayError('');
+                    try {
+                      let msg: string | void;
+                      if (onOverlayApply) {
+                        msg = await onOverlayApply(activeRec, overlayPatch.yaml);
+                      } else {
+                        const pxl = buildApplyOverlayOrderScript(activeRec, overlayPatch.yaml);
+                        await executeOrderPxl(pxl);
+                        msg = `Applied SBoB overlay on ${activeRec.workloadName}`;
+                      }
+                      setLineOverrides((prev) => {
+                        const next = { ...prev };
+                        delete next[activeRec.key];
+                        return next;
+                      });
+                      setStatusMessage(msg || 'Applied SBoB overlay');
+                      setOverlayModalOpen(false);
+                    } catch (err: any) {
+                      setOverlayError(
+                        err?.message ? cleanOperatorErrorMessage(String(err.message)) : 'Overlay apply failed',
+                      );
+                    } finally {
+                      setOverlaySubmitting(false);
+                    }
+                  }}
+                >
+                  {overlaySubmitting ? 'Applying…' : 'Apply Overlay'}
+                </button>
+              )}
             </div>
           </div>
         </div>

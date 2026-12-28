@@ -977,3 +977,100 @@ export function buildAppArmorSwitchPlan(
     gitopsPatchCommand,
   };
 }
+
+export const DEFAULT_LSM_OPERATOR_ENDPOINT = 'bob-operator.honey.svc:4002';
+
+export function escapePxlString(val: string): string {
+  const s = String(val ?? '');
+  return `'${s
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')}'`;
+}
+
+export function buildLSMOrderScript(
+  attrs: Record<string, string>,
+  endpointUrl: string = DEFAULT_LSM_OPERATOR_ENDPOINT,
+): string {
+  const attrLines = Object.entries(attrs)
+    .filter(([, v]) => v !== undefined && v !== null)
+    .map(([k, v]) => `                    ${escapePxlString(k)}: ${escapePxlString(v)},`);
+  return [
+    'import px',
+    '',
+    "df = px.DataFrame('process_stats', start_time='-5m').agg(val=('upid', px.count))",
+    'df.time_ = px.now()',
+    'px.export(',
+    '    df,',
+    '    px.otel.Data(',
+    "        resource={'service.name': 'bob-lsm-ui'},",
+    '        data=[',
+    '            px.otel.metric.Gauge(',
+    "                name='sbob.lsm.order',",
+    '                value=df.val,',
+    '                attributes={',
+    ...attrLines,
+    '                },',
+    '            ),',
+    '        ],',
+    '        endpoint=px.otel.EndpointConfig(',
+    `            url=${escapePxlString(endpointUrl)},`,
+    "            headers={'x-sbob-lsm-client': 'pixie-carnot-otel'},",
+    '            insecure=True,',
+    '            timeout=10,',
+    '        ),',
+    '    ),',
+    ')',
+  ].join('\n');
+}
+
+export function buildSwitchModeOrderScript(
+  rec: AppArmorContainerRecord,
+  plan: AppArmorSwitchPlan,
+  endpointUrl: string = DEFAULT_LSM_OPERATOR_ENDPOINT,
+): string {
+  return buildLSMOrderScript(
+    {
+      op: 'switch_mode',
+      namespace: rec.namespace,
+      workload_kind: rec.workloadKind,
+      workload_name: rec.workloadName,
+      container: rec.container,
+      mode: plan.targetMode,
+      localhost_profile: plan.targetProfile,
+      expected_spec_checksum: rec.latestSpecChecksum,
+      expected_image_digest: rec.imageDigest,
+    },
+    endpointUrl,
+  );
+}
+
+export function buildApplyOverlayOrderScript(
+  rec: AppArmorContainerRecord,
+  overlayYaml: string,
+  endpointUrl: string = DEFAULT_LSM_OPERATOR_ENDPOINT,
+): string {
+  return buildLSMOrderScript(
+    {
+      op: 'apply_overlay',
+      namespace: rec.namespace,
+      workload_kind: rec.workloadKind,
+      workload_name: rec.workloadName,
+      container: rec.container,
+      overlay_yaml: overlayYaml,
+    },
+    endpointUrl,
+  );
+}
+
+export function cleanOperatorErrorMessage(raw: string): string {
+  const s = asStr(raw);
+  if (!s) return 'Operator request failed';
+  const stripped = s.replace(
+    /^OTel export\s*\([^)]*\)\s*failed with error\s*'[^']*'\.\s*Details:\s*/i,
+    '',
+  ).trim();
+  return sanitizeAttachmentMessage(stripped || s);
+}

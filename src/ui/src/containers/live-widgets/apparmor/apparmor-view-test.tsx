@@ -135,4 +135,68 @@ describe('AppArmorView split divider', () => {
     expect(alertEl.textContent).toContain('expectedImageDigest mismatch');
     expect(container.textContent).not.toMatch(/\b(SPO|Telemetry|looking safe|safe|ready)\b/i);
   });
+
+  it('collapses spec.subtract rules by default and labels them accurately instead of Not in SBoB', () => {
+    const withSubtract = [
+      {
+        ...sampleProfiles[0],
+        enforce_overlap_warnings: JSON.stringify({
+          lines: [
+            {
+              id: 'exec-0',
+              dimension: 'exec',
+              in_sbob: true,
+              sbob_syntax: 'exec: /usr/local/bin/redis-server',
+              apparmor_syntax: '/usr/local/bin/redis-server ix,',
+              selinux_syntax: '—',
+              apparmor_convertible: true,
+              apparmor_map_note: '= Match',
+            },
+            {
+              id: 'exec-1',
+              dimension: 'exec',
+              in_sbob: true,
+              sbob_syntax: 'exec: /bin/cat',
+              apparmor_syntax: '/bin/cat ix,',
+              selinux_syntax: '—',
+              apparmor_convertible: true,
+              apparmor_map_note: '= Match',
+            },
+            {
+              id: 'sub-exec-0',
+              dimension: 'exec',
+              in_sbob: false,
+              sbob_syntax: 'exec: /*/apk',
+              apparmor_syntax: '/*/apk ix,',
+              selinux_syntax: '—',
+              apparmor_convertible: true,
+              apparmor_map_note: '≠ Subtracted',
+            },
+          ],
+        }),
+      },
+    ];
+    const { container } = render(<AppArmorView data={withSubtract} />);
+    expect(screen.queryByText('exec: /*/apk')).toBeNull();
+    expect(screen.queryByRole('button', { name: /SBoB Overlay/i })).toBeNull();
+    const toggle = screen.getByRole('button', { name: /1 subtracted rule\(s\)/i });
+    fireEvent.click(toggle);
+    expect(screen.getByText('exec: /*/apk')).toBeTruthy();
+    expect(screen.getByText('omitted (default-deny)')).toBeTruthy();
+    expect(screen.getByText('≠ Subtracted (omitted in profile spec)')).toBeTruthy();
+    expect(container.textContent).not.toContain('Not in SBoB');
+    expect(container.textContent).not.toMatch(/\b(SPO|Telemetry|looking safe|safe|ready)\b/i);
+
+    fireEvent.click(screen.getByLabelText('Allow exec: /*/apk'));
+    expect(screen.getByRole('button', { name: 'SBoB Overlay (1)' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /subtracted rule\(s\)/i })).toBeNull();
+    expect(screen.getByText('exec: /*/apk')).toBeTruthy();
+    expect(screen.getAllByText('= Match')).toHaveLength(3);
+
+    fireEvent.click(screen.getByLabelText('Allow exec: /bin/cat'));
+    expect(screen.getByText('exec: /bin/cat')).toBeTruthy();
+    expect(screen.getByText('≠ Subtracted')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /subtracted rule\(s\)/i })).toBeNull();
+    expect(screen.getByRole('button', { name: 'SBoB Overlay (2)' })).toBeTruthy();
+  });
 });

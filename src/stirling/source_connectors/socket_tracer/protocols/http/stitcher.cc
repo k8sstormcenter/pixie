@@ -30,6 +30,7 @@
 #include "src/common/zlib/zlib_wrapper.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/types.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/http/utils.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/http2/grpc.h"
 
 // TODO(yzhao): Consider simplify the semantic by filtering entirely on content type.
 DEFINE_string(http_response_header_filters, "Content-Type:json,Content-Type:text/",
@@ -76,6 +77,20 @@ void PreProcessRespMessage(Message* message) {
     return;
   }
 
+  // Handle Kubernetes protobuf wire format before filtering out non-text content types.
+  if (px::stirling::grpc::IsK8sPBContentType(content_type_iter->second) ||
+      px::stirling::grpc::IsK8sPBBody(message->body)) {
+    auto content_encoding_iter = message->headers.find(kContentEncoding);
+    const bool is_gzipped =
+        content_encoding_iter != message->headers.end() && content_encoding_iter->second == "gzip";
+    if (message->body_size > 0 || !message->body.empty()) {
+      message->body = px::stirling::grpc::ParseK8sPB(
+          message->body, is_gzipped, /*str_field_truncation_len*/ std::nullopt,
+          /*decompress_gzip*/ true);
+    }
+    return;
+  }
+
   // Rule: Exclude anything that doesn't match the filter, if filter is active.
   if (message->type == message_type_t::kResponse &&
       (!kHTTPResponseHeaderFilter.inclusions.empty() ||
@@ -97,6 +112,20 @@ void PreProcessReqMessage(Message* message) {
   // Unlike responses, leave the body intact for messages that don't specify a Content-Type
   auto content_type_iter = message->headers.find(http::kContentType);
   if (content_type_iter == message->headers.end()) {
+    if (px::stirling::grpc::IsK8sPBBody(message->body)) {
+      message->body = px::stirling::grpc::ParseK8sPB(message->body);
+    }
+    return;
+  }
+
+  if (px::stirling::grpc::IsK8sPBContentType(content_type_iter->second) ||
+      px::stirling::grpc::IsK8sPBBody(message->body)) {
+    auto content_encoding_iter = message->headers.find(kContentEncoding);
+    const bool is_gzipped =
+        content_encoding_iter != message->headers.end() && content_encoding_iter->second == "gzip";
+    message->body = px::stirling::grpc::ParseK8sPB(
+        message->body, is_gzipped, /*str_field_truncation_len*/ std::nullopt,
+        /*decompress_gzip*/ true);
     return;
   }
 

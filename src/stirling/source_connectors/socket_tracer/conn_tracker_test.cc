@@ -1377,6 +1377,23 @@ TEST_F(ConnTrackerTest, TracedForLocalhostRemoteEndpointWhenClientSideInClusterE
   EXPECT_EQ(tracker.state(), ConnTracker::State::kTransferring);
 }
 
+TEST_F(ConnTrackerTest, TracedForIntraClusterTLSNATSClient) {
+  struct socket_control_event_t conn = event_gen_.InitConn();
+  testing::SetIPv4RemoteAddr(&conn, "1.2.3.4");
+
+  CIDRBlock cidr;
+  ASSERT_OK(ParseCIDRBlock("1.2.3.4/14", &cidr));
+
+  ConnTracker tracker;
+  tracker.AddControlEvent(conn);
+  tracker.SetProtocol(kProtocolNATS, "testing");
+  tracker.SetRole(kRoleClient, "testing");
+  tracker.SetSSL(true, kGoTLSSource, "testing");
+  tracker.IterationPreTick(now(), {cidr}, /*proc_parser*/ nullptr, /*connections*/ nullptr);
+  EXPECT_EQ(tracker.state(), ConnTracker::State::kTransferring);
+  EXPECT_EQ(std::string(tracker.disable_reason()), std::string(""));
+}
+
 // Tests that ConnTracker state is not updated when no cluster CIDR is specified.
 TEST_F(ConnTrackerTest, TrackerCollectingForClientSideTracingWithNoCIDR) {
   struct socket_control_event_t conn = event_gen_.InitConn();

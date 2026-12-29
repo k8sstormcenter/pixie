@@ -84,6 +84,19 @@ int probe_entry_tls_conn_write(struct pt_regs* ctx) {
 
   active_tls_conn_op_map.update(&tgid_goid, &args);
 
+  // Mark the socket as TLS on entry so an implicit Handshake() inside crypto/tls.(*Conn).Write
+  // (e.g. STARTTLS upgrade on NATS) does not feed raw TLS records into the plaintext DataStream.
+  struct go_common_symaddrs_t* common_symaddrs = go_common_symaddrs_map.lookup(&tgid);
+  if (common_symaddrs != NULL) {
+    struct go_interface conn_intf;
+    conn_intf.type = common_symaddrs->tls_Conn;
+    conn_intf.ptr = args.conn_ptr;
+    int fd = get_fd_from_conn_intf_core(conn_intf, common_symaddrs);
+    if (fd != kInvalidFD) {
+      set_conn_as_ssl(tgid, fd, kGoTLSSource);
+    }
+  }
+
   return 0;
 }
 
@@ -210,6 +223,19 @@ int probe_entry_tls_conn_read(struct pt_regs* ctx) {
   assign_arg(&args.plaintext_ptr, sizeof(args.plaintext_ptr), symaddrs->Read_b_loc, sp, regs);
 
   active_tls_conn_op_map.update(&tgid_goid, &args);
+
+  // Mark the socket as TLS on entry so an implicit Handshake() inside crypto/tls.(*Conn).Read
+  // (e.g. STARTTLS upgrade on NATS) does not feed raw TLS records into the plaintext DataStream.
+  struct go_common_symaddrs_t* common_symaddrs = go_common_symaddrs_map.lookup(&tgid);
+  if (common_symaddrs != NULL) {
+    struct go_interface conn_intf;
+    conn_intf.type = common_symaddrs->tls_Conn;
+    conn_intf.ptr = args.conn_ptr;
+    int fd = get_fd_from_conn_intf_core(conn_intf, common_symaddrs);
+    if (fd != kInvalidFD) {
+      set_conn_as_ssl(tgid, fd, kGoTLSSource);
+    }
+  }
 
   return 0;
 }

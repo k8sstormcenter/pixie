@@ -214,6 +214,80 @@ TEST(ParseReqRespBodyTest, BodyUnchangedForUnsupportedCompressionAlgo) {
   EXPECT_THAT(http2_stream.recv.data(), StrEq("recv message"));
 }
 
+std::string MakeK8sPBEnvelope(std::string_view api_version, std::string_view kind,
+                              std::string_view raw) {
+  std::string type_meta;
+  type_meta.push_back('\x0a');
+  type_meta.push_back(static_cast<char>(api_version.size()));
+  type_meta.append(api_version);
+  type_meta.push_back('\x12');
+  type_meta.push_back(static_cast<char>(kind.size()));
+  type_meta.append(kind);
+
+  std::string env("k8s\0", 4);
+  env.push_back('\x0a');
+  env.push_back(static_cast<char>(type_meta.size()));
+  env.append(type_meta);
+  env.push_back('\x12');
+  env.push_back(static_cast<char>(raw.size()));
+  env.append(raw);
+  return env;
+}
+
+TEST(ParseK8sPBTest, DecodesLeasePutRequestAndResponse) {
+  // Minimal nested Lease metadata: field 1 (ObjectMeta) -> field 1 (name), field 3 (namespace).
+  std::string meta;
+  const std::string name = "cert-manager-cainjector-leader-election";
+  const std::string ns = "kube-system";
+  meta.push_back('\x0a');
+  meta.push_back(static_cast<char>(name.size()));
+  meta.append(name);
+  meta.push_back('\x1a');
+  meta.push_back(static_cast<char>(ns.size()));
+  meta.append(ns);
+
+  std::string raw;
+  raw.push_back('\x0a');
+  raw.push_back(static_cast<char>(meta.size()));
+  raw.append(meta);
+
+  const std::string body = MakeK8sPBEnvelope("coordination.k8s.io/v1", "Lease", raw);
+  protocols::http2::Stream http2_stream;
+  http2_stream.send.mutable_headers()->insert(
+      std::make_pair("content-type", "application/vnd.kubernetes.protobuf"));
+  http2_stream.send.mutable_data()->assign(body);
+  http2_stream.recv.mutable_headers()->insert(
+      std::make_pair("content-type", "application/vnd.kubernetes.protobuf"));
+  http2_stream.recv.mutable_data()->assign(body);
+
+  ParseReqRespBody(&http2_stream);
+
+  for (const std::string& decoded : {http2_stream.send.data(), http2_stream.recv.data()}) {
+    EXPECT_THAT(decoded, HasSubstr(R"(apiVersion: "coordination.k8s.io/v1")"));
+    EXPECT_THAT(decoded, HasSubstr(R"(kind: "Lease")"));
+    EXPECT_THAT(decoded, HasSubstr("cert-manager-cainjector-leader-election"));
+    EXPECT_THAT(decoded, HasSubstr("kube-system"));
+    EXPECT_EQ(decoded.find('\0'), std::string::npos);
+  }
+}
+
+TEST(ParseK8sPBTest, RedactsSecretAndSecretList) {
+  const std::string secret_body = MakeK8sPBEnvelope("v1", "Secret", "\x0a\x0asupersecret");
+  EXPECT_THAT(ParseK8sPB(secret_body), StrEq("<redacted: k8s Secret protobuf>"));
+  const std::string list_body = MakeK8sPBEnvelope("v1", "SecretList", "\x0a\x0asupersecret");
+  EXPECT_THAT(ParseK8sPB(list_body), StrEq("<redacted: k8s Secret protobuf>"));
+}
+
+TEST(ParseK8sPBTest, HandlesTruncatedEnvelopeWithoutNulBytes) {
+  const std::string raw = "\x0a\x20truncated-payload-bytes";
+  std::string body = MakeK8sPBEnvelope("coordination.k8s.io/v1", "Lease", raw);
+  body.resize(body.size() - 8);
+  const std::string decoded = ParseK8sPB(body);
+  EXPECT_THAT(decoded, HasSubstr(R"(apiVersion: "coordination.k8s.io/v1")"));
+  EXPECT_THAT(decoded, HasSubstr(R"(kind: "Lease")"));
+  EXPECT_EQ(decoded.find('\0'), std::string::npos);
+}
+
 }  // namespace grpc
 }  // namespace stirling
 }  // namespace px

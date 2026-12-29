@@ -40,6 +40,24 @@ std::string ParsePB(std::string_view str, bool is_gzipped = false,
                     std::optional<int> str_field_truncation_len = std::nullopt);
 
 /**
+ * Returns true if the given HTTP content-type value identifies Kubernetes protobuf wire format.
+ */
+bool IsK8sPBContentType(std::string_view content_type);
+
+/**
+ * Returns true if the payload starts with the 4-byte Kubernetes protobuf magic prefix ("k8s\0").
+ */
+bool IsK8sPBBody(std::string_view body);
+
+/**
+ * Parses a Kubernetes protobuf envelope ("k8s\0" + runtime.Unknown) into readable UTF-8 text.
+ * Redacts Secret and SecretList bodies before printing raw bytes.
+ */
+std::string ParseK8sPB(std::string_view str, bool is_gzipped = false,
+                       std::optional<int> str_field_truncation_len = std::nullopt,
+                       bool decompress_gzip = false);
+
+/**
  * Parses the request & response body of the input HTTP2 Stream object.
  * Applies decompression & protobuf parsing if needed.
  *

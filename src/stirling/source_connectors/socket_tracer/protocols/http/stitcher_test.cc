@@ -177,7 +177,12 @@ TEST(StitchFramesTest, UpgradeIsRefusedByTheResponseToItsRequestOnly) {
 }
 
 TEST(PreProcessRespRecordTest, K8sProtobufResponseIsDecodedInsteadOfDropped) {
-  std::string type_meta("\x0a\x16" "coordination.k8s.io/v1" "\x12\x05" "Lease", 31);
+  std::string type_meta(
+      "\x0a\x16"
+      "coordination.k8s.io/v1"
+      "\x12\x05"
+      "Lease",
+      31);
   std::string body("k8s\0", 4);
   body.push_back('\x0a');
   body.push_back(static_cast<char>(type_meta.size()));
@@ -194,7 +199,12 @@ TEST(PreProcessRespRecordTest, K8sProtobufResponseIsDecodedInsteadOfDropped) {
 }
 
 TEST(PreProcessReqRecordTest, K8sProtobufRequestIsDecoded) {
-  std::string type_meta("\x0a\x02" "v1" "\x12\x06" "Secret", 12);
+  std::string type_meta(
+      "\x0a\x02"
+      "v1"
+      "\x12\x06"
+      "Secret",
+      12);
   std::string body("k8s\0", 4);
   body.push_back('\x0a');
   body.push_back(static_cast<char>(type_meta.size()));

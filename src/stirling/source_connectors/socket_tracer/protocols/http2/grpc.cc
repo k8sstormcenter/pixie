@@ -18,6 +18,7 @@
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/http2/grpc.h"
 
+#include <algorithm>
 #include <utility>
 
 #include <google/protobuf/empty.pb.h>

@@ -297,7 +297,8 @@ std::string ParseK8sPB(std::string_view str, bool is_gzipped,
   }
   if (!raw.empty()) {
     std::string raw_text;
-    PBWireToText(raw, &pb_printer, &raw_text);
+    Status s = PBWireToText(raw, &pb_printer, &raw_text);
+    PX_UNUSED(s);
     absl::StripTrailingAsciiWhitespace(&raw_text);
     if (!raw_text.empty()) {
       if (!out.empty()) {

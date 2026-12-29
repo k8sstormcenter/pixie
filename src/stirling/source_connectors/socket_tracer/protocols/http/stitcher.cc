@@ -84,9 +84,9 @@ void PreProcessRespMessage(Message* message) {
     const bool is_gzipped =
         content_encoding_iter != message->headers.end() && content_encoding_iter->second == "gzip";
     if (message->body_size > 0 || !message->body.empty()) {
-      message->body = px::stirling::grpc::ParseK8sPB(
-          message->body, is_gzipped, /*str_field_truncation_len*/ std::nullopt,
-          /*decompress_gzip*/ true);
+      message->body = px::stirling::grpc::ParseK8sPB(message->body, is_gzipped,
+                                                     /*str_field_truncation_len*/ std::nullopt,
+                                                     /*decompress_gzip*/ true);
     }
     return;
   }
@@ -123,9 +123,9 @@ void PreProcessReqMessage(Message* message) {
     auto content_encoding_iter = message->headers.find(kContentEncoding);
     const bool is_gzipped =
         content_encoding_iter != message->headers.end() && content_encoding_iter->second == "gzip";
-    message->body = px::stirling::grpc::ParseK8sPB(
-        message->body, is_gzipped, /*str_field_truncation_len*/ std::nullopt,
-        /*decompress_gzip*/ true);
+    message->body = px::stirling::grpc::ParseK8sPB(message->body, is_gzipped,
+                                                   /*str_field_truncation_len*/ std::nullopt,
+                                                   /*decompress_gzip*/ true);
     return;
   }
 

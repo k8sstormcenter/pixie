@@ -20,6 +20,7 @@
 
 #include <clickhouse/client.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -84,6 +85,11 @@ class ClickHouseSourceNode : public SourceNode {
 
   // Build the query with time filtering and pagination
   std::string BuildQuery();
+
+  virtual void RunSelectQuery(const std::string& query,
+                              const std::function<void(const clickhouse::Block&)>& on_block);
+
+  size_t num_buffered_blocks() const { return current_batch_blocks_.size(); }
 
  private:
   // Validate and resolve connection parameters against server-configured DSN flags.

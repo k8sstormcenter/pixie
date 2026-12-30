@@ -692,7 +692,6 @@ TEST_F(ClickHouseSourceNodeTest, UUIDAndHighLowStringToUInt128) {
   tester.Close();
 }
 
-
 namespace {
 
 class BuildQueryTestableNode : public ClickHouseSourceNode {
@@ -733,7 +732,7 @@ TEST(ClickHouseSourceNodeBuildQueryTest, PushedLimitSkipsDuplicatePaginationAndI
 
   auto plan_node = MakeQueryPlanNode(
       "SELECT id FROM event_logs WHERE event_time >= 1798014000123456789 "
-      "AND (message = 'hit where and order by x limit 5') ORDER BY event_time LIMIT 200",
+      "AND (message = 'hit where and order by x limit 5') ORDER BY event_time DESC LIMIT 200",
       /*ts_col*/ "", /*part_col*/ "hostname", /*start_ns*/ 1798014000123456789LL, 200);
   RowDescriptor output_rd({types::DataType::INT64});
   BuildQueryTestableNode node;
@@ -742,7 +741,7 @@ TEST(ClickHouseSourceNodeBuildQueryTest, PushedLimitSkipsDuplicatePaginationAndI
   const std::string built = node.BuildQuery();
   EXPECT_THAT(built, ::testing::HasSubstr(
                          "AND (message = 'hit where and order by x limit 5') AND hostname = '"));
-  EXPECT_THAT(built, ::testing::EndsWith("' ORDER BY event_time LIMIT 200"));
+  EXPECT_THAT(built, ::testing::EndsWith("' ORDER BY event_time DESC LIMIT 201"));
   EXPECT_THAT(built, ::testing::Not(::testing::HasSubstr("OFFSET")));
 }
 

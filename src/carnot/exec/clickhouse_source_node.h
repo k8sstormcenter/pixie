@@ -41,6 +41,25 @@ namespace exec {
 using table_store::schema::RowBatch;
 using table_store::schema::RowDescriptor;
 
+// Case-insensitive search for `lower_keyword` (e.g. " where ", " order by ", " limit ") outside
+// single-quoted string literals, backtick-quoted identifiers, and parenthesized subexpressions.
+size_t FindTopLevelSQLKeyword(std::string_view sql, std::string_view lower_keyword);
+
+// Apply a single-query row cap to a ClickHouse SELECT statement without OFFSET pagination.
+// Adds `ORDER BY <timestamp_column> DESC` (or `ORDER BY 1 DESC`) when no top-level ORDER BY is
+// present, and always fetches at most `effective_cap + 1` rows whenever an explicit top-level
+// LIMIT or `max_rows > 0` applies so callers can detect truncation.
+std::string ApplyClickHouseRowCap(std::string_view query, std::string_view timestamp_column,
+                                  int64_t max_rows);
+
+// Parse a simple non-negative integer top-level LIMIT literal if present.
+std::optional<int64_t> ParseExplicitTopLevelLimit(std::string_view query);
+
+// Decide whether an incoming block should be buffered under `max_rows`, setting `*truncated` to
+// true once more than `max_rows` total rows are observed.
+bool ShouldBufferClickHouseBlock(size_t rows_received, size_t block_rows, int64_t max_rows,
+                                 bool* truncated);
+
 class ClickHouseSourceNode : public SourceNode {
  public:
   ClickHouseSourceNode() = default;
@@ -73,9 +92,9 @@ class ClickHouseSourceNode : public SourceNode {
   // Convert ClickHouse column types to Pixie data types
   StatusOr<types::DataType> ClickHouseTypeToPixieType(const clickhouse::TypeRef& ch_type);
 
-  // Convert ClickHouse block to Pixie RowBatch
+  // Convert a slice of a ClickHouse block to a Pixie RowBatch
   StatusOr<std::unique_ptr<RowBatch>> ConvertClickHouseBlockToRowBatch(
-      const clickhouse::Block& block, bool is_last_block);
+      const clickhouse::Block& block, size_t row_offset, size_t row_count);
 
   // Execute a batch query
   Status ExecuteBatchQuery();
@@ -91,8 +110,10 @@ class ClickHouseSourceNode : public SourceNode {
 
   // Batch size and cursor tracking
   size_t batch_size_ = 1024;
-  size_t current_offset_ = 0;
+  int64_t effective_row_cap_ = 0;
+  size_t rows_emitted_ = 0;
   bool has_more_data_ = true;
+  bool truncated_ = false;
 
   // Time filtering
   std::optional<int64_t> start_time_;
@@ -107,6 +128,7 @@ class ClickHouseSourceNode : public SourceNode {
   // Current batch results
   std::vector<clickhouse::Block> current_batch_blocks_;
   size_t current_block_index_ = 0;
+  size_t current_block_row_offset_ = 0;
 
   // Streaming support
   bool streaming_ = false;

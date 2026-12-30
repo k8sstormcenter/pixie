@@ -82,6 +82,15 @@ class Carnot : public NotCopyable {
                              bool analyze = false) = 0;
 
   /**
+   * Reports an immediate execution error to the plan's outgoing status destinations
+   * without compiling or executing the plan.
+   */
+  virtual Status RejectPlan(const planpb::Plan& /*plan*/, const sole::uuid& /*query_id*/,
+                            const Status& /*error_status*/) {
+    return Status::OK();
+  }
+
+  /**
    * Registers the callback for updating the agents metadata state.
    */
   virtual void RegisterAgentMetadataCallback(AgentMetadataCallbackFunc func) = 0;

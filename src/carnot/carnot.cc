@@ -61,6 +61,9 @@ class CarnotImpl final : public Carnot {
 
   Status ExecutePlan(const planpb::Plan& plan, const sole::uuid& query_id, bool analyze) override;
 
+  Status RejectPlan(const planpb::Plan& plan, const sole::uuid& query_id,
+                    const Status& error_status) override;
+
   void RegisterAgentMetadataCallback(AgentMetadataCallbackFunc func) override {
     agent_md_callback_ = func;
   };
@@ -319,6 +322,19 @@ Status InitiateOutgoingConns(
   *req.mutable_initiate_conn() = ::px::carnotpb::TransferResultChunkRequest::InitiateConnection();
   return SendTransferResultChunkToOutgoingConns(outgoing_servers, add_auth_to_grpc_context_func,
                                                 std::move(req));
+}
+
+Status CarnotImpl::RejectPlan(const planpb::Plan& logical_plan, const sole::uuid& query_id,
+                              const Status& error_status) {
+  if (logical_plan.execution_status_destinations_size() == 0) {
+    return Status::OK();
+  }
+  auto exec_state = engine_state_->CreateExecState(query_id);
+  auto outgoing_conns = GetOutgoingConns(exec_state.get(), logical_plan);
+  PX_RETURN_IF_ERROR(InitiateOutgoingConns(query_id, outgoing_conns,
+                                           engine_state_->add_auth_to_grpc_context_func()));
+  return SendErrorToOutgoingConns(query_id, outgoing_conns,
+                                  engine_state_->add_auth_to_grpc_context_func(), error_status);
 }
 
 Status CarnotImpl::ExecutePlan(const planpb::Plan& logical_plan, const sole::uuid& query_id,

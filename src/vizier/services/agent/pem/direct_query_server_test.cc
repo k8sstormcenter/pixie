@@ -920,6 +920,70 @@ TEST_F(DirectQueryServerExecTest, ReleasesSinkBufferAfterExecuteScript) {
   }
 }
 
+TEST_F(DirectQueryServerExecTest, RejectsWhenMemoryAboveLimitAndRecovers) {
+  constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+  std::atomic<uint64_t> usage_bytes{940ULL * kMiB};
+  std::atomic<bool> reclaim_on_release{false};
+  std::atomic<int> release_calls{0};
+
+  DirectQueryOptions opts;
+  opts.jwt_signing_key = kTestSigningKey;
+  opts.memory_limit_ratio = 0.85;
+  opts.memory_sample_fn = [&usage_bytes]() {
+    return AgentMemorySample{
+        .usage_bytes = usage_bytes.load(),
+        .limit_bytes = 1000ULL * kMiB,
+    };
+  };
+  opts.release_free_memory_fn = [&usage_bytes, &reclaim_on_release, &release_calls]() {
+    release_calls.fetch_add(1);
+    if (reclaim_on_release.load()) {
+      usage_bytes.store(650ULL * kMiB);
+    }
+  };
+
+  auto guarded_service = std::make_unique<DirectQueryServer>(
+      carnot_.get(), carnot_->GetEngineState(), result_server_.get(), std::move(opts));
+  ::grpc::ServerBuilder builder;
+  builder.RegisterService(guarded_service.get());
+  auto guarded_server = builder.BuildAndStart();
+  auto guarded_stub =
+      ::px::api::vizierpb::VizierService::NewStub(guarded_server->InProcessChannel({}));
+
+  auto call_once = [&]() -> std::pair<::grpc::Status, int> {
+    auto tok = MakeBearerToken(kTestSigningKey, TokenKind::kValid);
+    ::grpc::ClientContext ctx;
+    ctx.AddMetadata("authorization", "Bearer " + tok);
+    ::px::api::vizierpb::ExecuteScriptRequest req;
+    req.set_query_str("import px\npx.display(px.DataFrame('http_events'))");
+    req.set_mutation(false);
+    auto reader = guarded_stub->ExecuteScript(&ctx, req);
+    int n = 0;
+    ::px::api::vizierpb::ExecuteScriptResponse resp;
+    while (reader->Read(&resp)) {
+      ++n;
+    }
+    return {reader->Finish(), n};
+  };
+
+  auto [rejected_status, rejected_rows] = call_once();
+  EXPECT_EQ(::grpc::StatusCode::RESOURCE_EXHAUSTED, rejected_status.error_code());
+  EXPECT_EQ(0, rejected_rows);
+  EXPECT_GE(release_calls.load(), 1);
+
+  usage_bytes.store(940ULL * kMiB);
+  reclaim_on_release.store(true);
+  const int calls_before_ok = release_calls.load();
+  auto [ok_status, ok_rows] = call_once();
+  EXPECT_EQ(::grpc::StatusCode::OK, ok_status.error_code()) << ok_status.error_message();
+  EXPECT_GE(ok_rows, 1);
+  // One release during admission recovery + one release on ExecuteScript scope exit.
+  EXPECT_GE(release_calls.load(), calls_before_ok + 2);
+
+  guarded_stub.reset();
+  guarded_server->Shutdown();
+}
+
 TEST_F(DirectQueryServerExecTest, M6_RepeatedExecuteScript_DoesNotLeakInprocChannelsOrHeap) {
   constexpr int kNumIterations = 2000;
 

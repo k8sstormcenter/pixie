@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -50,6 +51,9 @@ DEFINE_bool(allow_unrestricted_clickhouse_dsn,
             gflags::BoolFromEnv("PL_ALLOW_UNRESTRICTED_CLICKHOUSE_DSN", false),
             "If true, allows ClickHouseSourceNode to use plan-supplied DSN parameters when "
             "neither PL_CLICKHOUSE_DSN nor PL_CLICKHOUSE_EVERYDAY_DSN is configured.");
+DEFINE_int64(clickhouse_max_rows_per_query,
+             gflags::Int64FromEnv("PL_CLICKHOUSE_MAX_ROWS_PER_QUERY", 100000),
+             "Maximum number of rows read per ClickHouse source execution; 0 disables the cap.");
 
 namespace px {
 namespace carnot {
@@ -159,9 +163,12 @@ Status ClickHouseSourceNode::InitImpl(const plan::Operator& plan_node) {
   streaming_ = plan_node_->streaming();
 
   // Initialize cursor state
-  current_offset_ = 0;
+  effective_row_cap_ = 0;
+  rows_emitted_ = 0;
   has_more_data_ = true;
+  truncated_ = false;
   current_block_index_ = 0;
+  current_block_row_offset_ = 0;
 
   // Extract time filtering parameters from plan node
   timestamp_column_ = plan_node_->timestamp_column();
@@ -204,9 +211,12 @@ Status ClickHouseSourceNode::CloseImpl(ExecState*) {
   current_batch_blocks_.clear();
 
   // Reset cursor state
-  current_offset_ = 0;
+  effective_row_cap_ = 0;
+  rows_emitted_ = 0;
   current_block_index_ = 0;
+  current_block_row_offset_ = 0;
   has_more_data_ = true;
+  truncated_ = false;
 
   return Status::OK();
 }
@@ -252,9 +262,10 @@ StatusOr<types::DataType> ClickHouseSourceNode::ClickHouseTypeToPixieType(
 }
 
 StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlockToRowBatch(
-    const clickhouse::Block& block, bool /*is_last_block*/) {
-  auto num_rows = block.GetRowCount();
+    const clickhouse::Block& block, size_t row_offset, size_t row_count) {
+  auto num_rows = row_count;
   auto num_cols = block.GetColumnCount();
+  DCHECK_LE(row_offset + row_count, block.GetRowCount());
 
   // Create output row descriptor if this is the first block
   if (current_block_index_ == 0) {
@@ -320,17 +331,18 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       };
 
       for (size_t i = 0; i < num_rows; ++i) {
+        const size_t row_idx = row_offset + i;
         std::string_view raw;
         if (type_name == "String") {
-          raw = ch_column->As<clickhouse::ColumnString>()->At(i);
+          raw = ch_column->As<clickhouse::ColumnString>()->At(row_idx);
         } else if (type_name == "LowCardinality(String)") {
           auto lc_col = ch_column->As<clickhouse::ColumnLowCardinality>();
           if (lc_col == nullptr) {
             return error::InvalidArgument("Expected ColumnLowCardinality for type: $0", type_name);
           }
-          raw = lc_col->GetItem(i).get<std::string_view>();
+          raw = lc_col->GetItem(row_idx).get<std::string_view>();
         } else {
-          raw = ch_column->As<clickhouse::ColumnFixedString>()->At(i);
+          raw = ch_column->As<clickhouse::ColumnFixedString>()->At(row_idx);
         }
         PX_ASSIGN_OR_RETURN(absl::uint128 uint128_val, parse_uint128(raw));
         PX_RETURN_IF_ERROR(
@@ -354,7 +366,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
         arrow::BooleanBuilder builder;
         PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
         for (size_t i = 0; i < num_rows; ++i) {
-          builder.UnsafeAppend(typed_col->At(i) != 0);
+          builder.UnsafeAppend(typed_col->At(row_offset + i) != 0);
         }
         std::shared_ptr<arrow::Array> array;
         PX_RETURN_IF_ERROR(builder.Finish(&array));
@@ -363,7 +375,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
         arrow::Int64Builder builder;
         PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
         for (size_t i = 0; i < num_rows; ++i) {
-          builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(i)));
+          builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(row_offset + i)));
         }
         std::shared_ptr<arrow::Array> array;
         PX_RETURN_IF_ERROR(builder.Finish(&array));
@@ -374,7 +386,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
-        builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(i)));
+        builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(row_offset + i)));
       }
       std::shared_ptr<arrow::Array> array;
       PX_RETURN_IF_ERROR(builder.Finish(&array));
@@ -384,7 +396,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
-        builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(i)));
+        builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(row_offset + i)));
       }
       std::shared_ptr<arrow::Array> array;
       PX_RETURN_IF_ERROR(builder.Finish(&array));
@@ -394,7 +406,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
-        builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(i)));
+        builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(row_offset + i)));
       }
       std::shared_ptr<arrow::Array> array;
       PX_RETURN_IF_ERROR(builder.Finish(&array));
@@ -404,7 +416,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
-        builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(i)));
+        builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(row_offset + i)));
       }
       std::shared_ptr<arrow::Array> array;
       PX_RETURN_IF_ERROR(builder.Finish(&array));
@@ -414,7 +426,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
-        builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(i)));
+        builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(row_offset + i)));
       }
       std::shared_ptr<arrow::Array> array;
       PX_RETURN_IF_ERROR(builder.Finish(&array));
@@ -424,7 +436,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
-        builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(i)));
+        builder.UnsafeAppend(static_cast<int64_t>(typed_col->At(row_offset + i)));
       }
       std::shared_ptr<arrow::Array> array;
       PX_RETURN_IF_ERROR(builder.Finish(&array));
@@ -434,7 +446,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
-        builder.UnsafeAppend(typed_col->At(i));
+        builder.UnsafeAppend(typed_col->At(row_offset + i));
       }
       std::shared_ptr<arrow::Array> array;
       PX_RETURN_IF_ERROR(builder.Finish(&array));
@@ -446,7 +458,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
 
       for (size_t i = 0; i < num_rows; ++i) {
         // Convert string_view to string
-        std::string value(typed_col->At(i));
+        std::string value(typed_col->At(row_offset + i));
         PX_RETURN_IF_ERROR(builder.Append(value));
       }
 
@@ -460,7 +472,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
 
       for (size_t i = 0; i < num_rows; ++i) {
-        std::string value(typed_col->At(i));
+        std::string value(typed_col->At(row_offset + i));
         PX_RETURN_IF_ERROR(builder.Append(value));
       }
 
@@ -477,7 +489,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       arrow::StringBuilder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
-        std::string value(typed_col->GetItem(i).get<std::string_view>());
+        std::string value(typed_col->GetItem(row_offset + i).get<std::string_view>());
         PX_RETURN_IF_ERROR(builder.Append(value));
       }
       std::shared_ptr<arrow::Array> array;
@@ -489,7 +501,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       arrow::DoubleBuilder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
-        builder.UnsafeAppend(static_cast<double>(typed_col->At(i)));
+        builder.UnsafeAppend(static_cast<double>(typed_col->At(row_offset + i)));
       }
       std::shared_ptr<arrow::Array> array;
       PX_RETURN_IF_ERROR(builder.Finish(&array));
@@ -499,7 +511,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       arrow::DoubleBuilder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
-        builder.UnsafeAppend(typed_col->At(i));
+        builder.UnsafeAppend(typed_col->At(row_offset + i));
       }
       std::shared_ptr<arrow::Array> array;
       PX_RETURN_IF_ERROR(builder.Finish(&array));
@@ -509,7 +521,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       arrow::BooleanBuilder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
-        builder.UnsafeAppend(typed_col->At(i) != 0);
+        builder.UnsafeAppend(typed_col->At(row_offset + i) != 0);
       }
       std::shared_ptr<arrow::Array> array;
       PX_RETURN_IF_ERROR(builder.Finish(&array));
@@ -522,7 +534,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
 
       for (size_t i = 0; i < num_rows; ++i) {
         // Convert DateTime (seconds since epoch) to nanoseconds
-        int64_t ns = static_cast<int64_t>(typed_col->At(i)) * 1000000000LL;
+        int64_t ns = static_cast<int64_t>(typed_col->At(row_offset + i)) * 1000000000LL;
         builder.UnsafeAppend(ns);
       }
 
@@ -540,7 +552,7 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
         // DateTime64 stores time with sub-second precision
         // The value is already in the correct precision (e.g., nanoseconds for DateTime64(9))
         // We need to convert to nanoseconds if it's not already
-        int64_t value = typed_col->At(i);
+        int64_t value = typed_col->At(row_offset + i);
 
         // Extract precision from type name (e.g., "DateTime64(9)" -> 9)
         size_t precision = 3;  // default to milliseconds
@@ -610,8 +622,8 @@ std::string PartitionValue() {
   return hostname;
 }
 
-// Case-insensitive search for `lower_keyword` (e.g. " where ", " order by ", " limit ") outside
-// single-quoted string literals, backtick-quoted identifiers, and parenthesized subexpressions.
+}  // namespace
+
 size_t FindTopLevelSQLKeyword(std::string_view sql, std::string_view lower_keyword) {
   bool in_single_quote = false;
   bool in_backtick = false;
@@ -678,7 +690,126 @@ size_t FindTopLevelSQLKeyword(std::string_view sql, std::string_view lower_keywo
   return std::string::npos;
 }
 
+namespace {
+
+bool FindSimpleTopLevelLimitSpan(std::string_view query, size_t* num_start_out, size_t* num_end_out,
+                                 int64_t* value_out) {
+  constexpr std::string_view kLimitKw = " limit ";
+  const size_t limit_pos = FindTopLevelSQLKeyword(query, kLimitKw);
+  if (limit_pos == std::string::npos) {
+    return false;
+  }
+  size_t num_start = limit_pos + kLimitKw.size();
+  while (num_start < query.size() && std::isspace(static_cast<unsigned char>(query[num_start]))) {
+    ++num_start;
+  }
+  size_t num_end = num_start;
+  while (num_end < query.size() && std::isdigit(static_cast<unsigned char>(query[num_end]))) {
+    ++num_end;
+  }
+  if (num_end == num_start) {
+    return false;
+  }
+  if (num_end < query.size()) {
+    const unsigned char next = static_cast<unsigned char>(query[num_end]);
+    if (!std::isspace(next) && next != ';') {
+      return false;
+    }
+  }
+  int64_t parsed = 0;
+  if (!absl::SimpleAtoi(query.substr(num_start, num_end - num_start), &parsed)) {
+    return false;
+  }
+  if (num_start_out != nullptr) *num_start_out = num_start;
+  if (num_end_out != nullptr) *num_end_out = num_end;
+  if (value_out != nullptr) *value_out = parsed;
+  return true;
+}
+
 }  // namespace
+
+std::optional<int64_t> ParseExplicitTopLevelLimit(std::string_view query) {
+  int64_t parsed = 0;
+  if (FindSimpleTopLevelLimitSpan(query, nullptr, nullptr, &parsed)) {
+    return parsed;
+  }
+  return std::nullopt;
+}
+
+std::string ApplyClickHouseRowCap(std::string_view raw_query, std::string_view timestamp_column,
+                                  int64_t max_rows) {
+  std::string query(raw_query);
+  constexpr std::string_view kLimitKw = " limit ";
+  const size_t limit_pos = FindTopLevelSQLKeyword(query, kLimitKw);
+
+  auto append_default_order_by = [&]() {
+    if (FindTopLevelSQLKeyword(query, " order by ") == std::string::npos) {
+      if (!timestamp_column.empty()) {
+        query += absl::Substitute(" ORDER BY $0 DESC", timestamp_column);
+      } else {
+        query += " ORDER BY 1 DESC";
+      }
+    }
+  };
+
+  if (limit_pos == std::string::npos) {
+    append_default_order_by();
+    if (max_rows <= 0) {
+      return query;
+    }
+    const int64_t fetch_limit =
+        (max_rows < std::numeric_limits<int64_t>::max()) ? (max_rows + 1) : max_rows;
+    query += absl::Substitute(" LIMIT $0", fetch_limit);
+    return query;
+  }
+
+  // Query already has a top-level LIMIT. Always fetch effective_cap + 1 so truncation is detected
+  // even when an explicit LIMIT is <= max_rows.
+  size_t num_start = 0;
+  size_t num_end = 0;
+  int64_t explicit_limit = 0;
+  if (FindSimpleTopLevelLimitSpan(query, &num_start, &num_end, &explicit_limit)) {
+    const int64_t effective_cap =
+        (max_rows > 0) ? std::min(explicit_limit, max_rows) : explicit_limit;
+    const int64_t fetch_limit =
+        (effective_cap < std::numeric_limits<int64_t>::max()) ? (effective_cap + 1) : effective_cap;
+    query.replace(num_start, num_end - num_start, std::to_string(fetch_limit));
+    return query;
+  }
+
+  if (max_rows <= 0) {
+    return query;
+  }
+
+  // Non-simple LIMIT (e.g. LIMIT offset, count or LIMIT ... BY ...): wrap to enforce the cap.
+  const int64_t fetch_limit =
+      (max_rows < std::numeric_limits<int64_t>::max()) ? (max_rows + 1) : max_rows;
+  std::string_view trimmed(query);
+  while (!trimmed.empty() &&
+         (std::isspace(static_cast<unsigned char>(trimmed.back())) || trimmed.back() == ';')) {
+    trimmed.remove_suffix(1);
+  }
+  return absl::Substitute("SELECT * FROM ($0) LIMIT $1", trimmed, fetch_limit);
+}
+
+bool ShouldBufferClickHouseBlock(size_t rows_received, size_t block_rows, int64_t max_rows,
+                                 bool* truncated) {
+  if (block_rows == 0) {
+    return false;
+  }
+  if (max_rows <= 0) {
+    return true;
+  }
+  const size_t max_rows_u = static_cast<size_t>(max_rows);
+  if (rows_received >= max_rows_u) {
+    *truncated = true;
+    return false;
+  }
+  if (block_rows > max_rows_u - rows_received) {
+    *truncated = true;
+  }
+  return true;
+}
 
 std::string ClickHouseSourceNode::BuildQuery() {
   std::string query = base_query_;
@@ -737,61 +868,49 @@ std::string ClickHouseSourceNode::BuildQuery() {
     }
   }
 
-  // If the query already carries an explicit top-level LIMIT, execute it directly without
-  // forcing a global ORDER BY or appending a second LIMIT/OFFSET pagination clause.
-  if (FindTopLevelSQLKeyword(query, " limit ") != std::string::npos) {
-    return query;
-  }
-
-  // Add ORDER BY clause if needed
-  if (FindTopLevelSQLKeyword(query, " order by ") == std::string::npos) {
-    if (!timestamp_column_.empty()) {
-      query += absl::Substitute(" ORDER BY $0", timestamp_column_);
-    } else {
-      // Fall back to ordering by first column for consistent pagination
-      query += " ORDER BY 1";
-    }
-  }
-
-  // Add LIMIT and OFFSET for pagination
-  query += absl::Substitute(" LIMIT $0 OFFSET $1", batch_size_, current_offset_);
-
-  return query;
+  return ApplyClickHouseRowCap(query, timestamp_column_, FLAGS_clickhouse_max_rows_per_query);
 }
 
 Status ClickHouseSourceNode::ExecuteBatchQuery() {
   // Clear previous batch results
   current_batch_blocks_.clear();
   current_block_index_ = 0;
+  current_block_row_offset_ = 0;
 
   if (!has_more_data_) {
     return Status::OK();
   }
 
-  const bool has_explicit_limit =
-      (FindTopLevelSQLKeyword(base_query_, " limit ") != std::string::npos);
   std::string query = BuildQuery();
   VLOG(1) << "Executing ClickHouse query: " << query;
+
+  const int64_t max_rows = FLAGS_clickhouse_max_rows_per_query;
+  const std::optional<int64_t> explicit_limit = ParseExplicitTopLevelLimit(base_query_);
+  if (explicit_limit.has_value() && max_rows > 0) {
+    effective_row_cap_ = std::min(*explicit_limit, max_rows);
+  } else if (explicit_limit.has_value()) {
+    effective_row_cap_ = *explicit_limit;
+  } else if (max_rows > 0) {
+    effective_row_cap_ = max_rows;
+  } else {
+    effective_row_cap_ = 0;
+  }
 
   try {
     size_t rows_received = 0;
     client_->Select(query, [this, &rows_received](const clickhouse::Block& block) {
-      // Only store non-empty blocks
-      if (block.GetRowCount() > 0) {
-        VLOG(1) << "Received block with " << block.GetRowCount() << " rows";
-        current_batch_blocks_.push_back(block);
-        rows_received += block.GetRowCount();
+      const size_t block_rows = block.GetRowCount();
+      if (!ShouldBufferClickHouseBlock(rows_received, block_rows, effective_row_cap_,
+                                       &truncated_)) {
+        return;
       }
+      VLOG(1) << "Received block with " << block_rows << " rows";
+      current_batch_blocks_.push_back(block);
+      rows_received += block_rows;
     });
 
-    VLOG(1) << "Total rows received: " << rows_received << ", batch size: " << batch_size_;
-
-    // Update cursor state
-    current_offset_ += rows_received;
-    if (has_explicit_limit || rows_received < batch_size_) {
-      // Explicit LIMIT satisfied in one query, or fewer rows than batch_size_ returned.
-      has_more_data_ = false;
-    }
+    VLOG(1) << "Total rows received: " << rows_received << ", truncated: " << truncated_;
+    has_more_data_ = false;
   } catch (const std::exception& e) {
     return error::Internal("Failed to execute ClickHouse batch query: $0", e.what());
   }
@@ -803,34 +922,72 @@ Status ClickHouseSourceNode::GenerateNextImpl(ExecState* exec_state) {
   // If we need to fetch more data
   if (current_block_index_ >= current_batch_blocks_.size()) {
     current_block_index_ = 0;
+    current_block_row_offset_ = 0;
     current_batch_blocks_.clear();
 
     if (!has_more_data_) {
       // No more data available - send empty batch with eos=true
       PX_ASSIGN_OR_RETURN(auto empty_batch,
                           RowBatch::WithZeroRows(*output_descriptor_, true, true));
+      empty_batch->set_truncated(truncated_);
       PX_RETURN_IF_ERROR(SendRowBatchToChildren(exec_state, *empty_batch));
       return Status::OK();
     }
 
-    // Fetch next batch from ClickHouse
+    // Fetch results from ClickHouse in a single bounded query.
     PX_RETURN_IF_ERROR(ExecuteBatchQuery());
 
     // If still no blocks after fetching, we're done
     if (current_batch_blocks_.empty()) {
       PX_ASSIGN_OR_RETURN(auto empty_batch,
                           RowBatch::WithZeroRows(*output_descriptor_, true, true));
+      empty_batch->set_truncated(truncated_);
       PX_RETURN_IF_ERROR(SendRowBatchToChildren(exec_state, *empty_batch));
       return Status::OK();
     }
   }
 
-  const auto& block = current_batch_blocks_[current_block_index_++];
+  const auto& block = current_batch_blocks_[current_block_index_];
+  const size_t block_rows = block.GetRowCount();
+  const size_t remaining_in_block = block_rows - current_block_row_offset_;
+
+  size_t emit_rows = remaining_in_block;
+  if (batch_size_ > 0 && emit_rows > batch_size_) {
+    emit_rows = batch_size_;
+  }
+  if (effective_row_cap_ > 0) {
+    const size_t cap_u = static_cast<size_t>(effective_row_cap_);
+    const size_t remaining_cap = (rows_emitted_ < cap_u) ? (cap_u - rows_emitted_) : 0;
+    if (emit_rows > remaining_cap) {
+      emit_rows = remaining_cap;
+    }
+  }
+
+  const size_t row_offset = current_block_row_offset_;
+  current_block_row_offset_ += emit_rows;
+  rows_emitted_ += emit_rows;
+
+  if (current_block_row_offset_ >= block_rows) {
+    ++current_block_index_;
+    current_block_row_offset_ = 0;
+  }
+
+  const bool hit_row_cap =
+      (effective_row_cap_ > 0) && (rows_emitted_ >= static_cast<size_t>(effective_row_cap_));
+  if (hit_row_cap) {
+    current_batch_blocks_.clear();
+    current_block_index_ = 0;
+    current_block_row_offset_ = 0;
+    has_more_data_ = false;
+  }
+
   const bool is_last_batch =
       (current_block_index_ >= current_batch_blocks_.size()) && !has_more_data_;
-  PX_ASSIGN_OR_RETURN(auto row_batch, ConvertClickHouseBlockToRowBatch(block, is_last_batch));
+  PX_ASSIGN_OR_RETURN(auto row_batch,
+                      ConvertClickHouseBlockToRowBatch(block, row_offset, emit_rows));
   row_batch->set_eow(is_last_batch);
   row_batch->set_eos(is_last_batch);
+  row_batch->set_truncated(is_last_batch && truncated_);
 
   rows_processed_ += row_batch->num_rows();
   bytes_processed_ += row_batch->NumBytes();
@@ -838,6 +995,7 @@ Status ClickHouseSourceNode::GenerateNextImpl(ExecState* exec_state) {
   if (current_block_index_ >= current_batch_blocks_.size()) {
     current_batch_blocks_.clear();
     current_block_index_ = 0;
+    current_block_row_offset_ = 0;
   }
 
   return SendRowBatchToChildren(exec_state, *row_batch);

@@ -226,7 +226,9 @@
     "ws@^7.4.6": "^7.5.11",
     "ws@^8.13.0": "^8.21.0",
     "yaml": "^1.10.3",
-    "pretty-error": "file:./.yarn/patches/noop-pretty-error"
+    "html-minifier-terser": "file:./.yarn/patches/noop-html-minifier-terser",
+    "pretty-error": "file:./.yarn/patches/noop-pretty-error",
+    "tar": "^8.2.3"
   },
   "packageManager": "yarn@3.6.1",
   "optionalDependencies": {

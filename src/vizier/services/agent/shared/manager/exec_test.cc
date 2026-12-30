@@ -22,6 +22,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -73,6 +75,14 @@ class GatedFakeCarnot final : public carnot::Carnot {
     return Status::OK();
   }
 
+  Status RejectPlan(const carnot::planpb::Plan&, const sole::uuid&, const Status& err) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++rejected_;
+    last_rejected_code_ = err.code();
+    cv_.notify_all();
+    return Status::OK();
+  }
+
   void RegisterAgentMetadataCallback(AgentMetadataCallbackFunc) override {}
   const carnot::udf::Registry* FuncRegistry() const override { return nullptr; }
   carnot::EngineState* GetEngineState() override { return nullptr; }
@@ -80,6 +90,11 @@ class GatedFakeCarnot final : public carnot::Carnot {
   bool WaitForEntered(int target, std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lk(mu_);
     return cv_.wait_for(lk, timeout, [this, target]() { return entered_ >= target; });
+  }
+
+  bool WaitForRejected(int target, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lk(mu_);
+    return cv_.wait_for(lk, timeout, [this, target]() { return rejected_ >= target; });
   }
 
   void ReleaseAll() {
@@ -90,6 +105,14 @@ class GatedFakeCarnot final : public carnot::Carnot {
 
   int max_active() const { return max_active_.load(); }
   int completed() const { return completed_.load(); }
+  int rejected() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return rejected_;
+  }
+  statuspb::Code last_rejected_code() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_rejected_code_;
+  }
 
  private:
   std::atomic<int> active_{0};
@@ -99,6 +122,8 @@ class GatedFakeCarnot final : public carnot::Carnot {
   std::mutex mu_;
   std::condition_variable cv_;
   int entered_ = 0;
+  int rejected_ = 0;
+  statuspb::Code last_rejected_code_ = statuspb::OK;
   int release_permits_ = 0;
   bool release_all_ = false;
 };
@@ -167,6 +192,144 @@ TEST(ExecuteQueryMessageHandlerTest, CapsConcurrentQueriesAndDrainsQueue) {
   EXPECT_EQ(0U, handler.num_running_queries());
   EXPECT_EQ(0U, handler.num_queued_queries());
   EXPECT_DOUBLE_EQ(0.0, GetMetricValue("pem_broker_queries_in_flight", false));
+}
+
+TEST(ExecuteQueryMessageHandlerTest, RejectsWhenMemoryAboveLimitAndRecovers) {
+  event::SimulatedTimeSystem time_system;
+  event::APIImpl api(&time_system);
+  auto dispatcher = api.AllocateDispatcher("exec_mem_guard_test");
+  FakeNATSConnector<messages::VizierMessage> nats_conn;
+  Info agent_info{};
+  GatedFakeCarnot carnot;
+  carnot.ReleaseAll();
+
+  constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+  std::atomic<uint64_t> usage_bytes{920ULL * kMiB};
+  std::atomic<bool> reclaim_on_release{false};
+  std::atomic<int> release_calls{0};
+
+  const double baseline_rejected = GetMetricValue("pem_broker_queries_rejected_total", true);
+
+  ExecuteQueryOptions opts;
+  opts.max_concurrent_queries = 2;
+  opts.max_pending_queries = 4;
+  opts.memory_limit_ratio = 0.85;
+  opts.memory_sample_fn = [&usage_bytes]() {
+    return AgentMemorySample{
+        .usage_bytes = usage_bytes.load(),
+        .limit_bytes = 1000ULL * kMiB,
+    };
+  };
+  opts.release_free_memory_fn = [&usage_bytes, &reclaim_on_release, &release_calls]() {
+    release_calls.fetch_add(1);
+    if (reclaim_on_release.load()) {
+      usage_bytes.store(700ULL * kMiB);
+    }
+  };
+
+  ExecuteQueryMessageHandler handler(dispatcher.get(), &agent_info, &nats_conn, &carnot, opts);
+
+  // First query: usage stays at 920 MiB > 850 MiB even after release retry -> rejected.
+  ASSERT_OK(handler.HandleMessage(MakeExecuteQueryMsg()));
+  EXPECT_EQ(0U, handler.num_running_queries());
+  EXPECT_GE(release_calls.load(), 1);
+  ASSERT_TRUE(carnot.WaitForRejected(1, std::chrono::seconds(5)));
+  EXPECT_EQ(statuspb::RESOURCE_UNAVAILABLE, carnot.last_rejected_code());
+  EXPECT_DOUBLE_EQ(baseline_rejected + 1.0,
+                   GetMetricValue("pem_broker_queries_rejected_total", true));
+
+  // Second query: releasing free pages lowers usage from 920 MiB -> 700 MiB -> admitted.
+  usage_bytes.store(920ULL * kMiB);
+  reclaim_on_release.store(true);
+  ASSERT_OK(handler.HandleMessage(MakeExecuteQueryMsg()));
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline &&
+         (handler.num_running_queries() > 0 || handler.num_rejecting_queries() > 0 ||
+          carnot.completed() < 1)) {
+    dispatcher->Run(event::Dispatcher::RunType::NonBlock);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  dispatcher->Run(event::Dispatcher::RunType::NonBlock);
+  dispatcher->Exit();
+
+  EXPECT_EQ(1, carnot.completed());
+  EXPECT_EQ(1, carnot.rejected());
+  EXPECT_EQ(0U, handler.num_running_queries());
+  EXPECT_EQ(0U, handler.num_rejecting_queries());
+}
+
+TEST(ExecuteQueryMessageHandlerTest, CapsPendingQueueAndRejectsOverflow) {
+  event::SimulatedTimeSystem time_system;
+  event::APIImpl api(&time_system);
+  auto dispatcher = api.AllocateDispatcher("exec_queue_cap_test");
+  FakeNATSConnector<messages::VizierMessage> nats_conn;
+  Info agent_info{};
+  GatedFakeCarnot carnot;
+
+  const double baseline_rejected = GetMetricValue("pem_broker_queries_rejected_total", true);
+
+  ExecuteQueryOptions opts;
+  opts.max_concurrent_queries = 1;
+  opts.max_pending_queries = 2;
+  opts.memory_limit_ratio = 0.0;
+  ExecuteQueryMessageHandler handler(dispatcher.get(), &agent_info, &nats_conn, &carnot, opts);
+
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_OK(handler.HandleMessage(MakeExecuteQueryMsg()));
+  }
+
+  EXPECT_EQ(1U, handler.num_running_queries());
+  EXPECT_EQ(2U, handler.num_queued_queries());
+  ASSERT_TRUE(carnot.WaitForRejected(2, std::chrono::seconds(5)));
+  EXPECT_EQ(statuspb::RESOURCE_UNAVAILABLE, carnot.last_rejected_code());
+  EXPECT_DOUBLE_EQ(baseline_rejected + 2.0,
+                   GetMetricValue("pem_broker_queries_rejected_total", true));
+
+  carnot.ReleaseAll();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline &&
+         (handler.num_running_queries() > 0 || handler.num_queued_queries() > 0 ||
+          handler.num_rejecting_queries() > 0 || carnot.completed() < 3)) {
+    dispatcher->Run(event::Dispatcher::RunType::NonBlock);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  dispatcher->Run(event::Dispatcher::RunType::NonBlock);
+  dispatcher->Exit();
+
+  EXPECT_EQ(3, carnot.completed());
+  EXPECT_EQ(2, carnot.rejected());
+  EXPECT_EQ(0U, handler.num_running_queries());
+  EXPECT_EQ(0U, handler.num_queued_queries());
+  EXPECT_EQ(0U, handler.num_rejecting_queries());
+}
+
+TEST(MemoryGuardTest, ParsesCgroupV2WorkingSetAndAncestorLimit) {
+  const auto base =
+      std::filesystem::temp_directory_path() / ("px_mem_guard_test_" + sole::uuid4().str());
+  const auto pod_dir = base / "cgroup" / "kubepods.slice" / "pod123";
+  const auto ctr_dir = pod_dir / "ctr456";
+  std::filesystem::create_directories(ctr_dir);
+
+  const auto proc_cgroup = base / "proc_cgroup";
+  const auto proc_statm = base / "proc_statm";
+  {
+    std::ofstream(proc_cgroup) << "0::/kubepods.slice/pod123/ctr456\n";
+    std::ofstream(ctr_dir / "memory.current") << (600ULL * 1024ULL * 1024ULL) << "\n";
+    std::ofstream(ctr_dir / "memory.max") << "max\n";
+    std::ofstream(ctr_dir / "memory.stat")
+        << "anon 419430400\ninactive_file " << (100ULL * 1024ULL * 1024ULL) << "\n";
+    std::ofstream(pod_dir / "memory.max") << (1024ULL * 1024ULL * 1024ULL) << "\n";
+    std::ofstream(proc_statm) << "1000 500 0 0 0 0 0\n";
+  }
+
+  const AgentMemorySample sample =
+      ReadAgentMemorySampleFromPaths(proc_cgroup, base / "cgroup", proc_statm);
+  std::error_code ec;
+  std::filesystem::remove_all(base, ec);
+
+  EXPECT_EQ(500ULL * 1024ULL * 1024ULL, sample.usage_bytes);
+  EXPECT_EQ(1024ULL * 1024ULL * 1024ULL, sample.limit_bytes);
 }
 
 }  // namespace agent

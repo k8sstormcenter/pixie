@@ -60,6 +60,9 @@ class CarnotImpl final : public Carnot {
 
   Status ExecutePlan(const planpb::Plan& plan, const sole::uuid& query_id, bool analyze) override;
 
+  Status RejectPlan(const planpb::Plan& plan, const sole::uuid& query_id,
+                    const Status& error_status) override;
+
   void RegisterAgentMetadataCallback(AgentMetadataCallbackFunc func) override {
     agent_md_callback_ = func;
   };
@@ -320,6 +323,19 @@ Status InitiateOutgoingConns(
                                                 std::move(req));
 }
 
+Status CarnotImpl::RejectPlan(const planpb::Plan& logical_plan, const sole::uuid& query_id,
+                              const Status& error_status) {
+  if (logical_plan.execution_status_destinations_size() == 0) {
+    return Status::OK();
+  }
+  auto exec_state = engine_state_->CreateExecState(query_id);
+  auto outgoing_conns = GetOutgoingConns(exec_state.get(), logical_plan);
+  PX_RETURN_IF_ERROR(InitiateOutgoingConns(query_id, outgoing_conns,
+                                           engine_state_->add_auth_to_grpc_context_func()));
+  return SendErrorToOutgoingConns(query_id, outgoing_conns,
+                                  engine_state_->add_auth_to_grpc_context_func(), error_status);
+}
+
 Status CarnotImpl::ExecutePlan(const planpb::Plan& logical_plan, const sole::uuid& query_id,
                                bool analyze) {
   auto timer = ElapsedTimer();
@@ -380,7 +396,8 @@ Status CarnotImpl::ExecutePlan(const planpb::Plan& logical_plan, const sole::uui
                 int64_t total_time_ns = stats->TotalExecTime();
                 int64_t self_time_ns = stats->SelfExecTime();
                 LOG(INFO) << absl::Substitute(
-                    "self_time:$1\ttotal_time: $2\tbytes_input: $3\tbytes_output: $4\trows_input: $5\trows_output: $6\tnode_id:$0",
+                    "self_time:$1\ttotal_time: $2\tbytes_input: $3\tbytes_output: $4\trows_input: "
+                    "$5\trows_output: $6\tnode_id:$0",
                     node_name, PrettyDuration(self_time_ns), PrettyDuration(total_time_ns),
                     stats->bytes_input, stats->bytes_output, stats->rows_input, stats->rows_output);
 

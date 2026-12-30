@@ -67,13 +67,6 @@ def pl_go_dependencies():
         version = "v1.31.0-20230802163732-1c33ebd9ecfa.1",
     )
     go_repository(
-        name = "cat_dario_mergo",
-        build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
-        importpath = "dario.cat/mergo",
-        sum = "h1:AGCNq9Evsj31mOgNPcLyXc+4PNABt905YmuqPYYpBWk=",
-        version = "v1.0.0",
-    )
-    go_repository(
         name = "co_honnef_go_tools",
         build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
         importpath = "honnef.co/go/tools",
@@ -196,8 +189,8 @@ def pl_go_dependencies():
         name = "com_github_andybalholm_brotli",
         build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
         importpath = "github.com/andybalholm/brotli",
-        sum = "h1:eLKJA0d02Lf0mVpIDgYnqXcUn0GqVmEFny3VuID1U3M=",
-        version = "v1.1.0",
+        sum = "h1:H9F6r7RNwzSRsx/lytpIYkbjNFMt2yNBwsJ2+0gpx78=",
+        version = "v1.2.8",
     )
     go_repository(
         name = "com_github_andybalholm_cascadia",
@@ -580,13 +573,6 @@ def pl_go_dependencies():
         version = "v1.0.5",
     )
     go_repository(
-        name = "com_github_containerd_continuity",
-        build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
-        importpath = "github.com/containerd/continuity",
-        sum = "h1:ZRoN1sXq9u7V6QoHMcVWGhOwDFqZ4B9i5H6un1Wh0x4=",
-        version = "v0.4.5",
-    )
-    go_repository(
         name = "com_github_containerd_errdefs",
         build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
         importpath = "github.com/containerd/errdefs",
@@ -755,26 +741,11 @@ def pl_go_dependencies():
         version = "v1.11.0",
     )
     go_repository(
-        name = "com_github_docker_cli",
-        build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
-        importpath = "github.com/docker/cli",
-        sum = "h1:7dq1q3Hf/P7cnj/mmNZrFWJr6QGeHzC98+pfZkyhpPY=",
-        version = "v29.10.2+incompatible",
-    )
-    go_repository(
         name = "com_github_docker_distribution",
         build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
         importpath = "github.com/docker/distribution",
         sum = "h1:Q50tZOPR6T/hjNsyc9g8/syEs6bk8XXApsHjKukMl68=",
         version = "v2.8.1+incompatible",
-    )
-    go_repository(
-        name = "com_github_docker_docker",
-        build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
-        importpath = "github.com/docker/docker",
-        replace = "github.com/moby/moby",
-        sum = "h1:hIn6qcenb3JY1E3STwqEbBvJ8bha+u1LpqjX4CBvNCk=",
-        version = "v28.5.2+incompatible",
     )
     go_repository(
         name = "com_github_docker_go_connections",
@@ -1257,13 +1228,6 @@ def pl_go_dependencies():
         importpath = "github.com/go-stack/stack",
         sum = "h1:5SgMzNM5HxrEjV0ww2lTmX6E2Izsfxas4+YHWRs3Lsk=",
         version = "v1.8.0",
-    )
-    go_repository(
-        name = "com_github_go_viper_mapstructure_v2",
-        build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
-        importpath = "github.com/go-viper/mapstructure/v2",
-        sum = "h1:UMNJPL8AWYJALWOsrdHf90VZIHi0WB1ICFrIlbUrtWs=",
-        version = "v2.6.0",
     )
     go_repository(
         name = "com_github_gobuffalo_attrs",
@@ -2660,13 +2624,6 @@ def pl_go_dependencies():
         version = "v0.7.2",
     )
     go_repository(
-        name = "com_github_moby_sys_user",
-        build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
-        importpath = "github.com/moby/sys/user",
-        sum = "h1:RgjRlaDKi/Xmyrz4t8lyzXT6v2ooFeO/7xtchmhVWE0=",
-        version = "v0.4.1",
-    )
-    go_repository(
         name = "com_github_moby_sys_userns",
         build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
         importpath = "github.com/moby/sys/userns",
@@ -2786,13 +2743,6 @@ def pl_go_dependencies():
         version = "v0.0.0-20200227124842-a10e7caefd8e",
     )
     go_repository(
-        name = "com_github_nvveen_gotty",
-        build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
-        importpath = "github.com/Nvveen/Gotty",
-        sum = "h1:TngWCqHvy9oXAN6lEVMRuU21PR1EtLVZJmdB18Gu3Rw=",
-        version = "v0.0.0-20120604004816-cd527374f1e5",
-    )
-    go_repository(
         name = "com_github_nxadm_tail",
         build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
         importpath = "github.com/nxadm/tail",
@@ -2870,13 +2820,6 @@ def pl_go_dependencies():
         version = "v1.1.1",
     )
     go_repository(
-        name = "com_github_opencontainers_runc",
-        build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
-        importpath = "github.com/opencontainers/runc",
-        sum = "h1:SLGIymCtsk80iNPWgbc8dtjI30r+5mTVV+4dN8/17Sk=",
-        version = "v1.3.6",
-    )
-    go_repository(
         name = "com_github_opencontainers_runtime_spec",
         build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
         importpath = "github.com/opencontainers/runtime-spec",
@@ -2896,13 +2839,6 @@ def pl_go_dependencies():
         importpath = "github.com/opentracing/opentracing-go",
         sum = "h1:uEJPy/1a5RIPAJ0Ov+OIO8OxWu77jEv+1B0VhjKrZUs=",
         version = "v1.2.0",
-    )
-    go_repository(
-        name = "com_github_ory_dockertest_v3",
-        build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
-        importpath = "github.com/ory/dockertest/v3",
-        sum = "h1:3oV9d0sDzlSQfHtIaB5k6ghUCVMVLpAY8hwrqoCyRCw=",
-        version = "v3.12.0",
     )
     go_repository(
         name = "com_github_ory_hydra_client_go",
@@ -3134,13 +3070,6 @@ def pl_go_dependencies():
         importpath = "github.com/santhosh-tekuri/jsonschema/v5",
         sum = "h1:lZUw3E0/J3roVtGQ+SCrUrg3ON6NgVqpn3+iol9aGu4=",
         version = "v5.3.1",
-    )
-    go_repository(
-        name = "com_github_santhosh_tekuri_jsonschema_v6",
-        build_directives = ["gazelle:map_kind go_binary pl_go_binary @px//bazel:pl_build_system.bzl", "gazelle:map_kind go_test pl_go_test @px//bazel:pl_build_system.bzl"],
-        importpath = "github.com/santhosh-tekuri/jsonschema/v6",
-        sum = "h1:1EYB5IzjZawrrnELUi78f9fPu57HuXjmddZPjrls/28=",
-        version = "v6.0.3",
     )
     go_repository(
         name = "com_github_schollz_closestmatch",

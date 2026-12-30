@@ -52,7 +52,7 @@ DEFINE_bool(allow_unrestricted_clickhouse_dsn,
             "If true, allows ClickHouseSourceNode to use plan-supplied DSN parameters when "
             "neither PL_CLICKHOUSE_DSN nor PL_CLICKHOUSE_EVERYDAY_DSN is configured.");
 DEFINE_int64(clickhouse_max_rows_per_query,
-             gflags::Int64FromEnv("PL_CLICKHOUSE_MAX_ROWS_PER_QUERY", 100000),
+             gflags::Int64FromEnv("PL_CLICKHOUSE_MAX_ROWS_PER_QUERY", 25000),
              "Maximum number of rows read per ClickHouse source execution; 0 disables the cap.");
 
 namespace px {
@@ -265,7 +265,15 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
     const clickhouse::Block& block, size_t row_offset, size_t row_count) {
   auto num_rows = row_count;
   auto num_cols = block.GetColumnCount();
-  DCHECK_LE(row_offset + row_count, block.GetRowCount());
+  if (output_descriptor_ == nullptr || num_cols != output_descriptor_->size()) {
+    return error::Internal(
+        "ClickHouse block column count ($0) does not match expected output schema ($1)", num_cols,
+        output_descriptor_ == nullptr ? 0U : output_descriptor_->size());
+  }
+  if (row_offset > block.GetRowCount() || row_count > block.GetRowCount() - row_offset) {
+    return error::Internal("ClickHouse block slice [$0, $1) exceeds block row count ($2)",
+                           row_offset, row_offset + row_count, block.GetRowCount());
+  }
 
   // Create output row descriptor if this is the first block
   if (current_block_index_ == 0) {
@@ -334,7 +342,11 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
         const size_t row_idx = row_offset + i;
         std::string_view raw;
         if (type_name == "String") {
-          raw = ch_column->As<clickhouse::ColumnString>()->At(row_idx);
+          auto str_col = ch_column->As<clickhouse::ColumnString>();
+          if (str_col == nullptr) {
+            return error::InvalidArgument("Expected ColumnString for type: $0", type_name);
+          }
+          raw = str_col->At(row_idx);
         } else if (type_name == "LowCardinality(String)") {
           auto lc_col = ch_column->As<clickhouse::ColumnLowCardinality>();
           if (lc_col == nullptr) {
@@ -342,7 +354,11 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
           }
           raw = lc_col->GetItem(row_idx).get<std::string_view>();
         } else {
-          raw = ch_column->As<clickhouse::ColumnFixedString>()->At(row_idx);
+          auto fs_col = ch_column->As<clickhouse::ColumnFixedString>();
+          if (fs_col == nullptr) {
+            return error::InvalidArgument("Expected ColumnFixedString for type: $0", type_name);
+          }
+          raw = fs_col->At(row_idx);
         }
         PX_ASSIGN_OR_RETURN(absl::uint128 uint128_val, parse_uint128(raw));
         PX_RETURN_IF_ERROR(
@@ -362,6 +378,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
     // Figure out how to handle that properly
     if (type_name == "UInt8") {
       auto typed_col = ch_column->As<clickhouse::ColumnUInt8>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnUInt8 for type: $0", type_name);
+      }
       if (expected_type == types::DataType::BOOLEAN) {
         arrow::BooleanBuilder builder;
         PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
@@ -383,6 +402,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       }
     } else if (type_name == "UInt16") {
       auto typed_col = ch_column->As<clickhouse::ColumnUInt16>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnUInt16 for type: $0", type_name);
+      }
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
@@ -393,6 +415,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
     } else if (type_name == "UInt32") {
       auto typed_col = ch_column->As<clickhouse::ColumnUInt32>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnUInt32 for type: $0", type_name);
+      }
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
@@ -403,6 +428,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
     } else if (type_name == "UInt64") {
       auto typed_col = ch_column->As<clickhouse::ColumnUInt64>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnUInt64 for type: $0", type_name);
+      }
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
@@ -413,6 +441,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
     } else if (type_name == "Int8") {
       auto typed_col = ch_column->As<clickhouse::ColumnInt8>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnInt8 for type: $0", type_name);
+      }
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
@@ -423,6 +454,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
     } else if (type_name == "Int16") {
       auto typed_col = ch_column->As<clickhouse::ColumnInt16>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnInt16 for type: $0", type_name);
+      }
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
@@ -433,6 +467,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
     } else if (type_name == "Int32") {
       auto typed_col = ch_column->As<clickhouse::ColumnInt32>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnInt32 for type: $0", type_name);
+      }
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
@@ -443,6 +480,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
     } else if (type_name == "Int64") {
       auto typed_col = ch_column->As<clickhouse::ColumnInt64>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnInt64 for type: $0", type_name);
+      }
       arrow::Int64Builder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
@@ -453,6 +493,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
     } else if (type_name == "String") {
       auto typed_col = ch_column->As<clickhouse::ColumnString>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnString for type: $0", type_name);
+      }
       arrow::StringBuilder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
 
@@ -468,6 +511,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
 
     } else if (type_name == "FixedString" || type_name.find("FixedString(") == 0) {
       auto typed_col = ch_column->As<clickhouse::ColumnFixedString>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnFixedString for type: $0", type_name);
+      }
       arrow::StringBuilder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
 
@@ -498,6 +544,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
 
     } else if (type_name == "Float32") {
       auto typed_col = ch_column->As<clickhouse::ColumnFloat32>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnFloat32 for type: $0", type_name);
+      }
       arrow::DoubleBuilder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
@@ -508,6 +557,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
     } else if (type_name == "Float64") {
       auto typed_col = ch_column->As<clickhouse::ColumnFloat64>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnFloat64 for type: $0", type_name);
+      }
       arrow::DoubleBuilder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
@@ -518,6 +570,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
     } else if (type_name == "Bool") {
       auto typed_col = ch_column->As<clickhouse::ColumnUInt8>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnUInt8 for type: $0", type_name);
+      }
       arrow::BooleanBuilder builder;
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
       for (size_t i = 0; i < num_rows; ++i) {
@@ -528,6 +583,9 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
       PX_RETURN_IF_ERROR(row_batch->AddColumn(array));
     } else if (type_name == "DateTime") {
       auto typed_col = ch_column->As<clickhouse::ColumnDateTime>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnDateTime for type: $0", type_name);
+      }
       arrow::Time64Builder builder(arrow::time64(arrow::TimeUnit::NANO),
                                    arrow::default_memory_pool());
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
@@ -544,44 +602,46 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
 
     } else if (type_name.find("DateTime64") == 0) {
       auto typed_col = ch_column->As<clickhouse::ColumnDateTime64>();
+      if (typed_col == nullptr) {
+        return error::InvalidArgument("Expected ColumnDateTime64 for type: $0", type_name);
+      }
       arrow::Time64Builder builder(arrow::time64(arrow::TimeUnit::NANO),
                                    arrow::default_memory_pool());
       PX_RETURN_IF_ERROR(builder.Reserve(num_rows));
 
-      for (size_t i = 0; i < num_rows; ++i) {
-        // DateTime64 stores time with sub-second precision
-        // The value is already in the correct precision (e.g., nanoseconds for DateTime64(9))
-        // We need to convert to nanoseconds if it's not already
-        int64_t value = typed_col->At(row_offset + i);
-
-        // Extract precision from type name (e.g., "DateTime64(9)" -> 9)
-        size_t precision = 3;  // default to milliseconds
-        size_t start = type_name.find('(');
-        if (start != std::string::npos) {
-          size_t end = type_name.find(')', start);
-          if (end != std::string::npos) {
-            precision = std::stoi(type_name.substr(start + 1, end - start - 1));
+      // Extract precision from type name (e.g., "DateTime64(9)" or "DateTime64(9, 'UTC')" -> 9)
+      size_t precision = 3;  // default to milliseconds
+      size_t start = type_name.find('(');
+      if (start != std::string::npos) {
+        size_t end = type_name.find_first_of(",)", start + 1);
+        if (end != std::string::npos) {
+          size_t parsed_prec = 0;
+          if (absl::SimpleAtoi(std::string_view(type_name).substr(start + 1, end - start - 1),
+                               &parsed_prec)) {
+            precision = parsed_prec;
           }
         }
+      }
+      int64_t multiplier = 1;
+      int64_t divisor = 1;
+      if (precision < 9) {
+        for (size_t p = precision; p < 9; ++p) {
+          multiplier *= 10;
+        }
+      } else if (precision > 9) {
+        for (size_t p = 9; p < precision; ++p) {
+          divisor *= 10;
+        }
+      }
 
-        // Convert to nanoseconds based on precision
+      for (size_t i = 0; i < num_rows; ++i) {
+        int64_t value = typed_col->At(row_offset + i);
         int64_t ns = value;
         if (precision < 9) {
-          // Scale up to nanoseconds
-          int64_t multiplier = 1;
-          for (size_t p = precision; p < 9; p++) {
-            multiplier *= 10;
-          }
           ns = value * multiplier;
         } else if (precision > 9) {
-          // Scale down to nanoseconds
-          int64_t divisor = 1;
-          for (size_t p = 9; p < precision; p++) {
-            divisor *= 10;
-          }
           ns = value / divisor;
         }
-
         builder.UnsafeAppend(ns);
       }
 
@@ -871,6 +931,14 @@ std::string ClickHouseSourceNode::BuildQuery() {
   return ApplyClickHouseRowCap(query, timestamp_column_, FLAGS_clickhouse_max_rows_per_query);
 }
 
+void ClickHouseSourceNode::RunSelectQuery(
+    const std::string& query, const std::function<void(const clickhouse::Block&)>& on_block) {
+  if (!client_) {
+    throw std::runtime_error("ClickHouse client is not initialized");
+  }
+  client_->Select(query, on_block);
+}
+
 Status ClickHouseSourceNode::ExecuteBatchQuery() {
   // Clear previous batch results
   current_batch_blocks_.clear();
@@ -896,9 +964,17 @@ Status ClickHouseSourceNode::ExecuteBatchQuery() {
     effective_row_cap_ = 0;
   }
 
+  auto reset_on_error = [this]() {
+    current_batch_blocks_.clear();
+    current_block_index_ = 0;
+    current_block_row_offset_ = 0;
+    has_more_data_ = false;
+    client_.reset();
+  };
+
   try {
     size_t rows_received = 0;
-    client_->Select(query, [this, &rows_received](const clickhouse::Block& block) {
+    RunSelectQuery(query, [this, &rows_received](const clickhouse::Block& block) {
       const size_t block_rows = block.GetRowCount();
       if (!ShouldBufferClickHouseBlock(rows_received, block_rows, effective_row_cap_,
                                        &truncated_)) {
@@ -912,7 +988,11 @@ Status ClickHouseSourceNode::ExecuteBatchQuery() {
     VLOG(1) << "Total rows received: " << rows_received << ", truncated: " << truncated_;
     has_more_data_ = false;
   } catch (const std::exception& e) {
+    reset_on_error();
     return error::Internal("Failed to execute ClickHouse batch query: $0", e.what());
+  } catch (...) {
+    reset_on_error();
+    return error::Internal("Failed to execute ClickHouse batch query: unknown exception");
   }
 
   return Status::OK();
@@ -964,6 +1044,10 @@ Status ClickHouseSourceNode::GenerateNextImpl(ExecState* exec_state) {
   }
 
   const size_t row_offset = current_block_row_offset_;
+  // Convert the block slice before releasing `current_batch_blocks_` on row-cap completion.
+  PX_ASSIGN_OR_RETURN(auto row_batch,
+                      ConvertClickHouseBlockToRowBatch(block, row_offset, emit_rows));
+
   current_block_row_offset_ += emit_rows;
   rows_emitted_ += emit_rows;
 
@@ -982,9 +1066,7 @@ Status ClickHouseSourceNode::GenerateNextImpl(ExecState* exec_state) {
   }
 
   const bool is_last_batch =
-      (current_block_index_ >= current_batch_blocks_.size()) && !has_more_data_;
-  PX_ASSIGN_OR_RETURN(auto row_batch,
-                      ConvertClickHouseBlockToRowBatch(block, row_offset, emit_rows));
+      hit_row_cap || ((current_block_index_ >= current_batch_blocks_.size()) && !has_more_data_);
   row_batch->set_eow(is_last_batch);
   row_batch->set_eos(is_last_batch);
   row_batch->set_truncated(is_last_batch && truncated_);

@@ -220,11 +220,24 @@ StatusOr<std::unique_ptr<schema::RowBatch>> Table::GetNextRowBatch(
     absl::base_internal::SpinLockHolder hot_lock(&hot_lock_);
     PX_ASSIGN_OR_RETURN(rb, hot_store_->GetNextRowBatch(cursor->LastReadRowID(), cursor->Hints(),
                                                         cursor->StopRowID(), cols));
-    if (rb == nullptr && hot_store_->Size() > 0) {
-      // If the cursor was pointing to an expired row batch, update the cursor to point to the start
-      // of the table, then try to get the next row batch.
-      *cursor->LastReadRowID() = hot_store_->FirstRowID() - 1;
-      if (!cursor->Done()) {
+    if (rb == nullptr) {
+      // If the cursor was pointing to an expired row batch, advance it to the oldest remaining row
+      // in the table (cold store first, then hot store), then retry reading.
+      if (cold_store_->Size() > 0) {
+        if (*cursor->LastReadRowID() < cold_store_->FirstRowID() - 1) {
+          *cursor->LastReadRowID() = cold_store_->FirstRowID() - 1;
+        }
+        if (!cursor->Done()) {
+          PX_ASSIGN_OR_RETURN(rb,
+                              cold_store_->GetNextRowBatch(cursor->LastReadRowID(), cursor->Hints(),
+                                                           cursor->StopRowID(), cols));
+        }
+      } else if (hot_store_->Size() > 0) {
+        if (*cursor->LastReadRowID() < hot_store_->FirstRowID() - 1) {
+          *cursor->LastReadRowID() = hot_store_->FirstRowID() - 1;
+        }
+      }
+      if (rb == nullptr && !cursor->Done() && hot_store_->Size() > 0) {
         PX_ASSIGN_OR_RETURN(rb,
                             hot_store_->GetNextRowBatch(cursor->LastReadRowID(), cursor->Hints(),
                                                         cursor->StopRowID(), cols));
@@ -428,18 +441,24 @@ Status Table::CompactSingleBatchUnlocked(arrow::MemoryPool*) {
       compactor_.Reserve(compaction_spec.num_rows, compaction_spec.variable_col_bytes));
 
   RowID first_row_id = -1;
+  size_t batches_to_pop = 0;
   for (auto hot_slice : compaction_spec.hot_slices) {
     if (first_row_id == -1) {
       first_row_id = hot_store_->FirstRowID() + hot_slice.start_row;
     }
 
-    compactor_.UnsafeAppendBatchSlice(hot_store_->front(), hot_slice.start_row, hot_slice.end_row);
+    compactor_.UnsafeAppendBatchSlice(hot_store_->at(batches_to_pop), hot_slice.start_row,
+                                      hot_slice.end_row);
     if (hot_slice.last_slice_for_batch) {
-      hot_store_->PopFront();
+      ++batches_to_pop;
     }
   }
 
   PX_ASSIGN_OR_RETURN(std::vector<ArrowArrayPtr> out_columns, compactor_.Finish());
+
+  for (size_t i = 0; i < batches_to_pop; ++i) {
+    hot_store_->PopFront();
+  }
 
   cold_store_->EmplaceBack(first_row_id, out_columns);
 

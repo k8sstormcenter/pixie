@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -155,19 +156,28 @@ class StoreWithRowTimeAccounting {
   }
 
   /**
-   * PopFront removes the first batch in the store, and returns an rvalue reference to it.
-   * @return rvalue reference to the removed batch.
+   * at gets a const reference to the batch at the given offset from the front of the store.
+   * @param idx, zero-based offset from the front of the store.
+   * @return const reference to the batch.
    */
-  TBatch&& PopFront() {
-    DCHECK(!batches_.empty());
+  const TBatch& at(size_t idx) const {
+    DCHECK_LT(idx, batches_.size());
+    return batches_[idx];
+  }
+
+  /**
+   * PopFront removes the first batch in the store.
+   */
+  void PopFront() {
+    if (batches_.empty()) {
+      return;
+    }
     first_batch_id_++;
 
     row_ids_.pop_front();
     if (time_col_idx_ != -1) times_.pop_front();
 
-    auto&& front = std::move(batches_.front());
     batches_.pop_front();
-    return std::move(front);
   }
 
   /**
@@ -180,11 +190,21 @@ class StoreWithRowTimeAccounting {
   TBatch& EmplaceBack(RowID first_row_id, Args... args) {
     auto& batch = batches_.emplace_back(std::forward<Args>(args)...);
 
-    row_ids_.emplace_back(first_row_id, first_row_id + BatchLength(batch) - 1);
+    size_t batch_len = BatchLength(batch);
+    row_ids_.emplace_back(first_row_id, first_row_id + batch_len - 1);
     if (time_col_idx_ != -1) {
-      auto first_time = GetTimeValue(batch, 0);
-      auto last_time = GetTimeValue(batch, BatchLength(batch) - 1);
-      times_.emplace_back(first_time, last_time);
+      auto min_time = GetTimeValue(batch, 0);
+      auto max_time = min_time;
+      for (size_t i = 1; i < batch_len; ++i) {
+        auto t = GetTimeValue(batch, i);
+        min_time = std::min(min_time, t);
+        max_time = std::max(max_time, t);
+      }
+      if (!times_.empty()) {
+        min_time = std::max(min_time, times_.back().first);
+        max_time = std::max(max_time, times_.back().second);
+      }
+      times_.emplace_back(min_time, max_time);
     }
     return batch;
   }
@@ -224,7 +244,12 @@ class StoreWithRowTimeAccounting {
       return std::nullopt;
     }
     size_t batch_index = std::distance(times_.begin(), it);
-    auto row_offset = FindTimeFirstGreaterThanOrEqual(batches_[batch_index], time);
+    int64_t row_offset = FindTimeFirstGreaterThanOrEqual(batches_[batch_index], time);
+    if (row_offset < 0 || static_cast<size_t>(row_offset) >= BatchLength(batches_[batch_index])) {
+      return batch_index + 1 < batches_.size()
+                 ? std::optional<RowID>(row_ids_[batch_index + 1].first)
+                 : std::nullopt;
+    }
     return row_ids_[batch_index].first + row_offset;
   }
 
@@ -245,7 +270,12 @@ class StoreWithRowTimeAccounting {
       return std::nullopt;
     }
     size_t batch_index = std::distance(times_.begin(), it);
-    auto row_offset = FindTimeFirstGreaterThan(batches_[batch_index], time);
+    int64_t row_offset = FindTimeFirstGreaterThan(batches_[batch_index], time);
+    if (row_offset < 0 || static_cast<size_t>(row_offset) >= BatchLength(batches_[batch_index])) {
+      return batch_index + 1 < batches_.size()
+                 ? std::optional<RowID>(row_ids_[batch_index + 1].first)
+                 : std::nullopt;
+    }
     return row_ids_[batch_index].first + row_offset;
   }
 
@@ -350,7 +380,7 @@ class StoreWithRowTimeAccounting {
     }
   }
 
-  size_t FindTimeFirstGreaterThanOrEqual(const TBatch& batch, Time time) const {
+  int64_t FindTimeFirstGreaterThanOrEqual(const TBatch& batch, Time time) const {
     if constexpr (std::is_same_v<TBatch, ColdBatch>) {
       return types::SearchArrowArrayGreaterThanOrEqual<types::DataType::TIME64NS>(
           batch[time_col_idx_].get(), time);
@@ -361,11 +391,15 @@ class StoreWithRowTimeAccounting {
     }
   }
 
-  size_t FindTimeFirstGreaterThan(const TBatch& batch, Time time) const {
+  int64_t FindTimeFirstGreaterThan(const TBatch& batch, Time time) const {
     if constexpr (std::is_same_v<TBatch, ColdBatch>) {
-      return types::SearchArrowArrayLessThanOrEqual<types::DataType::TIME64NS>(
-                 batch[time_col_idx_].get(), time) +
-             1;
+      auto idx = types::SearchArrowArrayLessThanOrEqual<types::DataType::TIME64NS>(
+          batch[time_col_idx_].get(), time);
+      auto next_idx = idx + 1;
+      if (static_cast<size_t>(next_idx) >= BatchLength(batch)) {
+        return -1;
+      }
+      return next_idx;
     } else if constexpr (std::is_same_v<TBatch, HotBatch>) {
       return batch.FindTimeFirstGreaterThan(time_col_idx_, time);
     } else {

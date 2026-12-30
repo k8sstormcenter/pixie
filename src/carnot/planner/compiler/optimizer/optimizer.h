@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "src/carnot/planner/compiler/optimizer/clickhouse_pushdown_rule.h"
 #include "src/carnot/planner/compiler/optimizer/merge_nodes_rule.h"
 #include "src/carnot/planner/compiler/optimizer/prune_unconnected_operators_rule.h"
 #include "src/carnot/planner/compiler/optimizer/prune_unused_columns_rule.h"
@@ -53,6 +54,11 @@ class Optimizer : public RuleExecutor<IR> {
     prune_ops_batch->AddRule<PruneUnconnectedOperatorsRule>();
   }
 
+  void CreateClickHousePushdownBatch() {
+    RuleBatch* ch_pushdown = CreateRuleBatch<DoOnce>("ClickHousePushdown");
+    ch_pushdown->AddRule<ClickHousePushdownRule>(compiler_state_);
+  }
+
   void CreateMergeNodesBatch() {
     RuleBatch* merge_nodes_batch = CreateRuleBatch<TryUntilMax>("MergeNodes", 1);
     merge_nodes_batch->AddRule<MergeNodesRule>(compiler_state_);
@@ -70,6 +76,7 @@ class Optimizer : public RuleExecutor<IR> {
 
   Status Init() {
     CreatePruneUnconnectedOpsBatch();
+    CreateClickHousePushdownBatch();
     CreateMergeNodesBatch();
     CreatePruneUnusedColumnsBatch();
     CreatePruneUnusedContainsBatch();

@@ -114,7 +114,7 @@ TEST_F(ClickHousePushdownTest, PushesPredicatesLimitAndUInt64NanoTimestamp) {
             "SELECT event_time, rule_id, message, sev FROM event_logs "
             "WHERE event_time >= 1798014000123456789 AND (rule_id = 'R0001') "
             "AND (sev >= 5) AND (position(message, 'o\\'reilly\\\\pod') > 0) "
-            "ORDER BY event_time LIMIT 200");
+            "ORDER BY event_time DESC LIMIT 200");
 }
 
 TEST_F(ClickHousePushdownTest, FormatsDateTime64TimestampWithNanoHelperAnd64kBatch) {
@@ -142,7 +142,7 @@ TEST_F(ClickHousePushdownTest, FormatsDateTime64TimestampWithNanoHelperAnd64kBat
   EXPECT_EQ(ch_pb.query(),
             "SELECT event_time, trace_id FROM redis_events_view "
             "WHERE event_time >= fromUnixTimestamp64Nano(1798014000123456789) "
-            "AND (trace_id = '') ORDER BY event_time");
+            "AND (trace_id = '') ORDER BY event_time DESC");
 }
 
 TEST_F(ClickHousePushdownTest, MultiConsumerSourceDoesNotOverFilterSiblingBranch) {
@@ -153,8 +153,8 @@ TEST_F(ClickHousePushdownTest, MultiConsumerSourceDoesNotOverFilterSiblingBranch
 
   FilterIR* firing_only =
       MakeFilter(src, MakeEqualsFunc(MakeColumn("phase", 0), MakeString("Firing")));
-  MakeMemSink(firing_only, "firing_sink", {});
-  MakeMemSink(src, "all_sink", {});
+  MemorySinkIR* firing_sink = MakeMemSink(firing_only, "firing_sink", {});
+  MemorySinkIR* all_sink = MakeMemSink(src, "all_sink", {});
 
   ResolveTypesRule type_rule(compiler_state_.get());
   ASSERT_OK(type_rule.Execute(graph.get()));
@@ -162,9 +162,21 @@ TEST_F(ClickHousePushdownTest, MultiConsumerSourceDoesNotOverFilterSiblingBranch
   ClickHousePushdownRule rule(compiler_state_.get());
   auto res = rule.Execute(graph.get());
   ASSERT_OK(res);
-  EXPECT_FALSE(res.ConsumeValueOrDie());
-  EXPECT_TRUE(src->pushed_where_clauses().empty());
-  EXPECT_EQ(graph->FindNodesThatMatch(Filter()).size(), 1U);
+  EXPECT_TRUE(res.ConsumeValueOrDie());
+
+  // The multi-consumer source is cloned per branch so the filtered branch pushes its WHERE clause
+  // while the unfiltered sibling keeps its own unfiltered ClickHouseSourceIR.
+  EXPECT_EQ(graph->FindNodesThatMatch(ClickHouseSource()).size(), 2U);
+  EXPECT_EQ(graph->FindNodesThatMatch(Filter()).size(), 0U);
+  ASSERT_EQ(firing_sink->parents().size(), 1U);
+  ASSERT_EQ(all_sink->parents().size(), 1U);
+  ASSERT_TRUE(Match(firing_sink->parents()[0], ClickHouseSource()));
+  ASSERT_TRUE(Match(all_sink->parents()[0], ClickHouseSource()));
+  auto* firing_src = static_cast<ClickHouseSourceIR*>(firing_sink->parents()[0]);
+  auto* all_src = static_cast<ClickHouseSourceIR*>(all_sink->parents()[0]);
+  EXPECT_NE(firing_src, all_src);
+  EXPECT_THAT(firing_src->pushed_where_clauses(), ElementsAre("phase = 'Firing'"));
+  EXPECT_TRUE(all_src->pushed_where_clauses().empty());
 }
 
 TEST_F(ClickHousePushdownTest, PartialConjunctPushKeepsResidualFilterInCarnot) {
@@ -264,6 +276,108 @@ TEST_F(ClickHousePushdownTest, PushesLimitPlusOneForSinkTruncationLimit) {
     EXPECT_TRUE(res.ConsumeValueOrDie());
     EXPECT_TRUE(src->HasPushedLimit());
     EXPECT_EQ(src->pushed_limit(), 10);
+  }
+}
+
+TEST_F(ClickHousePushdownTest, PushesDownstreamFilterPastUnpushableFilterWithoutPushingLimit) {
+  Relation rel({types::DataType::TIME64NS, types::DataType::STRING, types::DataType::INT64},
+               {"event_time", "rule_id", "sev"});
+  auto* src = MakeCachedClickHouseSource(
+      "event_logs", rel, {{"event_time", "DateTime64(9)"}, {"rule_id", "String"}, {"sev", "Int64"}},
+      1798014000000000000LL);
+
+  // Upstream filter uses a TIME64NS comparison and stays in Carnot.
+  auto* ts_ge = MakeBinOp(FuncIR::Opcode::gteq, ">=", "greaterThanEqual",
+                          MakeColumn("event_time", 0), MakeTime(10));
+  FilterIR* unpushable = MakeFilter(src, ts_ge);
+
+  // Downstream filter is pushable and should be pushed to ClickHouse and removed.
+  FilterIR* pushable =
+      MakeFilter(unpushable, MakeEqualsFunc(MakeColumn("rule_id", 0), MakeString("R0001")));
+  LimitIR* limit = MakeLimit(pushable, 50);
+  MakeMemSink(limit, "out", {});
+
+  ResolveTypesRule type_rule(compiler_state_.get());
+  ASSERT_OK(type_rule.Execute(graph.get()));
+
+  ClickHousePushdownRule rule(compiler_state_.get());
+  auto res = rule.Execute(graph.get());
+  ASSERT_OK(res);
+  EXPECT_TRUE(res.ConsumeValueOrDie());
+
+  EXPECT_EQ(graph->FindNodesThatMatch(Filter()).size(), 1U);
+  EXPECT_THAT(unpushable->parents(), ElementsAre(src));
+  EXPECT_THAT(limit->parents(), ElementsAre(unpushable));
+  EXPECT_THAT(src->pushed_where_clauses(), ElementsAre("rule_id = 'R0001'"));
+  EXPECT_FALSE(src->HasPushedLimit());
+}
+
+TEST_F(ClickHousePushdownTest, FoldsConstantBoolInFilterToPushPredicateOrRemoveTautology) {
+  Relation rel({types::DataType::INT64, types::DataType::STRING}, {"event_time", "pod"});
+  {
+    auto* src = MakeCachedClickHouseSource(
+        "events_exact", rel, {{"event_time", "UInt64"}, {"pod", "String"}}, 1798014000000000000LL);
+    auto* contains_slash =
+        graph
+            ->CreateNode<FuncIR>(ast, FuncIR::Op{FuncIR::Opcode::non_op, "", "contains"},
+                                 std::vector<ExpressionIR*>{MakeString("ns/pod"), MakeString("/")})
+            .ConsumeValueOrDie();
+    auto* neq_slash =
+        MakeBinOp(FuncIR::Opcode::neq, "!=", "notEqual", MakeString("ns/pod"), MakeString("/"));
+    auto* not_exact =
+        graph
+            ->CreateNode<FuncIR>(ast, FuncIR::Op{FuncIR::Opcode::lognot, "not", "logicalNot"},
+                                 std::vector<ExpressionIR*>{MakeAndFunc(contains_slash, neq_slash)})
+            .ConsumeValueOrDie();
+    auto* or_expr = MakeBinOp(FuncIR::Opcode::logor, "or", "logicalOr", not_exact,
+                              MakeEqualsFunc(MakeColumn("pod", 0), MakeString("ns/pod")));
+    FilterIR* filter = MakeFilter(src, or_expr);
+    MakeMemSink(filter, "out_exact", {});
+
+    ResolveTypesRule type_rule(compiler_state_.get());
+    ASSERT_OK(type_rule.Execute(graph.get()));
+
+    ClickHousePushdownRule rule(compiler_state_.get());
+    auto res = rule.Execute(graph.get());
+    ASSERT_OK(res);
+    EXPECT_TRUE(res.ConsumeValueOrDie());
+    EXPECT_EQ(graph->FindNodesThatMatch(Filter()).size(), 0U);
+    EXPECT_THAT(src->pushed_where_clauses(), ElementsAre("pod = 'ns/pod'"));
+  }
+
+  graph = std::make_unique<IR>();
+  {
+    auto* src = MakeCachedClickHouseSource(
+        "events_taut", rel, {{"event_time", "UInt64"}, {"pod", "String"}}, 1798014000000000000LL);
+    auto* contains_slash =
+        graph
+            ->CreateNode<FuncIR>(ast, FuncIR::Op{FuncIR::Opcode::non_op, "", "contains"},
+                                 std::vector<ExpressionIR*>{MakeString("sub"), MakeString("/")})
+            .ConsumeValueOrDie();
+    auto* neq_slash =
+        MakeBinOp(FuncIR::Opcode::neq, "!=", "notEqual", MakeString("sub"), MakeString("/"));
+    auto* not_exact =
+        graph
+            ->CreateNode<FuncIR>(ast, FuncIR::Op{FuncIR::Opcode::lognot, "not", "logicalNot"},
+                                 std::vector<ExpressionIR*>{MakeAndFunc(contains_slash, neq_slash)})
+            .ConsumeValueOrDie();
+    auto* or_expr = MakeBinOp(FuncIR::Opcode::logor, "or", "logicalOr", not_exact,
+                              MakeEqualsFunc(MakeColumn("pod", 0), MakeString("sub")));
+    FilterIR* filter = MakeFilter(src, or_expr);
+    LimitIR* limit = MakeLimit(filter, 25);
+    MakeMemSink(limit, "out_taut", {});
+
+    ResolveTypesRule type_rule(compiler_state_.get());
+    ASSERT_OK(type_rule.Execute(graph.get()));
+
+    ClickHousePushdownRule rule(compiler_state_.get());
+    auto res = rule.Execute(graph.get());
+    ASSERT_OK(res);
+    EXPECT_TRUE(res.ConsumeValueOrDie());
+    EXPECT_EQ(graph->FindNodesThatMatch(Filter()).size(), 0U);
+    EXPECT_TRUE(src->pushed_where_clauses().empty());
+    ASSERT_TRUE(src->HasPushedLimit());
+    EXPECT_EQ(src->pushed_limit(), 25);
   }
 }
 

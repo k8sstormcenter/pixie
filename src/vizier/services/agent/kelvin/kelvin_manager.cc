@@ -25,6 +25,7 @@
 #include "src/common/metrics/metrics.h"
 #include "src/vizier/services/agent/shared/manager/exec.h"
 #include "src/vizier/services/agent/shared/manager/manager.h"
+#include "src/vizier/services/agent/shared/manager/memory_guard.h"
 #include "src/vizier/services/agent/shared/manager/ssl.h"
 
 namespace px {
@@ -42,8 +43,12 @@ Status KelvinManager::InitImpl() {
 }
 
 Status KelvinManager::PostRegisterHookImpl() {
+  const size_t max_concurrent_queries =
+      FLAGS_kelvin_max_concurrent_queries > 0
+          ? static_cast<size_t>(FLAGS_kelvin_max_concurrent_queries)
+          : 0U;
   auto execute_query_handler = std::make_shared<ExecuteQueryMessageHandler>(
-      dispatcher(), info(), agent_nats_connector(), carnot());
+      dispatcher(), info(), agent_nats_connector(), carnot(), max_concurrent_queries);
   PX_RETURN_IF_ERROR(RegisterMessageHandler(messages::VizierMessage::MsgCase::kExecuteQueryRequest,
                                             execute_query_handler));
 

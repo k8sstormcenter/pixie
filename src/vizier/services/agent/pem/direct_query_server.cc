@@ -725,6 +725,13 @@ DirectQueryServer::DirectQueryServer(carnot::Carnot* carnot, carnot::EngineState
                           .Help("Total number of direct-query ExecuteScript RPCs received by PEM.")
                           .Register(GetMetricsRegistry())
                           .Add({})),
+      rejected_total_(
+          prometheus::BuildCounter()
+              .Name("pem_direct_query_rejected_total")
+              .Help("Total number of direct-query ExecuteScript RPCs rejected due to memory "
+                    "limits.")
+              .Register(GetMetricsRegistry())
+              .Add({})),
       active_rpcs_(prometheus::BuildGauge()
                        .Name("pem_direct_query_active_rpcs")
                        .Help("Number of direct-query ExecuteScript RPCs currently in flight.")
@@ -786,6 +793,24 @@ void DirectQueryServer::SyncInprocChannelMetric() {
     return ::grpc::Status(::grpc::StatusCode::FAILED_PRECONDITION,
                           "direct-query: server not wired with a live Carnot");
   }
+
+  const double limit_ratio = options_.memory_limit_ratio >= 0.0
+                                 ? options_.memory_limit_ratio
+                                 : FLAGS_agent_query_memory_limit_ratio;
+  const int64_t max_rss_mb =
+      options_.max_rss_mb >= 0 ? options_.max_rss_mb : FLAGS_agent_query_max_rss_mb;
+  std::function<void()> release_fn = options_.release_free_memory_fn
+                                         ? options_.release_free_memory_fn
+                                         : []() { ::px::ReleaseFreeMemory(); };
+  auto check_memory = [&]() -> Status {
+    return CheckAgentQueryMemoryAdmission(options_.memory_sample_fn, limit_ratio, max_rss_mb,
+                                          release_fn);
+  };
+  if (Status mem_s = check_memory(); !mem_s.ok()) {
+    rejected_total_.Increment();
+    return ::grpc::Status(::grpc::StatusCode::RESOURCE_EXHAUSTED, mem_s.msg());
+  }
+  DEFER(release_fn());
 
   const auto query_id = sole::uuid4();
   const std::string query_id_str = query_id.str();
@@ -907,11 +932,13 @@ void DirectQueryServer::SyncInprocChannelMetric() {
   dest->set_grpc_address(compiler_state->result_address());
   dest->set_ssl_targetname(compiler_state->result_ssl_targetname());
 
-  EmitSchemaResponses(plan, query_id_str, writer);
-
   std::vector<::px::carnotpb::TransferResultChunkRequest> chunks;
   {
     absl::MutexLock lk(&exec_mu_);
+    if (Status mem_s = check_memory(); !mem_s.ok()) {
+      rejected_total_.Increment();
+      return ::grpc::Status(::grpc::StatusCode::RESOURCE_EXHAUSTED, mem_s.msg());
+    }
     result_server_->ResetQueryResults();
     DEFER(result_server_->ResetQueryResults());
     auto exec_s = carnot_->ExecutePlan(plan, query_id);
@@ -922,6 +949,8 @@ void DirectQueryServer::SyncInprocChannelMetric() {
     }
     chunks = result_server_->ConsumeQueryResults();
   }
+
+  EmitSchemaResponses(plan, query_id_str, writer);
 
   for (auto& chunk : chunks) {
     if (context->IsCancelled()) {
@@ -987,6 +1016,13 @@ DirectQueryServer::DirectQueryServer(carnot::Carnot* carnot, carnot::EngineState
                           .Help("Total number of direct-query ExecuteScript RPCs received by PEM.")
                           .Register(GetMetricsRegistry())
                           .Add({})),
+      rejected_total_(
+          prometheus::BuildCounter()
+              .Name("pem_direct_query_rejected_total")
+              .Help("Total number of direct-query ExecuteScript RPCs rejected due to memory "
+                    "limits.")
+              .Register(GetMetricsRegistry())
+              .Add({})),
       active_rpcs_(prometheus::BuildGauge()
                        .Name("pem_direct_query_active_rpcs")
                        .Help("Number of direct-query ExecuteScript RPCs currently in flight.")
@@ -1024,6 +1060,7 @@ void DirectQueryServer::SyncInprocChannelMetric() {}
   (void)options_;
   (void)authenticator_;
   (void)requests_total_;
+  (void)rejected_total_;
   (void)active_rpcs_;
   (void)inproc_channels_created_total_;
   (void)last_synced_inproc_channels_;

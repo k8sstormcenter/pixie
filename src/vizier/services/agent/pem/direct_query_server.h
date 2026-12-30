@@ -43,6 +43,7 @@
 #include "src/api/proto/vizierpb/vizierapi.pb.h"
 #include "src/common/base/base.h"
 #include "src/common/metrics/metrics.h"
+#include "src/vizier/services/agent/shared/manager/memory_guard.h"
 
 DECLARE_string(standalone_otel_endpoint);
 DECLARE_bool(standalone_otel_insecure);
@@ -80,6 +81,10 @@ struct DirectQueryOptions {
   bool allow_mutations = false;
   TracepointManager* tracepoint_manager = nullptr;
   std::function<bool()> ready_fn;
+  double memory_limit_ratio = -1.0;
+  int64_t max_rss_mb = -1;
+  AgentMemorySampleFn memory_sample_fn;
+  std::function<void()> release_free_memory_fn;
 };
 
 // DirectQueryAuthenticator supports dual JWT verification:
@@ -135,6 +140,7 @@ class DirectQueryServer final : public api::vizierpb::VizierService::Service {
   DirectQueryAuthenticator authenticator_;
 
   prometheus::Counter& requests_total_;
+  prometheus::Counter& rejected_total_;
   prometheus::Gauge& active_rpcs_;
   prometheus::Counter& inproc_channels_created_total_;
   uint64_t last_synced_inproc_channels_ = 0;

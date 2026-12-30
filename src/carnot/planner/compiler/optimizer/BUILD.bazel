@@ -30,7 +30,10 @@ pl_cc_library(
             "**/*_test_utils.h",
         ],
     ),
-    hdrs = ["optimizer.h"],
+    hdrs = [
+        "clickhouse_pushdown_rule.h",
+        "optimizer.h",
+    ],
     deps = [
         "//src/carnot/planner/ast:cc_library",
         "//src/carnot/planner/compiler/analyzer:cc_library",

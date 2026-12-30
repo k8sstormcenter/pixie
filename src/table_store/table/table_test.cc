@@ -1578,5 +1578,128 @@ TEST(TableStoreAgingOutReleaseTest, DistinguishesPhase1FillFromPhase2ControlledA
 #endif
 }
 
+TEST(TableTest, CursorContinuesFromColdStoreAfterOldestColdBatchExpires) {
+  schema::Relation rel({types::DataType::TIME64NS, types::DataType::INT64}, {"time_", "val"});
+  schema::RowDescriptor rd(rel.col_types());
+  constexpr size_t kBatchBytes = 2 * (sizeof(int64_t) + sizeof(int64_t));
+  constexpr size_t kMaxTableBytes = 3 * kBatchBytes;
+  Table table("cold_expire_test", rel, kMaxTableBytes, kBatchBytes);
+
+  auto write_batch = [&](const std::vector<types::Time64NSValue>& times,
+                         const std::vector<types::Int64Value>& vals) {
+    schema::RowBatch rb(rd, times.size());
+    ASSERT_OK(rb.AddColumn(types::ToArrow(times, arrow::default_memory_pool())));
+    ASSERT_OK(rb.AddColumn(types::ToArrow(vals, arrow::default_memory_pool())));
+    ASSERT_OK(table.WriteRowBatch(rb));
+  };
+
+  write_batch({1, 2}, {10, 20});
+  write_batch({3, 4}, {30, 40});
+  write_batch({5, 6}, {50, 60});
+  ASSERT_OK(table.CompactHotToCold(arrow::default_memory_pool()));
+  ASSERT_EQ(0, table.GetTableStats().hot_bytes);
+  ASSERT_EQ(static_cast<int64_t>(3 * kBatchBytes), table.GetTableStats().cold_bytes);
+
+  Table::Cursor cursor(&table,
+                       Table::Cursor::StartSpec{Table::Cursor::StartSpec::CurrentStartOfTable, -1},
+                       Table::Cursor::StopSpec{Table::Cursor::StopSpec::CurrentEndOfTable, -1});
+
+  // Writing and compacting a 4th batch expires the oldest cold batch while keeping the hot store
+  // empty.
+  write_batch({7, 8}, {70, 80});
+  ASSERT_OK(table.CompactHotToCold(arrow::default_memory_pool()));
+  ASSERT_EQ(0, table.GetTableStats().hot_bytes);
+  ASSERT_EQ(1, table.GetTableStats().batches_expired);
+
+  std::vector<int64_t> read_vals;
+  while (!cursor.Done()) {
+    ASSERT_OK_AND_ASSIGN(auto rb, cursor.GetNextRowBatch({0, 1}));
+    auto val_arr = std::static_pointer_cast<arrow::Int64Array>(rb->ColumnAt(1));
+    for (int64_t i = 0; i < val_arr->length(); ++i) {
+      read_vals.push_back(val_arr->Value(i));
+    }
+  }
+  EXPECT_EQ((std::vector<int64_t>{30, 40, 50, 60}), read_vals);
+}
+
+TEST(TableTest, CursorReturnsErrorWhenEntireStopWindowExpired) {
+  schema::Relation rel({types::DataType::TIME64NS, types::DataType::INT64}, {"time_", "val"});
+  schema::RowDescriptor rd(rel.col_types());
+  constexpr size_t kRowBytes = sizeof(int64_t) + sizeof(int64_t);
+  constexpr size_t kMaxTableBytes = 4 * kRowBytes;
+  Table table("expired_window_test", rel, kMaxTableBytes, kMaxTableBytes);
+
+  auto write_batch = [&](const std::vector<types::Time64NSValue>& times,
+                         const std::vector<types::Int64Value>& vals) {
+    schema::RowBatch rb(rd, times.size());
+    ASSERT_OK(rb.AddColumn(types::ToArrow(times, arrow::default_memory_pool())));
+    ASSERT_OK(rb.AddColumn(types::ToArrow(vals, arrow::default_memory_pool())));
+    ASSERT_OK(table.WriteRowBatch(rb));
+  };
+
+  write_batch({10, 20}, {1, 2});
+  write_batch({30, 40}, {3, 4});
+
+  Table::Cursor cursor(
+      &table, Table::Cursor::StartSpec{Table::Cursor::StartSpec::StartAtTime, 10},
+      Table::Cursor::StopSpec{Table::Cursor::StopSpec::StopAtTimeOrEndOfTable, 20});
+
+  // Writing 4 new rows fills the table and expires both earlier batches, leaving the cursor's
+  // entire [start_time, stop_time] window outside the table.
+  write_batch({50, 60, 70, 80}, {5, 6, 7, 8});
+  ASSERT_EQ(2, table.GetTableStats().batches_expired);
+
+  EXPECT_NOT_OK(cursor.GetNextRowBatch({0, 1}));
+  EXPECT_TRUE(cursor.Done());
+}
+
+TEST(TableTest, NonMonotonicBatchTimestampsDoNotUnderflowRowLookup) {
+  schema::Relation rel({types::DataType::TIME64NS, types::DataType::INT64}, {"time_", "val"});
+  schema::RowDescriptor rd(rel.col_types());
+  constexpr size_t kBatchBytes = 2 * (sizeof(int64_t) + sizeof(int64_t));
+  Table table("non_monotonic_test", rel, 1024, kBatchBytes);
+
+  auto write_batch = [&](const std::vector<types::Time64NSValue>& times,
+                         const std::vector<types::Int64Value>& vals) {
+    schema::RowBatch rb(rd, times.size());
+    ASSERT_OK(rb.AddColumn(types::ToArrow(times, arrow::default_memory_pool())));
+    ASSERT_OK(rb.AddColumn(types::ToArrow(vals, arrow::default_memory_pool())));
+    ASSERT_OK(table.WriteRowBatch(rb));
+  };
+
+  write_batch({100, 50, 80, 30}, {1, 2, 3, 4});
+  write_batch({120, 90}, {5, 6});
+  constexpr int64_t kTotalRows = 6;
+
+  auto check_lookups_and_cursor = [&]() {
+    for (int64_t t : {0, 30, 50, 80, 100, 110, 120, 200}) {
+      auto ge_id = table.FindRowIDFromTimeFirstGreaterThanOrEqual(t);
+      auto gt_id = table.FindRowIDFromTimeFirstGreaterThan(t);
+      EXPECT_GE(ge_id, 0);
+      EXPECT_LE(ge_id, kTotalRows);
+      EXPECT_GE(gt_id, 0);
+      EXPECT_LE(gt_id, kTotalRows);
+    }
+
+    Table::Cursor cursor(&table,
+                         Table::Cursor::StartSpec{Table::Cursor::StartSpec::StartAtTime, 100},
+                         Table::Cursor::StopSpec{Table::Cursor::StopSpec::CurrentEndOfTable, -1});
+    while (!cursor.Done()) {
+      ASSERT_OK_AND_ASSIGN(auto rb, cursor.GetNextRowBatch({0, 1}));
+      EXPECT_GT(rb->num_rows(), 0);
+    }
+  };
+
+  // Hot store checks.
+  ASSERT_GT(table.GetTableStats().hot_bytes, 0);
+  check_lookups_and_cursor();
+
+  // Cold store checks after compaction.
+  ASSERT_OK(table.CompactHotToCold(arrow::default_memory_pool()));
+  ASSERT_EQ(0, table.GetTableStats().hot_bytes);
+  ASSERT_GT(table.GetTableStats().cold_bytes, 0);
+  check_lookups_and_cursor();
+}
+
 }  // namespace table_store
 }  // namespace px

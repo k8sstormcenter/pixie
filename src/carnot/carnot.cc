@@ -408,8 +408,13 @@ Status CarnotImpl::ExecutePlan(const planpb::Plan& logical_plan, const sole::uui
           })
           .Walk(&plan);
   if (!s.ok()) {
-    PX_RETURN_IF_ERROR(SendErrorToOutgoingConns(query_id, outgoing_conns,
-                                                engine_state_->add_auth_to_grpc_context_func(), s));
+    LOG(ERROR) << absl::Substitute("Query $0 failed during execution: $1", query_id.str(),
+                                   s.ToString());
+    auto err_s = SendErrorToOutgoingConns(query_id, outgoing_conns,
+                                          engine_state_->add_auth_to_grpc_context_func(), s);
+    LOG_IF(WARNING, !err_s.ok()) << absl::Substitute(
+        "Failed to send error to outgoing connections for query $0: $1", query_id.str(),
+        err_s.ToString());
     return s;
   }
 

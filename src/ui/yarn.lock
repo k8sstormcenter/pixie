@@ -2919,9 +2919,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@mapbox/node-pre-gyp@patch:@mapbox/node-pre-gyp@npm%3A1.0.6#./.yarn/patches/@mapbox-node-pre-gyp-npm-1.0.6-5055e7dcf5.patch::locator=%40pixie-labs%2Fui%40workspace%3A.":
+"@mapbox/node-pre-gyp@patch:@mapbox/node-pre-gyp@npm%3A1.0.6#./.yarn/patches/mapbox-node-pre-gyp-npm-1.0.6.patch::locator=%40pixie-labs%2Fui%40workspace%3A.":
   version: 1.0.6
-  resolution: "@mapbox/node-pre-gyp@patch:@mapbox/node-pre-gyp@npm%3A1.0.6#./.yarn/patches/@mapbox-node-pre-gyp-npm-1.0.6-5055e7dcf5.patch::version=1.0.6&hash=060e4f&locator=%40pixie-labs%2Fui%40workspace%3A."
+  resolution: "@mapbox/node-pre-gyp@patch:@mapbox/node-pre-gyp@npm%3A1.0.6#./.yarn/patches/mapbox-node-pre-gyp-npm-1.0.6.patch::version=1.0.6&hash=060e4f&locator=%40pixie-labs%2Fui%40workspace%3A."
   dependencies:
     detect-libc: ^1.0.3
     https-proxy-agent: ^5.0.0

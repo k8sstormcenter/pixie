@@ -57,6 +57,7 @@ const plugins = [
     chunksSortMode: 'manual',
     template: 'index.html',
     filename: 'index.html',
+    minify: false,
   }),
   new webpack.EnvironmentPlugin({
     STABLE_BUILD_TAG: '0.1.0',

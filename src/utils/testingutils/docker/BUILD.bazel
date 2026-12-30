@@ -23,9 +23,11 @@ go_library(
     tags = ["requires_docker"],
     visibility = ["//visibility:public"],
     deps = [
+        "@com_github_moby_moby_api//types/container",
+        "@com_github_moby_moby_api//types/mount",
+        "@com_github_moby_moby_api//types/network",
+        "@com_github_moby_moby_client//:client",
         "@com_github_olivere_elastic_v7//:elastic",
-        "@com_github_ory_dockertest_v3//:dockertest",
-        "@com_github_ory_dockertest_v3//docker",
         "@com_github_sirupsen_logrus//:logrus",
     ],
 )

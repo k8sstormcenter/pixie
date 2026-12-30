@@ -226,7 +226,10 @@
     "ws@^7.4.6": "^7.5.11",
     "ws@^8.13.0": "^8.21.0",
     "yaml": "^1.10.3",
-    "pretty-error": "file:./.yarn/patches/noop-pretty-error"
+    "html-minifier-terser": "file:./.yarn/patches/noop-html-minifier-terser",
+    "pretty-error": "file:./.yarn/patches/noop-pretty-error",
+    "tar": "patch:tar@npm%3A8.2.3#./.yarn/patches/tar-npm-8.2.3-6da1e34993.patch",
+    "@mapbox/node-pre-gyp@^1.0.0": "patch:@mapbox/node-pre-gyp@npm%3A1.0.6#./.yarn/patches/mapbox-node-pre-gyp-npm-1.0.6.patch"
   },
   "packageManager": "yarn@3.6.1",
   "optionalDependencies": {

@@ -109,6 +109,7 @@ TEST_F(ExecGraphTest, basic) {
 
   auto s = e.Init(schema.get(), plan_state.get(), exec_state_.get(), plan_fragment_.get(),
                   /* collect_exec_node_stats */ false);
+  ASSERT_OK(s);
 
   // Check that the structure of the exec graph is correct.
   auto sources = e.sources();
@@ -121,9 +122,110 @@ TEST_F(ExecGraphTest, basic) {
   EXPECT_TRUE(root_children[1]->IsProcessing());
   EXPECT_EQ(1, root_children[0]->children().size());
   EXPECT_EQ(1, root_children[1]->children().size());
-  EXPECT_TRUE(root_children[0]->children()[0]->IsSink());
-  EXPECT_EQ(root_children[1]->children()[0], root_children[0]->children()[0]);
-  EXPECT_EQ(0, root_children[1]->children()[0]->children().size());
+  auto union_node = root_children[0]->children()[0];
+  EXPECT_EQ(root_children[1]->children()[0], union_node);
+  EXPECT_TRUE(union_node->IsProcessing());
+  ASSERT_EQ(1, union_node->children().size());
+  EXPECT_TRUE(union_node->children()[0]->IsSink());
+  EXPECT_EQ(0, union_node->children()[0]->children().size());
+}
+
+TEST_F(ExecGraphTest, propagates_operator_init_error) {
+  constexpr char kInvalidMultiParentSinkFragment[] = R"(
+    id: 1
+    dag {
+      nodes {
+        id: 1
+        sorted_children: 2
+        sorted_children: 3
+      }
+      nodes {
+        id: 2
+        sorted_parents: 1
+        sorted_children: 4
+      }
+      nodes {
+        id: 3
+        sorted_parents: 1
+        sorted_children: 4
+      }
+      nodes {
+        id: 4
+        sorted_parents: 2
+        sorted_parents: 3
+      }
+    }
+    nodes {
+      id: 1
+      op {
+        op_type: MEMORY_SOURCE_OPERATOR
+        mem_source_op {
+          name: "mem_source"
+          column_types: INT64
+          column_names: "test"
+        }
+      }
+    }
+    nodes {
+      id: 2
+      op {
+        op_type: MAP_OPERATOR
+        map_op {
+          expressions {
+            constant {
+              data_type: INT64
+              int64_value: 1
+            }
+          }
+          column_names: "a"
+        }
+      }
+    }
+    nodes {
+      id: 3
+      op {
+        op_type: MAP_OPERATOR
+        map_op {
+          expressions {
+            constant {
+              data_type: INT64
+              int64_value: 2
+            }
+          }
+          column_names: "b"
+        }
+      }
+    }
+    nodes {
+      id: 4
+      op {
+        op_type: MEMORY_SINK_OPERATOR
+        mem_sink_op {
+          name: "out"
+          column_types: INT64
+          column_names: "out"
+        }
+      }
+    }
+  )";
+
+  planpb::PlanFragment pf_pb;
+  ASSERT_TRUE(TextFormat::MergeFromString(kInvalidMultiParentSinkFragment, &pf_pb));
+  auto pf = std::make_shared<plan::PlanFragment>(1);
+  ASSERT_OK(pf->Init(pf_pb));
+
+  ExecutionGraph e;
+  auto plan_state = std::make_unique<plan::PlanState>(func_registry_.get());
+  auto schema = std::make_shared<table_store::schema::Schema>();
+  table_store::schema::Relation relation(std::vector<types::DataType>({types::DataType::INT64}),
+                                         std::vector<std::string>({"test"}));
+  schema->AddRelation(1, relation);
+
+  Status s = e.Init(schema.get(), plan_state.get(), exec_state_.get(), pf.get(),
+                    /* collect_exec_node_stats */ false);
+  ASSERT_NOT_OK(s);
+  EXPECT_EQ(s.code(), statuspb::Code::INVALID_ARGUMENT);
+  EXPECT_NE(s.msg().find("MemorySink operator expects a single input relation"), std::string::npos);
 }
 
 class ExecGraphExecuteTest : public ExecGraphTest,

@@ -16,13 +16,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "src/vizier/services/agent/shared/manager/registration.h"
+
+#include <algorithm>
 #include <memory>
 #include <utility>
 #include <vector>
 
+#include "src/common/base/base.h"
 #include "src/vizier/services/agent/shared/base/info.h"
 #include "src/vizier/services/agent/shared/manager/manager.h"
-#include "src/vizier/services/agent/shared/manager/registration.h"
+
+DEFINE_int32(agent_reg_max_wait_ms, gflags::Int32FromEnv("PL_AGENT_REG_MAX_WAIT_MS", 2000),
+             "Max random jitter in ms before sending initial agent registration.");
 
 namespace px {
 namespace vizier {
@@ -119,9 +125,8 @@ void RegistrationHandler::RegisterAgent(bool reregister) {
   // metadata service all at the same time when Vizier first starts up.
   std::random_device rnd_device;
   std::mt19937_64 eng{rnd_device()};
-  std::uniform_int_distribution<> dist{
-      kMinWaitTimeMillis,
-      kMaxWaitTimeMillis};  // Wait a random amount of time between 10ms to 1min.
+  const int32_t max_wait_ms = std::max<int32_t>(kMinWaitTimeMillis, FLAGS_agent_reg_max_wait_ms);
+  std::uniform_int_distribution<> dist{kMinWaitTimeMillis, max_wait_ms};
 
   registration_wait_->EnableTimer(std::chrono::milliseconds{dist(eng)});
 }

@@ -121,13 +121,14 @@ func main() {
 	dialOpts = append(dialOpts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(8*1024*1024)))
 
 	bOpts := backoff.NewExponentialBackOff()
-	bOpts.InitialInterval = 15 * time.Second
+	bOpts.InitialInterval = 1 * time.Second
+	bOpts.MaxInterval = 2 * time.Second
 	bOpts.MaxElapsedTime = 5 * time.Minute
 
 	var mdsConn *grpc.ClientConn
 	mdsAddr := fmt.Sprintf("%s.%s.svc:%s", viper.GetString("mds_service"), viper.GetString("pod_namespace"), viper.GetString("mds_port"))
 	err = backoff.Retry(func() error {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		mdsConn, err = grpc.DialContext(ctx, mdsAddr, dialOpts...)
 		if !errors.Is(err, context.DeadlineExceeded) {

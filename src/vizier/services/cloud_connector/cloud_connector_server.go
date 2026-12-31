@@ -31,6 +31,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"google.golang.org/grpc"
+	grpcbackoff "google.golang.org/grpc/backoff"
 	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"px.dev/pixie/src/api/proto/vizierpb"
@@ -67,6 +68,16 @@ func newVzServiceClient() (vizierpb.VizierServiceClient, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	dialOpts = append(dialOpts, grpc.WithConnectParams(grpc.ConnectParams{
+		Backoff: grpcbackoff.Config{
+			BaseDelay:  250 * time.Millisecond,
+			Multiplier: 1.6,
+			Jitter:     0.2,
+			MaxDelay:   2 * time.Second,
+		},
+		MinConnectTimeout: 3 * time.Second,
+	}))
 
 	qbAddr := fmt.Sprintf("%s.%s.svc:%s", viper.GetString("qb_service"), viper.GetString("pod_namespace"), viper.GetString("qb_port"))
 

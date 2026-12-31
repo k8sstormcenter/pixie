@@ -64,9 +64,9 @@ class RegistrationHandler : public Manager::MessageHandler {
 
   // Timeout for registration ACK.
   static constexpr std::chrono::seconds kRegistrationPeriod{30};
-  // Min and max wait times, in ms, to wait before registering.
+  // Min wait time, in ms, to wait before registering. Max is controlled by
+  // --agent_reg_max_wait_ms / PL_AGENT_REG_MAX_WAIT_MS.
   static const int32_t kMinWaitTimeMillis = 10;
-  static const int32_t kMaxWaitTimeMillis = 60000;
 };
 
 }  // namespace agent

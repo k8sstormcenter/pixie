@@ -41,6 +41,7 @@ go_library(
         "@com_github_spf13_viper//:viper",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//backoff",
     ],
 )
 

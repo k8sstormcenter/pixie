@@ -17,7 +17,7 @@ jobs:
     container:
       image: ${{ needs.get-dev-image.outputs.image-with-tag }}
     steps:
-    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
     - name: Add pwd to git safe dir
       run: git config --global --add safe.directory `pwd`
     - name: get dev bazel config
@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Clone docs.px.dev repo
-      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       with:
         repository: pixie-io/docs.px.dev
         ref: main

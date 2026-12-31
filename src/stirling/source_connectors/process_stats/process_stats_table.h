@@ -69,8 +69,42 @@ constexpr DataTableSchema kProcessStatsTable(
     "CPU, memory and IO stats for all K8s processes in your cluster.",
     kProcessStatsElements
 );
+
+static constexpr DataElement kProcessInitialElements[] = {
+        canonical_data_elements::kTime,
+        canonical_data_elements::kUPID,
+        {"parent_upid",
+         "An opaque numeric ID that globally identifies the parent process inside the cluster "
+         "(zero if unavailable).",
+         types::DataType::UINT128, types::SemanticType::ST_UPID, types::PatternType::GENERAL},
+        {"pid", "Process ID (TGID) of the running process.",
+         types::DataType::INT64, types::SemanticType::ST_NONE, types::PatternType::GENERAL},
+        {"ppid", "Parent process ID (TGID) from /proc/<pid>/stat.",
+         types::DataType::INT64, types::SemanticType::ST_NONE, types::PatternType::GENERAL},
+        {"pid_start_ns", "Monotonic boot-relative start time of the process in nanoseconds.",
+         types::DataType::INT64, types::SemanticType::ST_NONE, types::PatternType::GENERAL},
+        {"ppid_start_ns",
+         "Monotonic boot-relative start time of the parent process in nanoseconds "
+         "(0 if unavailable).",
+         types::DataType::INT64, types::SemanticType::ST_NONE, types::PatternType::GENERAL},
+        {"comm", "Task command name from /proc/<pid>/stat.",
+         types::DataType::STRING, types::SemanticType::ST_NONE, types::PatternType::GENERAL},
+        {"pcomm", "Parent task command name from /proc/<ppid>/stat (empty if unavailable).",
+         types::DataType::STRING, types::SemanticType::ST_NONE, types::PatternType::GENERAL},
+        {"exe", "Executable symlink target from /proc/<pid>/exe (empty if unavailable).",
+         types::DataType::STRING, types::SemanticType::ST_NONE, types::PatternType::GENERAL},
+        {"cmdline", "Command line arguments from /proc/<pid>/cmdline (bounded to 4 KiB).",
+         types::DataType::STRING, types::SemanticType::ST_NONE, types::PatternType::GENERAL},
+};
+
+constexpr DataTableSchema kProcessInitialTable(
+    "process_initial",
+    "One-time snapshot of processes already running when the PEM starts, with parent lineage.",
+    kProcessInitialElements
+);
 // clang-format on
 DEFINE_PRINT_TABLE(ProcessStats)
+DEFINE_PRINT_TABLE(ProcessInitial)
 
 // TODO(oazizi): Enable version below, once rest of the agent supports tabletization.
 //               Can't enable yet because it would result in time-scrambling.

@@ -39,8 +39,9 @@ class ProcessStatsConnector : public SourceConnector {
   static constexpr std::string_view kName = "process_stats";
   static constexpr auto kSamplingPeriod = std::chrono::milliseconds{1000};
   static constexpr auto kPushPeriod = std::chrono::milliseconds{1000};
-  static constexpr auto kTables = MakeArray(kProcessStatsTable);
+  static constexpr auto kTables = MakeArray(kProcessStatsTable, kProcessInitialTable);
   static constexpr uint32_t kProcStatsTableNum = TableNum(kTables, kProcessStatsTable);
+  static constexpr uint32_t kProcInitialTableNum = TableNum(kTables, kProcessInitialTable);
 
   ProcessStatsConnector() = delete;
   ~ProcessStatsConnector() override = default;
@@ -63,8 +64,10 @@ class ProcessStatsConnector : public SourceConnector {
 
  private:
   void TransferProcessStatsTable(ConnectorContext* ctx, DataTable* data_table);
+  void TransferProcessInitialTable(ConnectorContext* ctx, DataTable* data_table);
 
   std::unique_ptr<system::ProcParser> proc_parser_;
+  bool initial_procs_transferred_ = false;
 };
 
 }  // namespace stirling

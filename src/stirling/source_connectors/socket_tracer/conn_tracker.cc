@@ -869,8 +869,12 @@ void ConnTracker::UpdateState(const std::vector<CIDRBlock>& cluster_cidrs,
       DCHECK(open_info_.remote_addr.family == SockAddrFamily::kIPv4 ||
              open_info_.remote_addr.family == SockAddrFamily::kIPv6);
 
+      // Upstream nats-server scratch images are stripped Go binaries where server-side Go TLS
+      // uprobes cannot attach; keep in-cluster client-side tracing active for TLS NATS so Go
+      // clients still emit decrypted NATS frames.
       if (IsRemoteAddrInCluster(cluster_cidrs, control_plane_cidrs) &&
-          !FLAGS_stirling_conn_trace_client_side_in_cluster) {
+          !FLAGS_stirling_conn_trace_client_side_in_cluster &&
+          !(protocol() == kProtocolNATS && ssl())) {
         Disable("No client-side tracing: Remote endpoint is inside the cluster.");
         break;
       }

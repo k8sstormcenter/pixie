@@ -38,11 +38,13 @@ namespace http2 {
 namespace headers {
 
 constexpr char kContentType[] = "content-type";
+constexpr char kContentEncoding[] = "content-encoding";
 constexpr char kMethod[] = ":method";
 constexpr char kPath[] = ":path";
 constexpr char kGRPCEncoding[] = "grpc-encoding";
 
 constexpr char kContentTypeGRPC[] = "application/grpc";
+constexpr char kContentTypeK8sPB[] = "application/vnd.kubernetes.protobuf";
 constexpr char kGZip[] = "gzip";
 
 }  // namespace headers
@@ -139,6 +141,16 @@ struct HalfStream {
 
   bool HasGRPCContentType() const {
     return absl::StrContains(headers_.ValueByKey(headers::kContentType), headers::kContentTypeGRPC);
+  }
+
+  bool HasK8sPBContentType() const {
+    return absl::StrContainsIgnoreCase(headers_.ValueByKey(headers::kContentType),
+                                       headers::kContentTypeK8sPB);
+  }
+
+  bool HasGZipContentEncoding() const {
+    return absl::StrContainsIgnoreCase(headers_.ValueByKey(headers::kContentEncoding),
+                                       headers::kGZip);
   }
 
   bool HasGZipGRPCEncoding() const {

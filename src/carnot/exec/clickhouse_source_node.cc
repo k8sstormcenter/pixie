@@ -22,6 +22,9 @@
 #include <arrow/builder.h>
 #include <algorithm>
 #include <cctype>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include <absl/strings/str_join.h>
 #include <absl/strings/substitute.h>
@@ -180,7 +183,8 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
     // Special case: String in ClickHouse that should be UINT128 in Pixie
     if (type_name == "String" && expected_type == types::DataType::UINT128) {
       auto typed_col = ch_column->As<clickhouse::ColumnString>();
-      auto builder = types::MakeArrowBuilder(types::DataType::UINT128, arrow::default_memory_pool());
+      auto builder =
+          types::MakeArrowBuilder(types::DataType::UINT128, arrow::default_memory_pool());
       PX_RETURN_IF_ERROR(builder->Reserve(num_rows));
 
       for (size_t i = 0; i < num_rows; ++i) {
@@ -189,14 +193,16 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
         // Parse "high:low" format
         size_t colon_pos = value.find(':');
         if (colon_pos == std::string::npos) {
-          return error::InvalidArgument("Invalid UINT128 string format: $0 (expected high:low)", value);
+          return error::InvalidArgument("Invalid UINT128 string format: $0 (expected high:low)",
+                                        value);
         }
 
         uint64_t high = std::stoull(value.substr(0, colon_pos));
         uint64_t low = std::stoull(value.substr(colon_pos + 1));
         absl::uint128 uint128_val = absl::MakeUint128(high, low);
 
-        PX_RETURN_IF_ERROR(table_store::schema::CopyValue<types::DataType::UINT128>(builder.get(), uint128_val));
+        PX_RETURN_IF_ERROR(
+            table_store::schema::CopyValue<types::DataType::UINT128>(builder.get(), uint128_val));
       }
 
       std::shared_ptr<arrow::Array> array;
@@ -411,6 +417,65 @@ StatusOr<std::unique_ptr<RowBatch>> ClickHouseSourceNode::ConvertClickHouseBlock
   return row_batch;
 }
 
+namespace {
+
+// Locate a top-level SQL clause keyword (such as " where ", " order by ", " limit ")
+// outside quoted literals/identifiers and parenthesized sub-expressions.
+size_t FindTopLevelSQLKeyword(std::string_view sql, std::string_view lower_keyword) {
+  if (lower_keyword.empty() || sql.size() < lower_keyword.size()) {
+    return std::string::npos;
+  }
+  int paren_depth = 0;
+  char quote_char = '\0';
+  for (size_t i = 0; i < sql.size(); ++i) {
+    const char c = sql[i];
+    if (quote_char != '\0') {
+      if (c == '\\') {
+        ++i;
+        continue;
+      }
+      if (c == quote_char) {
+        if (i + 1 < sql.size() && sql[i + 1] == quote_char) {
+          ++i;
+          continue;
+        }
+        quote_char = '\0';
+      }
+      continue;
+    }
+    if (c == '\'' || c == '"' || c == '`') {
+      quote_char = c;
+      continue;
+    }
+    if (c == '(') {
+      ++paren_depth;
+      continue;
+    }
+    if (c == ')') {
+      if (paren_depth > 0) {
+        --paren_depth;
+      }
+      continue;
+    }
+    if (paren_depth == 0 && i + lower_keyword.size() <= sql.size()) {
+      bool match = true;
+      for (size_t k = 0; k < lower_keyword.size(); ++k) {
+        if (std::tolower(static_cast<unsigned char>(sql[i + k])) !=
+            static_cast<unsigned char>(lower_keyword[k])) {
+          match = false;
+          break;
+        }
+      }
+      if (match) {
+        return i;
+      }
+    }
+  }
+  return std::string::npos;
+}
+
+}  // namespace
+
 std::string ClickHouseSourceNode::BuildQuery() {
   std::string query = base_query_;
   std::vector<std::string> conditions;
@@ -433,13 +498,9 @@ std::string ClickHouseSourceNode::BuildQuery() {
     conditions.push_back(absl::Substitute("$0 = '$1'", partition_column_, hostname));
   }
 
-  // Parse the base query to find WHERE and ORDER BY positions
-  std::string lower_query = query;
-  std::transform(lower_query.begin(), lower_query.end(), lower_query.begin(), ::tolower);
-
-  size_t where_pos = lower_query.find(" where ");
-  size_t order_by_pos = lower_query.find(" order by ");
-  size_t limit_pos = lower_query.find(" limit ");
+  size_t where_pos = FindTopLevelSQLKeyword(query, " where ");
+  size_t order_by_pos = FindTopLevelSQLKeyword(query, " order by ");
+  size_t limit_pos = FindTopLevelSQLKeyword(query, " limit ");
 
   // Determine insertion point for conditions
   if (!conditions.empty()) {
@@ -475,12 +536,14 @@ std::string ClickHouseSourceNode::BuildQuery() {
     }
   }
 
-  // Update lower_query after modifications
-  lower_query = query;
-  std::transform(lower_query.begin(), lower_query.end(), lower_query.begin(), ::tolower);
+  // If the query already carries an explicit top-level LIMIT, execute it directly without
+  // forcing a global ORDER BY or appending a second LIMIT/OFFSET pagination clause.
+  if (FindTopLevelSQLKeyword(query, " limit ") != std::string::npos) {
+    return query;
+  }
 
   // Add ORDER BY clause if needed
-  if (lower_query.find(" order by ") == std::string::npos) {
+  if (FindTopLevelSQLKeyword(query, " order by ") == std::string::npos) {
     if (!timestamp_column_.empty()) {
       query += absl::Substitute(" ORDER BY $0", timestamp_column_);
     } else {
@@ -504,6 +567,8 @@ Status ClickHouseSourceNode::ExecuteBatchQuery() {
     return Status::OK();
   }
 
+  const bool has_explicit_limit =
+      (FindTopLevelSQLKeyword(base_query_, " limit ") != std::string::npos);
   std::string query = BuildQuery();
   VLOG(1) << "Executing ClickHouse query: " << query;
 
@@ -522,8 +587,8 @@ Status ClickHouseSourceNode::ExecuteBatchQuery() {
 
     // Update cursor state
     current_offset_ += rows_received;
-    if (rows_received < batch_size_) {
-      // We got fewer rows than requested, so no more data available
+    if (has_explicit_limit || rows_received < batch_size_) {
+      // Explicit LIMIT satisfied in one query, or fewer rows than batch_size_ returned.
       has_more_data_ = false;
     }
   } catch (const std::exception& e) {
@@ -559,165 +624,28 @@ Status ClickHouseSourceNode::GenerateNextImpl(ExecState* exec_state) {
     }
   }
 
-  // Calculate total rows in all blocks
-  size_t total_rows = 0;
-  for (const auto& block : current_batch_blocks_) {
-    total_rows += block.GetRowCount();
+  const auto& block = current_batch_blocks_[current_block_index_++];
+  const bool is_last_batch =
+      (current_block_index_ >= current_batch_blocks_.size()) && !has_more_data_;
+  PX_ASSIGN_OR_RETURN(auto row_batch, ConvertClickHouseBlockToRowBatch(block, is_last_batch));
+  row_batch->set_eow(is_last_batch);
+  row_batch->set_eos(is_last_batch);
+
+  rows_processed_ += row_batch->num_rows();
+  bytes_processed_ += row_batch->NumBytes();
+
+  if (current_block_index_ >= current_batch_blocks_.size()) {
+    current_batch_blocks_.clear();
+    current_block_index_ = 0;
   }
 
-  // Create a merged RowBatch
-  auto merged_batch = std::make_unique<RowBatch>(*output_descriptor_, total_rows);
-
-  // Process each column
-  for (size_t col_idx = 0; col_idx < output_descriptor_->size(); ++col_idx) {
-    // Get the data type from output descriptor
-    auto data_type = output_descriptor_->type(col_idx);
-
-    // Create appropriate builder based on data type
-    std::shared_ptr<arrow::ArrayBuilder> builder;
-    switch (data_type) {
-      case types::DataType::INT64:
-        builder = std::make_shared<arrow::Int64Builder>();
-        break;
-      case types::DataType::UINT128:
-        builder = types::MakeArrowBuilder(types::DataType::UINT128, arrow::default_memory_pool());
-        break;
-      case types::DataType::FLOAT64:
-        builder = std::make_shared<arrow::DoubleBuilder>();
-        break;
-      case types::DataType::STRING:
-        builder = std::make_shared<arrow::StringBuilder>();
-        break;
-      case types::DataType::BOOLEAN:
-        builder = std::make_shared<arrow::BooleanBuilder>();
-        break;
-      case types::DataType::TIME64NS:
-        builder = std::make_shared<arrow::Time64Builder>(arrow::time64(arrow::TimeUnit::NANO),
-                                                         arrow::default_memory_pool());
-        break;
-      default:
-        return error::InvalidArgument("Unsupported data type for column $0", col_idx);
-    }
-
-    // Reserve space for all rows
-    PX_RETURN_IF_ERROR(builder->Reserve(total_rows));
-
-    // Append data from all blocks
-    for (const auto& block : current_batch_blocks_) {
-      PX_ASSIGN_OR_RETURN(auto row_batch, ConvertClickHouseBlockToRowBatch(block, false));
-      auto array = row_batch->ColumnAt(col_idx);
-
-      // Append values from this block's array
-      switch (data_type) {
-        case types::DataType::INT64: {
-          auto typed_array = std::static_pointer_cast<arrow::Int64Array>(array);
-          auto typed_builder = std::static_pointer_cast<arrow::Int64Builder>(builder);
-          for (int i = 0; i < typed_array->length(); i++) {
-            if (typed_array->IsNull(i)) {
-              PX_RETURN_IF_ERROR(typed_builder->AppendNull());
-            } else {
-              typed_builder->UnsafeAppend(typed_array->Value(i));
-            }
-          }
-          break;
-        }
-        case types::DataType::UINT128: {
-          auto typed_array = std::static_pointer_cast<arrow::FixedSizeBinaryArray>(array);
-          for (int i = 0; i < typed_array->length(); i++) {
-            if (typed_array->IsNull(i)) {
-              PX_RETURN_IF_ERROR(builder->AppendNull());
-            } else {
-              auto val = types::GetValueFromArrowArray<types::DataType::UINT128>(array.get(), i);
-              PX_RETURN_IF_ERROR(table_store::schema::CopyValue<types::DataType::UINT128>(builder.get(), val));
-            }
-          }
-          break;
-        }
-        case types::DataType::TIME64NS: {
-          auto typed_array = std::static_pointer_cast<arrow::Time64Array>(array);
-          auto typed_builder = std::static_pointer_cast<arrow::Time64Builder>(builder);
-          for (int i = 0; i < typed_array->length(); i++) {
-            if (typed_array->IsNull(i)) {
-              PX_RETURN_IF_ERROR(typed_builder->AppendNull());
-            } else {
-              typed_builder->UnsafeAppend(typed_array->Value(i));
-            }
-          }
-          break;
-        }
-        case types::DataType::FLOAT64: {
-          auto typed_array = std::static_pointer_cast<arrow::DoubleArray>(array);
-          auto typed_builder = std::static_pointer_cast<arrow::DoubleBuilder>(builder);
-          for (int i = 0; i < typed_array->length(); i++) {
-            if (typed_array->IsNull(i)) {
-              PX_RETURN_IF_ERROR(typed_builder->AppendNull());
-            } else {
-              typed_builder->UnsafeAppend(typed_array->Value(i));
-            }
-          }
-          break;
-        }
-        case types::DataType::STRING: {
-          auto typed_array = std::static_pointer_cast<arrow::StringArray>(array);
-          auto typed_builder = std::static_pointer_cast<arrow::StringBuilder>(builder);
-          for (int i = 0; i < typed_array->length(); i++) {
-            if (typed_array->IsNull(i)) {
-              PX_RETURN_IF_ERROR(typed_builder->AppendNull());
-            } else {
-              PX_RETURN_IF_ERROR(typed_builder->Append(typed_array->GetString(i)));
-            }
-          }
-          break;
-        }
-        case types::DataType::BOOLEAN: {
-          auto typed_array = std::static_pointer_cast<arrow::BooleanArray>(array);
-          auto typed_builder = std::static_pointer_cast<arrow::BooleanBuilder>(builder);
-          for (int i = 0; i < typed_array->length(); i++) {
-            if (typed_array->IsNull(i)) {
-              PX_RETURN_IF_ERROR(typed_builder->AppendNull());
-            } else {
-              typed_builder->UnsafeAppend(typed_array->Value(i));
-            }
-          }
-          break;
-        }
-        default:
-          return error::InvalidArgument("Unsupported data type for column $0", col_idx);
-      }
-    }
-
-    // Finish building and add column
-    std::shared_ptr<arrow::Array> merged_array;
-    PX_RETURN_IF_ERROR(builder->Finish(&merged_array));
-    PX_RETURN_IF_ERROR(merged_batch->AddColumn(merged_array));
-  }
-
-  // Set proper end-of-window and end-of-stream flags
-  bool is_last_batch = !has_more_data_;
-  if (is_last_batch) {
-    merged_batch->set_eow(true);
-    merged_batch->set_eos(true);
-  } else {
-    merged_batch->set_eow(false);
-    merged_batch->set_eos(false);
-  }
-
-  // Update stats
-  rows_processed_ += merged_batch->num_rows();
-  bytes_processed_ += merged_batch->NumBytes();
-
-  // Send to children
-  PX_RETURN_IF_ERROR(SendRowBatchToChildren(exec_state, *merged_batch));
-
-  // Mark all blocks as processed
-  current_block_index_ = current_batch_blocks_.size();
-
-  return Status::OK();
+  return SendRowBatchToChildren(exec_state, *row_batch);
 }
 
 bool ClickHouseSourceNode::NextBatchReady() {
-  // We're ready if we have blocks in current batch or if we can fetch more data
-  return (current_block_index_ < current_batch_blocks_.size()) || has_more_data_;
+  // Ready if downstream has not terminated the source and blocks or pages remain.
+  return HasBatchesRemaining() &&
+         ((current_block_index_ < current_batch_blocks_.size()) || has_more_data_);
 }
 
 }  // namespace exec

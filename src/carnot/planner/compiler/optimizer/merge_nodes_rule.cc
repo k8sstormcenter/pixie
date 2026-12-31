@@ -18,6 +18,7 @@
 
 #include "src/carnot/planner/compiler/optimizer/merge_nodes_rule.h"
 #include "src/carnot/planner/compiler/analyzer/resolve_types_rule.h"
+#include "src/carnot/planner/ir/clickhouse_source_ir.h"
 #include "src/carnot/planner/ir/map_ir.h"
 #include "src/carnot/planner/ir/operator_ir.h"
 
@@ -116,7 +117,8 @@ bool CompareExpressionLists(const ColExpressionVector& exprs_a,
   return true;
 }
 
-bool DoTimeIntervalsMerge(MemorySourceIR* src_a, MemorySourceIR* src_b) {
+template <typename TSourceIR>
+bool DoTimeIntervalsMerge(TSourceIR* src_a, TSourceIR* src_b) {
   if (src_a->IsTimeStartSet() != src_b->IsTimeStartSet()) {
     return false;
   }
@@ -154,6 +156,23 @@ bool MergeNodesRule::CanMerge(OperatorIR* a, OperatorIR* b) {
     }
 
     return src_a->table_name() == src_b->table_name();
+  } else if (Match(a, ClickHouseSource())) {
+    auto src_a = static_cast<ClickHouseSourceIR*>(a);
+    auto src_b = static_cast<ClickHouseSourceIR*>(b);
+    if (!DoTimeIntervalsMerge(src_a, src_b)) {
+      return false;
+    }
+    if (src_a->is_type_resolved() && src_b->is_type_resolved() &&
+        !src_a->resolved_table_type()->Equals(src_b->resolved_table_type())) {
+      return false;
+    }
+    return src_a->table_name() == src_b->table_name() && src_a->host() == src_b->host() &&
+           src_a->port() == src_b->port() && src_a->username() == src_b->username() &&
+           src_a->password() == src_b->password() && src_a->database() == src_b->database() &&
+           src_a->timestamp_column() == src_b->timestamp_column() &&
+           src_a->pushed_where_clauses() == src_b->pushed_where_clauses() &&
+           src_a->HasPushedLimit() == src_b->HasPushedLimit() &&
+           (!src_a->HasPushedLimit() || src_a->pushed_limit() == src_b->pushed_limit());
   } else if (Match(a, Map())) {
     auto map_a = static_cast<MapIR*>(a);
     auto map_b = static_cast<MapIR*>(b);
@@ -313,6 +332,12 @@ StatusOr<OperatorIR*> MergeNodesRule::MergeOps(IR* graph,
     // So the start and end times from the copied base src are already correct.
     merged_op = new_src;
 
+  } else if (Match(base_op, ClickHouseSource())) {
+    auto base_src = static_cast<ClickHouseSourceIR*>(base_op);
+    PX_ASSIGN_OR_RETURN(auto new_src, graph->CopyNode(base_src));
+    DCHECK(base_src->column_index_map_set());
+    merged_op = new_src;
+
   } else if (Match(base_op, Map())) {
     // TODO(philkuz) support Map operators where out_column_names conflict.
     auto base_map = static_cast<MapIR*>(base_op);
@@ -446,6 +471,9 @@ StatusOr<bool> MergeNodesRule::Execute(IR* graph) {
   std::vector<OperatorIR*> srcs;
   for (IRNode* src : graph->FindNodesThatMatch(MemorySource())) {
     srcs.push_back(static_cast<MemorySourceIR*>(src));
+  }
+  for (IRNode* src : graph->FindNodesThatMatch(ClickHouseSource())) {
+    srcs.push_back(static_cast<ClickHouseSourceIR*>(src));
   }
 
   // matching_set_q is the queue of matching sets to merge together.

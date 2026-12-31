@@ -55,6 +55,9 @@ class ClickHouseSourceNode : public SourceNode {
   Status CloseImpl(ExecState* exec_state) override;
   Status GenerateNextImpl(ExecState* exec_state) override;
 
+  // Build the query with time filtering and pagination
+  std::string BuildQuery();
+
  private:
   // Convert ClickHouse column types to Pixie data types
   StatusOr<types::DataType> ClickHouseTypeToPixieType(const clickhouse::TypeRef& ch_type);
@@ -65,9 +68,6 @@ class ClickHouseSourceNode : public SourceNode {
 
   // Execute a batch query
   Status ExecuteBatchQuery();
-
-  // Build the query with time filtering and pagination
-  std::string BuildQuery();
 
   // Connection information
   std::string host_;

@@ -152,6 +152,9 @@ inline ClassMatch<IRNodeType::kFunc> Func() { return ClassMatch<IRNodeType::kFun
 inline ClassMatch<IRNodeType::kMemorySource> MemorySource() {
   return ClassMatch<IRNodeType::kMemorySource>();
 }
+inline ClassMatch<IRNodeType::kClickHouseSource> ClickHouseSource() {
+  return ClassMatch<IRNodeType::kClickHouseSource>();
+}
 inline ClassMatch<IRNodeType::kMemorySink> MemorySink() {
   return ClassMatch<IRNodeType::kMemorySink>();
 }

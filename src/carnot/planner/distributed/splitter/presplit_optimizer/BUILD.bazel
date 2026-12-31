@@ -63,3 +63,12 @@ pl_cc_test(
         "//src/carnot/planner:test_utils",
     ],
 )
+
+pl_cc_test(
+    name = "clickhouse_pushdown_rule_test",
+    srcs = ["clickhouse_pushdown_rule_test.cc"],
+    deps = [
+        ":cc_library",
+        "//src/carnot/planner:test_utils",
+    ],
+)

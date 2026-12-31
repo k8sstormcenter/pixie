@@ -16,10 +16,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <vector>
 
 #include <absl/strings/numbers.h>
+#include <absl/strings/str_cat.h>
 #include "src/carnot/funcs/builtins/pii_ops.h"
 
 namespace px {
@@ -168,6 +170,9 @@ struct TagTypeTraits<Tag::Type::MAC_ADDR> {
 };
 
 static inline bool CheckLuhn(std::string digits) {
+  if (digits.empty()) {
+    return false;
+  }
   int sum = 0;
   int ndigits = digits.length();
   for (int idx = 0; idx < ndigits - 1; ++idx) {
@@ -242,12 +247,15 @@ struct TagTypeTraits<Tag::Type::IBAN> {
     // A International Bank Account Number (IBAN) begins with a two char country code and a two
     // digit checksum
     std::string m(match);
-    std::string country_code = m.substr(0, 2);
-    std::transform(country_code.begin(), country_code.end(), country_code.begin(), ::toupper);
-    // are the first two letters a valid country code?
-    if (country_codes.find(country_code) == country_codes.end()) return false;
     m.erase(std::remove_if(m.begin(), m.end(), [](char c) { return c == '-' || c == ' '; }),
             m.end());
+    if (m.length() < 4) return false;
+    for (char& c : m) {
+      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    std::string country_code = m.substr(0, 2);
+    // are the first two letters a valid country code?
+    if (country_codes.find(country_code) == country_codes.end()) return false;
     // is the string long enough to be an IBAN for the specified country code?
     if (m.length() < country_codes.at(country_code)) return false;
     // validate IBAN by converting to an int and performing mod-97
@@ -261,20 +269,30 @@ struct TagTypeTraits<Tag::Type::IBAN> {
     std::rotate(m.begin(), m.begin() + 4, m.end());
     std::string nums;
     for (const auto& c : m) {
-      if (std::isdigit(c)) nums += c;
-      if (std::isupper(c)) nums += std::to_string(static_cast<int>(c) - 55);
+      if (std::isdigit(static_cast<unsigned char>(c))) {
+        nums += c;
+      }
+      if (std::isupper(static_cast<unsigned char>(c))) {
+        nums += std::to_string(static_cast<int>(c) - 55);
+      }
     }
-    uint64_t start = 0, step = 9, number = 0;
+    if (nums.empty()) return false;
+    size_t start = 0, step = 9;
+    int64_t number = 0;
     std::string prepended;
-    while (start < nums.length() - step) {
-      number = std::stol(prepended + nums.substr(start, step));
-      int remainder = number % 97;
+    while (start + step < nums.length()) {
+      if (!absl::SimpleAtoi(absl::StrCat(prepended, nums.substr(start, step)), &number)) {
+        return false;
+      }
+      int64_t remainder = number % 97;
       prepended = std::to_string(remainder);
       if (remainder < 10) prepended = "0" + prepended;
       start += step;
       step = 7;
     }
-    number = std::stol(prepended + nums.substr(start));
+    if (!absl::SimpleAtoi(absl::StrCat(prepended, nums.substr(start)), &number)) {
+      return false;
+    }
     return (number % 97 == 1);
   }
 };
@@ -295,6 +313,7 @@ struct TagTypeTraits<Tag::Type::SSN> {
     match_no_delims.erase(std::remove_if(match_no_delims.begin(), match_no_delims.end(),
                                          [](char c) { return c == '-' || c == ' '; }),
                           match_no_delims.end());
+    if (match_no_delims.size() != 9) return false;
     std::string_view area = std::string_view(match_no_delims).substr(0, 3);
     std::string_view group = std::string_view(match_no_delims).substr(3, 2);
     std::string_view serial = std::string_view(match_no_delims).substr(5, 4);

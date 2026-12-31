@@ -122,6 +122,10 @@ DEFINE_int32(table_store_proc_exit_events_limit_bytes,
              gflags::Int32FromEnv("PL_TABLE_STORE_PROC_EXIT_EVENTS_LIMIT_BYTES", 10 * 1024 * 1024),
              "The maximum amount of data to store in the proc_exit_events table.");
 
+DEFINE_int32(table_store_process_initial_limit_bytes,
+             gflags::Int32FromEnv("PL_TABLE_STORE_PROCESS_INITIAL_LIMIT_BYTES", 4 * 1024 * 1024),
+             "The maximum amount of data to store in the process_initial table.");
+
 DEFINE_string(pem_cpu_profile_prefix, gflags::StringFromEnv("PL_PEM_CPU_PROFILE_PREFIX", ""),
               "If non-empty, starts gperftools CPU profiling to <prefix>[.prof] AFTER Stirling "
               "initialization (avoiding SIGPROF/EAGAIN during AttachKProbes) and stops/flushes on "
@@ -292,6 +296,7 @@ Status PEMManager::PostRegisterHookImpl() {
   }
 
   if (!FLAGS_standalone_pem && carnot() != nullptr) {
+    // clang-format off
     const size_t max_concurrent_queries =
         FLAGS_pem_max_concurrent_queries > 0
             ? static_cast<size_t>(FLAGS_pem_max_concurrent_queries)
@@ -855,6 +860,7 @@ Status PEMManager::MaybeStartDirectQueryServer() {
 
     std::string listen_uri;
     std::shared_ptr<::grpc::ServerCredentials> server_creds;
+    // clang-format on
     std::string unix_sock_path;
     if (absl::StartsWith(FLAGS_direct_query_bind_address, "unix:")) {
       listen_uri = FLAGS_direct_query_bind_address;
@@ -961,10 +967,11 @@ Status PEMManager::InitSchemas() {
   const int64_t stirling_error_table_size = FLAGS_table_store_stirling_error_limit_bytes / 2;
   const int64_t probe_status_table_size = FLAGS_table_store_stirling_error_limit_bytes / 2;
   const int64_t proc_exit_events_table_size = FLAGS_table_store_proc_exit_events_limit_bytes;
+  const int64_t process_initial_table_size = FLAGS_table_store_process_initial_limit_bytes;
 
-  // Determine which of the four default tables are present
+  // Determine which of the fixed-budget tables are present
   bool has_http_events = false, has_stirling_error = false, has_probe_status = false,
-       has_proc_exit_events = false;
+       has_proc_exit_events = false, has_process_initial = false;
   for (const auto& relation_info : relation_info_vec) {
     if (relation_info.name == "http_events") {
       has_http_events = true;
@@ -974,6 +981,8 @@ Status PEMManager::InitSchemas() {
       has_probe_status = true;
     } else if (relation_info.name == "proc_exit_events") {
       has_proc_exit_events = true;
+    } else if (relation_info.name == "process_initial") {
+      has_process_initial = true;
     }
   }
 
@@ -991,13 +1000,17 @@ Status PEMManager::InitSchemas() {
   if (has_proc_exit_events) {
     used_memory += proc_exit_events_table_size;
   }
+  if (has_process_initial) {
+    used_memory += process_initial_table_size;
+  }
 
   const int64_t remaining_memory = memory_limit - used_memory;
   if (remaining_memory < 0) {
     return error::Internal("Table store data limit is too low to store the tables.");
   }
   const int64_t other_table_count =
-      num_tables - (has_http_events + has_stirling_error + has_probe_status + has_proc_exit_events);
+      num_tables - (has_http_events + has_stirling_error + has_probe_status + has_proc_exit_events +
+                    has_process_initial);
   const int64_t other_table_size =
       (other_table_count > 0) ? remaining_memory / other_table_count : 0;
 
@@ -1016,6 +1029,9 @@ Status PEMManager::InitSchemas() {
     } else if (relation_info.name == "proc_exit_events") {
       table_ptr = std::make_shared<table_store::Table>(relation_info.name, relation_info.relation,
                                                        proc_exit_events_table_size);
+    } else if (relation_info.name == "process_initial") {
+      table_ptr = std::make_shared<table_store::Table>(relation_info.name, relation_info.relation,
+                                                       process_initial_table_size);
     } else {
       table_ptr = std::make_shared<table_store::Table>(relation_info.name, relation_info.relation,
                                                        other_table_size);

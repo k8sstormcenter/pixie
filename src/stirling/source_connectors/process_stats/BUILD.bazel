@@ -14,7 +14,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-load("//bazel:pl_build_system.bzl", "pl_cc_library")
+load("//bazel:pl_build_system.bzl", "pl_cc_library", "pl_cc_test")
 
 package(default_visibility = ["//src/stirling:__subpackages__"])
 
@@ -30,5 +30,14 @@ pl_cc_library(
     deps = [
         "//src/shared/upid:cc_library",
         "//src/stirling/core:cc_library",
+    ],
+)
+
+pl_cc_test(
+    name = "process_stats_connector_test",
+    srcs = ["process_stats_connector_test.cc"],
+    deps = [
+        ":cc_library",
+        "//src/stirling/testing:cc_library",
     ],
 )

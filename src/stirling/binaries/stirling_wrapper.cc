@@ -242,11 +242,13 @@ void InitWrapperTableStore(const Publish& publication) {
   const int64_t probe_status_table_size = std::min<int64_t>(1024 * 1024, memory_limit / 32);
   const int64_t proc_exit_events_table_size =
       std::min<int64_t>(10 * 1024 * 1024, memory_limit / 10);
+  const int64_t process_initial_table_size = std::min<int64_t>(4 * 1024 * 1024, memory_limit / 16);
 
   bool has_http = false;
   bool has_err = false;
   bool has_probe = false;
   bool has_proc_exit = false;
+  bool has_proc_init = false;
   for (const auto& rel : relation_info_vec) {
     if (rel.name == "http_events") {
       has_http = true;
@@ -256,6 +258,8 @@ void InitWrapperTableStore(const Publish& publication) {
       has_probe = true;
     } else if (rel.name == "proc_exit_events") {
       has_proc_exit = true;
+    } else if (rel.name == "process_initial") {
+      has_proc_init = true;
     }
   }
 
@@ -264,9 +268,11 @@ void InitWrapperTableStore(const Publish& publication) {
   if (has_err) used_memory += stirling_error_table_size;
   if (has_probe) used_memory += probe_status_table_size;
   if (has_proc_exit) used_memory += proc_exit_events_table_size;
+  if (has_proc_init) used_memory += process_initial_table_size;
 
   const int64_t remaining = std::max<int64_t>(0, memory_limit - used_memory);
-  const int64_t other_count = num_tables - (has_http + has_err + has_probe + has_proc_exit);
+  const int64_t other_count =
+      num_tables - (has_http + has_err + has_probe + has_proc_exit + has_proc_init);
   const int64_t other_size = other_count > 0 ? (remaining / other_count) : 0;
 
   for (const auto& rel : relation_info_vec) {
@@ -285,6 +291,9 @@ void InitWrapperTableStore(const Publish& publication) {
     } else if (rel.name == "proc_exit_events") {
       table_ptr = std::make_shared<px::table_store::Table>(rel.name, rel.relation,
                                                            proc_exit_events_table_size);
+    } else if (rel.name == "process_initial") {
+      table_ptr = std::make_shared<px::table_store::Table>(rel.name, rel.relation,
+                                                           process_initial_table_size);
     } else {
       table_ptr = std::make_shared<px::table_store::Table>(rel.name, rel.relation, other_size);
     }

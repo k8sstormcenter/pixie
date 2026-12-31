@@ -17,9 +17,9 @@
  */
 
 #include "src/carnot/planner/ir/clickhouse_export_sink_ir.h"
+#include <regex>
 #include "src/carnot/planner/ir/ir.h"
 #include "src/carnot/planpb/plan.pb.h"
-#include <regex>
 
 namespace px {
 namespace carnot {
@@ -31,24 +31,28 @@ ClickHouseExportSinkIR::RequiredInputColumns() const {
 }
 
 Status ClickHouseExportSinkIR::Init(OperatorIR* parent, const std::string& table_name,
-                                     const std::string& clickhouse_dsn) {
+                                    const std::string& clickhouse_dsn, bool insecure) {
   table_name_ = table_name;
 
   // Parse the ClickHouse DSN and initialize the config
   PX_ASSIGN_OR_RETURN(auto config, ParseClickHouseDSN(clickhouse_dsn));
+  config.set_insecure(insecure);
   clickhouse_config_ = std::make_unique<planpb::ClickHouseConfig>(config);
 
   return AddParent(parent);
 }
 
-StatusOr<planpb::ClickHouseConfig> ClickHouseExportSinkIR::ParseClickHouseDSN(const std::string& dsn) {
-  // Expected format: [clickhouse://]username:password@host:port/database
+StatusOr<planpb::ClickHouseConfig> ClickHouseExportSinkIR::ParseClickHouseDSN(
+    const std::string& dsn) {
+  // Expected format: [clickhouse://]username[:password]@host:port/database
   // The clickhouse:// prefix is optional
-  std::regex dsn_regex(R"((?:clickhouse://)?([^:]+):([^@]+)@([^:]+):(\d+)/(.+))");
+  std::regex dsn_regex(R"((?:clickhouse://)?([^:@]+)(?::([^@]*))?@([^:]+):(\d+)/(.+))");
   std::smatch matches;
 
   if (!std::regex_match(dsn, matches, dsn_regex)) {
-    return error::InvalidArgument("Invalid ClickHouse DSN format. Expected: [clickhouse://]username:password@host:port/database");
+    return error::InvalidArgument(
+        "Invalid ClickHouse DSN format. Expected: "
+        "[clickhouse://]username[:password]@host:port/database");
   }
 
   planpb::ClickHouseConfig config;
@@ -96,8 +100,8 @@ Status ClickHouseExportSinkIR::ToProto(planpb::Operator* op) const {
   return Status::OK();
 }
 
-Status ClickHouseExportSinkIR::CopyFromNodeImpl(
-    const IRNode* node, absl::flat_hash_map<const IRNode*, IRNode*>*) {
+Status ClickHouseExportSinkIR::CopyFromNodeImpl(const IRNode* node,
+                                                absl::flat_hash_map<const IRNode*, IRNode*>*) {
   const ClickHouseExportSinkIR* source = static_cast<const ClickHouseExportSinkIR*>(node);
   table_name_ = source->table_name_;
   required_column_names_ = source->required_column_names_;
@@ -114,7 +118,8 @@ Status ClickHouseExportSinkIR::ResolveType(CompilerState* compiler_state) {
 
   // Store ClickHouse config from compiler state only if not already set by Init()
   if (clickhouse_config_ == nullptr && compiler_state->clickhouse_config() != nullptr) {
-    clickhouse_config_ = std::make_unique<planpb::ClickHouseConfig>(*compiler_state->clickhouse_config());
+    clickhouse_config_ =
+        std::make_unique<planpb::ClickHouseConfig>(*compiler_state->clickhouse_config());
   }
 
   // Populate required column names

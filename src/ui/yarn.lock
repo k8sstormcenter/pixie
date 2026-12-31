@@ -2900,7 +2900,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@mapbox/node-pre-gyp@npm:^1.0.0":
+"@mapbox/node-pre-gyp@npm:1.0.6":
   version: 1.0.6
   resolution: "@mapbox/node-pre-gyp@npm:1.0.6"
   dependencies:
@@ -2916,6 +2916,25 @@ __metadata:
   bin:
     node-pre-gyp: bin/node-pre-gyp
   checksum: 1ea1089e011b3fce7b4ccfdec93bfc00680183f36a683c7fbb1d368bcff2391f4c644021c1445261bafd0217eebcbbdd8c58ee0c73b1142e853ec08484d094ab
+  languageName: node
+  linkType: hard
+
+"@mapbox/node-pre-gyp@patch:@mapbox/node-pre-gyp@npm%3A1.0.6#./.yarn/patches/mapbox-node-pre-gyp-npm-1.0.6.patch::locator=%40pixie-labs%2Fui%40workspace%3A.":
+  version: 1.0.6
+  resolution: "@mapbox/node-pre-gyp@patch:@mapbox/node-pre-gyp@npm%3A1.0.6#./.yarn/patches/mapbox-node-pre-gyp-npm-1.0.6.patch::version=1.0.6&hash=060e4f&locator=%40pixie-labs%2Fui%40workspace%3A."
+  dependencies:
+    detect-libc: ^1.0.3
+    https-proxy-agent: ^5.0.0
+    make-dir: ^3.1.0
+    node-fetch: ^2.6.5
+    nopt: ^5.0.0
+    npmlog: ^5.0.1
+    rimraf: ^3.0.2
+    semver: ^7.3.5
+    tar: ^6.1.11
+  bin:
+    node-pre-gyp: bin/node-pre-gyp
+  checksum: f2f6928cc037170f603ee7564984cfb45794e26519c13b4d51f65ecb1057bf95fe87bda14d6760e438cd56d4a155f35cfa2181de3b8f935fdf20594ddc2bf0d6
   languageName: node
   linkType: hard
 
@@ -15675,10 +15694,17 @@ __metadata:
   languageName: node
   linkType: hard
 
-"tar@npm:^8.2.3":
+"tar@npm:8.2.3":
   version: 8.2.3
   resolution: "tar@npm:8.2.3"
   checksum: a863eba12c9f67816f5c9175a8bc299d658756395d24e04221c7169032f4f8ad02428a3c4317b7be9774f3d0c6e8370eeb488d56a30828f9cb87e9f9d0b92d3d
+  languageName: node
+  linkType: hard
+
+"tar@patch:tar@npm%3A8.2.3#./.yarn/patches/tar-npm-8.2.3-6da1e34993.patch::locator=%40pixie-labs%2Fui%40workspace%3A.":
+  version: 8.2.3
+  resolution: "tar@patch:tar@npm%3A8.2.3#./.yarn/patches/tar-npm-8.2.3-6da1e34993.patch::version=8.2.3&hash=4f3235&locator=%40pixie-labs%2Fui%40workspace%3A."
+  checksum: 5e213de465da2c6916da8505d2ef024d25aaabb8b830019a2ac8e66c5adc5b0e3f86a47f1a664af14184f0588d5bf54f1a41e74df5cae6500c72e83d7fbb9533
   languageName: node
   linkType: hard
 

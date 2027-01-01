@@ -69,7 +69,7 @@ func (s *Server) getUser(ctx context.Context, userInfo *UserInfo) (*profilepb.Us
 }
 
 func (s *Server) reconcileOrgAndLogin(ctx context.Context, userInfo *UserInfo, user *profilepb.UserInfo, orgInfo *profilepb.OrgInfo) (*authpb.LoginReply, error) {
-	if user.OrgID == nil {
+	if utils.IsNilUUIDProto(user.OrgID) {
 		// Add user to org.
 		_, err := s.env.ProfileClient().UpdateUser(ctx, &profilepb.UpdateUserRequest{
 			ID:    user.ID,

@@ -63,6 +63,7 @@ func testMain(m *testing.M) error {
 
 func mustLoadTestData(db *sqlx.DB) {
 	// Cleanup.
+	db.MustExec(`DELETE FROM user_role_audit_log`)
 	db.MustExec(`DELETE FROM org_ide_configs`)
 	db.MustExec(`DELETE FROM user_attributes`)
 	db.MustExec(`DELETE FROM user_settings`)
@@ -112,6 +113,7 @@ func TestDatastore(t *testing.T) {
 		assert.Equal(t, userInfo.LastName, userInfoFetched.LastName)
 		assert.Equal(t, userInfo.Email, userInfoFetched.Email)
 		assert.Equal(t, userInfo.AuthProviderID, userInfoFetched.AuthProviderID)
+		assert.False(t, userInfoFetched.IsOrgAdmin)
 
 		// Check value in DB.
 		query := `SELECT * from user_attributes WHERE user_id=$1`
@@ -776,5 +778,126 @@ func TestDatastore(t *testing.T) {
 		ideConfigs, err := d.GetIDEConfigs(orgID)
 		require.NoError(t, err)
 		assert.Equal(t, 2, len(ideConfigs))
+	})
+
+	t.Run("create org and assign admin promotes creator and keeps next joiner non-admin", func(t *testing.T) {
+		mustLoadTestData(db)
+		d := datastore.NewDatastore(db, "test_key")
+
+		creator := datastore.UserInfo{
+			FirstName:        "alice",
+			LastName:         "founder",
+			Email:            "alice@example.org",
+			IsApproved:       true,
+			IdentityProvider: "oidc",
+			AuthProviderID:   "oidc|alice",
+		}
+		creatorID, err := d.CreateUser(&creator)
+		require.NoError(t, err)
+
+		orgInfo := datastore.OrgInfo{OrgName: "alice-org"}
+		orgID, err := d.CreateOrgAndAssignAdmin(&orgInfo, creatorID)
+		require.NoError(t, err)
+		require.NotEqual(t, uuid.Nil, orgID)
+
+		creatorFetched, err := d.GetUser(creatorID)
+		require.NoError(t, err)
+		require.NotNil(t, creatorFetched.OrgID)
+		assert.Equal(t, orgID, *creatorFetched.OrgID)
+		assert.True(t, creatorFetched.IsOrgAdmin)
+		assert.True(t, creatorFetched.IsApproved)
+
+		var auditCount int
+		err = db.Get(&auditCount, `SELECT COUNT(*) FROM user_role_audit_log WHERE org_id=$1 AND actor_user_id=$2 AND target_user_id=$2 AND action='create_org_assign_admin' AND new_value='true'`, orgID, creatorID)
+		require.NoError(t, err)
+		assert.Equal(t, 1, auditCount)
+
+		// Stale-JWT retry by a user already in an org must fail without creating a second org.
+		dupOrg := datastore.OrgInfo{OrgName: "alice-second-org"}
+		dupOrgID, err := d.CreateOrgAndAssignAdmin(&dupOrg, creatorID)
+		require.ErrorIs(t, err, datastore.ErrUserAlreadyInOrg)
+		assert.Equal(t, uuid.Nil, dupOrgID)
+		_, err = d.GetOrgByName("alice-second-org")
+		assert.ErrorIs(t, err, datastore.ErrOrgNotFound)
+
+		// Second user joining the org must NOT receive org admin.
+		joiner := datastore.UserInfo{
+			OrgID:            &orgID,
+			FirstName:        "bob",
+			LastName:         "member",
+			Email:            "bob@example.org",
+			IsApproved:       true,
+			IdentityProvider: "oidc",
+			AuthProviderID:   "oidc|bob",
+		}
+		joinerID, err := d.CreateUser(&joiner)
+		require.NoError(t, err)
+		joinerFetched, err := d.GetUser(joinerID)
+		require.NoError(t, err)
+		assert.False(t, joinerFetched.IsOrgAdmin)
+	})
+
+	t.Run("update user preserves admin within same org and resets privileges on org change", func(t *testing.T) {
+		mustLoadTestData(db)
+		d := datastore.NewDatastore(db, "test_key")
+
+		orgInfo := datastore.OrgInfo{OrgName: "rbac-org"}
+		admin1 := datastore.UserInfo{
+			FirstName:        "a1",
+			LastName:         "admin",
+			Email:            "a1@rbac.org",
+			IsApproved:       true,
+			IdentityProvider: "oidc",
+			AuthProviderID:   "oidc|a1",
+		}
+		orgID, admin1ID, err := d.CreateUserAndOrg(&orgInfo, &admin1)
+		require.NoError(t, err)
+
+		// Updating profile picture without changing org_id preserves is_org_admin and sensitive role.
+		_, err = d.UpdateUserDataAccessRole(orgID, admin1ID, admin1ID, datastore.DataAccessRoleSensitive)
+		require.NoError(t, err)
+		pic := "https://example.org/pic.png"
+		admin1Fetched, err := d.GetUser(admin1ID)
+		require.NoError(t, err)
+		admin1Fetched.ProfilePicture = &pic
+		require.NoError(t, d.UpdateUser(admin1Fetched))
+
+		admin1AfterPic, err := d.GetUser(admin1ID)
+		require.NoError(t, err)
+		assert.True(t, admin1AfterPic.IsOrgAdmin)
+		assert.Equal(t, datastore.DataAccessRoleSensitive, admin1AfterPic.DataAccessRole)
+
+		// Removing the sole org admin from the org is blocked.
+		admin1Leave := *admin1AfterPic
+		admin1Leave.OrgID = nil
+		err = d.UpdateUser(&admin1Leave)
+		require.ErrorIs(t, err, datastore.ErrCannotDemoteLastOrgAdmin)
+
+		// Add a second user, promote them to admin, then remove admin1 -> privileges reset cleanly.
+		member := datastore.UserInfo{
+			OrgID:            &orgID,
+			FirstName:        "a2",
+			LastName:         "second",
+			Email:            "a2@rbac.org",
+			IsApproved:       true,
+			IdentityProvider: "oidc",
+			AuthProviderID:   "oidc|a2",
+		}
+		admin2ID, err := d.CreateUser(&member)
+		require.NoError(t, err)
+
+		// Deleting sole admin in multi-user org is also blocked before admin2 is promoted.
+		err = d.DeleteUser(admin1ID)
+		require.ErrorIs(t, err, datastore.ErrCannotDemoteLastOrgAdmin)
+
+		_, err = d.UpdateUserOrgAdmin(orgID, admin1ID, admin2ID, true)
+		require.NoError(t, err)
+
+		require.NoError(t, d.UpdateUser(&admin1Leave))
+		admin1Removed, err := d.GetUser(admin1ID)
+		require.NoError(t, err)
+		assert.Nil(t, admin1Removed.OrgID)
+		assert.False(t, admin1Removed.IsOrgAdmin)
+		assert.Equal(t, datastore.DataAccessRoleEverydayDebug, admin1Removed.DataAccessRole)
 	})
 }

@@ -78,6 +78,8 @@ type OrgDatastore interface {
 	UpdateOrgP2Scrubbing(orgID, actorUserID uuid.UUID, enabled bool) (*datastore.OrgInfo, error)
 	// CreateOrg creates a new org.
 	CreateOrg(*datastore.OrgInfo) (uuid.UUID, error)
+	// CreateOrgAndAssignAdmin atomically creates a new org and assigns creatorUserID as its org admin.
+	CreateOrgAndAssignAdmin(*datastore.OrgInfo, uuid.UUID) (uuid.UUID, error)
 	// GetOrgs gets all the orgs.
 	GetOrgs() ([]*datastore.OrgInfo, error)
 	// GetUsersInOrg gets all of the users in the given org.
@@ -191,6 +193,10 @@ func toExternalError(err error) error {
 		return status.Error(codes.PermissionDenied, err.Error())
 	case datastore.ErrNotOrgAdmin:
 		return status.Error(codes.PermissionDenied, err.Error())
+	case datastore.ErrUserAlreadyInOrg:
+		return status.Error(codes.PermissionDenied, err.Error())
+	case datastore.ErrDuplicateOrgName:
+		return status.Error(codes.AlreadyExists, err.Error())
 	case datastore.ErrCannotDemoteLastOrgAdmin:
 		return status.Error(codes.FailedPrecondition, err.Error())
 	default:
@@ -330,11 +336,29 @@ func (s *Server) CreateOrg(ctx context.Context, req *profilepb.CreateOrgRequest)
 		return nil, status.Error(codes.InvalidArgument, "invalid org name")
 	}
 
-	oid, err := s.ods.CreateOrg(orgInfo)
-	if err == datastore.ErrDuplicateOrgName {
-		return nil, status.Error(codes.AlreadyExists, err.Error())
+	var oid uuid.UUID
+	var err error
+	if sCtx, authErr := authcontext.FromContext(ctx); authErr == nil && sCtx.Claims != nil &&
+		claimsutils.GetClaimsType(sCtx.Claims) == claimsutils.UserClaimType {
+		userClaims := sCtx.Claims.GetUserClaims()
+		if userClaims.IsAPIUser {
+			return nil, status.Error(codes.PermissionDenied, "API users cannot create orgs")
+		}
+		creatorID := uuid.FromStringOrNil(userClaims.UserID)
+		if creatorID == uuid.Nil {
+			return nil, status.Error(codes.PermissionDenied, "caller has no user ID")
+		}
+		if uuid.FromStringOrNil(userClaims.OrgID) != uuid.Nil {
+			return nil, status.Error(codes.PermissionDenied, datastore.ErrUserAlreadyInOrg.Error())
+		}
+		oid, err = s.ods.CreateOrgAndAssignAdmin(orgInfo, creatorID)
+	} else {
+		oid, err = s.ods.CreateOrg(orgInfo)
 	}
-	return utils.ProtoFromUUID(oid), err
+	if err != nil {
+		return nil, toExternalError(err)
+	}
+	return utils.ProtoFromUUID(oid), nil
 }
 
 // GetOrg is the GRPC method to get an org by ID.
@@ -550,6 +574,13 @@ func (s *Server) DeleteUser(ctx context.Context, req *profilepb.DeleteUserReques
 		return nil, status.Error(codes.NotFound, "no such user")
 	}
 
+	if userInfo.OrgID == nil || *userInfo.OrgID == uuid.Nil {
+		if err := s.uds.DeleteUser(userID); err != nil {
+			return nil, toExternalError(err)
+		}
+		return &profilepb.DeleteUserResponse{}, nil
+	}
+
 	// Check whether user is the last user in the org.
 	users, err := s.ods.GetUsersInOrg(*userInfo.OrgID)
 	if err != nil {
@@ -564,7 +595,7 @@ func (s *Server) DeleteUser(ctx context.Context, req *profilepb.DeleteUserReques
 	}
 
 	if err != nil {
-		return nil, err
+		return nil, toExternalError(err)
 	}
 
 	return &profilepb.DeleteUserResponse{}, nil

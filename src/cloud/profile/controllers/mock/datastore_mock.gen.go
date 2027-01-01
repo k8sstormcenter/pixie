@@ -236,6 +236,21 @@ func (mr *MockOrgDatastoreMockRecorder) CreateOrg(arg0 interface{}) *gomock.Call
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateOrg", reflect.TypeOf((*MockOrgDatastore)(nil).CreateOrg), arg0)
 }
 
+// CreateOrgAndAssignAdmin mocks base method.
+func (m *MockOrgDatastore) CreateOrgAndAssignAdmin(arg0 *datastore.OrgInfo, arg1 uuid.UUID) (uuid.UUID, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateOrgAndAssignAdmin", arg0, arg1)
+	ret0, _ := ret[0].(uuid.UUID)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CreateOrgAndAssignAdmin indicates an expected call of CreateOrgAndAssignAdmin.
+func (mr *MockOrgDatastoreMockRecorder) CreateOrgAndAssignAdmin(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateOrgAndAssignAdmin", reflect.TypeOf((*MockOrgDatastore)(nil).CreateOrgAndAssignAdmin), arg0, arg1)
+}
+
 // DeleteOrgAndUsers mocks base method.
 func (m *MockOrgDatastore) DeleteOrgAndUsers(arg0 uuid.UUID) error {
 	m.ctrl.T.Helper()

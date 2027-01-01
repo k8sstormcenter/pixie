@@ -262,6 +262,61 @@ func TestServer_CreateOrg(t *testing.T) {
 	assert.Equal(t, utils.ProtoFromUUID(testOrgUUID), resp)
 }
 
+func TestServer_CreateOrg_UserContextAssignsAdmin(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ods := mock_controllers.NewMockOrgDatastore(ctrl)
+	osds := mock_controllers.NewMockOrgSettingsDatastore(ctrl)
+
+	creatorUUID := uuid.Must(uuid.NewV4())
+	testOrgUUID := uuid.Must(uuid.NewV4())
+	s := controllers.NewServer(nil, nil, nil, ods, osds)
+
+	sCtx := authcontext.New()
+	sCtx.Claims = svcutils.GenerateJWTForUser(creatorUUID.String(), "", "founder@example.org", time.Now().Add(time.Hour), "pixie")
+	ctx := authcontext.NewContext(context.Background(), sCtx)
+
+	emptyDomain := ""
+	ods.EXPECT().
+		CreateOrgAndAssignAdmin(&datastore.OrgInfo{
+			OrgName:    "founder-org",
+			DomainName: &emptyDomain,
+		}, creatorUUID).
+		Return(testOrgUUID, nil)
+
+	resp, err := s.CreateOrg(ctx, &profilepb.CreateOrgRequest{
+		OrgName:    "founder-org",
+		DomainName: &types.StringValue{Value: ""},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, utils.ProtoFromUUID(testOrgUUID), resp)
+}
+
+func TestServer_CreateOrg_UserAlreadyInOrgRejected(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ods := mock_controllers.NewMockOrgDatastore(ctrl)
+	osds := mock_controllers.NewMockOrgSettingsDatastore(ctrl)
+	s := controllers.NewServer(nil, nil, nil, ods, osds)
+
+	// Stale org-less JWT where DB row already has an org.
+	creatorUUID := uuid.Must(uuid.NewV4())
+	sCtx := authcontext.New()
+	sCtx.Claims = svcutils.GenerateJWTForUser(creatorUUID.String(), "", "founder@example.org", time.Now().Add(time.Hour), "pixie")
+	ctx := authcontext.NewContext(context.Background(), sCtx)
+
+	ods.EXPECT().
+		CreateOrgAndAssignAdmin(&datastore.OrgInfo{OrgName: "dup-org"}, creatorUUID).
+		Return(uuid.Nil, datastore.ErrUserAlreadyInOrg)
+
+	resp, err := s.CreateOrg(ctx, &profilepb.CreateOrgRequest{OrgName: "dup-org"})
+	assert.Nil(t, resp)
+	require.Error(t, err)
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+}
+
 func TestServer_CreateOrg_NilDomainName(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

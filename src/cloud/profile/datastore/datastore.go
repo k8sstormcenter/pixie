@@ -592,7 +592,7 @@ func (d *Datastore) NumUsersInOrg(orgID uuid.UUID) (int, error) {
 // UpdateUser updates the user in the database.
 func (d *Datastore) UpdateUser(userInfo *UserInfo) error {
 	if userInfo.OrgID != nil {
-		query := `UPDATE users SET profile_picture = :profile_picture, is_approved = :is_approved, org_id = :org_id WHERE id = :id`
+		query := `UPDATE users SET profile_picture = :profile_picture, is_approved = :is_approved, org_id = :org_id, is_org_admin = CASE WHEN org_id IS NULL THEN FALSE ELSE is_org_admin END, data_access_role = CASE WHEN org_id IS NULL THEN 'every_day_debug' ELSE data_access_role END WHERE id = :id`
 		_, err := d.db.NamedExec(query, userInfo)
 		return err
 	}

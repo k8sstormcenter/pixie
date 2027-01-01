@@ -256,6 +256,34 @@ func TestOrganizationServiceServer_RemoveUserFromOrg_APIUserDenied(t *testing.T)
 	assert.Equal(t, codes.PermissionDenied, status.Code(err))
 }
 
+func TestOrganizationServiceServer_RemoveUserFromOrg_StaleJWTCallerMovedOrgDenied(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	_, mockClients, cleanup := testutils.CreateTestAPIEnv(t)
+	defer cleanup()
+	ctx := CreateTestContext()
+
+	os := &controllers.OrganizationServiceServer{mockClients.MockProfile, mockClients.MockAuth, mockClients.MockOrg}
+
+	callerID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c9")
+	userID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd43000")
+	otherOrgID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430d0")
+
+	mockClients.MockProfile.EXPECT().GetUser(gomock.Any(), callerID).Return(&profilepb.UserInfo{
+		ID:         callerID,
+		OrgID:      otherOrgID,
+		IsOrgAdmin: true,
+	}, nil)
+
+	_, err := os.RemoveUserFromOrg(ctx, &cloudpb.RemoveUserFromOrgRequest{
+		UserID: userID,
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+}
+
 func TestOrganizationServiceServer_RemoveUserFromOrg_UserNotInOrg(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

@@ -253,15 +253,16 @@ func (o *OrganizationServiceServer) RemoveUserFromOrg(ctx context.Context, req *
 	if claimsutils.GetClaimsType(sCtx.Claims) != claimsutils.UserClaimType || sCtx.Claims.GetUserClaims().IsAPIUser {
 		return nil, status.Error(codes.PermissionDenied, "Only org admins may remove users from an org")
 	}
-	callerID := utils.ProtoFromUUIDStrOrNil(sCtx.Claims.GetUserClaims().UserID)
-	if callerID == nil {
-		return nil, status.Error(codes.PermissionDenied, "Caller has no user ID")
+	callerUUID := uuid.FromStringOrNil(sCtx.Claims.GetUserClaims().UserID)
+	claimsOrgID := uuid.FromStringOrNil(sCtx.Claims.GetUserClaims().OrgID)
+	if callerUUID == uuid.Nil || claimsOrgID == uuid.Nil {
+		return nil, status.Error(codes.PermissionDenied, "Caller has no user or org ID")
 	}
-	callerInfo, err := o.ProfileServiceClient.GetUser(ctx, callerID)
+	callerInfo, err := o.ProfileServiceClient.GetUser(ctx, utils.ProtoFromUUID(callerUUID))
 	if err != nil {
 		return nil, err
 	}
-	if !callerInfo.IsOrgAdmin {
+	if !callerInfo.IsOrgAdmin || utils.UUIDFromProtoOrNil(callerInfo.OrgID) != claimsOrgID {
 		return nil, status.Error(codes.PermissionDenied, "Only org admins may remove users from an org")
 	}
 
@@ -270,7 +271,7 @@ func (o *OrganizationServiceServer) RemoveUserFromOrg(ctx context.Context, req *
 		return nil, err
 	}
 
-	if uuid.FromStringOrNil(sCtx.Claims.GetUserClaims().OrgID) != utils.UUIDFromProtoOrNil(userInfo.OrgID) {
+	if claimsOrgID != utils.UUIDFromProtoOrNil(userInfo.OrgID) {
 		return nil, status.Errorf(codes.PermissionDenied, "User may only remove users from their own org")
 	}
 

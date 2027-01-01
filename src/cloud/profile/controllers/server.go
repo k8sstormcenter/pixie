@@ -78,6 +78,10 @@ type OrgDatastore interface {
 	UpdateOrgP2Scrubbing(orgID, actorUserID uuid.UUID, enabled bool) (*datastore.OrgInfo, error)
 	// CreateOrg creates a new org.
 	CreateOrg(*datastore.OrgInfo) (uuid.UUID, error)
+	// CreateOrgForUser creates a new org and atomically assigns the creator as its initial org admin.
+	CreateOrgForUser(*datastore.OrgInfo, uuid.UUID) (uuid.UUID, error)
+	// RollbackOrgForUser detaches the creator user from the org and deletes the org without deleting the user.
+	RollbackOrgForUser(orgID, creatorUserID uuid.UUID) error
 	// GetOrgs gets all the orgs.
 	GetOrgs() ([]*datastore.OrgInfo, error)
 	// GetUsersInOrg gets all of the users in the given org.
@@ -185,11 +189,15 @@ func toExternalError(err error) error {
 		return status.Error(codes.NotFound, "no such org")
 	case datastore.ErrUserNotFound:
 		return status.Error(codes.NotFound, "no such user")
+	case datastore.ErrDuplicateOrgName:
+		return status.Error(codes.AlreadyExists, err.Error())
 	case datastore.ErrInvalidDataAccessRole:
 		return status.Error(codes.InvalidArgument, err.Error())
 	case datastore.ErrCrossOrgAccess:
 		return status.Error(codes.PermissionDenied, err.Error())
 	case datastore.ErrNotOrgAdmin:
+		return status.Error(codes.PermissionDenied, err.Error())
+	case datastore.ErrUserAlreadyInOrg:
 		return status.Error(codes.PermissionDenied, err.Error())
 	case datastore.ErrCannotDemoteLastOrgAdmin:
 		return status.Error(codes.FailedPrecondition, err.Error())
@@ -317,6 +325,25 @@ func (s *Server) CreateOrgAndUser(ctx context.Context, req *profilepb.CreateOrgA
 	return resp, nil
 }
 
+func (s *Server) registerDefaultProject(ctx context.Context, orgID uuid.UUID) error {
+	if s.env == nil || s.env.ProjectManagerClient() == nil {
+		return nil
+	}
+	md, _ := metadata.FromIncomingContext(ctx)
+	outCtx := metadata.NewOutgoingContext(ctx, md)
+	projectResp, err := s.env.ProjectManagerClient().RegisterProject(outCtx, &projectmanagerpb.RegisterProjectRequest{
+		OrgID:       utils.ProtoFromUUID(orgID),
+		ProjectName: DefaultProjectName,
+	})
+	if err != nil {
+		return err
+	}
+	if !projectResp.ProjectRegistered {
+		return status.Error(codes.Internal, fmt.Sprintf("Could not register project %s", DefaultProjectName))
+	}
+	return nil
+}
+
 // CreateOrg is the GRPC method to create a new org.
 func (s *Server) CreateOrg(ctx context.Context, req *profilepb.CreateOrgRequest) (*uuidpb.UUID, error) {
 	orgInfo := &datastore.OrgInfo{
@@ -330,11 +357,52 @@ func (s *Server) CreateOrg(ctx context.Context, req *profilepb.CreateOrgRequest)
 		return nil, status.Error(codes.InvalidArgument, "invalid org name")
 	}
 
-	oid, err := s.ods.CreateOrg(orgInfo)
-	if err == datastore.ErrDuplicateOrgName {
-		return nil, status.Error(codes.AlreadyExists, err.Error())
+	sCtx, authErr := authcontext.FromContext(ctx)
+	if authErr == nil && sCtx != nil && sCtx.Claims != nil {
+		switch claimsutils.GetClaimsType(sCtx.Claims) {
+		case claimsutils.UserClaimType:
+			userClaims := sCtx.Claims.GetUserClaims()
+			if userClaims.IsAPIUser {
+				return nil, status.Error(codes.PermissionDenied, "API users cannot create orgs")
+			}
+			if uuid.FromStringOrNil(userClaims.OrgID) != uuid.Nil {
+				return nil, status.Error(codes.PermissionDenied, "users who already belong to an org may not create new orgs")
+			}
+			creatorUserID := uuid.FromStringOrNil(userClaims.UserID)
+			if creatorUserID == uuid.Nil {
+				return nil, status.Error(codes.PermissionDenied, "caller has no user ID")
+			}
+			oid, err := s.ods.CreateOrgForUser(orgInfo, creatorUserID)
+			if err != nil {
+				return nil, toExternalError(err)
+			}
+			if err := s.registerDefaultProject(ctx, oid); err != nil {
+				if rollbackErr := s.ods.RollbackOrgForUser(oid, creatorUserID); rollbackErr != nil {
+					return nil, status.Error(codes.Internal,
+						fmt.Sprintf("Could not rollback org after create default project failed: %s", rollbackErr.Error()))
+				}
+				return nil, err
+			}
+			return utils.ProtoFromUUID(oid), nil
+		case claimsutils.ServiceClaimType:
+			// Internal service callers may create an org without a creator user.
+		default:
+			return nil, status.Error(codes.PermissionDenied, "unauthorized claim type")
+		}
 	}
-	return utils.ProtoFromUUID(oid), err
+
+	oid, err := s.ods.CreateOrg(orgInfo)
+	if err != nil {
+		return nil, toExternalError(err)
+	}
+	if err := s.registerDefaultProject(ctx, oid); err != nil {
+		if deleteErr := s.ods.DeleteOrgAndUsers(oid); deleteErr != nil {
+			return nil, status.Error(codes.Internal,
+				fmt.Sprintf("Could not delete org and users after create default project failed: %s", deleteErr.Error()))
+		}
+		return nil, err
+	}
+	return utils.ProtoFromUUID(oid), nil
 }
 
 // GetOrg is the GRPC method to get an org by ID.

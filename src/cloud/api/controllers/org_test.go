@@ -121,14 +121,6 @@ func TestOrganizationServiceServer_CreateOrg_UserWithNoOrg(t *testing.T) {
 		DomainName: &types.StringValue{Value: ""},
 	}).Return(orgID, nil)
 
-	mockClients.MockProfile.EXPECT().UpdateUser(gomock.Any(), &profilepb.UpdateUserRequest{
-		ID:    utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c9"),
-		OrgID: orgID,
-	}).Return(&profilepb.UserInfo{
-		ID:    utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c9"),
-		OrgID: orgID,
-	}, nil)
-
 	os := &controllers.OrganizationServiceServer{mockClients.MockProfile, mockClients.MockAuth, mockClients.MockOrg}
 
 	resp, err := os.CreateOrg(ctx, &cloudpb.CreateOrgRequest{
@@ -137,6 +129,24 @@ func TestOrganizationServiceServer_CreateOrg_UserWithNoOrg(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, resp, orgID)
+}
+
+func TestOrganizationServiceServer_CreateOrg_APIUserDenied(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	_, mockClients, cleanup := testutils.CreateTestAPIEnv(t)
+	defer cleanup()
+	ctx := CreateAPIUserTestContext()
+
+	os := &controllers.OrganizationServiceServer{mockClients.MockProfile, mockClients.MockAuth, mockClients.MockOrg}
+
+	_, err := os.CreateOrg(ctx, &cloudpb.CreateOrgRequest{
+		OrgName: "new_org_name",
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
 }
 
 func TestOrganizationServiceServer_CreateOrg_BadOrgName(t *testing.T) {
@@ -167,8 +177,15 @@ func TestOrganizationServiceServer_RemoveUserFromOrg(t *testing.T) {
 
 	os := &controllers.OrganizationServiceServer{mockClients.MockProfile, mockClients.MockAuth, mockClients.MockOrg}
 
+	callerID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c9")
 	userID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd43000")
 	orgID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+
+	mockClients.MockProfile.EXPECT().GetUser(gomock.Any(), callerID).Return(&profilepb.UserInfo{
+		ID:         callerID,
+		OrgID:      orgID,
+		IsOrgAdmin: true,
+	}, nil)
 
 	mockClients.MockProfile.EXPECT().GetUser(gomock.Any(), userID).Return(&profilepb.UserInfo{
 		ID:    userID,
@@ -191,6 +208,82 @@ func TestOrganizationServiceServer_RemoveUserFromOrg(t *testing.T) {
 	assert.Equal(t, &cloudpb.RemoveUserFromOrgResponse{Success: true}, resp)
 }
 
+func TestOrganizationServiceServer_RemoveUserFromOrg_NonAdminDenied(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	_, mockClients, cleanup := testutils.CreateTestAPIEnv(t)
+	defer cleanup()
+	ctx := CreateTestContext()
+
+	os := &controllers.OrganizationServiceServer{mockClients.MockProfile, mockClients.MockAuth, mockClients.MockOrg}
+
+	callerID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c9")
+	userID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd43000")
+	orgID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+
+	mockClients.MockProfile.EXPECT().GetUser(gomock.Any(), callerID).Return(&profilepb.UserInfo{
+		ID:         callerID,
+		OrgID:      orgID,
+		IsOrgAdmin: false,
+	}, nil)
+
+	_, err := os.RemoveUserFromOrg(ctx, &cloudpb.RemoveUserFromOrgRequest{
+		UserID: userID,
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+}
+
+func TestOrganizationServiceServer_RemoveUserFromOrg_APIUserDenied(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	_, mockClients, cleanup := testutils.CreateTestAPIEnv(t)
+	defer cleanup()
+	ctx := CreateAPIUserTestContext()
+
+	os := &controllers.OrganizationServiceServer{mockClients.MockProfile, mockClients.MockAuth, mockClients.MockOrg}
+
+	userID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd43000")
+
+	_, err := os.RemoveUserFromOrg(ctx, &cloudpb.RemoveUserFromOrgRequest{
+		UserID: userID,
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+}
+
+func TestOrganizationServiceServer_RemoveUserFromOrg_StaleJWTCallerMovedOrgDenied(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	_, mockClients, cleanup := testutils.CreateTestAPIEnv(t)
+	defer cleanup()
+	ctx := CreateTestContext()
+
+	os := &controllers.OrganizationServiceServer{mockClients.MockProfile, mockClients.MockAuth, mockClients.MockOrg}
+
+	callerID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c9")
+	userID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd43000")
+	otherOrgID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430d0")
+
+	mockClients.MockProfile.EXPECT().GetUser(gomock.Any(), callerID).Return(&profilepb.UserInfo{
+		ID:         callerID,
+		OrgID:      otherOrgID,
+		IsOrgAdmin: true,
+	}, nil)
+
+	_, err := os.RemoveUserFromOrg(ctx, &cloudpb.RemoveUserFromOrgRequest{
+		UserID: userID,
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+}
+
 func TestOrganizationServiceServer_RemoveUserFromOrg_UserNotInOrg(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -201,8 +294,16 @@ func TestOrganizationServiceServer_RemoveUserFromOrg_UserNotInOrg(t *testing.T) 
 
 	os := &controllers.OrganizationServiceServer{mockClients.MockProfile, mockClients.MockAuth, mockClients.MockOrg}
 
+	callerID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c9")
 	userID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd43010")
+	callerOrgID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
 	orgID := utils.ProtoFromUUIDStrOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430d0")
+
+	mockClients.MockProfile.EXPECT().GetUser(gomock.Any(), callerID).Return(&profilepb.UserInfo{
+		ID:         callerID,
+		OrgID:      callerOrgID,
+		IsOrgAdmin: true,
+	}, nil)
 
 	mockClients.MockProfile.EXPECT().GetUser(gomock.Any(), userID).Return(&profilepb.UserInfo{
 		ID:    userID,

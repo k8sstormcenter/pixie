@@ -33,6 +33,7 @@ import (
 	"px.dev/pixie/src/cloud/profile/profilepb"
 	"px.dev/pixie/src/shared/services/authcontext"
 	"px.dev/pixie/src/shared/services/events"
+	claimsutils "px.dev/pixie/src/shared/services/utils"
 	"px.dev/pixie/src/utils"
 )
 
@@ -124,9 +125,15 @@ func (o *OrganizationServiceServer) CreateOrg(ctx context.Context, req *cloudpb.
 		return nil, err
 	}
 
+	if claimsutils.GetClaimsType(sCtx.Claims) != claimsutils.UserClaimType || sCtx.Claims.GetUserClaims().IsAPIUser {
+		return nil, status.Error(codes.PermissionDenied, "Only non-API users may create orgs.")
+	}
 	claimsOrgID := uuid.FromStringOrNil(sCtx.Claims.GetUserClaims().OrgID)
 	if claimsOrgID != uuid.Nil {
 		return nil, status.Error(codes.PermissionDenied, "Users who already belong to an org may not create new orgs.")
+	}
+	if uuid.FromStringOrNil(sCtx.Claims.GetUserClaims().UserID) == uuid.Nil {
+		return nil, status.Error(codes.PermissionDenied, "User ID must be set to create an org.")
 	}
 
 	orgID, err := o.OrgServiceClient.CreateOrg(ctx, &profilepb.CreateOrgRequest{
@@ -144,13 +151,6 @@ func (o *OrganizationServiceServer) CreateOrg(ctx context.Context, req *cloudpb.
 			Set("org_name", req.OrgName).
 			Set("org_id", utils.ProtoToUUIDStr(orgID)),
 	})
-	_, err = o.ProfileServiceClient.UpdateUser(ctx, &profilepb.UpdateUserRequest{
-		ID:    utils.ProtoFromUUIDStrOrNil(sCtx.Claims.GetUserClaims().UserID),
-		OrgID: orgID,
-	})
-	if err != nil {
-		return nil, err
-	}
 	return orgID, nil
 }
 
@@ -250,12 +250,28 @@ func (o *OrganizationServiceServer) RemoveUserFromOrg(ctx context.Context, req *
 		return nil, err
 	}
 
+	if claimsutils.GetClaimsType(sCtx.Claims) != claimsutils.UserClaimType || sCtx.Claims.GetUserClaims().IsAPIUser {
+		return nil, status.Error(codes.PermissionDenied, "Only org admins may remove users from an org")
+	}
+	callerUUID := uuid.FromStringOrNil(sCtx.Claims.GetUserClaims().UserID)
+	claimsOrgID := uuid.FromStringOrNil(sCtx.Claims.GetUserClaims().OrgID)
+	if callerUUID == uuid.Nil || claimsOrgID == uuid.Nil {
+		return nil, status.Error(codes.PermissionDenied, "Caller has no user or org ID")
+	}
+	callerInfo, err := o.ProfileServiceClient.GetUser(ctx, utils.ProtoFromUUID(callerUUID))
+	if err != nil {
+		return nil, err
+	}
+	if !callerInfo.IsOrgAdmin || utils.UUIDFromProtoOrNil(callerInfo.OrgID) != claimsOrgID {
+		return nil, status.Error(codes.PermissionDenied, "Only org admins may remove users from an org")
+	}
+
 	userInfo, err := o.ProfileServiceClient.GetUser(ctx, req.UserID)
 	if err != nil {
 		return nil, err
 	}
 
-	if uuid.FromStringOrNil(sCtx.Claims.GetUserClaims().OrgID) != utils.UUIDFromProtoOrNil(userInfo.OrgID) {
+	if claimsOrgID != utils.UUIDFromProtoOrNil(userInfo.OrgID) {
 		return nil, status.Errorf(codes.PermissionDenied, "User may only remove users from their own org")
 	}
 

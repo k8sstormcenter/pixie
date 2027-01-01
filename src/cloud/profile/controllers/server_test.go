@@ -288,6 +288,199 @@ func TestServer_CreateOrg_NilDomainName(t *testing.T) {
 	assert.Equal(t, utils.ProtoFromUUID(testOrgUUID), resp)
 }
 
+func TestServer_CreateOrg_UserWithoutOrg_CreatesOrgAndProject(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ods := mock_controllers.NewMockOrgDatastore(ctrl)
+	osds := mock_controllers.NewMockOrgSettingsDatastore(ctrl)
+	pm := mock_projectmanager.NewMockProjectManagerServiceClient(ctrl)
+
+	testOrgUUID := uuid.Must(uuid.NewV4())
+	userUUID := uuid.Must(uuid.NewV4())
+	sCtx := authcontext.New()
+	sCtx.Claims = svcutils.GenerateJWTForUser(
+		userUUID.String(),
+		"",
+		"test@test.com",
+		time.Now().Add(time.Hour),
+		"pixie",
+	)
+	ctx := authcontext.NewContext(context.Background(), sCtx)
+
+	domain := "example.com"
+	ods.EXPECT().
+		CreateOrgForUser(&datastore.OrgInfo{
+			OrgName:    "pixie",
+			DomainName: &domain,
+		}, userUUID).
+		Return(testOrgUUID, nil)
+
+	pm.EXPECT().RegisterProject(gomock.Any(), &projectmanagerpb.RegisterProjectRequest{
+		OrgID:       utils.ProtoFromUUID(testOrgUUID),
+		ProjectName: controllers.DefaultProjectName,
+	}).Return(&projectmanagerpb.RegisterProjectResponse{ProjectRegistered: true}, nil)
+
+	s := controllers.NewServer(profileenv.New(pm), nil, nil, ods, osds)
+	resp, err := s.CreateOrg(ctx, &profilepb.CreateOrgRequest{
+		OrgName:    "pixie",
+		DomainName: &types.StringValue{Value: domain},
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, utils.ProtoFromUUID(testOrgUUID), resp)
+}
+
+func TestServer_CreateOrg_UserWithoutOrg_RollbackOnProjectFailure(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ods := mock_controllers.NewMockOrgDatastore(ctrl)
+	osds := mock_controllers.NewMockOrgSettingsDatastore(ctrl)
+	pm := mock_projectmanager.NewMockProjectManagerServiceClient(ctrl)
+
+	testOrgUUID := uuid.Must(uuid.NewV4())
+	userUUID := uuid.Must(uuid.NewV4())
+	sCtx := authcontext.New()
+	sCtx.Claims = svcutils.GenerateJWTForUser(
+		userUUID.String(),
+		"",
+		"test@test.com",
+		time.Now().Add(time.Hour),
+		"pixie",
+	)
+	ctx := authcontext.NewContext(context.Background(), sCtx)
+
+	ods.EXPECT().
+		CreateOrgForUser(&datastore.OrgInfo{OrgName: "pixie"}, userUUID).
+		Return(testOrgUUID, nil)
+	pm.EXPECT().RegisterProject(gomock.Any(), &projectmanagerpb.RegisterProjectRequest{
+		OrgID:       utils.ProtoFromUUID(testOrgUUID),
+		ProjectName: controllers.DefaultProjectName,
+	}).Return(nil, fmt.Errorf("project failure"))
+	ods.EXPECT().RollbackOrgForUser(testOrgUUID, userUUID).Return(nil)
+
+	s := controllers.NewServer(profileenv.New(pm), nil, nil, ods, osds)
+	resp, err := s.CreateOrg(ctx, &profilepb.CreateOrgRequest{OrgName: "pixie"})
+
+	assert.Nil(t, resp)
+	require.Error(t, err)
+}
+
+func TestServer_CreateOrg_UserClaimValidation(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ods := mock_controllers.NewMockOrgDatastore(ctrl)
+	osds := mock_controllers.NewMockOrgSettingsDatastore(ctrl)
+	s := controllers.NewServer(nil, nil, nil, ods, osds)
+
+	t.Run("user already in org", func(t *testing.T) {
+		ctx := CreateTestContext()
+		_, err := s.CreateOrg(ctx, &profilepb.CreateOrgRequest{OrgName: "pixie"})
+		require.Error(t, err)
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+	})
+
+	t.Run("api user denied", func(t *testing.T) {
+		sCtx := authcontext.New()
+		sCtx.Claims = svcutils.GenerateJWTForAPIUser(
+			uuid.Must(uuid.NewV4()).String(),
+			"",
+			time.Now().Add(time.Hour),
+			"pixie",
+		)
+		ctx := authcontext.NewContext(context.Background(), sCtx)
+		_, err := s.CreateOrg(ctx, &profilepb.CreateOrgRequest{OrgName: "pixie"})
+		require.Error(t, err)
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+	})
+
+	t.Run("missing user id denied", func(t *testing.T) {
+		sCtx := authcontext.New()
+		sCtx.Claims = svcutils.GenerateJWTForUser(
+			"",
+			"",
+			"test@test.com",
+			time.Now().Add(time.Hour),
+			"pixie",
+		)
+		ctx := authcontext.NewContext(context.Background(), sCtx)
+		_, err := s.CreateOrg(ctx, &profilepb.CreateOrgRequest{OrgName: "pixie"})
+		require.Error(t, err)
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+	})
+
+	t.Run("datastore ErrUserAlreadyInOrg maps to PermissionDenied", func(t *testing.T) {
+		userUUID := uuid.Must(uuid.NewV4())
+		sCtx := authcontext.New()
+		sCtx.Claims = svcutils.GenerateJWTForUser(
+			userUUID.String(),
+			"",
+			"test@test.com",
+			time.Now().Add(time.Hour),
+			"pixie",
+		)
+		ctx := authcontext.NewContext(context.Background(), sCtx)
+		ods.EXPECT().
+			CreateOrgForUser(&datastore.OrgInfo{OrgName: "pixie"}, userUUID).
+			Return(uuid.Nil, datastore.ErrUserAlreadyInOrg)
+
+		_, err := s.CreateOrg(ctx, &profilepb.CreateOrgRequest{OrgName: "pixie"})
+		require.Error(t, err)
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+	})
+
+	t.Run("datastore ErrDuplicateOrgName maps to AlreadyExists", func(t *testing.T) {
+		userUUID := uuid.Must(uuid.NewV4())
+		sCtx := authcontext.New()
+		sCtx.Claims = svcutils.GenerateJWTForUser(
+			userUUID.String(),
+			"",
+			"test@test.com",
+			time.Now().Add(time.Hour),
+			"pixie",
+		)
+		ctx := authcontext.NewContext(context.Background(), sCtx)
+		ods.EXPECT().
+			CreateOrgForUser(&datastore.OrgInfo{OrgName: "pixie"}, userUUID).
+			Return(uuid.Nil, datastore.ErrDuplicateOrgName)
+
+		_, err := s.CreateOrg(ctx, &profilepb.CreateOrgRequest{OrgName: "pixie"})
+		require.Error(t, err)
+		assert.Equal(t, codes.AlreadyExists, status.Code(err))
+	})
+}
+
+func TestServer_CreateOrg_ServiceClaim_RollbackOnProjectFailure(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ods := mock_controllers.NewMockOrgDatastore(ctrl)
+	osds := mock_controllers.NewMockOrgSettingsDatastore(ctrl)
+	pm := mock_projectmanager.NewMockProjectManagerServiceClient(ctrl)
+
+	testOrgUUID := uuid.Must(uuid.NewV4())
+	sCtx := authcontext.New()
+	sCtx.Claims = svcutils.GenerateJWTForService("vzmgr", "pixie")
+	ctx := authcontext.NewContext(context.Background(), sCtx)
+
+	ods.EXPECT().
+		CreateOrg(&datastore.OrgInfo{OrgName: "pixie"}).
+		Return(testOrgUUID, nil)
+	pm.EXPECT().RegisterProject(gomock.Any(), &projectmanagerpb.RegisterProjectRequest{
+		OrgID:       utils.ProtoFromUUID(testOrgUUID),
+		ProjectName: controllers.DefaultProjectName,
+	}).Return(nil, fmt.Errorf("project failure"))
+	ods.EXPECT().DeleteOrgAndUsers(testOrgUUID).Return(nil)
+
+	s := controllers.NewServer(profileenv.New(pm), nil, nil, ods, osds)
+	resp, err := s.CreateOrg(ctx, &profilepb.CreateOrgRequest{OrgName: "pixie"})
+
+	assert.Nil(t, resp)
+	require.Error(t, err)
+}
+
 func TestServer_GetUser(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

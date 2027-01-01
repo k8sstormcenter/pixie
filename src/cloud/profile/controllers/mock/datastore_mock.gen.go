@@ -236,6 +236,21 @@ func (mr *MockOrgDatastoreMockRecorder) CreateOrg(arg0 interface{}) *gomock.Call
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateOrg", reflect.TypeOf((*MockOrgDatastore)(nil).CreateOrg), arg0)
 }
 
+// CreateOrgForUser mocks base method.
+func (m *MockOrgDatastore) CreateOrgForUser(arg0 *datastore.OrgInfo, arg1 uuid.UUID) (uuid.UUID, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateOrgForUser", arg0, arg1)
+	ret0, _ := ret[0].(uuid.UUID)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CreateOrgForUser indicates an expected call of CreateOrgForUser.
+func (mr *MockOrgDatastoreMockRecorder) CreateOrgForUser(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateOrgForUser", reflect.TypeOf((*MockOrgDatastore)(nil).CreateOrgForUser), arg0, arg1)
+}
+
 // DeleteOrgAndUsers mocks base method.
 func (m *MockOrgDatastore) DeleteOrgAndUsers(arg0 uuid.UUID) error {
 	m.ctrl.T.Helper()
@@ -353,6 +368,20 @@ func (m *MockOrgDatastore) NumUsersInOrg(arg0 uuid.UUID) (int, error) {
 func (mr *MockOrgDatastoreMockRecorder) NumUsersInOrg(arg0 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NumUsersInOrg", reflect.TypeOf((*MockOrgDatastore)(nil).NumUsersInOrg), arg0)
+}
+
+// RollbackOrgForUser mocks base method.
+func (m *MockOrgDatastore) RollbackOrgForUser(orgID, creatorUserID uuid.UUID) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RollbackOrgForUser", orgID, creatorUserID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RollbackOrgForUser indicates an expected call of RollbackOrgForUser.
+func (mr *MockOrgDatastoreMockRecorder) RollbackOrgForUser(orgID, creatorUserID interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RollbackOrgForUser", reflect.TypeOf((*MockOrgDatastore)(nil).RollbackOrgForUser), orgID, creatorUserID)
 }
 
 // UpdateOrg mocks base method.

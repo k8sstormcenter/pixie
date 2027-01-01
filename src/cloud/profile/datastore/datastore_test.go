@@ -777,4 +777,171 @@ func TestDatastore(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 2, len(ideConfigs))
 	})
+
+	t.Run("create org for user assigns initial org admin and writes audit log", func(t *testing.T) {
+		mustLoadTestData(db)
+		d := datastore.NewDatastore(db, "test_key")
+
+		userID, err := d.CreateUser(&datastore.UserInfo{
+			FirstName:        "creator",
+			LastName:         "user",
+			Email:            "creator@example.com",
+			IdentityProvider: "oidc",
+			AuthProviderID:   "oidc|creator",
+			IsApproved:       false,
+		})
+		require.NoError(t, err)
+
+		orgInfo := datastore.OrgInfo{OrgName: "creator-org"}
+		orgID, err := d.CreateOrgForUser(&orgInfo, userID)
+		require.NoError(t, err)
+		assert.NotEqual(t, uuid.Nil, orgID)
+		assert.Equal(t, orgID, orgInfo.ID)
+
+		fetched, err := d.GetUser(userID)
+		require.NoError(t, err)
+		require.NotNil(t, fetched.OrgID)
+		assert.Equal(t, orgID, *fetched.OrgID)
+		assert.True(t, fetched.IsOrgAdmin)
+		assert.True(t, fetched.IsApproved)
+
+		var auditCount int
+		err = db.Get(&auditCount, `SELECT COUNT(*) FROM user_role_audit_log WHERE org_id=$1 AND actor_user_id=$2 AND target_user_id=$2 AND action='create_org_initial_admin' AND old_value='false' AND new_value='true'`, orgID, userID)
+		require.NoError(t, err)
+		assert.Equal(t, 1, auditCount)
+	})
+
+	t.Run("create org for user rejects user already in org", func(t *testing.T) {
+		mustLoadTestData(db)
+		d := datastore.NewDatastore(db, "test_key")
+
+		existingUserID := uuid.FromStringOrNil("123e4567-e89b-12d3-a456-426655440001")
+		orgInfo := datastore.OrgInfo{OrgName: "second-org"}
+		orgID, err := d.CreateOrgForUser(&orgInfo, existingUserID)
+		require.ErrorIs(t, err, datastore.ErrUserAlreadyInOrg)
+		assert.Equal(t, uuid.Nil, orgID)
+	})
+
+	t.Run("create org for user rejects missing user", func(t *testing.T) {
+		mustLoadTestData(db)
+		d := datastore.NewDatastore(db, "test_key")
+
+		orgInfo := datastore.OrgInfo{OrgName: "orphan-org"}
+		orgID, err := d.CreateOrgForUser(&orgInfo, uuid.Must(uuid.NewV4()))
+		require.ErrorIs(t, err, datastore.ErrUserNotFound)
+		assert.Equal(t, uuid.Nil, orgID)
+	})
+
+	t.Run("rollback org for user preserves user account", func(t *testing.T) {
+		mustLoadTestData(db)
+		d := datastore.NewDatastore(db, "test_key")
+
+		userID, err := d.CreateUser(&datastore.UserInfo{
+			FirstName:        "creator",
+			LastName:         "user",
+			Email:            "rollback@example.com",
+			IdentityProvider: "oidc",
+			AuthProviderID:   "oidc|rollback",
+		})
+		require.NoError(t, err)
+
+		orgInfo := datastore.OrgInfo{OrgName: "rollback-org"}
+		orgID, err := d.CreateOrgForUser(&orgInfo, userID)
+		require.NoError(t, err)
+
+		require.NoError(t, d.RollbackOrgForUser(orgID, userID))
+
+		fetched, err := d.GetUser(userID)
+		require.NoError(t, err)
+		assert.Nil(t, fetched.OrgID)
+		assert.False(t, fetched.IsOrgAdmin)
+
+		_, err = d.GetOrg(orgID)
+		require.Error(t, err)
+	})
+
+	t.Run("create user in org with no admins does not auto-promote", func(t *testing.T) {
+		mustLoadTestData(db)
+		d := datastore.NewDatastore(db, "test_key")
+
+		orgID := uuid.FromStringOrNil("123e4567-e89b-12d3-a456-426655440000")
+		userID, err := d.CreateUser(&datastore.UserInfo{
+			OrgID:            &orgID,
+			FirstName:        "member",
+			LastName:         "user",
+			Email:            "member@my-org.com",
+			IdentityProvider: "oidc",
+			AuthProviderID:   "oidc|member",
+		})
+		require.NoError(t, err)
+
+		fetched, err := d.GetUser(userID)
+		require.NoError(t, err)
+		assert.False(t, fetched.IsOrgAdmin)
+	})
+
+	t.Run("create user and org writes initial admin audit log", func(t *testing.T) {
+		mustLoadTestData(db)
+		d := datastore.NewDatastore(db, "test_key")
+
+		domain := "audit.com"
+		orgID, userID, err := d.CreateUserAndOrg(
+			&datastore.OrgInfo{OrgName: "audit-org", DomainName: &domain},
+			&datastore.UserInfo{
+				FirstName:        "founder",
+				LastName:         "user",
+				Email:            "founder@audit.com",
+				IdentityProvider: "oidc",
+				AuthProviderID:   "oidc|founder",
+			},
+		)
+		require.NoError(t, err)
+
+		fetched, err := d.GetUser(userID)
+		require.NoError(t, err)
+		assert.True(t, fetched.IsOrgAdmin)
+
+		var auditCount int
+		err = db.Get(&auditCount, `SELECT COUNT(*) FROM user_role_audit_log WHERE org_id=$1 AND actor_user_id=$2 AND target_user_id=$2 AND action='create_org_initial_admin' AND old_value='false' AND new_value='true'`, orgID, userID)
+		require.NoError(t, err)
+		assert.Equal(t, 1, auditCount)
+	})
+
+	t.Run("update user detaching last org admin fails", func(t *testing.T) {
+		mustLoadTestData(db)
+		d := datastore.NewDatastore(db, "test_key")
+
+		userID := uuid.FromStringOrNil("123e4567-e89b-12d3-a456-426655440001")
+		db.MustExec(`UPDATE users SET is_org_admin=TRUE WHERE id=$1`, userID)
+
+		err := d.UpdateUser(&datastore.UserInfo{ID: userID, OrgID: nil})
+		require.ErrorIs(t, err, datastore.ErrCannotDemoteLastOrgAdmin)
+	})
+
+	t.Run("update user detaching privileged non-last admin resets roles and logs audit", func(t *testing.T) {
+		mustLoadTestData(db)
+		d := datastore.NewDatastore(db, "test_key")
+
+		orgID := uuid.FromStringOrNil("123e4567-e89b-12d3-a456-426655440000")
+		admin1 := uuid.FromStringOrNil("123e4567-e89b-12d3-a456-426655440001")
+		admin2 := uuid.FromStringOrNil("123e4567-e89b-12d3-a456-426655440002")
+		db.MustExec(`UPDATE users SET is_org_admin=TRUE WHERE id=$1`, admin1)
+		db.MustExec(`UPDATE users SET is_org_admin=TRUE, data_access_role=$2 WHERE id=$1`, admin2, datastore.DataAccessRoleSensitive)
+
+		u := &datastore.UserInfo{ID: admin2, OrgID: nil, IsApproved: true}
+		require.NoError(t, d.UpdateUser(u))
+		assert.False(t, u.IsOrgAdmin)
+		assert.Equal(t, datastore.DataAccessRoleEverydayDebug, u.DataAccessRole)
+
+		fetched, err := d.GetUser(admin2)
+		require.NoError(t, err)
+		assert.Nil(t, fetched.OrgID)
+		assert.False(t, fetched.IsOrgAdmin)
+		assert.Equal(t, datastore.DataAccessRoleEverydayDebug, fetched.DataAccessRole)
+
+		var auditCount int
+		err = db.Get(&auditCount, `SELECT COUNT(*) FROM user_role_audit_log WHERE org_id=$1 AND target_user_id=$2 AND action='remove_user_from_org_reset_roles'`, orgID, admin2)
+		require.NoError(t, err)
+		assert.Equal(t, 1, auditCount)
+	})
 }

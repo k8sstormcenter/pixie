@@ -21,6 +21,14 @@ rules:
   - "get"
   - "list"
 - apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs:
+  - "watch"
+  - "get"
+  - "list"
+- apiGroups:
   - apps
   resources:
   - replicasets
@@ -78,6 +86,14 @@ rules:
   - ""
   resources:
   - endpoints
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
   verbs:
   - get
   - list

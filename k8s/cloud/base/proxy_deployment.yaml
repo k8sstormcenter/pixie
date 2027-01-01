@@ -51,11 +51,6 @@ spec:
         - configMapRef:
             name: pl-script-bundles-config
         env:
-        - name: PL_JWT_SIGNING_KEY
-          valueFrom:
-            secretKeyRef:
-              name: cloud-auth-secrets
-              key: jwt-signing-key
         - name: PL_TLS_CERT
           value: /certs/tls.crt
         - name: PL_TLS_KEY
@@ -80,20 +75,16 @@ spec:
           mountPath: /certs
         - name: nginx-config
           mountPath: /usr/local/openresty/nginx/conf.d
+        - name: tmp
+          mountPath: /tmp
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
-            add:
-            - CHOWN
-            - DAC_OVERRIDE
-            - FSETID
-            - FOWNER
-            - MKNOD
-            - SETFCAP
-            - SETGID
-            - SETUID
             drop:
             - ALL
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 10100
           seccompProfile:
             type: RuntimeDefault
       - name: envoy
@@ -135,10 +126,15 @@ spec:
           runAsUser: 10100
           seccompProfile:
             type: RuntimeDefault
+      automountServiceAccountToken: false
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 10100
         seccompProfile:
           type: RuntimeDefault
       volumes:
+      - name: tmp
+        emptyDir: {}
       - name: service-certs
         projected:
           sources:

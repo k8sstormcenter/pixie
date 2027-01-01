@@ -72,6 +72,10 @@ func NewPLServerWithOptions(env env.Env, httpHandler http.Handler, opts *GRPCSer
 			grpcServer.ServeHTTP(w, r)
 			return
 		}
+		if (r.URL.Path == "/debug" || strings.HasPrefix(r.URL.Path, "/debug/")) && !viper.GetBool("enable_pprof") {
+			http.NotFound(w, r)
+			return
+		}
 		httpHandler.ServeHTTP(w, r)
 	})
 	wrappedHandler := services.HTTPLoggingMiddleware(muxHandler)
@@ -92,8 +96,10 @@ func (s *PLServer) GRPCServer() *grpc.Server {
 func (s *PLServer) serveHTTP2() {
 	s.wg.Add(1)
 	defer s.wg.Done()
-	// Register GRPC reflection.
-	reflection.Register(s.grpcServer)
+	// Register GRPC reflection only when explicitly enabled.
+	if viper.GetBool("enable_grpc_reflection") {
+		reflection.Register(s.grpcServer)
+	}
 
 	sslEnabled := !viper.GetBool("disable_ssl")
 	var tlsConfig *tls.Config

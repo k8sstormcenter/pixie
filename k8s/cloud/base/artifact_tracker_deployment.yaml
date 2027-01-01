@@ -70,21 +70,27 @@ spec:
         - name: artifact-access-sa
           mountPath: /creds
           readOnly: true
+        - name: tmp
+          mountPath: /tmp
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
             drop:
             - ALL
+          readOnlyRootFilesystem: true
           runAsNonRoot: true
           runAsUser: 10100
           seccompProfile:
             type: RuntimeDefault
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10100
         seccompProfile:
           type: RuntimeDefault
       volumes:
+      - name: tmp
+        emptyDir: {}
       - name: certs
         projected:
           sources:

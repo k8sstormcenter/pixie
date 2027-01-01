@@ -138,7 +138,6 @@ func SetupElastic() (*elastic.Client, func(), error) {
 	created, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Image: image,
 		Config: &container.Config{
-			Image: image,
 			Env: []string{
 				"discovery.type=single-node",
 				fmt.Sprintf("ELASTIC_PASSWORD=%s", esPass),

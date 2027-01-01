@@ -12,6 +12,7 @@ spec:
       labels:
         name: postgres
     spec:
+      automountServiceAccountToken: false
       containers:
       - name: postgres
         # TODO(ddelnano): This image was rebuilt from https://github.com/docker-library/postgres 14-alpine

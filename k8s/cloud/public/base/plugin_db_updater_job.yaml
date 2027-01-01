@@ -63,7 +63,9 @@ spec:
               key: PL_PLUGIN_SERVICE
         - name: PL_PLUGIN_REPO
           value: "pixie-io/pixie-plugin"
+      automountServiceAccountToken: true
       restartPolicy: Never
+      serviceAccountName: pl-kuberesolver
       volumes:
       - name: pl-db-secrets
         secret:

@@ -20,6 +20,7 @@ package datastore
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -112,6 +113,8 @@ var (
 	ErrNotOrgAdmin = errors.New("caller is not an org admin")
 	// ErrCannotDemoteLastOrgAdmin is returned when attempting to remove the last org admin from an org.
 	ErrCannotDemoteLastOrgAdmin = errors.New("cannot remove the last org admin")
+	// ErrUserAlreadyInOrg is returned when a user who already belongs to an org attempts to create a new org.
+	ErrUserAlreadyInOrg = errors.New("user already belongs to an org")
 )
 
 // CreateUser creates a new user.
@@ -202,11 +205,80 @@ func (d *Datastore) CreateUserAndOrg(orgInfo *OrgInfo, userInfo *UserInfo) (uuid
 		return uuid.Nil, uuid.Nil, err
 	}
 
+	auditQuery := `INSERT INTO user_role_audit_log (org_id, actor_user_id, target_user_id, action, old_value, new_value) VALUES ($1, $2, $3, $4, $5, $6)`
+	if _, err := txn.Exec(auditQuery, orgID, userID, userID, "create_org_initial_admin", "false", "true"); err != nil {
+		return uuid.Nil, uuid.Nil, err
+	}
+
 	orgInfo.ID = orgID
 	userInfo.ID = userID
 	userInfo.OrgID = &orgID
 
 	return orgID, userID, txn.Commit()
+}
+
+// CreateOrgForUser creates a new organization and atomically assigns the creator as its approved initial org admin.
+func (d *Datastore) CreateOrgForUser(orgInfo *OrgInfo, creatorUserID uuid.UUID) (uuid.UUID, error) {
+	txn, err := d.db.Beginx()
+	if err != nil {
+		return uuid.Nil, err
+	}
+	defer txn.Rollback()
+
+	var existing struct {
+		ID         uuid.UUID  `db:"id"`
+		OrgID      *uuid.UUID `db:"org_id"`
+		IsOrgAdmin bool       `db:"is_org_admin"`
+	}
+	if err := txn.Get(&existing, `SELECT id, org_id, is_org_admin FROM users WHERE id=$1 FOR UPDATE`, creatorUserID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return uuid.Nil, ErrUserNotFound
+		}
+		return uuid.Nil, err
+	}
+	if existing.OrgID != nil && *existing.OrgID != uuid.Nil {
+		return uuid.Nil, ErrUserAlreadyInOrg
+	}
+
+	orgID, err := d.createOrgUsingTxn(txn, orgInfo)
+	if err != nil {
+		return uuid.Nil, err
+	}
+
+	if _, err := txn.Exec(`UPDATE users SET org_id=$1, is_org_admin=TRUE, is_approved=TRUE WHERE id=$2`, orgID, creatorUserID); err != nil {
+		return uuid.Nil, err
+	}
+
+	auditQuery := `INSERT INTO user_role_audit_log (org_id, actor_user_id, target_user_id, action, old_value, new_value) VALUES ($1, $2, $3, $4, $5, $6)`
+	if _, err := txn.Exec(auditQuery, orgID, creatorUserID, creatorUserID, "create_org_initial_admin", fmt.Sprintf("%t", existing.IsOrgAdmin), "true"); err != nil {
+		return uuid.Nil, err
+	}
+
+	if err := txn.Commit(); err != nil {
+		return uuid.Nil, err
+	}
+	orgInfo.ID = orgID
+	return orgID, nil
+}
+
+// RollbackOrgForUser detaches the creator user from the org and deletes the org without deleting the user account.
+func (d *Datastore) RollbackOrgForUser(orgID, creatorUserID uuid.UUID) error {
+	txn, err := d.db.Beginx()
+	if err != nil {
+		return err
+	}
+	defer txn.Rollback()
+
+	if _, err := txn.Exec(`UPDATE users SET org_id=NULL, is_org_admin=FALSE WHERE id=$1 AND org_id=$2`, creatorUserID, orgID); err != nil {
+		return err
+	}
+	if _, err := txn.Exec(`DELETE FROM user_role_audit_log WHERE org_id=$1`, orgID); err != nil {
+		return err
+	}
+	if _, err := txn.Exec(`DELETE FROM orgs WHERE id=$1`, orgID); err != nil {
+		return err
+	}
+	return txn.Commit()
 }
 
 // GetOrg gets org information by ID.
@@ -423,15 +495,6 @@ func (d *Datastore) DeleteOrgAndUsers(orgID uuid.UUID) error {
 }
 
 func (d *Datastore) createUserUsingTxn(txn *sqlx.Tx, userInfo *UserInfo) (uuid.UUID, error) {
-	if userInfo.OrgID != nil && !userInfo.IsOrgAdmin {
-		var adminCount int
-		if err := txn.Get(&adminCount, `SELECT COUNT(*) FROM users WHERE org_id=$1 AND is_org_admin=TRUE`, *userInfo.OrgID); err != nil {
-			return uuid.Nil, err
-		}
-		if adminCount == 0 {
-			userInfo.IsOrgAdmin = true
-		}
-	}
 	query := `INSERT INTO users (org_id, first_name, last_name, email, is_approved, identity_provider, auth_provider_id, is_org_admin) VALUES (:org_id, :first_name, :last_name, :email, :is_approved, :identity_provider, :auth_provider_id, :is_org_admin) RETURNING id`
 	rows, err := txn.NamedQuery(query, userInfo)
 	if err != nil {
@@ -528,9 +591,60 @@ func (d *Datastore) NumUsersInOrg(orgID uuid.UUID) (int, error) {
 
 // UpdateUser updates the user in the database.
 func (d *Datastore) UpdateUser(userInfo *UserInfo) error {
-	query := `UPDATE users SET profile_picture = :profile_picture, is_approved = :is_approved, org_id = :org_id WHERE id = :id`
-	_, err := d.db.NamedExec(query, userInfo)
-	return err
+	if userInfo.OrgID != nil {
+		query := `UPDATE users SET profile_picture = :profile_picture, is_approved = :is_approved, org_id = :org_id WHERE id = :id`
+		_, err := d.db.NamedExec(query, userInfo)
+		return err
+	}
+
+	txn, err := d.db.Beginx()
+	if err != nil {
+		return err
+	}
+	defer txn.Rollback()
+
+	var prev struct {
+		OrgID          *uuid.UUID `db:"org_id"`
+		IsOrgAdmin     bool       `db:"is_org_admin"`
+		DataAccessRole string     `db:"data_access_role"`
+	}
+	if err := txn.Get(&prev, `SELECT org_id, is_org_admin, data_access_role FROM users WHERE id=$1 FOR UPDATE`, userInfo.ID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrUserNotFound
+		}
+		return err
+	}
+
+	if prev.OrgID != nil && *prev.OrgID != uuid.Nil && prev.IsOrgAdmin {
+		var adminCount int
+		if err := txn.Get(&adminCount, `SELECT COUNT(*) FROM users WHERE org_id=$1 AND is_org_admin=TRUE`, *prev.OrgID); err != nil {
+			return err
+		}
+		if adminCount <= 1 {
+			return ErrCannotDemoteLastOrgAdmin
+		}
+	}
+
+	if _, err := txn.Exec(`UPDATE users SET profile_picture=$1, is_approved=$2, org_id=NULL, is_org_admin=FALSE, data_access_role=$3 WHERE id=$4`,
+		userInfo.ProfilePicture, userInfo.IsApproved, DataAccessRoleEverydayDebug, userInfo.ID); err != nil {
+		return err
+	}
+
+	if prev.OrgID != nil && *prev.OrgID != uuid.Nil && (prev.IsOrgAdmin || prev.DataAccessRole != DataAccessRoleEverydayDebug) {
+		auditQuery := `INSERT INTO user_role_audit_log (org_id, actor_user_id, target_user_id, action, old_value, new_value) VALUES ($1, $2, $3, $4, $5, $6)`
+		oldVal := fmt.Sprintf("is_org_admin=%t,data_access_role=%s", prev.IsOrgAdmin, prev.DataAccessRole)
+		newVal := fmt.Sprintf("is_org_admin=false,data_access_role=%s", DataAccessRoleEverydayDebug)
+		if _, err := txn.Exec(auditQuery, *prev.OrgID, nil, userInfo.ID, "remove_user_from_org_reset_roles", oldVal, newVal); err != nil {
+			return err
+		}
+	}
+
+	if err := txn.Commit(); err != nil {
+		return err
+	}
+	userInfo.IsOrgAdmin = false
+	userInfo.DataAccessRole = DataAccessRoleEverydayDebug
+	return nil
 }
 
 // UpdateOrg updates the org in the database.

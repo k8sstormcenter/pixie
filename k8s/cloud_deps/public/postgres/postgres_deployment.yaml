@@ -4,6 +4,13 @@ kind: Deployment
 metadata:
   name: postgres
 spec:
+  # Single-replica Deployment on a ReadWriteOnce volume: terminate the old
+  # pod before starting a replacement so two postgres instances never open
+  # the same data directory concurrently.
+  strategy:
+    type: Recreate
+    # Clear any defaulted rollingUpdate block on an existing Deployment.
+    rollingUpdate: null
   selector:
     matchLabels:
       name: postgres

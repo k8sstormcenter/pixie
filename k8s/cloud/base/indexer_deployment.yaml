@@ -73,21 +73,28 @@ spec:
           mountPath: /certs
         - name: es-certs
           mountPath: /es-certs
+        - name: tmp
+          mountPath: /tmp
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
             drop:
             - ALL
+          readOnlyRootFilesystem: true
           runAsNonRoot: true
           runAsUser: 10100
           seccompProfile:
             type: RuntimeDefault
+      automountServiceAccountToken: true
+      serviceAccountName: pl-kuberesolver
       securityContext:
         runAsNonRoot: true
         runAsUser: 10100
         seccompProfile:
           type: RuntimeDefault
       volumes:
+      - name: tmp
+        emptyDir: {}
       - name: certs
         projected:
           sources:

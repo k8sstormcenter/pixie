@@ -180,18 +180,21 @@ data:
     env PASSTHROUGH_PROXY_PORT;
 
     worker_processes  auto;
+    pid /tmp/nginx/nginx.pid;
+    error_log /dev/stderr warn;
 
     events {
         worker_connections  1024;
     }
 
     http {
-        include       mime.types;
+        include       /usr/local/openresty/nginx/conf/mime.types;
         default_type  application/octet-stream;
         sendfile      on;
         server_tokens off;
 
         log_format upstreamlog '[$time_local] $remote_addr - $remote_user - $server_name to: $upstream_addr: $request upstream_response_time $upstream_response_time msec $msec request_time $request_time';
+        access_log /dev/stdout upstreamlog;
 
         resolver kube-dns.kube-system.svc.cluster.local valid=5s;
 
@@ -202,8 +205,12 @@ data:
         # Increase default server names length to 128:
         server_names_hash_bucket_size 128;
 
-        proxy_cache_path   /var/cache/nginx levels=1:2 keys_zone=my_cache:10m max_size=100m inactive=1d;
-        proxy_temp_path    /var/cache/nginx/tmp;
+        proxy_cache_path      /tmp/nginx/cache levels=1:2 keys_zone=my_cache:10m max_size=100m inactive=1d;
+        proxy_temp_path       /tmp/nginx/tmp;
+        client_body_temp_path /tmp/nginx/body;
+        fastcgi_temp_path     /tmp/nginx/fastcgi;
+        uwsgi_temp_path       /tmp/nginx/uwsgi;
+        scgi_temp_path        /tmp/nginx/scgi;
 
         ssl_buffer_size 4k;
         ssl_session_cache shared:SSL:10m;

@@ -135,7 +135,6 @@ func SetupTestDB(schemaSource *bindata.AssetSource) (*sqlx.DB, func(), error) {
 	created, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Image: image,
 		Config: &container.Config{
-			Image:        image,
 			Env:          []string{"POSTGRES_PASSWORD=secret", "POSTGRES_DB=" + dbName},
 			ExposedPorts: network.PortSet{exposedPort: struct{}{}},
 		},

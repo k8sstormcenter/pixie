@@ -69,7 +69,9 @@ spec:
               name: pl-github-secrets
               key: PL_GH_API_KEY
               optional: true
+      automountServiceAccountToken: true
       restartPolicy: Never
+      serviceAccountName: pl-kuberesolver
       volumes:
       - name: pl-db-secrets
         secret:

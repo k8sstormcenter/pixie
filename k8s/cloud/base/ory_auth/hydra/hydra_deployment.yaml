@@ -200,6 +200,7 @@ spec:
           runAsUser: 10100
           seccompProfile:
             type: RuntimeDefault
+      automountServiceAccountToken: false
       restartPolicy: Always
       volumes:
       - name: config

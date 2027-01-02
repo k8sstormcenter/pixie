@@ -25,7 +25,6 @@ import (
 	"os"
 	"sync"
 
-	"github.com/sercand/kuberesolver/v6"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
@@ -40,13 +39,15 @@ import (
 var commonSetup sync.Once
 
 func init() {
-	// Enable the k8s DNS resolver to lookup services.
-	kuberesolver.RegisterInCluster()
+	// Enable the k8s resolver to look up services with EndpointSlice/Endpoints support.
+	registerKubeResolver()
 }
 
 func setupCommonFlags() {
 	pflag.Bool("disable_ssl", false, "Disable SSL on the server")
 	pflag.Bool("disable_grpc_auth", false, "Disable auth on the GRPC server")
+	pflag.Bool("enable_pprof", false, "Enable /debug/pprof HTTP endpoints on the server")
+	pflag.Bool("enable_grpc_reflection", false, "Enable gRPC server reflection")
 	pflag.String("tls_ca_cert", "../certs/ca.crt", "The CA cert.")
 	pflag.String("jwt_signing_key", "", "The signing key used for JWTs")
 	pflag.String("pod_name", "<unknown>", "The pod name")

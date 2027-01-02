@@ -22,6 +22,7 @@ go_library(
     srcs = [
         "cors.go",
         "errors.go",
+        "kuberesolver_compat.go",
         "logging.go",
         "sentry.go",
         "service_flags.go",
@@ -48,19 +49,27 @@ go_library(
         "@org_golang_google_grpc//credentials",
         "@org_golang_google_grpc//credentials/insecure",
         "@org_golang_google_grpc//encoding/gzip",
+        "@org_golang_google_grpc//resolver",
         "@org_golang_google_grpc//status",
     ],
 )
 
 pl_go_test(
     name = "services_test",
-    srcs = ["logging_test.go"],
+    srcs = [
+        "kuberesolver_compat_test.go",
+        "logging_test.go",
+    ],
     embed = [":services"],
     deps = [
+        "@com_github_sercand_kuberesolver_v6//:kuberesolver",
         "@com_github_sirupsen_logrus//:logrus",
         "@com_github_spf13_pflag//:pflag",
         "@com_github_spf13_viper//:viper",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
+        "@io_k8s_client_go//rest",
+        "@org_golang_google_grpc//resolver",
+        "@org_golang_google_grpc//serviceconfig",
     ],
 )

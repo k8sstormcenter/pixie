@@ -16,11 +16,19 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-if [ -n "$PL_DOMAIN_NAME" ]; then
-    sed -e "s/[@]PL_DOMAIN_NAME[@]/$PL_DOMAIN_NAME/" /usr/local/openresty/nginx/conf.d/nginx.conf.tmpl > /usr/local/openresty/nginx/conf/nginx.conf
-else
-   echo "PL_DOMAIN_NAME undefined, exiting"
-   exit 1
+if [ -z "$PL_DOMAIN_NAME" ]; then
+    echo "PL_DOMAIN_NAME undefined, exiting"
+    exit 1
 fi
 
-/usr/bin/openresty -g "daemon off;"
+case "$PL_DOMAIN_NAME" in
+    *[!A-Za-z0-9.:-]*)
+        echo "PL_DOMAIN_NAME contains invalid characters, exiting"
+        exit 1
+        ;;
+esac
+
+mkdir -p /tmp/nginx/logs /tmp/nginx/cache /tmp/nginx/tmp /tmp/nginx/body /tmp/nginx/fastcgi /tmp/nginx/uwsgi /tmp/nginx/scgi
+sed -e "s|[@]PL_DOMAIN_NAME[@]|$PL_DOMAIN_NAME|g" /usr/local/openresty/nginx/conf.d/nginx.conf.tmpl > /tmp/nginx/nginx.conf
+
+exec /usr/bin/openresty -p /tmp/nginx -c /tmp/nginx/nginx.conf -e /dev/stderr -g "daemon off;"

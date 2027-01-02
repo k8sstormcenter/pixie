@@ -19,11 +19,13 @@
 #include <gtest/gtest.h>
 
 #include "src/carnot/planner/ir/column_expression.h"
+#include "src/carnot/planner/ir/func_ir.h"
 #include "src/carnot/planner/ir/ir.h"
 #include "src/carnot/planner/ir/join_ir.h"
 #include "src/carnot/planner/ir/map_ir.h"
 #include "src/carnot/planner/ir/memory_sink_ir.h"
 #include "src/carnot/planner/ir/memory_source_ir.h"
+#include "src/carnot/planner/ir/string_ir.h"
 #include "src/common/testing/testing.h"
 
 using ::testing::UnorderedElementsAre;
@@ -138,6 +140,34 @@ TEST(IndependentGraphs, complex_3_src_join_bug) {
                   UnorderedElementsAre(src1->id(), map1->id(), sink1->id()),
                   UnorderedElementsAre(src2->id(), src3->id(), src4->id(), map2->id(), join1->id(),
                                        join2->id(), join3->id(), sink2->id(), sink3->id())));
+}
+
+TEST(DeleteOrphansInSubtree, transitive_edge_in_expression_dag) {
+  IR ir;
+  auto leaf = ir.CreateNode<StringIR>(nullptr, "pod").ConsumeValueOrDie();
+  auto mid = ir.CreateNode<FuncIR>(nullptr, FuncIR::Op{FuncIR::Opcode::non_op, "", "contains"},
+                                   std::vector<ExpressionIR*>{leaf})
+                 .ConsumeValueOrDie();
+  auto root = ir.CreateNode<FuncIR>(nullptr, FuncIR::Op{FuncIR::Opcode::non_op, "", "select"},
+                                    std::vector<ExpressionIR*>{mid, leaf})
+                  .ConsumeValueOrDie();
+
+  ASSERT_OK(ir.DeleteOrphansInSubtree(root->id()));
+  EXPECT_FALSE(ir.HasNode(root->id()));
+  EXPECT_FALSE(ir.HasNode(mid->id()));
+  EXPECT_FALSE(ir.HasNode(leaf->id()));
+}
+
+TEST(DeleteOrphansInSubtree, duplicate_edge_to_same_child) {
+  IR ir;
+  auto leaf = ir.CreateNode<StringIR>(nullptr, "").ConsumeValueOrDie();
+  auto eq = ir.CreateNode<FuncIR>(nullptr, FuncIR::Op{FuncIR::Opcode::eq, "==", "equal"},
+                                  std::vector<ExpressionIR*>{leaf, leaf})
+                .ConsumeValueOrDie();
+
+  ASSERT_OK(ir.DeleteOrphansInSubtree(eq->id()));
+  EXPECT_FALSE(ir.HasNode(eq->id()));
+  EXPECT_FALSE(ir.HasNode(leaf->id()));
 }
 
 }  // namespace planner

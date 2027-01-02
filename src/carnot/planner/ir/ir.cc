@@ -62,6 +62,9 @@ Status IR::DeleteEdge(IRNode* from_node, IRNode* to_node) {
 }
 
 Status IR::DeleteOrphansInSubtree(int64_t id) {
+  if (!dag_.HasNode(id)) {
+    return Status::OK();
+  }
   auto children = dag_.DependenciesOf(id);
   // If the node has valid parents, then don't delete it.
   auto parents = dag_.ParentsOf(id);

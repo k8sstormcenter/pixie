@@ -43,10 +43,7 @@ patches:
     version: v1alpha1
     kind: ServersTransport
     name: cloud-backend-transport
-- patch: |-
-    - op: add
-      path: /imagePullSecrets
-      value:
-      - name: ghcr-k8sstormcenter-pull
+- path: image_pull_secret.yaml
   target:
+    version: v1
     kind: ServiceAccount
